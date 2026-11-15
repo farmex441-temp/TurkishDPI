@@ -7,9 +7,9 @@
 #define TURKISHDPI_POLICY_H
 #include <stddef.h>
 
-/* The engine's filter buffer. The longest filter today (tlsrec, QUIC, voice,
+/* The engine's filter buffer. The longest filter (tlsrec, QUIC, voice,
  * hybrid DNS on both families with the longest address texts, every inbound
- * clause) is checked to fit by tests/policy_test.c. */
+ * clause, exact or not) is checked to fit by tests/policy_test.c. */
 #define POLICY_FILTER_CAP 4096
 
 typedef struct {
@@ -24,6 +24,13 @@ typedef struct {
     int exclude;       /* payment exclusion: learn from DNS answers */
     const char *dns4_addr, *dns6_addr;   /* text, as given on the command line */
     unsigned dns4_port, dns6_port;       /* host order */
+    /* Both 0 give the filter of 2.0.2 (tests/policy_test.c keeps that text);
+     * the engine sets exact = 1 and no_decoy from --desync none. */
+    int no_decoy;      /* never a TCP decoy: no TLS alert is read (in or out),
+                        * SYN-ACKs only for the UDP decoys' TTL */
+    int exact;         /* match what the parsers accept: ClientHello records
+                        * only, HTTP request lines only, resets the reset
+                        * classifier can call forged only */
 } policy_filter_opts;
 
 /* Writes the filter for these options to f (capacity cap) and returns its
