@@ -21,8 +21,11 @@
  */
 #define PROBE_CANCELLED (-100)
 void probe_cancel(void);
-void probe_cancel_reset(void);
+void probe_cancel_reset(void);          /* no effect once latched */
 int  probe_cancelled(void);              /* 1 while the signal is set */
+/* Exit: sets the signal for good. No probe_cancel_reset, however it
+ * interleaves with this call, can clear it afterwards. */
+void probe_cancel_latch(void);
 
 /* Parallel HTTPS reachability test. Returns how many hosts answered, or
  * PROBE_CANCELLED. results[i]=1/0, lat_ms[i]=ms or -1 (both optional; on
@@ -76,6 +79,8 @@ int  probe_test_id_source(int force_fallback);
 long probe_test_live_requests(void);
 /* Tests only: the port HTTPS probes connect to (default 443; 0 = 443). */
 void probe_test_https_port(unsigned short port);
+/* Tests only: undo probe_cancel_latch. */
+void probe_test_unlatch(void);
 void probe_flush_dns_cache(void);
 /* What the user typed in the site box -> a host name that DNS and WinHTTP
  * accept: trimmed, scheme/user@/port/path/query stripped, lower case, non-ASCII

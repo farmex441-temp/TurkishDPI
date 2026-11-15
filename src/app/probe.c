@@ -37,14 +37,38 @@ static HANDLE cancel_event(void) {
     return g_cancel_ev;
 }
 
+/*
+ * Latched for good once probe_cancel_latch() ran (exit): from then on the
+ * signal can never be cleared again. The latch is set before the event, and
+ * a reset re-checks it after clearing the event, so a reset that raced with
+ * the latch puts the signal back:
+ *   latch:  latched = 1; SetEvent
+ *   reset:  if (latched) return; ResetEvent; if (latched) SetEvent
+ * Whatever the interleaving, after both have run the event is set (every
+ * reset that cleared it after the latch's SetEvent sees latched = 1 in its
+ * second check; the Interlocked operations are full barriers).
+ */
+static volatile LONG g_cancel_latched;
+
 void probe_cancel(void) {
     HANDLE e = cancel_event();
     if (e) SetEvent(e);
 }
 
+void probe_cancel_latch(void) {
+    InterlockedExchange(&g_cancel_latched, 1);
+    probe_cancel();
+}
+
 void probe_cancel_reset(void) {
     HANDLE e = cancel_event();
-    if (e) ResetEvent(e);
+    if (!e || InterlockedCompareExchange(&g_cancel_latched, 0, 0)) return;
+    ResetEvent(e);
+    if (InterlockedCompareExchange(&g_cancel_latched, 0, 0)) SetEvent(e);
+}
+
+void probe_test_unlatch(void) {
+    InterlockedExchange(&g_cancel_latched, 0);
 }
 
 int probe_cancelled(void) {
@@ -885,9 +909,9 @@ static int system_dns_a_c(const char *name, DWORD flags, unsigned long *ips, int
     } else {
         DWORD w = wait_or_cancel(th, INFINITE);
         CloseHandle(th);
-        if (w != WAIT_OBJECT_0) {            /* cancelled (or the wait failed): abandon it */
+        if (w != WAIT_OBJECT_0) {            /* cancelled, or the wait failed: abandon it */
             sysdns_release(j);
-            return PROBE_CANCELLED;
+            return w == WAIT_OBJECT_0 + 1 ? PROBE_CANCELLED : -1;
         }
     }
     n = j->n;
