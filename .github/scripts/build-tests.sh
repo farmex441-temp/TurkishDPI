@@ -56,6 +56,8 @@ upd_swap_test|tests/upd_swap_test.c src/app/updpkg.c|-DUPD_TEST -Isrc/app -Isrc/
 pieces_test|tests/pieces_test.c src/engine/core/tcpdpi.c src/engine/core/proto.c|-Isrc/engine/core|-
 policy_test|tests/policy_test.c src/engine/policy.c src/engine/core/udpdpi.c|-Isrc/engine -Isrc/engine/core|-
 desync_test|tests/desync_test.c src/engine/desync.c src/engine/core/tcpdpi.c src/engine/core/proto.c|-Isrc/engine -Isrc/engine/core|-
+dnswire_test|tests/dnswire_test.c src/app/dnswire.c|-Isrc/app|-
+probe_loop_test|tests/probe_loop_test.c src/app/probe.c src/app/dnswire.c src/app/sysdll.c src/app/diag.c|-Isrc/app -Isrc/engine
 "
 
 mkdir -p "$OUT"

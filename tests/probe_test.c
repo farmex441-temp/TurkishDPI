@@ -26,10 +26,21 @@ int main(void) {
         if (best < (1 << 30)) printf(" %d ms", best);
         printf("\n");
     }
+    t = GetTickCount();
     nb = probe_learn_block_ips(DNS_SERVERS[0].v4, DNS_SERVERS[0].port, blk, 4);
     printf("learned block-page IPs: %d", nb);
     for (int i = 0; i < nb; i++) printf(" %s", blk[i]);
-    printf("\n");
+    printf(" (took %lu ms)\n", GetTickCount() - t);
+
+    /* typed names: what the site box would pass on */
+    {
+        static const wchar_t *typed[] = { L"https://WWW.Discord.com/x", L"\u00e7i\u00e7ek.com",
+                                          L"b\u00fccher.de", L"\u00dcN\u0130VERS\u0130TE.edu.tr", L"1.2.3.4" };
+        for (int i = 0; i < 5; i++) {
+            wchar_t n[256];
+            printf("typed %-28ls -> %ls\n", typed[i], probe_normalize_host(typed[i], n, 256) ? n : L"(invalid)");
+        }
+    }
 
     probe_flush_dns_cache();
     t = GetTickCount();

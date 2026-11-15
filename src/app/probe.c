@@ -14,9 +14,11 @@
 #include <winhttp.h>
 #include <stdio.h>
 #include <string.h>
+#include <stdint.h>
 #include "syslib.h"
 #include "sysdll.h"
 #include "probe.h"
+#include "dnswire.h"
 
 typedef struct {
     const wchar_t *host;
@@ -163,162 +165,100 @@ static int random_bytes(void *buf, ULONG len) {
     return f && f(buf, len);
 }
 
-/* Build a minimal DNS query for an A record. Returns its length. */
-static int dns_build_query(unsigned char *buf, size_t cap, const char *name, unsigned short id) {
-    size_t pos = 12;
-    const char *p = name;
-    if (cap < 512) return 0;
-    memset(buf, 0, 12);
-    buf[0] = (unsigned char)(id >> 8);
-    buf[1] = (unsigned char)(id & 0xFF);
-    buf[2] = 0x01;              /* RD */
-    buf[5] = 0x01;              /* QDCOUNT = 1 */
-    while (*p) {
-        const char *dot = strchr(p, '.');
-        size_t l = dot ? (size_t)(dot - p) : strlen(p);
-        if (l == 0 || l > 63 || pos + l + 6 > cap) return 0;
-        buf[pos++] = (unsigned char)l;
-        memcpy(buf + pos, p, l);
-        pos += l;
-        p += l;
-        if (*p == '.') p++;
+/* A fresh, unpredictable transaction id that differs from `other` (an off-path
+ * sender must not be able to forge the answer that decides which resolver is
+ * used, and a late answer to one attempt must never pass for the next). */
+static unsigned short new_dns_id(int have_other, unsigned short other) {
+    unsigned short id = 0;
+    for (int k = 0; k < 8; k++) {
+        if (!random_bytes(&id, sizeof(id)))
+            id = (unsigned short)((GetTickCount() ^ GetCurrentThreadId() ^ (unsigned)(k * 40503)) & 0xFFFF);
+        if (!have_other || id != other) return id;
     }
-    buf[pos++] = 0;
-    buf[pos++] = 0; buf[pos++] = 1;   /* QTYPE A */
-    buf[pos++] = 0; buf[pos++] = 1;   /* QCLASS IN */
-    return (int)pos;
+    return (unsigned short)(other + 1);
 }
 
-/* Addresses that a real site never resolves to: forged/sinkhole answers. */
-static int bogus_ipv4(const unsigned char *a) {
-    static const unsigned char block_pages[][4] = {
-        { 195, 175, 254, 2 },     /* BTK / Turk Telekom block page */
-        { 193, 192, 98, 43 },
-    };
-    if (a[0] == 0 || a[0] == 127 || a[0] == 10 || a[0] >= 224) return 1;
-    if (a[0] == 192 && a[1] == 168) return 1;
-    if (a[0] == 172 && a[1] >= 16 && a[1] <= 31) return 1;
-    if (a[0] == 169 && a[1] == 254) return 1;
-    for (size_t i = 0; i < sizeof(block_pages) / sizeof(block_pages[0]); i++)
-        if (!memcmp(a, block_pages[i], 4)) return 1;
-    return 0;
-}
+#define DNS_MAX_TRIES 2
 
-/* Skips a (possibly compressed) DNS name. Returns new offset or -1. */
-static int dns_skip_name(const unsigned char *m, int len, int off) {
-    while (off < len) {
-        unsigned char l = m[off];
-        if (l == 0) return off + 1;
-        if ((l & 0xC0) == 0xC0) return off + 2 <= len ? off + 2 : -1;
-        off += l + 1;
-    }
-    return -1;
-}
-
-/* 1 if the answer holds at least one A record and none of them is bogus. */
-int dns_answer_ok(const unsigned char *m, int len) {
-    int qd, an, off = 12, good = 0;
-    if (len < 12) return 0;
-    qd = (m[4] << 8) | m[5];
-    an = (m[6] << 8) | m[7];
-    for (int i = 0; i < qd; i++) {
-        off = dns_skip_name(m, len, off);
-        if (off < 0 || off + 4 > len) return 0;
-        off += 4;
-    }
-    for (int i = 0; i < an; i++) {
-        int type, rdlen;
-        off = dns_skip_name(m, len, off);
-        if (off < 0 || off + 10 > len) return 0;
-        type = (m[off] << 8) | m[off + 1];
-        rdlen = (m[off + 8] << 8) | m[off + 9];
-        off += 10;
-        if (off + rdlen > len) return 0;
-        if (type == 1 && rdlen == 4) {
-            if (bogus_ipv4(m + off)) return 0;
-            good = 1;
-        }
-        off += rdlen;
-    }
-    return good;
-}
-
-/* Collects the A records of an answer (up to max). Returns the count. */
-static int dns_collect_a(const unsigned char *m, int len, unsigned long *out, int max) {
-    int qd, an, off = 12, n = 0;
-    if (len < 12) return 0;
-    qd = (m[4] << 8) | m[5];
-    an = (m[6] << 8) | m[7];
-    for (int i = 0; i < qd; i++) {
-        off = dns_skip_name(m, len, off);
-        if (off < 0 || off + 4 > len) return n;
-        off += 4;
-    }
-    for (int i = 0; i < an && n < max; i++) {
-        int type, rdlen;
-        off = dns_skip_name(m, len, off);
-        if (off < 0 || off + 10 > len) return n;
-        type = (m[off] << 8) | m[off + 1];
-        rdlen = (m[off + 8] << 8) | m[off + 9];
-        off += 10;
-        if (off + rdlen > len) return n;
-        if (type == 1 && rdlen == 4)
-            memcpy(&out[n++], m + off, 4);
-        off += rdlen;
-    }
-    return n;
-}
-
+/*
+ * One query per attempt, each with its own id. An answer is attributed to the
+ * attempt whose id it carries, so a late answer to attempt 1 that arrives
+ * after attempt 2 was sent is timed from attempt 1's send time (before, both
+ * attempts shared the id and such an answer looked far too fast). The socket
+ * is connected: the stack drops datagrams from any other address or port.
+ * Anything that is not the answer to one of our queries (other id, other
+ * question, malformed) is ignored until the attempt's time is up; an answer
+ * that is the real reply but not usable (NXDOMAIN, forged address, no A
+ * record) ends the attempt.
+ */
 int probe_dns_ms(const char *server_v4, unsigned short port, const char *name, DWORD timeout_ms,
                  unsigned long *addrs, int *naddrs) {
     SOCKET s;
     struct sockaddr_in sa;
     unsigned char q[512], a[1500];
-    int qlen, alen, ms = -1;
-    unsigned short id;
-    DWORD tmo = timeout_ms;
-    LARGE_INTEGER f, t0, t1;
+    unsigned short ids[DNS_MAX_TRIES];
+    LONGLONG sent[DNS_MAX_TRIES];
+    int ms = -1, tries = 0;
+    LARGE_INTEGER f;
 
     if (naddrs) *naddrs = 0;
-    /* Unpredictable transaction ID (an off-path sender must not be able to
-     * forge the answer that decides which resolver is used). */
-    if (!random_bytes(&id, sizeof(id)))
-        id = (unsigned short)((GetTickCount() ^ GetCurrentThreadId()) & 0xFFFF);
-    qlen = dns_build_query(q, sizeof(q), name, id);
-    if (!qlen) return -1;
+    if (dnsw_build_query(q, sizeof(q), name, 0) == 0) return -1;
 
     s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
     if (s == INVALID_SOCKET) return -1;
-    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (const char *)&tmo, sizeof(tmo));
-
     memset(&sa, 0, sizeof(sa));
     sa.sin_family = AF_INET;
     sa.sin_port = htons(port);
-    if (inet_pton(AF_INET, server_v4, &sa.sin_addr) != 1) {
-        closesocket(s);
-        return -1;
-    }
-    /* Connected socket: answers from any other address/port are discarded
-     * by the stack. */
-    if (connect(s, (struct sockaddr *)&sa, sizeof(sa)) != 0) {
+    if (inet_pton(AF_INET, server_v4, &sa.sin_addr) != 1 ||
+        connect(s, (struct sockaddr *)&sa, sizeof(sa)) != 0) {
         closesocket(s);
         return -1;
     }
     QueryPerformanceFrequency(&f);
-    for (int attempt = 0; attempt < 2 && ms < 0; attempt++) {
-        QueryPerformanceCounter(&t0);
-        if (send(s, (const char *)q, qlen, 0) != qlen)
-            break;
-        alen = recv(s, (char *)a, sizeof(a), 0);
-        QueryPerformanceCounter(&t1);
-        if (alen >= 12 &&
-            a[0] == q[0] && a[1] == q[1] &&     /* same ID */
-            (a[2] & 0x80) &&                    /* is a response */
-            (a[3] & 0x0F) == 0 &&               /* RCODE NOERROR */
-            dns_answer_ok(a, alen)) {           /* real, non-forged A record */
-            ms = (int)((t1.QuadPart - t0.QuadPart) * 1000 / f.QuadPart);
-            if (ms < 1) ms = 1;
-            if (addrs && naddrs) *naddrs = dns_collect_a(a, alen, addrs, 16);
+    for (int attempt = 0; attempt < DNS_MAX_TRIES && ms < 0; attempt++) {
+        int qlen, over = 0;
+        LONGLONG deadline;
+
+        ids[attempt] = new_dns_id(attempt > 0, attempt > 0 ? ids[attempt - 1] : 0);
+        qlen = dnsw_build_query(q, sizeof(q), name, ids[attempt]);
+        sent[attempt] = qpc_now();
+        if (send(s, (const char *)q, qlen, 0) != qlen) break;
+        tries = attempt + 1;
+        deadline = sent[attempt] + (LONGLONG)timeout_ms * f.QuadPart / 1000;
+        while (!over && ms < 0) {
+            LONGLONG now = qpc_now(), got;
+            DWORD left;
+            int alen, k;
+            if (now >= deadline) break;
+            left = (DWORD)((deadline - now) * 1000 / f.QuadPart) + 1;
+            setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (const char *)&left, sizeof(left));
+            alen = recv(s, (char *)a, sizeof(a), 0);
+            got = qpc_now();
+            if (alen < 0) break;                    /* time is up, or ICMP unreachable */
+            if (alen < 12) continue;
+            for (k = 0; k < tries; k++)
+                if (ids[k] == (unsigned short)((a[0] << 8) | a[1])) break;
+            if (k == tries) continue;               /* not one of our queries */
+            {
+                uint32_t tmp[16];
+                int n = 0;
+                switch (dnsw_check_answer(a, alen, ids[k], name, tmp, 16, &n)) {
+                case DNSW_OK:
+                    ms = (int)((got - sent[k]) * 1000 / f.QuadPart);
+                    if (ms < 1) ms = 1;
+                    if (addrs && naddrs) {
+                        for (int i = 0; i < n; i++) addrs[i] = (unsigned long)tmp[i];
+                        *naddrs = n;
+                    }
+                    break;
+                case DNSW_MALFORMED:
+                case DNSW_MISMATCH:
+                    break;                          /* junk: keep waiting */
+                default:
+                    over = 1;                       /* a real, unusable reply */
+                    break;
+                }
+            }
         }
     }
     closesocket(s);
@@ -334,7 +274,8 @@ int probe_dns(const char *server_v4, unsigned short port, const char *name, DWOR
  * (through the system resolver, cache bypassed) for sites that are commonly
  * blocked, and compares with a clean resolver. An address the network gives
  * for two or more different sites, which the clean resolver never gives for
- * them, is a block page. Writes up to max IPv4 addresses (dotted strings).
+ * them, is a block page (the decision is dnsw_pick_block_ips). Writes up to
+ * max IPv4 addresses (dotted strings).
  */
 #define SYSDNS_BYPASS_CACHE 0x00000008u   /* DNS_QUERY_BYPASS_CACHE */
 #define SYSDNS_TCP_ONLY     0x00000002u   /* DNS_QUERY_USE_TCP_ONLY */
@@ -368,45 +309,119 @@ static int system_dns_a(const char *name, DWORD flags, unsigned long *ips, int m
     return n;
 }
 
+#define LEARN_CANARIES 5
+#define LEARN_ADDRS    DNSW_LEARN_ADDRS
+#define LEARN_DEADLINE_MS 6000u    /* all queries together */
+
+typedef struct {
+    probe_resolvers_t res;
+    const char *name;
+    const char *clean_v4;
+    unsigned short clean_port;
+    volatile LONG refs;            /* the worker and the waiting caller */
+    volatile LONG done;            /* set after the results below are written */
+    unsigned long isp[LEARN_ADDRS], clean[LEARN_ADDRS];
+    int nisp, nclean;
+} learn_job_t;
+
+static void learn_release(learn_job_t *j) {
+    if (InterlockedDecrement(&j->refs) == 0) HeapFree(GetProcessHeap(), 0, j);
+}
+
+static int default_system_a(void *ctx, const char *name, unsigned long *ips, int max) {
+    (void)ctx;
+    return system_dns_a(name, 0, ips, max);
+}
+
+typedef struct { const char *v4; unsigned short port; } clean_ctx_t;
+
+static int default_clean_a(void *ctx, const char *name, unsigned long *ips, int max) {
+    const clean_ctx_t *c = (const clean_ctx_t *)ctx;
+    int n = 0;
+    (void)max;                                       /* probe_dns_ms keeps up to 16 */
+    if (probe_dns_ms(c->v4, c->port, name, 1500, ips, &n) < 0) return -1;
+    return n;
+}
+
+static DWORD WINAPI learn_worker(LPVOID p) {
+    learn_job_t *j = (learn_job_t *)p;
+    int n = j->res.system_a(j->res.system_ctx, j->name, j->isp, LEARN_ADDRS);
+    j->nisp = n > 0 ? n : 0;
+    j->nclean = 0;
+    if (j->nisp > 0) {
+        n = j->res.clean_a(j->res.clean_ctx, j->name, j->clean, LEARN_ADDRS);
+        j->nclean = n < LEARN_ADDRS ? n : LEARN_ADDRS;      /* < 0: the query failed */
+    }
+    InterlockedExchange(&j->done, 1);
+    learn_release(j);
+    return 0;
+}
+
+int probe_learn_block_ips_ex(const probe_resolvers_t *res, const char *const *canary, int ncanary,
+                             DWORD deadline_ms, char out[][16], int max) {
+    HANDLE th[LEARN_CANARIES];
+    learn_job_t *job[LEARN_CANARIES];
+    uint32_t isp[LEARN_CANARIES][LEARN_ADDRS], clean[LEARN_CANARIES][LEARN_ADDRS];
+    int nisp[LEARN_CANARIES], nclean[LEARN_CANARIES], n, nout;
+    LONGLONG t_end;
+    LARGE_INTEGER f;
+
+    if (ncanary > LEARN_CANARIES) ncanary = LEARN_CANARIES;
+    if (ncanary < 1 || max < 1) return 0;
+    QueryPerformanceFrequency(&f);
+    t_end = qpc_now() + (LONGLONG)deadline_ms * f.QuadPart / 1000;
+
+    /* all queries at once: the engine is stopped meanwhile */
+    for (int i = 0; i < ncanary; i++) {
+        job[i] = (learn_job_t *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(learn_job_t));
+        th[i] = NULL;
+        if (!job[i]) continue;
+        job[i]->res = *res;
+        job[i]->name = canary[i];
+        job[i]->refs = 2;
+        th[i] = CreateThread(NULL, 64 * 1024, learn_worker, job[i], STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
+        if (!th[i]) learn_worker(job[i]);           /* no thread: run it here */
+    }
+    for (int i = 0; i < ncanary; i++) {
+        if (!th[i]) continue;
+        {
+            LONGLONG now = qpc_now();
+            DWORD left = now >= t_end ? 0 : (DWORD)((t_end - now) * 1000 / f.QuadPart);
+            WaitForSingleObject(th[i], left);       /* one deadline for all of them */
+        }
+        CloseHandle(th[i]);
+    }
+    for (int i = 0; i < ncanary; i++) {
+        nisp[i] = 0;
+        nclean[i] = 0;
+        if (job[i] && job[i]->done) {
+            nisp[i] = job[i]->nisp;
+            nclean[i] = job[i]->nclean;
+            for (int k = 0; k < nisp[i]; k++) isp[i][k] = (uint32_t)job[i]->isp[k];
+            for (int k = 0; k < nclean[i]; k++) clean[i][k] = (uint32_t)job[i]->clean[k];
+        }
+        if (job[i]) learn_release(job[i]);          /* a worker that is late frees it itself */
+    }
+    n = ncanary;
+    nout = dnsw_pick_block_ips(n, (const uint32_t (*)[LEARN_ADDRS])isp, nisp,
+                               (const uint32_t (*)[LEARN_ADDRS])clean, nclean, out, max);
+    return nout;
+}
+
 int probe_learn_block_ips(const char *clean_v4, unsigned short clean_port,
                           char out[][16], int max) {
-    static const char *canary[] = { "discord.com", "www.wattpad.com", "www.roblox.com",
-                                    "pastebin.com", "imgur.com" };
-    unsigned long isp[5][16], cand[16];
-    int nisp[5] = { 0 }, ncand = 0, nout = 0;
-
-    for (int i = 0; i < 5; i++) {
-        int n = system_dns_a(canary[i], 0, isp[i], 16);
-        nisp[i] = n > 0 ? n : 0;
-    }
-
-    for (int i = 0; i < 5; i++)
-        for (int k = 0; k < nisp[i]; k++) {
-            int dup = 0;
-            for (int c = 0; c < ncand; c++) dup |= cand[c] == isp[i][k];
-            if (!dup && ncand < 16) cand[ncand++] = isp[i][k];
-        }
-
-    for (int c = 0; c < ncand && nout < max; c++) {
-        int sites = 0, genuine = 0;
-        for (int i = 0; i < 5; i++) {
-            int has = 0;
-            for (int k = 0; k < nisp[i]; k++) has |= isp[i][k] == cand[c];
-            if (!has) continue;
-            sites++;
-            {
-                unsigned long clean[16];
-                int nclean = 0;
-                probe_dns_ms(clean_v4, clean_port, canary[i], 1500, clean, &nclean);
-                for (int k = 0; k < nclean; k++) genuine |= clean[k] == cand[c];
-            }
-        }
-        if (sites >= 2 && !genuine) {
-            unsigned char *b = (unsigned char *)&cand[c];
-            snprintf(out[nout++], 16, "%u.%u.%u.%u", b[0], b[1], b[2], b[3]);
-        }
-    }
-    return nout;
+    static const char *const canary[LEARN_CANARIES] = { "discord.com", "www.wattpad.com",
+                                                        "www.roblox.com", "pastebin.com",
+                                                        "imgur.com" };
+    clean_ctx_t cc;
+    probe_resolvers_t r;
+    cc.v4 = clean_v4;
+    cc.port = clean_port;
+    r.system_a = default_system_a;
+    r.system_ctx = NULL;
+    r.clean_a = default_clean_a;
+    r.clean_ctx = &cc;
+    return probe_learn_block_ips_ex(&r, canary, LEARN_CANARIES, LEARN_DEADLINE_MS, out, max);
 }
 
 void probe_flush_dns_cache(void) {
@@ -417,6 +432,66 @@ void probe_flush_dns_cache(void) {
         if (f) f();
         FreeLibrary(h);
     }
+}
+
+/* ---------- typed site names ---------- */
+
+/* IdnToAscii lives in kernel32.dll on Windows 8 and later and in
+ * normaliz.dll (System32 only) on Windows 7. */
+static int idn_to_ascii(const wchar_t *src, int len, wchar_t *dst, int cap) {
+    typedef int (WINAPI *idn_fn)(DWORD, LPCWSTR, int, LPWSTR, int);
+    idn_fn f = NULL;
+    HMODULE k = GetModuleHandleW(L"kernel32.dll"), lib = NULL;
+    int r = 0;
+    if (k) f = (idn_fn)(void *)GetProcAddress(k, "IdnToAscii");
+    if (!f) {
+        lib = load_system_dll(L"normaliz.dll");
+        if (lib) f = (idn_fn)(void *)GetProcAddress(lib, "IdnToAscii");
+    }
+    if (f) r = f(0, src, len, dst, cap);
+    if (lib) FreeLibrary(lib);
+    return r;
+}
+
+int probe_normalize_host(const wchar_t *typed, wchar_t *out, size_t cap) {
+    unsigned short in[1024], host[512];
+    char ascii[DNSW_MAX_NAME + 2];
+    int n = 0, len, wide = 0;
+
+    if (!out || cap == 0) return 0;
+    out[0] = 0;
+    if (!typed) return 0;
+    while (typed[n]) {
+        if (n >= 1023) return 0;
+        in[n] = (unsigned short)typed[n];
+        n++;
+    }
+    len = dnsw_host_extract(in, n, host, 512);
+    if (len <= 0) return 0;
+    for (int i = 0; i < len; i++)
+        if (host[i] >= 0x80) wide = 1;
+    if (wide) {
+        wchar_t w[512], a[DNSW_MAX_NAME + 2];
+        int m;
+        /* U+0130 (capital dotted I) would become "i" + a combining dot in IDNA
+         * and name another site; a Turkish typist means plain "i". */
+        for (int i = 0; i < len; i++) w[i] = host[i] == 0x130 ? L'i' : (wchar_t)host[i];
+        m = idn_to_ascii(w, len, a, DNSW_MAX_NAME + 1);
+        if (m <= 0 || m > DNSW_MAX_NAME) return 0;
+        for (int i = 0; i < m; i++) {
+            if (a[i] == 0 || a[i] >= 0x80) return 0;
+            ascii[i] = (char)a[i];
+        }
+        ascii[m] = 0;
+    } else {
+        for (int i = 0; i < len; i++) ascii[i] = (char)host[i];
+        ascii[len] = 0;
+    }
+    if (!dnsw_host_check_ascii(ascii)) return 0;
+    n = (int)strlen(ascii);
+    if ((size_t)n >= cap) return 0;
+    for (int i = 0; i <= n; i++) out[i] = (wchar_t)(unsigned char)ascii[i];
+    return 1;
 }
 
 /* ---------- facts for diagnosing one site (classified in diag.c) ---------- */
@@ -482,9 +557,19 @@ void probe_collect_facts(const wchar_t *host, const char *clean_v4, unsigned sho
     int ntry = 0, n;
     https_bg_t job = { host, timeout_ms, 0 };
     HANDLE th;
+    wchar_t ascii_host[DNSW_MAX_NAME + 2];
 
     memset(out, 0, sizeof(*out));
-    if (WideCharToMultiByte(CP_ACP, 0, host, -1, name, sizeof(name), NULL, NULL) <= 0) return;
+    /* A name with non-ASCII characters (IDN) must be in its punycode form
+     * before it goes to DNS and WinHTTP; the caller should have done that
+     * (probe_normalize_host), this is the safety net. */
+    for (const wchar_t *c = host; *c; c++)
+        if (*c >= 0x80) {
+            if (!probe_normalize_host(host, ascii_host, DNSW_MAX_NAME + 2)) return;
+            job.host = ascii_host;
+            break;
+        }
+    if (WideCharToMultiByte(CP_ACP, 0, job.host, -1, name, sizeof(name), NULL, NULL) <= 0) return;
 
     /* The full HTTPS request takes longest: it runs while the facts below
      * are collected instead of after them. */
@@ -499,7 +584,7 @@ void probe_collect_facts(const wchar_t *host, const char *clean_v4, unsigned sho
     if (n < 0) n = system_dns_a(name, 0, sys_ip, 16);
     out->sys_n = n > 0 ? n : 0;
     for (int i = 0; i < out->sys_n; i++)
-        if (bogus_ipv4((const unsigned char *)&sys_ip[i]) || in_list(sys_ip[i], block_ips, nblock))
+        if (dnsw_bogus_ipv4((const unsigned char *)&sys_ip[i]) || in_list(sys_ip[i], block_ips, nblock))
             out->sys_bogus++;
     /* the clean resolver */
     probe_dns_ms(clean_v4, clean_port, name, timeout_ms, clean_ip, &out->clean_n);
@@ -508,7 +593,7 @@ void probe_collect_facts(const wchar_t *host, const char *clean_v4, unsigned sho
      * non-forged ones. Two are enough to tell "this address is dead". */
     for (int i = 0; i < out->clean_n && ntry < 2; i++) try_ip[ntry++] = clean_ip[i];
     for (int i = 0; i < out->sys_n && ntry < 2; i++)
-        if (!bogus_ipv4((const unsigned char *)&sys_ip[i]) && !in_list(sys_ip[i], block_ips, nblock))
+        if (!dnsw_bogus_ipv4((const unsigned char *)&sys_ip[i]) && !in_list(sys_ip[i], block_ips, nblock))
             try_ip[ntry++] = sys_ip[i];
     for (int i = 0; i < ntry; i++) {
         out->tcp_tried++;
