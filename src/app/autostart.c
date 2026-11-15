@@ -76,33 +76,42 @@ static void xml_escape(const wchar_t *in, wchar_t *out, size_t cap) {
  * which silently turn protection off on laptops.
  */
 static int autostart_register(int on, int quiet) {
-    int ok = 0;
+    int ok = 0, plan = AS_PLAN_NONE;
     if (on) {
-        wchar_t xml_path[MAX_PATH], exe[MAX_PATH * 2], user[256] = L"", args[MAX_PATH + 64];
+        wchar_t xml_path[MAX_PATH], exe[MAX_PATH * 2], args[MAX_PATH + 64];
         wchar_t xml[4096], installed[MAX_PATH];
-        DWORD ulen = 256;
         HANDLE f;
         DWORD w;
         /* The task runs elevated without a UAC prompt, so it must never point
          * at a folder ordinary programs can write to (see sys_install_copy). */
-        if (!sys_install_copy(g_self_exe, g_exe, installed, MAX_PATH)) {
+        int copied = sys_install_copy(g_self_exe, g_exe, installed, MAX_PATH), existing = 0;
+        unsigned long long ver = 0;
+        if (!copied) {
             log_line("autostart: could not install into Program Files (%lu)", GetLastError());
+            /* e.g. started from a folder without the driver file: the copy
+             * already in Program Files may still be complete */
+            existing = sys_installed_copy(installed, MAX_PATH, &ver);
+        }
+        plan = sys_autostart_plan(copied, existing, ver, g_autostart_cache == 1);
+        if (plan == AS_PLAN_REGISTER_EXISTING) {
+            log_line("autostart: keeping the protected copy already in Program Files (version %u.%u.%u)",
+                     (unsigned)(ver >> 48), (unsigned)(ver >> 32 & 0xFFFF), (unsigned)(ver >> 16 & 0xFFFF));
+        } else if (plan != AS_PLAN_REGISTER) {
             /* Never keep a task that may still point at an unprotected copy
-             * (e.g. one made by v1.1.0 in the extraction folder): no
-             * autostart is safer than an elevated start from a writable folder. */
-            if (g_autostart_cache == 1) {
+             * (e.g. one made by v1.1.0 in the extraction folder), or at a
+             * protected one that is incomplete: no autostart is safer than an
+             * elevated start from a writable folder. */
+            if (plan == AS_PLAN_DELETE) {
                 run_hidden(L"schtasks.exe", L"/Delete /F /TN \"TurkishDPI\"");
                 log_line("autostart: existing logon task removed (could not be made safe)");
             }
             notify(L"Windows ile başlat kapatıldı",
                    L"TurkishDPI, Program Files\\TurkishDPI klasörüne kopyalanamadı. Güvenlik nedeniyle "
                    L"başlangıç görevi başka bir klasörden çalıştırılmaz. Ayarlar'dan tekrar açabilirsiniz.");
-            (void)quiet;
             autostart_query();
             return 0;
         }
         xml_escape(installed, exe, MAX_PATH * 2);
-        (void)user; (void)ulen;
         {
             /* the account of the token's own SID (not USERDOMAIN/USERNAME
              * from the environment, which the user's programs can change) */
@@ -111,8 +120,6 @@ static int autostart_register(int on, int quiet) {
             if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &tok)) {
                 BYTE tbuf[256];
                 DWORD tl = 0;
-                LPWSTR sid = NULL;
-                (void)sid;
                 if (GetTokenInformation(tok, TokenUser, tbuf, sizeof(tbuf), &tl)) {
                     /* DOMAIN\user resolved from the token SID (Task Scheduler
                      * rejects a bare SID string in this XML form) */
@@ -127,11 +134,11 @@ static int autostart_register(int on, int quiet) {
                 }
                 CloseHandle(tok);
             }
-            if (!esc[0]) {
-                log_line("autostart: could not read the user SID");
-                return 0;
-            }
-            _snwprintf(xml, 4095,
+            xml[0] = 0;
+            /* no XML then: handled below like a failed /Create (an old task
+             * that may point elsewhere does not survive) */
+            if (!esc[0]) log_line("autostart: could not read the user SID");
+            else _snwprintf(xml, 4095,
                 L"<?xml version=\"1.0\" encoding=\"UTF-16\"?>\r\n"
                 L"<Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">\r\n"
                 L"  <RegistrationInfo><Description>TurkishDPI</Description></RegistrationInfo>\r\n"
@@ -161,9 +168,11 @@ static int autostart_register(int on, int quiet) {
          * makes it fail with a sharing violation (exit code 1). Nobody else
          * can touch the file in between: g_dir is admin-only (protected DACL,
          * Administrators owner, verified by sys_secure_dir at start). */
-        f = CreateFileW(xml_path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
-                        FILE_ATTRIBUTE_NORMAL, NULL);
-        if (f == INVALID_HANDLE_VALUE) {
+        f = xml[0] ? CreateFileW(xml_path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL)
+                   : INVALID_HANDLE_VALUE;
+        if (!xml[0]) {
+            /* logged above */
+        } else if (f == INVALID_HANDLE_VALUE) {
             log_line("autostart: could not write the task XML (%lu)", GetLastError());
         } else {
             static const WCHAR bom = 0xFEFF;
@@ -200,6 +209,9 @@ static int autostart_register(int on, int quiet) {
         }
     } else if (on) {
         log_line("autostart: logon task runs the Program Files copy");
+        if (plan == AS_PLAN_REGISTER_EXISTING && !quiet)
+            notify(L"TurkishDPI", L"Program Files\\TurkishDPI güncellenemedi; başlangıç görevi oradaki "
+                                  L"mevcut kopyayı çalıştıracak.");
     }
     autostart_query();
     return ok;

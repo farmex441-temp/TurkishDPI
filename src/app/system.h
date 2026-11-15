@@ -16,6 +16,21 @@ int  sys_set_default_owner(void);
 int  sys_install_dir(wchar_t *out, size_t cap);
 /* self_exe: handle to the running exe file (see g_self_exe in app.c) */
 int  sys_install_copy(void *self_exe, const wchar_t *running_exe, wchar_t *installed_exe, size_t cap);
+/* The protected copy already in %ProgramFiles%\TurkishDPI, checked by the
+ * rules sys_install_copy applies to a copy it makes (folder secured first;
+ * exe, DLL and the driver this system loads present, plain single-link
+ * Administrators/SYSTEM-owned files, DLL and drivers matching this build's
+ * pins). 1 = complete; installed_exe = its exe path, *ver = its file version
+ * (0 unknown). Never creates the folder. */
+int  sys_installed_copy(wchar_t *installed_exe, size_t cap, unsigned long long *ver);
+/* What to do with the logon task after sys_install_copy (pure):
+ *   REGISTER           the copy is this exe's: (re-)register the task for it
+ *   REGISTER_EXISTING  the copy failed, but the protected copy that is there
+ *                      is complete and at least 2.0.0: (re-)register for it
+ *   DELETE             no usable protected copy, a task exists: delete it
+ *   NONE               no usable protected copy and no task */
+enum { AS_PLAN_NONE = 0, AS_PLAN_REGISTER, AS_PLAN_REGISTER_EXISTING, AS_PLAN_DELETE };
+int  sys_autostart_plan(int copy_ok, int existing_ok, unsigned long long existing_ver, int task_exists);
 void sys_uninstall_install_dir(const wchar_t *running_exe);
 /*
  * One-click update to release tag (e.g. L"v2.0.2") in the exe's own folder.

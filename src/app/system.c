@@ -563,36 +563,181 @@ static int install_one(HANDLE src, const wchar_t *dst) {
     return same || copy_from_handle(src, dst);   /* a loaded driver file cannot be replaced */
 }
 
-/* File version from the VERSIONINFO resource (major<<48 | minor<<32 |
- * patch<<16 | build), 0 when it cannot be read. version.dll from System32. */
-typedef DWORD (WINAPI *gfvis_t)(LPCWSTR, LPDWORD);
-typedef BOOL (WINAPI *gfvi_t)(LPCWSTR, DWORD, DWORD, LPVOID);
-typedef BOOL (WINAPI *vqv_t)(LPCVOID, LPCWSTR, LPVOID *, PUINT);
-
-static unsigned long long file_version(const wchar_t *path) {
-    HMODULE v = load_system_dll(L"version.dll");
-    unsigned long long ver = 0;
-    if (v) {
-        gfvis_t size_fn = (gfvis_t)(void *)GetProcAddress(v, "GetFileVersionInfoSizeW");
-        gfvi_t info_fn = (gfvi_t)(void *)GetProcAddress(v, "GetFileVersionInfoW");
-        vqv_t query_fn = (vqv_t)(void *)GetProcAddress(v, "VerQueryValueW");
-        DWORD dummy = 0, n = size_fn ? size_fn(path, &dummy) : 0;
-        void *buf = n ? malloc(n) : NULL;
-        VS_FIXEDFILEINFO *ffi = NULL;
-        UINT len = 0;
-        if (buf && info_fn && query_fn && info_fn(path, 0, n, buf) &&
-            query_fn(buf, L"\\", (LPVOID *)&ffi, &len) && ffi && len >= sizeof(*ffi) &&
-            ffi->dwSignature == 0xFEEF04BDu)
-            ver = (unsigned long long)ffi->dwFileVersionMS << 32 | ffi->dwFileVersionLS;
-        free(buf);
-        FreeLibrary(v);
-    }
-    return ver;
+/* File version of an open PE file from its VERSIONINFO resource (major<<48 |
+ * minor<<32 | patch<<16 | build), read through the handle with the parser
+ * the updater uses (updpkg.c); 0 when it has none or cannot be read. */
+static unsigned long long handle_pe_version(HANDLE f) {
+    LARGE_INTEGER size, zero;
+    unsigned char *buf;
+    DWORD got = 0;
+    unsigned long long v = 0;
+    zero.QuadPart = 0;
+    if (!GetFileSizeEx(f, &size) || size.QuadPart <= 0 || size.QuadPart > 64 * 1024 * 1024) return 0;
+    if (!SetFilePointerEx(f, zero, NULL, FILE_BEGIN)) return 0;
+    buf = (unsigned char *)malloc((size_t)size.QuadPart);
+    if (!buf) return 0;
+    if (ReadFile(f, buf, (DWORD)size.QuadPart, &got, NULL) && got == (DWORD)size.QuadPart)
+        v = upd_pe_file_version(buf, got);
+    free(buf);
+    SetFilePointerEx(f, zero, NULL, FILE_BEGIN);
+    return v;
 }
 
 /* src/engine/windivert_dyn.c */
 int windivert_file_pinned(const wchar_t *name);
 int windivert_handle_ok(HANDLE f, const wchar_t *name);
+
+/* What sys_install_copy puts into the protected folder (the exe comes last,
+ * from the running exe's lock handle). */
+static const struct { const wchar_t *name; int required; } INSTALL_FILES[] = {
+    { L"WinDivert.dll", 1 }, { L"WinDivert64.sys", 0 }, { L"WinDivert32.sys", 0 },
+    { L"LICENSE", 0 }, { L"NOTICE", 0 }, { L"THIRD_PARTY_LICENSES.txt", 0 },
+    { L"WinDivert-LICENSE.txt", 0 }, { L"BENIOKU.txt", 0 },
+};
+#define INSTALL_EXE L"TurkishDPI.exe"
+
+/* The driver WinDivert loads on this system: a 32-bit build on 64-bit
+ * Windows needs the 64-bit one. */
+static const wchar_t *install_needed_driver(void) {
+#ifdef _WIN64
+    return L"WinDivert64.sys";
+#else
+    BOOL wow = FALSE;
+    IsWow64Process(GetCurrentProcess(), &wow);
+    return wow ? L"WinDivert64.sys" : L"WinDivert32.sys";
+#endif
+}
+
+#ifdef UPD_TEST
+/* tests/pfcopy_test.c: files a test makes are owned by the user, not by
+ * Administrators; the test swaps this check */
+static int (*installed_owner_ok)(HANDLE h) = handle_owner_trusted;
+#define INSTALLED_OWNER_OK(h) installed_owner_ok(h)
+#else
+#define INSTALLED_OWNER_OK(h) handle_owner_trusted(h)
+#endif
+
+/*
+ * dir\name opened for reading, denying writes and deletes, without following
+ * a link. 1 (*out open): a plain file with one name, owned by Administrators
+ * or SYSTEM; 0: not there; -1: there but not acceptable, or it could not be
+ * opened (also after a few retries while another process holds it without
+ * read sharing).
+ */
+static int open_installed(const wchar_t *dir, const wchar_t *name, HANDLE *out) {
+    wchar_t p[MAX_PATH];
+    BY_HANDLE_FILE_INFORMATION fi;
+    HANDLE h = INVALID_HANDLE_VALUE;
+    *out = INVALID_HANDLE_VALUE;
+    if (!path_join(p, MAX_PATH, dir, name)) return -1;
+    for (int i = 0; i < 10; i++) {
+        DWORD e;
+        h = CreateFileW(p, GENERIC_READ | READ_CONTROL, FILE_SHARE_READ, NULL, OPEN_EXISTING,
+                        FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+        if (h != INVALID_HANDLE_VALUE) break;
+        e = GetLastError();
+        if (e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND) return 0;
+        if (e != ERROR_SHARING_VIOLATION) return -1;
+        Sleep(50);
+    }
+    if (h == INVALID_HANDLE_VALUE) return -1;
+    if (!GetFileInformationByHandle(h, &fi) || fi.nNumberOfLinks != 1 ||
+        (fi.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) ||
+        !INSTALLED_OWNER_OK(h)) {
+        CloseHandle(h);
+        return -1;
+    }
+    *out = h;
+    return 1;
+}
+
+/*
+ * 1 when dir holds a complete protected copy by the rules sys_install_copy
+ * applies when it makes one: TurkishDPI.exe, WinDivert.dll and the driver
+ * this system loads are there; each of them, and any other pinned driver
+ * that is there, is a plain single-link file owned by Administrators or
+ * SYSTEM; the DLL and the drivers match this build's SHA-256 pins (checked
+ * on the handles, held open - writes and deletes denied - until the end).
+ * A build without pins never has a complete copy (sys_install_copy installs
+ * no unpinned driver). *ver: the exe's file version, 0 when it has none or
+ * the exe is not acceptable; set whatever the result.
+ */
+static int installed_set_ok(const wchar_t *dir, unsigned long long *ver) {
+    static const wchar_t *const DRIVERS[] = { L"WinDivert64.sys", L"WinDivert32.sys" };
+    const wchar_t *needed = install_needed_driver();
+    HANDLE exe, h;
+    int ok = 1;
+    *ver = 0;
+    if (open_installed(dir, INSTALL_EXE, &exe) != 1) return 0;
+    *ver = handle_pe_version(exe);
+    if (open_installed(dir, L"WinDivert.dll", &h) != 1) {
+        ok = 0;
+    } else {
+        ok = windivert_handle_ok(h, L"WinDivert.dll");
+        CloseHandle(h);
+    }
+    for (size_t i = 0; ok && i < sizeof(DRIVERS) / sizeof(DRIVERS[0]); i++) {
+        int r, is_needed = !_wcsicmp(DRIVERS[i], needed);
+        if (!windivert_file_pinned(DRIVERS[i])) {
+            if (is_needed) ok = 0;
+            continue;
+        }
+        r = open_installed(dir, DRIVERS[i], &h);
+        if (r == 0) {
+            if (is_needed) ok = 0;
+            continue;
+        }
+        ok = r == 1 && windivert_handle_ok(h, DRIVERS[i]);
+        if (r == 1) CloseHandle(h);
+    }
+    CloseHandle(exe);
+    return ok;
+}
+
+/* Removes <known name>.new left in the protected folder by a copy that was
+ * cut short (copy_from_handle's temp files; install_one reuses one only when
+ * that file has to be copied again). Only those names, through the
+ * handle-based delete that never leaves the folder. */
+static void remove_stale_new(const wchar_t *dir) {
+    wchar_t root[MAX_PATH * 2], p[MAX_PATH];
+    HANDLE dh = open_entry(dir, FILE_READ_ATTRIBUTES);
+    int ok;
+    if (dh == INVALID_HANDLE_VALUE) return;
+    ok = final_path(dh, root, MAX_PATH * 2);
+    CloseHandle(dh);
+    if (!ok) return;
+    for (size_t i = 0; i <= sizeof(INSTALL_FILES) / sizeof(INSTALL_FILES[0]); i++) {
+        const wchar_t *name = i < sizeof(INSTALL_FILES) / sizeof(INSTALL_FILES[0]) ? INSTALL_FILES[i].name
+                                                                                    : INSTALL_EXE;
+        if (wfmt(p, MAX_PATH, L"%ls\\%ls.new", root, name)) delete_object(p, root, 0);
+    }
+}
+
+/* 2.0.0: the first release with TurkishDPI's own engine (1.x carried
+ * GoodbyeDPI-derived code, which the owner wants gone everywhere). */
+#define KEEP_MIN_VERSION ((unsigned long long)2 << 48)
+
+int sys_autostart_plan(int copy_ok, int existing_ok, unsigned long long existing_ver, int task_exists) {
+    if (copy_ok) return AS_PLAN_REGISTER;
+    if (existing_ok && existing_ver >= KEEP_MIN_VERSION) return AS_PLAN_REGISTER_EXISTING;
+    return task_exists ? AS_PLAN_DELETE : AS_PLAN_NONE;
+}
+
+int sys_installed_copy(wchar_t *installed_exe, size_t cap, unsigned long long *ver) {
+    wchar_t dir[MAX_PATH];
+    DWORD attr;
+    *ver = 0;
+    if (!sys_install_dir(dir, MAX_PATH) || !path_join(installed_exe, cap, dir, INSTALL_EXE)) return 0;
+    /* never create the folder just to look into it */
+    attr = GetFileAttributesW(dir);
+    if (attr == INVALID_FILE_ATTRIBUTES || !(attr & FILE_ATTRIBUTE_DIRECTORY) ||
+        (attr & FILE_ATTRIBUTE_REPARSE_POINT))
+        return 0;
+    /* the same folder rules as for a new copy: admin-owned, protected DACL,
+     * nothing of anybody else's left inside */
+    if (!sys_secure_dir(dir, 1)) return 0;
+    return installed_set_ok(dir, ver);
+}
 
 /*
  * Copies the program (exe, WinDivert DLL + driver, licences) into the
@@ -610,49 +755,46 @@ int windivert_handle_ok(HANDLE f, const wchar_t *name);
  * handle; WinDivert.dll must match the SHA-256 pinned at build time.
  */
 int sys_install_copy(HANDLE self_exe, const wchar_t *running_exe, wchar_t *installed_exe, size_t cap) {
-    static const struct { const wchar_t *name; int required; } FILES[] = {
-        { L"WinDivert.dll", 1 }, { L"WinDivert64.sys", 0 }, { L"WinDivert32.sys", 0 },
-        { L"LICENSE", 0 }, { L"NOTICE", 0 }, { L"THIRD_PARTY_LICENSES.txt", 0 },
-        { L"WinDivert-LICENSE.txt", 0 }, { L"BENIOKU.txt", 0 },
-    };
     wchar_t dst_dir[MAX_PATH], src_dir[MAX_PATH], src[MAX_PATH], dst[MAX_PATH];
     wchar_t *slash;
     int have_driver = 0;
     /* the driver WinDivert loads on this system must be part of the copy */
-#ifdef _WIN64
-    const wchar_t *needed_driver = L"WinDivert64.sys";
-#else
-    BOOL wow = FALSE;
-    const wchar_t *needed_driver;
-    IsWow64Process(GetCurrentProcess(), &wow);
-    needed_driver = wow ? L"WinDivert64.sys" : L"WinDivert32.sys";
-#endif
+    const wchar_t *needed_driver = install_needed_driver();
 
     if (self_exe == NULL || self_exe == INVALID_HANDLE_VALUE) return 0;
     if (!sys_install_dir(dst_dir, MAX_PATH)) return 0;
     if (!GetFullPathNameW(running_exe, MAX_PATH, src_dir, NULL)) return 0;
     if (!(slash = wcsrchr(src_dir, L'\\'))) return 0;
     *slash = 0;
-    if (!path_join(installed_exe, cap, dst_dir, L"TurkishDPI.exe")) return 0;
+    if (!path_join(installed_exe, cap, dst_dir, INSTALL_EXE)) return 0;
     if (!_wcsicmp(src_dir, dst_dir)) return 1;        /* already running from there */
     if (!sys_secure_dir(dst_dir, 1)) return 0;         /* admin-owned, runnable by users */
+    remove_stale_new(dst_dir);
     /* That copy may have been updated in place (one-click update while the
      * logon task ran it): an older exe started from elsewhere never
-     * replaces it. The task keeps pointing at the newer copy. */
-    if (file_version(installed_exe) > own_version()) return 1;
+     * replaces it. The task keeps pointing at the newer copy - only if that
+     * copy is complete (the version is read from a checked handle). */
+    {
+        unsigned long long have = 0;
+        int complete = installed_set_ok(dst_dir, &have);
+        if (have > own_version()) {
+            if (!complete) SetLastError(ERROR_FILE_NOT_FOUND);
+            return complete;
+        }
+    }
 
-    for (size_t i = 0; i < sizeof(FILES) / sizeof(FILES[0]); i++) {
+    for (size_t i = 0; i < sizeof(INSTALL_FILES) / sizeof(INSTALL_FILES[0]); i++) {
         HANDLE h;
-        int ok, is_driver = wcsstr(FILES[i].name, L".sys") != NULL;
+        int ok, is_driver = wcsstr(INSTALL_FILES[i].name, L".sys") != NULL;
         BY_HANDLE_FILE_INFORMATION fi;
         /* only drivers whose hash is pinned in this build are ever installed */
-        if (is_driver && !windivert_file_pinned(FILES[i].name)) continue;
-        if (!path_join(src, MAX_PATH, src_dir, FILES[i].name) || !path_join(dst, MAX_PATH, dst_dir, FILES[i].name))
+        if (is_driver && !windivert_file_pinned(INSTALL_FILES[i].name)) continue;
+        if (!path_join(src, MAX_PATH, src_dir, INSTALL_FILES[i].name) || !path_join(dst, MAX_PATH, dst_dir, INSTALL_FILES[i].name))
             return 0;
         h = CreateFileW(src, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING,
                         FILE_FLAG_OPEN_REPARSE_POINT, NULL);
         if (h == INVALID_HANDLE_VALUE) {
-            if (FILES[i].required || (is_driver && !_wcsicmp(FILES[i].name, needed_driver))) return 0;
+            if (INSTALL_FILES[i].required || (is_driver && !_wcsicmp(INSTALL_FILES[i].name, needed_driver))) return 0;
             continue;
         }
         /* a plain file with one name: no link, and no hard link that could
@@ -660,21 +802,21 @@ int sys_install_copy(HANDLE self_exe, const wchar_t *running_exe, wchar_t *insta
         if (!GetFileInformationByHandle(h, &fi) || fi.nNumberOfLinks != 1 ||
             (fi.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT))) {
             CloseHandle(h);
-            if (FILES[i].required || (is_driver && !_wcsicmp(FILES[i].name, needed_driver))) return 0;
+            if (INSTALL_FILES[i].required || (is_driver && !_wcsicmp(INSTALL_FILES[i].name, needed_driver))) return 0;
             continue;
         }
         /* never install a foreign DLL or driver: hash checked on this handle */
-        if (!windivert_handle_ok(h, FILES[i].name)) {
+        if (!windivert_handle_ok(h, INSTALL_FILES[i].name)) {
             CloseHandle(h);
             return 0;
         }
-        if (is_driver && !_wcsicmp(FILES[i].name, needed_driver)) have_driver = 1;
+        if (is_driver && !_wcsicmp(INSTALL_FILES[i].name, needed_driver)) have_driver = 1;
         ok = install_one(h, dst);
         CloseHandle(h);
         if (!ok) return 0;
     }
     /* the exe last: a task only ever points at a complete set of files */
-    return have_driver && path_join(dst, MAX_PATH, dst_dir, L"TurkishDPI.exe") && install_one(self_exe, dst);
+    return have_driver && path_join(dst, MAX_PATH, dst_dir, INSTALL_EXE) && install_one(self_exe, dst);
 }
 
 /* Deletes one of our own (admin-only) folders: only an admin-owned folder,
