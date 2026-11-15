@@ -217,7 +217,7 @@ static void test_hold(void) {
             snprintf(msg, sizeof(msg), "%s from the asked resolver is dropped", forged[i].what);
             EXPECT(hq_sys(&q, forged[i].rcode, forged[i].addr, t + 45) == DNS_IN_DROP, msg);
             snprintf(msg, sizeof(msg), "%s: held NXDOMAIN delivered at once", forged[i].what);
-            EXPECT(take(t + 45, &id) && id == 0x1100 + i, msg);
+            EXPECT(take(t + 45, &id) && id == (unsigned short)(0x1100 + i), msg);
             EXPECT(!take(UINT64_MAX, NULL), "c: delivered exactly once");
             EXPECT(hq_sys(&q, 0, "203.0.113.10", t + 60) == DNS_IN_DROP, "c: a later asked answer loses (race over)");
             EXPECT(hq_clean(&q, 3, NULL, t + 60) == DNS_IN_DROP, "c: a later clean answer loses");
