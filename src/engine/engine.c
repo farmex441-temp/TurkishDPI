@@ -521,9 +521,12 @@ int engine_main(int argc, char *argv[]) {
         free(slots);
         return 2;
     }
-    /* a full list is reported, not refused: the engine still protects, and
-     * the app passes at most 8 learned addresses (g_block_ips), 9 with the
-     * built-in one, of DNS_BLOCK_MAX per family */
+    /* hybrid first: it adds the built-in block page, which must never be
+     * the address a full list leaves out. A full list is reported, not
+     * refused: the engine still protects, and the app passes at most 8
+     * learned addresses (g_block_ips), 9 with the built-in one, of
+     * DNS_BLOCK_MAX per family. */
+    if (engine_args_hybrid(&args)) dns_set_hybrid(1);
     for (int i = 0; i < args.nblock; i++)
         if (dns_add_block_ip(args.block_ips[i]) < 0)
             printf("DNS block list full: %s ignored (at most %d per address family)\n", args.block_ips[i],
@@ -545,7 +548,6 @@ int engine_main(int argc, char *argv[]) {
     }
     free(slots);                 /* the pointers into argv are not used any more */
     args.xfiles = args.block_ips = NULL;
-    if (engine_args_hybrid(&args)) dns_set_hybrid(1);
     dns_set_clean(args.dns4_addr, args.dns4_port, args.dns6_addr, args.dns6_port);
     engine_args_decide(&args, exclude_enabled(), &dctx);
     dctx.name_listed = exclude_check_hostname;
