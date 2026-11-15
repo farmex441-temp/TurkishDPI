@@ -8,6 +8,12 @@
     - the text files in the zip have CRLF line endings (Notepad on Windows
       7/8.1), BENIOKU.txt starts with a UTF-8 BOM
     - TurkishDPI.exe --engine --help prints the usage and exits 0
+    - TurkishDPI.exe --engine --check-args <preset> exits 0 for every preset
+      of src/app/presets.h with every clean DNS server substituted for {DNS}
+      (hybrid race on and off; payment protection off once per preset): the
+      filter compiles in the shipped WinDivert.dll and diverts exactly the
+      synthetic packets the engine reads (src/engine/filtercase.c). It loads
+      the DLL but never opens the driver.
     - every --ui-preview scenario of tools/ui_shots.ps1 exits 0 and writes a
       non-empty BMP
   Not run on purpose: --help (message box), --selftest and --engine with real
@@ -57,6 +63,36 @@ $scenarios = @($param.DefaultValue.FindAll({ param($n) $n -is [System.Management
 if ($scenarios.Count -lt 10) { throw "could not read the scenario list from tools/ui_shots.ps1 (got $($scenarios.Count))" }
 Write-Host "scenarios ($($scenarios.Count)): $($scenarios -join ', ')"
 
+# The engine argument lines the app builds from src/app/presets.h (its
+# build_args: {DNS} = the clean resolver of DNS_SERVERS, the hybrid race with
+# a block-page address, " --no-payment-exclude" when protection is off).
+$presetsH = Get-Content -Raw (Join-Path $PSScriptRoot '..\..\src\app\presets.h')
+$pBlock = [regex]::Match($presetsH, 'PRESETS\[\]\s*=\s*\{(.*?)\n\};', 'Singleline').Groups[1].Value
+$presetArgs = @([regex]::Matches($pBlock, '"(--[^"]*)"') | ForEach-Object { $_.Groups[1].Value })
+$dBlock = [regex]::Match($presetsH, 'DNS_SERVERS\[\]\s*=\s*\{(.*?)\n\};', 'Singleline').Groups[1].Value
+$dnsServers = @([regex]::Matches($dBlock, '\{\s*"([0-9.]+)",\s*"([0-9a-fA-F:.]+)",\s*(\d+)\s*\}') |
+                ForEach-Object { [pscustomobject]@{ V4 = $_.Groups[1].Value; V6 = $_.Groups[2].Value; Port = $_.Groups[3].Value } })
+if ($presetArgs.Count -lt 10 -or $dnsServers.Count -lt 1) {
+    throw "could not read the presets from src/app/presets.h (got $($presetArgs.Count) presets, $($dnsServers.Count) DNS servers)"
+}
+$engineLines = New-Object System.Collections.Generic.List[string]
+# every DNS server for the first preset (the address/port clauses), the
+# first server for the others (tests/presets_test.c covers the whole
+# product without the DLL); about 1.5 s per line
+foreach ($p in $presetArgs) {
+    $servers = if ($p -eq $presetArgs[0]) { $dnsServers } else { @($dnsServers[0]) }
+    foreach ($d in $servers) {
+        foreach ($hybrid in '', ' --dns-hybrid --dns-block-ip 195.175.254.2') {
+            $dns = "--dns-addr $($d.V4) --dns-port $($d.Port) --dnsv6-addr $($d.V6) --dnsv6-port $($d.Port)$hybrid"
+            $engineLines.Add($p.Replace('{DNS}', $dns))
+        }
+    }
+    $engineLines.Add($p.Replace('{DNS}', "--dns-addr $($dnsServers[0].V4) --dns-port $($dnsServers[0].Port) " +
+                                         "--dnsv6-addr $($dnsServers[0].V6) --dnsv6-port $($dnsServers[0].Port)") + ' --no-payment-exclude')
+}
+$engineLines = @($engineLines | Select-Object -Unique)
+Write-Host "engine argument lines: $($engineLines.Count) ($($presetArgs.Count) presets, $($dnsServers.Count) DNS servers)"
+
 foreach ($w in 'x64', 'x86') {
     Write-Host "::group::$w"
     $zip = Get-ChildItem -Path $Dist -Filter "TurkishDPI-*-$w.zip" | Select-Object -First 1
@@ -96,6 +132,24 @@ foreach ($w in 'x64', 'x86') {
     Write-Host "--engine --help: exit $code, $($text.Length) chars of output"
     if ($code -ne 0) { Fail "${w}: --engine --help exit code $code (expected 0; -9999 = timeout)" }
     elseif ($text -notmatch 'TurkishDPI engine') { Fail "${w}: --engine --help printed no usage text" }
+
+    # every preset line: the filter compiles in the shipped DLL and diverts
+    # exactly what the engine reads (exit 0); 2 = bad options, 3 = filter
+    # syntax, 4 = DLL not usable, 5 = a packet class diverted wrongly
+    $ok = 0
+    $i = 0
+    foreach ($line in $engineLines) {
+        $i++
+        $out = Join-Path $Work "$w-check-$i.txt"
+        $code = Invoke-Timed $exe "--engine --check-args $line" 30 $out
+        $text = if (Test-Path $out) { Get-Content -Raw $out } else { '' }
+        if ($code -ne 0 -or $text -notmatch 'Filter check: ok') {
+            Fail "${w}: --engine --check-args $line -> exit $code (-9999 = timeout)"
+            Write-Host $text
+        } else { $ok++ }
+        if ($i -eq 1) { Write-Host ($text -split "`n" | Where-Object { $_ -match '^(Diverted|Filter check):' }) }
+    }
+    Write-Host "--engine --check-args: $ok of $($engineLines.Count) preset lines ok"
 
     # every UI preview scenario (+ the other two pages for one of them)
     $shotDir = Join-Path $Shots $w
