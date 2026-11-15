@@ -3592,9 +3592,10 @@ static int preview_sim_keys(const char *keys, const char *out) {
     list[999] = 0;
     for (k = list; k && *k; k = next) {
         UINT vk = 0;
-        int shift = 0;
+        int shift = 0, rep = 0;
         BYTE ks[256];
         HWND to;
+        wchar_t before[160];
         next = strchr(k, ',');
         if (next) *next++ = 0;
         if (k[0] == 'P' && k[1] >= '0' && k[1] <= '2') {
@@ -3613,21 +3614,41 @@ static int preview_sim_keys(const char *keys, const char *out) {
         else if (!strcmp(k, "RIGHT")) vk = VK_RIGHT;
         else if (!strcmp(k, "UP")) vk = VK_UP;
         else if (!strcmp(k, "DOWN")) vk = VK_DOWN;
+        else if (!strcmp(k, "RENTER")) { vk = VK_RETURN; rep = 1; }   /* auto-repeat only: the key went */
+        else if (!strcmp(k, "RSPACE")) { vk = VK_SPACE; rep = 1; }    /* down in another program */
         else { fclose(f); return 2; }
         GetKeyboardState(ks);
         ks[VK_SHIFT] = shift ? 0x80 : 0;
         SetKeyboardState(ks);
         to = GetFocus() ? GetFocus() : g_wnd;
-        PostMessageW(to, WM_KEYDOWN, vk, 1);
-        if (vk == VK_SPACE) PostMessageW(to, WM_CHAR, L' ', 1);
-        if (vk == VK_RETURN) PostMessageW(to, WM_CHAR, L'\r', 1);
-        if (vk == VK_ESCAPE) PostMessageW(to, WM_CHAR, 27, 1);
+        EnterCriticalSection(&g_lock);
+        _snwprintf(before, 159, L"%ls", g_ui.site_result);
+        LeaveCriticalSection(&g_lock);
+        before[159] = 0;
+        if (rep) {
+            /* three repeats (lParam bit 30 set), then the key-up */
+            for (int r = 0; r < 3; r++) {
+                PostMessageW(to, WM_KEYDOWN, vk, 0x40000001);
+                PostMessageW(to, WM_CHAR, vk == VK_SPACE ? L' ' : L'\r', 0x40000001);
+            }
+        } else {
+            PostMessageW(to, WM_KEYDOWN, vk, 1);
+            if (vk == VK_SPACE) PostMessageW(to, WM_CHAR, L' ', 1);
+            if (vk == VK_RETURN) PostMessageW(to, WM_CHAR, L'\r', 1);
+            if (vk == VK_ESCAPE) PostMessageW(to, WM_CHAR, 27, 1);
+        }
         PostMessageW(to, WM_KEYUP, vk, 0xC0000001);
         pump_dlg();
         ks[VK_SHIFT] = 0;
         SetKeyboardState(ks);
         if (!IsWindow(g_wnd) || !IsWindowVisible(g_wnd)) { fprintf(f, "%-6s window closed\n", k); break; }
         sim_focus_line(f, k);
+        EnterCriticalSection(&g_lock);
+        if (wcscmp(before, g_ui.site_result)) {   /* preview_action: a control was activated */
+            char a[600];
+            fprintf(f, "       activated: %s\n", u8(g_ui.site_result, a, 600));
+        }
+        LeaveCriticalSection(&g_lock);
     }
     return fclose(f) == 0 ? 0 : 4;
 }
