@@ -7,7 +7,33 @@
 /* Runs the engine with its own command line (argv[0] is ignored); returns
  * the process exit code. Prints "Filter activated" once the filter is open,
  * "Error opening filter: <code>" when it cannot be, and - when
- * engine_report_stats is set - "STATS ..." counter lines for the app. */
+ * engine_report_stats is set - "STATS ..." counter lines for the app
+ * (packets= https= http= excluded= dns= maxpay= in= dropped=; readers must
+ * ignore fields they do not know).
+ *
+ * --check-args: parse, build the filter, check it with WinDivert.dll
+ * (compile + the synthetic packets of filtercase.c) and exit - 0 valid,
+ * 1 filter too long, 2 bad options, 3 filter rejected, 4 WinDivert.dll not
+ * usable, 5 a packet class diverted wrongly. Never opens the driver.
+ *
+ * Graceful stop (--stop-on-stdin-eof), the contract for the app:
+ *   - create an anonymous pipe (CreatePipe, default security), make ONLY its
+ *     read end inheritable (SetHandleInformation(write, HANDLE_FLAG_INHERIT,
+ *     0)), pass it as STARTUPINFO.hStdInput together with the option, close
+ *     the read end in the app after CreateProcess and keep the write end;
+ *     never write to it (bytes are ignored);
+ *   - to stop: close the write end, then wait for the process (it exits
+ *     within a few hundred ms; give it 3 s), TerminateProcess as before if it
+ *     has not;
+ *   - the engine then prints "Engine stopping: stdin closed", stops
+ *     receiving (WinDivertShutdown RECV), decides and re-injects what was
+ *     already queued, prints a final STATS line (with engine_report_stats)
+ *     and "Engine stopped", and exits with 0; if the queue does not drain in
+ *     5 s it exits with 1;
+ *   - if the app dies, its handles close: the same end-of-file;
+ *   - without the option, or when stdin is not a pipe ("Engine note: ...
+ *     ignored" is printed), the engine behaves as before (killed by the app's
+ *     job object / TerminateProcess). */
 int engine_main(int argc, char *argv[]);
 extern int engine_report_stats;
 
