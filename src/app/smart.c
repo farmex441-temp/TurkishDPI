@@ -4,15 +4,17 @@
  * Every network the computer joins is identified by its default gateway's
  * MAC address (fallbacks: learn.h, learn_net_id). For each network the
  * [net_<id>] section of TurkishDPI.ini keeps, per preset, a record
- * e<N> = trials,ok,ms,day (format, ageing and the order: learn.c, which holds
- * every decision; this file only finds the network and reads/writes the ini).
- * Other keys of the section: Name (adapter name), Dns (chosen clean DNS),
- * u (day the network was last used, for pruning), and app.c's bt / b0..b7.
+ * e<N> = trials,ok,ms,day,t100,o100 (format, ageing and the order: learn.c,
+ * which holds every decision; this file only finds the network and
+ * reads/writes the ini). Other keys of the section: Name (adapter name), Dns
+ * (chosen clean DNS), u (day the network was last used, for pruning), w (the
+ * preset in use, the incumbent of the order), and app.c's bt / b0..b7.
  *
  * Every WritePrivateProfileString rewrites the whole file, so a key is only
  * written when its text really changes, and several changes at once go out
- * in one WritePrivateProfileSection. All smart_* functions run on the
- * controller thread (app.c), like app.c's own writes to these sections.
+ * in one WritePrivateProfileSection. A value this version cannot parse is
+ * left alone. All smart_* functions run on the controller thread (app.c),
+ * like app.c's own writes to these sections.
  */
 #define WIN32_LEAN_AND_MEAN
 #include <winsock2.h>
@@ -30,21 +32,22 @@
 #include "smart.h"
 
 #define SEC_CAP 8192          /* one [net_*] section: ~15 short keys */
-#define NAMES_CAP 16384       /* section names of the whole ini */
-#define MAX_SECTIONS 256      /* [net_*] sections looked at per pruning run */
+#define NAMES_MAX (4u << 20)  /* section names of the whole ini: up to 4M characters */
 
 static wchar_t g_net_id[LEARN_ID_CAP] = L"unknown";
 static wchar_t g_net_name[64] = L"Ağ";
 static int g_net_src = LEARN_SRC_UNKNOWN;
 static learn_net_memo_t g_memo;
 static learn_rec_t g_stats[PRESET_COUNT];
+static int g_winner = -1;                    /* incumbent of the order, -1 = none */
+static int g_winner_explicit;                /* smart_set_winner was called in this process */
 /* the text each key has in the file right now ("" = absent) */
 static wchar_t g_stored[PRESET_COUNT][LEARN_VALUE_CAP];
-static wchar_t g_stored_name[64], g_stored_used[16], g_stored_dns[16];
+static wchar_t g_stored_name[64], g_stored_used[16], g_stored_dns[16], g_stored_win[16];
 static int g_pruned = -1;
 static wchar_t g_secbuf[SEC_CAP];
 static wchar_t g_ekey[PRESET_COUNT][8];      /* "e0", "e1", ... */
-static const wchar_t K_NAME[] = L"Name", K_USED[] = L"u", K_DNS[] = L"Dns";
+static const wchar_t K_NAME[] = L"Name", K_USED[] = L"u", K_DNS[] = L"Dns", K_WIN[] = L"w";
 
 static void init_keys(void) {
     if (g_ekey[0][0]) return;
@@ -64,6 +67,11 @@ static void copy_w(wchar_t *dst, size_t cap, const wchar_t *src) {
     if (n >= cap) n = cap - 1;
     memcpy(dst, src, n * sizeof(wchar_t));
     dst[n] = 0;
+}
+
+static void int_text(wchar_t *out, int v) {
+    _snwprintf(out, 16, L"%d", v);
+    out[15] = 0;
 }
 
 static int today(void) {
@@ -114,17 +122,29 @@ static void stored_now(const learn_kv_t *kv, int n) {
         if (kv[k].key == K_NAME) copy_w(g_stored_name, 64, v);
         if (kv[k].key == K_USED) copy_w(g_stored_used, 16, v);
         if (kv[k].key == K_DNS) copy_w(g_stored_dns, 16, v);
+        if (kv[k].key == K_WIN) copy_w(g_stored_win, 16, v);
     }
 }
 
-/* Queues u=<today> when the stored day of last use differs (once a day). */
-static int queue_used(int day, learn_kv_t *kv, int n, wchar_t *buf) {
-    _snwprintf(buf, 16, L"%d", day);
-    buf[15] = 0;
-    if (day == LEARN_DAY_NONE || !wcscmp(buf, g_stored_used)) return n;
-    kv[n].key = K_USED;
-    kv[n].value = buf;
+/* Queues key=<text> when the stored text differs. */
+static int queue_if(const wchar_t *key, const wchar_t *stored, const wchar_t *val, learn_kv_t *kv, int n) {
+    if (!wcscmp(val, stored)) return n;
+    kv[n].key = key;
+    kv[n].value = val;
     return n + 1;
+}
+
+/* u=<today> once a day (also rewrites a u from the future: clock set back). */
+static int queue_used(int day, learn_kv_t *kv, int n, wchar_t *buf) {
+    if (day == LEARN_DAY_NONE) return n;
+    int_text(buf, day);
+    return queue_if(K_USED, g_stored_used, buf, kv, n);
+}
+
+static int queue_winner(learn_kv_t *kv, int n, wchar_t *buf) {
+    if (g_winner < 0) return n;
+    int_text(buf, g_winner);
+    return queue_if(K_WIN, g_stored_win, buf, kv, n);
 }
 
 static void set_learned(void) {
@@ -136,51 +156,107 @@ static void set_learned(void) {
 
 /* ---- pruning --------------------------------------------------------------- */
 
-static void prune(void) {
-    static wchar_t names[NAMES_CAP];
-    const wchar_t *sec[MAX_SECTIONS + 1];
-    int used[MAX_SECTIONS + 1], n = 0, have_current = 0, dropped = 0;
-    unsigned char cur[MAX_SECTIONS + 1], drop[MAX_SECTIONS + 1];
-    DWORD got = GetPrivateProfileSectionNamesW(names, NAMES_CAP, g_ini);
-    size_t pos = 0;
+/* All section names, in a buffer grown until they fit (NULL on failure). */
+static wchar_t *section_names(DWORD *len) {
+    DWORD cap = 16384;
+    for (;;) {
+        wchar_t *b = (wchar_t *)malloc(cap * sizeof(wchar_t));
+        DWORD got;
+        if (!b) return NULL;
+        got = GetPrivateProfileSectionNamesW(b, cap, g_ini);
+        if (got < cap - 2) { *len = got; return b; }
+        free(b);
+        if (cap >= NAMES_MAX) return NULL;
+        cap *= 2;
+    }
+}
 
-    while (pos < got && names[pos] && n < MAX_SECTIONS) {
+/* Every deletion or stamp rewrites the whole file (~25 ms with 1500
+ * sections): at most this many per run, so a start is never held up for
+ * long; a huge ini is brought under the cap over a few starts. */
+#define PRUNE_WRITES 128
+
+static void prune(void) {
+    DWORD len = 0, pos = 0;
+    wchar_t *names = section_names(&len);
+    int n = 0, cap_n = 0, have_current = 0, dropped = 0, writes = 0, day = today();
+    const wchar_t **sec = NULL;
+    int *used = NULL;
+    unsigned char *keep = NULL, *drop = NULL, *stamp = NULL;
+
+    if (!names) return;
+    for (pos = 0; pos < len && names[pos]; pos += (DWORD)wcslen(names + pos) + 1) cap_n++;
+    cap_n++;                                     /* room for the current network */
+    sec = (const wchar_t **)malloc(cap_n * sizeof(*sec));
+    used = (int *)malloc(cap_n * sizeof(*used));
+    keep = (unsigned char *)malloc(cap_n);
+    drop = (unsigned char *)malloc(cap_n);
+    stamp = (unsigned char *)malloc(cap_n);
+    if (!sec || !used || !keep || !drop || !stamp) goto out;
+
+    for (pos = 0; pos < len && names[pos]; pos += (DWORD)wcslen(names + pos) + 1) {
         const wchar_t *s = names + pos;
-        pos += wcslen(s) + 1;
+        wchar_t bt[32];
+        int st, cur;
         if (_wcsnicmp(s, L"net_", 4)) continue;
+        cur = !_wcsicmp(s + 4, g_net_id);
         sec[n] = s;
-        used[n] = (int)GetPrivateProfileIntW(s, K_USED, LEARN_DAY_NONE, g_ini);
-        if (used[n] < 0 || used[n] > LEARN_MAX_DAY) used[n] = LEARN_DAY_NONE;
-        cur[n] = !_wcsicmp(s + 4, g_net_id);
-        have_current |= cur[n];
+        /* no u (v2.0.2): the day of bt=; neither, a damaged or a future u:
+         * today, stamped below and not dropped in this run */
+        GetPrivateProfileStringW(s, L"bt", L"", bt, 32, g_ini);
+        used[n] = learn_prune_day((int)GetPrivateProfileIntW(s, K_USED, 0, g_ini),
+                                  bt[0] ? (long long)_wcstoui64(bt, NULL, 10) : 0, day, &st);
+        /* current: u is written on load; otherwise within the write budget */
+        stamp[n] = (unsigned char)(st && !cur && writes < PRUNE_WRITES);
+        writes += stamp[n];
+        keep[n] = cur || !_wcsicmp(s + 4, L"unknown") || st;
+        have_current |= cur;
         n++;
     }
     if (!have_current) {             /* the network in use gets a section soon */
         sec[n] = NULL;
-        used[n] = today();
-        cur[n] = 1;
+        used[n] = day;
+        keep[n] = 1;
+        stamp[n] = 0;
         n++;
     }
-    learn_prune_pick(used, cur, n, LEARN_MAX_NETWORKS, drop);
-    for (int i = 0; i < n; i++)
-        if (drop[i] && sec[i] && WritePrivateProfileStringW(sec[i], NULL, NULL, g_ini)) dropped++;
+    learn_prune_pick(used, keep, n, LEARN_MAX_NETWORKS, PRUNE_WRITES - writes, drop);
+    for (int i = 0; i < n; i++) {
+        if (!sec[i]) continue;
+        if (drop[i]) {
+            if (WritePrivateProfileStringW(sec[i], NULL, NULL, g_ini)) dropped++;
+        } else if (stamp[i]) {
+            wchar_t v[16];
+            int_text(v, day);
+            WritePrivateProfileStringW(sec[i], K_USED, v, g_ini);
+        }
+    }
     g_pruned = dropped;
+out:
+    free(sec); free(used); free(keep); free(drop); free(stamp);
+    free(names);
 }
 
 /* ---- network identity ------------------------------------------------------ */
 
 typedef DWORD (WINAPI *get_ipnet_t)(PMIB_IPNET_ROW2);
+typedef DWORD (WINAPI *get_uniaddr_t)(PMIB_UNICASTIPADDRESS_ROW);
 
-/* Gateway MAC: the neighbour cache first (ResolveIpNetEntry2 flushes the
- * entry and asks again, which fails while ARP/ND is not answered for a
- * moment, e.g. at logon), then an active resolution. */
+static FARPROC iphlp_fn(const char *name) {
+    HMODULE h = GetModuleHandleW(L"iphlpapi.dll");   /* loaded from System32 by sysdll_init */
+    return h ? GetProcAddress(h, name) : NULL;
+}
+
+/* Gateway MAC: a neighbour-cache entry only when it is confirmed right now
+ * (Reachable) or static (Permanent) - a Stale/Delay/Probe entry may still
+ * be the last network's router after an SSID change on the same adapter.
+ * Otherwise an active resolution, as in v2.0. */
 static int gateway_mac(const SOCKADDR_INET *gw, NET_IFINDEX ifidx, unsigned char mac[6]) {
     static get_ipnet_t get_ipnet;
     static int looked;
     MIB_IPNET_ROW2 row;
     if (!looked) {
-        HMODULE h = GetModuleHandleW(L"iphlpapi.dll");   /* loaded from System32 by sysdll_init */
-        get_ipnet = h ? (get_ipnet_t)(void *)GetProcAddress(h, "GetIpNetEntry2") : NULL;
+        get_ipnet = (get_ipnet_t)(void *)iphlp_fn("GetIpNetEntry2");
         looked = 1;
     }
     if (get_ipnet) {
@@ -188,7 +264,7 @@ static int gateway_mac(const SOCKADDR_INET *gw, NET_IFINDEX ifidx, unsigned char
         row.Address = *gw;
         row.InterfaceIndex = ifidx;
         if (get_ipnet(&row) == NO_ERROR && row.PhysicalAddressLength == 6 &&
-            row.State != NlnsUnreachable && row.State != NlnsIncomplete) {
+            (row.State == NlnsReachable || row.State == NlnsPermanent)) {
             memcpy(mac, row.PhysicalAddress, 6);
             return 1;
         }
@@ -201,6 +277,25 @@ static int gateway_mac(const SOCKADDR_INET *gw, NET_IFINDEX ifidx, unsigned char
         return 1;
     }
     return 0;
+}
+
+/* Creation time of the local address the route uses: Windows creates the
+ * address object anew when the adapter (re)connects and gets its address,
+ * so it tells one connection from the next. 0 when unknown. */
+static unsigned long long connection_stamp(const SOCKADDR_INET *src, NET_IFINDEX ifidx) {
+    static get_uniaddr_t get_uniaddr;
+    static int looked;
+    MIB_UNICASTIPADDRESS_ROW row;
+    if (!looked) {
+        get_uniaddr = (get_uniaddr_t)(void *)iphlp_fn("GetUnicastIpAddressEntry");
+        looked = 1;
+    }
+    if (!get_uniaddr) return 0;
+    ZeroMemory(&row, sizeof(row));
+    row.Address = *src;
+    row.InterfaceIndex = ifidx;
+    if (get_uniaddr(&row) != NO_ERROR) return 0;
+    return (unsigned long long)row.CreationTimeStamp.QuadPart;
 }
 
 /* IPv4 default route first (exactly the v2.0 look-up, so ids stay the same);
@@ -216,6 +311,7 @@ static void detect(learn_net_t *n, wchar_t *name, size_t name_cap) {
     ZeroMemory(n, sizeof(*n));
     ZeroMemory(&route, sizeof(route));
     ZeroMemory(&dst, sizeof(dst));
+    ZeroMemory(&src, sizeof(src));
     dst.Ipv4.sin_family = AF_INET;
     dst.Ipv4.sin_addr.s_addr = htonl(0x08080808);   /* any public address */
     if (GetBestRoute2(NULL, 0, NULL, &dst, 0, &route, &src) == NO_ERROR) {
@@ -228,6 +324,7 @@ static void detect(learn_net_t *n, wchar_t *name, size_t name_cap) {
     } else {
         ZeroMemory(&route, sizeof(route));
         ZeroMemory(&dst, sizeof(dst));
+        ZeroMemory(&src, sizeof(src));
         dst.Ipv6.sin6_family = AF_INET6;
         memcpy(&dst.Ipv6.sin6_addr, google6, 16);
         if (GetBestRoute2(NULL, 0, NULL, &dst, 0, &route, &src) == NO_ERROR) {
@@ -241,8 +338,10 @@ static void detect(learn_net_t *n, wchar_t *name, size_t name_cap) {
         }
     }
     n->if_index = ifidx;
-    if (n->gw_family)
+    if (n->gw_family) {
         n->has_mac = gateway_mac(&route.NextHop, ifidx, n->mac);
+        n->conn = connection_stamp(&src, ifidx);
+    }
     if (ifidx) {
         MIB_IF_ROW2 ifr;
         ZeroMemory(&ifr, sizeof(ifr));
@@ -257,31 +356,38 @@ static void detect(learn_net_t *n, wchar_t *name, size_t name_cap) {
 
 /* ---- loading --------------------------------------------------------------- */
 
-/* Reads one section into g_stats and the caches of stored text. Returns 1
- * when the section exists (holds any key). */
-static int load_section(const wchar_t *sec) {
+/* Reads one section into g_stats and the caches of stored text; parse[i] gets
+ * learn_parse's result. Returns 1 when the section exists (holds any key). */
+static int load_section(const wchar_t *sec, int *parse) {
     size_t len = read_section(sec, g_secbuf, SEC_CAP);
+    wchar_t w[16];
     for (int i = 0; i < PRESET_COUNT; i++) {
         get_key(sec, g_secbuf, len, g_ekey[i], g_stored[i], LEARN_VALUE_CAP);
-        learn_parse(g_stored[i], &g_stats[i]);
+        parse[i] = learn_parse(g_stored[i], &g_stats[i]);
     }
     get_key(sec, g_secbuf, len, K_NAME, g_stored_name, 64);
     get_key(sec, g_secbuf, len, K_USED, g_stored_used, 16);
     get_key(sec, g_secbuf, len, K_DNS, g_stored_dns, 16);
+    get_key(sec, g_secbuf, len, K_WIN, g_stored_win, 16);
+    copy_w(w, 16, g_stored_win);
+    g_winner = w[0] ? _wtoi(w) : -1;
+    if (g_winner < 0 || g_winner >= PRESET_COUNT || g_stats[g_winner].trials == 0) g_winner = -1;
     return len != 0;
 }
 
 /* Queues every e<N> whose canonical text differs from the stored one: a
- * v2.0.x record (no day) gets today's day, a damaged one is rewritten in its
- * safe form or removed. Happens once; afterwards the texts are equal. */
-static int queue_records(int day, learn_kv_t *kv, int n, wchar_t up[][LEARN_VALUE_CAP]) {
+ * v2.0.x record (no day) or one dated after today gets today's day, an
+ * impossible one (ok > trials, huge counts) is repaired. Values that are not
+ * a record, or carry a later version's extra fields, are left as they are.
+ * Happens once; afterwards the texts are equal. */
+static int queue_records(int day, const int *parse, learn_kv_t *kv, int n, wchar_t up[][LEARN_VALUE_CAP]) {
     for (int i = 0; i < PRESET_COUNT; i++) {
-        if (!g_stored[i][0]) continue;
-        if (g_stats[i].day == LEARN_DAY_NONE) g_stats[i].day = day;
+        if (parse[i] != 1) continue;
+        learn_fix_loaded(&g_stats[i], day);
         learn_format(&g_stats[i], up[i], LEARN_VALUE_CAP);
-        if (!wcscmp(up[i], g_stored[i])) continue;
+        if (!up[i][0] || !wcscmp(up[i], g_stored[i])) continue;
         kv[n].key = g_ekey[i];
-        kv[n].value = up[i][0] ? up[i] : NULL;
+        kv[n].value = up[i];
         n++;
     }
     return n;
@@ -289,13 +395,14 @@ static int queue_records(int day, learn_kv_t *kv, int n, wchar_t up[][LEARN_VALU
 
 void smart_network_changed(void) {
     static wchar_t up[PRESET_COUNT][LEARN_VALUE_CAP];
-    static wchar_t dns[16], used[16];
+    static wchar_t dns[16], used[16], win[16];
     static int first = 1;
     learn_net_t net;
     wchar_t id[LEARN_ID_CAP];
     wchar_t name[64] = L"Ağ";
     wchar_t sec[64];
-    learn_kv_t kv[PRESET_COUNT + 3];
+    learn_kv_t kv[PRESET_COUNT + 4];
+    int parse[PRESET_COUNT];
     int nkv = 0, src, day = today(), present, is_new;
 
     init_keys();
@@ -310,32 +417,35 @@ void smart_network_changed(void) {
     g_net_src = src;
 
     section(sec, 64);
-    present = load_section(sec);
+    present = load_section(sec, parse);
     is_new = !present;
     if (present) {
-        nkv = queue_records(day, kv, 0, up);
+        nkv = queue_records(day, parse, kv, 0, up);
     } else if (src == LEARN_SRC_IFACE ||
                ((src == LEARN_SRC_MAC || src == LEARN_SRC_PREV) && net.gw_family == 6)) {
         /* An id the v2.0 code could not find (PPPoE/VPN adapter, IPv6-only
          * router) was "unknown" there: start from what was learned under that
          * name, copied once into this network's own section. */
-        load_section(L"net_unknown");
+        load_section(L"net_unknown", parse);
         copy_w(dns, 16, g_stored_dns);
         for (int i = 0; i < PRESET_COUNT; i++) {
-            if (g_stats[i].day == LEARN_DAY_NONE) g_stats[i].day = day;
-            learn_format(&g_stats[i], up[i], LEARN_VALUE_CAP);
             g_stored[i][0] = 0;                    /* not in this section yet */
+            if (parse[i] != 1) { memset(&g_stats[i], 0, sizeof(g_stats[i])); continue; }
+            learn_fix_loaded(&g_stats[i], day);
+            learn_format(&g_stats[i], up[i], LEARN_VALUE_CAP);
             if (!up[i][0]) continue;
             kv[nkv].key = g_ekey[i];
             kv[nkv].value = up[i];
             nkv++;
         }
-        g_stored_name[0] = g_stored_used[0] = g_stored_dns[0] = 0;
+        g_stored_name[0] = g_stored_used[0] = g_stored_dns[0] = g_stored_win[0] = 0;
         if (nkv && dns[0]) {
             kv[nkv].key = K_DNS;
             kv[nkv].value = dns;
             nkv++;
         }
+        if (!nkv) g_winner = -1;
+        nkv = queue_winner(kv, nkv, win);
         present = nkv > 0;
     }
     if (present) nkv = queue_used(day, kv, nkv, used);   /* last use, for pruning */
@@ -371,35 +481,45 @@ int smart_pruned(void) {
 
 void smart_order(int *order, int n) {
     if (n > PRESET_COUNT) n = PRESET_COUNT;
-    learn_order(g_stats, n, today(), order);
+    learn_order(g_stats, n, today(), g_winner, order);
 }
 
 void smart_record(int preset, int ok, int avg_ms) {
-    static wchar_t val[LEARN_VALUE_CAP], used[16];
+    static wchar_t val[LEARN_VALUE_CAP], used[16], win[16];
     wchar_t sec[64];
-    learn_kv_t kv[3];
+    learn_kv_t kv[4];
     int n = 0, day = today();
 
     if (preset < 0 || preset >= PRESET_COUNT) return;
     init_keys();
     learn_update(&g_stats[preset], ok, avg_ms, day);
-    /* what changed: the record, the adapter name, the day of last use */
+    /* Without smart_set_winner (controller not updated yet) the incumbent is
+     * the preset that worked most recently. */
+    if (ok && !g_winner_explicit) g_winner = preset;
+    /* what changed: the record, the adapter name, the incumbent, the day of last use */
     section(sec, 64);
     learn_format(&g_stats[preset], val, LEARN_VALUE_CAP);
-    if (wcscmp(val, g_stored[preset])) {
-        kv[n].key = g_ekey[preset];
-        kv[n].value = val[0] ? val : NULL;
-        n++;
-    }
-    if (wcscmp(g_net_name, g_stored_name)) {
-        kv[n].key = K_NAME;
-        kv[n].value = g_net_name;
-        n++;
-    }
+    n = queue_if(g_ekey[preset], g_stored[preset], val, kv, n);
+    n = queue_if(K_NAME, g_stored_name, g_net_name, kv, n);
+    n = queue_winner(kv, n, win);
     n = queue_used(day, kv, n, used);
     write_keys(sec, kv, n);
     stored_now(kv, n);
     set_learned();
+}
+
+void smart_set_winner(int preset) {
+    static wchar_t win[16];
+    wchar_t sec[64];
+    learn_kv_t kv[1];
+    int n;
+    if (preset < 0 || preset >= PRESET_COUNT) return;
+    g_winner_explicit = 1;
+    g_winner = preset;
+    section(sec, 64);
+    n = queue_winner(kv, 0, win);
+    write_keys(sec, kv, n);
+    stored_now(kv, n);
 }
 
 int smart_known(int preset) {
@@ -411,7 +531,7 @@ int smart_learned_count(void) {
 }
 
 int smart_best(void) {
-    return learn_best(g_stats, PRESET_COUNT, today());
+    return learn_best(g_stats, PRESET_COUNT, today(), g_winner);
 }
 
 int smart_get_dns(int def) {
@@ -426,13 +546,8 @@ void smart_set_dns(int dns) {
     learn_kv_t kv[2];
     int n = 0;
     section(sec, 64);
-    _snwprintf(v, 16, L"%d", dns);
-    v[15] = 0;
-    if (wcscmp(v, g_stored_dns)) {
-        kv[n].key = K_DNS;
-        kv[n].value = v;
-        n++;
-    }
+    int_text(v, dns);
+    n = queue_if(K_DNS, g_stored_dns, v, kv, n);
     n = queue_used(today(), kv, n, used);
     write_keys(sec, kv, n);
     stored_now(kv, n);
