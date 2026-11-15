@@ -212,6 +212,20 @@ def main():
     dn.append(nh(1 | 4, len(q)) + q + dns_answer(ips=((195, 175, 254, 2),)))
     dn.append(nh(1 | 4, len(q)) + q + dns_answer(ips=((10, 0, 0, 1), (1, 2, 3, 4)), v6=bytes(range(16))))
     dn.append(nh(1 | 2 | 4, len(q)) + q + dns_answer(ips=(), v6=bytes([0x26, 0x06, 0x47] + [0] * 12 + [1])))
+    # MODEL mode (h0 bit 7; bit0 IPv6, bit1 holding): events [op | slot << 3] [param]
+    def ev(op, slot, p):
+        return bytes([op | (slot << 3), p])
+    for v6 in (0, 1):
+        h0 = bytes([0x80 | 2 | v6])
+        dn.append(h0 + ev(0, 0, 1) + ev(1, 0, 0) + ev(3, 0, 20) + ev(2, 0, 5))     # held, the VPN answer wins
+        dn.append(h0 + ev(0, 1, 2) + ev(1, 1, 0) + ev(2, 1, 8))                    # held, block page releases it
+        dn.append(h0 + ev(0, 2, 1) + ev(1, 2, 0) + ev(5, 0, 10) + ev(2, 2, 5))     # held, runs out, late answer
+        dn.append(h0 + ev(0, 3, 0) + ev(1, 3, 2) + ev(2, 3, 5))                    # NODATA: never held
+        silent = b""
+        for i in range(4):                                                         # three misses, then silent
+            silent += ev(0, i, 1) + ev(1, i, 0) + ev(5, 0, 10)
+        dn.append(h0 + silent + ev(0, 4, 1) + ev(2, 4, 5) + ev(1, 4, 0))
+        dn.append(h0 + ev(0, 5, 1) + ev(3, 0, 100) + ev(0, 5, 1) + ev(2, 5, 5) + ev(1, 5, 0))   # retransmission
     write(out, "fuzz_dns", dn)
 
     # fuzz_exclude: [flags][len 2] list-file dns
