@@ -223,11 +223,14 @@ static void test_resets(void) {
         len = mk(&f, NULL, 0);
         CHECK(run(v6, 0, len, 2000, &r) == DECIDE_PASS);
         ctx.cfg.drop_rst = 1;
-        /* a reset with link padding after the IP packet (the IP header's
-         * length says 40 / 60 bytes): the same forged reset */
+        /* a reset with link padding after the IP packet: Ethernet pads an
+         * IP packet to its 46-byte minimum, so an IPv4 reset (40 bytes) can
+         * arrive as 46 - the same forged reset, dropped. An IPv6 reset is 60
+         * bytes and is never padded: 6 extra bytes after it are taken as
+         * part of a larger segment (data on a reset: not forged, passed). */
         f.pad = 6;
         len = mk(&f, NULL, 0);
-        CHECK(run(v6, 0, len, 2000, &r) == DECIDE_DROP);
+        CHECK(run(v6, 0, len, 2000, &r) == (v6 ? DECIDE_PASS : DECIDE_DROP));
         f.pad = 0;
         /* the touch expires */
         len = mk(&f, NULL, 0);
@@ -541,8 +544,21 @@ static void test_guards(void) {
         if (v6) wr16(pkt + 4, 40); else wr16(pkt + 2, 60);
         CHECK(run(v6, 0, len, 1000, &r) == DECIDE_PASS);
     }
-    /* an IP length shorter than the capture with an HTTP request line after
-     * it: the bytes past the IP packet are not payload - not desynced */
+    /* an IP length shorter than the capture: only a capture of at most 46
+     * bytes (Ethernet's minimum payload) can carry link padding, and only
+     * then are the bytes past the IP length dropped from the view (an IPv4
+     * "GET " there is not a request). A larger capture is taken whole, as a
+     * large-send segment whose length field is stale: its request line is
+     * desynced (WinDivert's filter, judging by the length field, does not
+     * divert such a packet - see filtercase.c) */
+    {
+        spec s = out_spec(0);
+        s.dport = 80;
+        preset0();
+        len = mk(&s, (const uint8_t *)"GET ", 4);                         /* 44 bytes */
+        wr16(pkt + 2, 40);
+        CHECK(run(0, 1, len, 1000, &r) == DECIDE_PASS && !r.kind && r.lenmis);
+    }
     for (int v6 = 0; v6 <= 1; v6++) {
         static const char get[] = "GET / HTTP/1.1\r\nHost: discord.com\r\n\r\n";
         spec s = out_spec(v6);
@@ -550,7 +566,7 @@ static void test_guards(void) {
         preset0();
         len = mk(&s, (const uint8_t *)get, (int)sizeof(get) - 1);
         if (v6) wr16(pkt + 4, 20); else wr16(pkt + 2, 40);
-        CHECK(run(v6, 1, len, 1000, &r) == DECIDE_PASS && !r.kind);
+        CHECK(run(v6, 1, len, 1000, &r) == DECIDE_SEND && r.kind == PROTO_HTTP && r.lenmis && out.replaced);
     }
     preset0();
     /* IPv6 with an extension header: not parsed, passed */
@@ -581,6 +597,112 @@ static void test_guards(void) {
     }
 }
 
+/* ---------- 10. a server the engine never desynced ----------
+ * A SYN-ACK, a TLS alert and a forged-looking reset from it: the reset
+ * passes (only touched servers' resets are dropped), the alert does not
+ * switch decoys off for it, nothing makes it "touched". */
+static void test_untouched(void) {
+    uint8_t pay[300];
+    for (int v6 = 0; v6 <= 1; v6++)
+        for (int decoys = 0; decoys <= 1; decoys++) {
+            const uint8_t *rem = v6 ? REM6 : REM4;
+            int alen = v6 ? 16 : 4, len;
+            decide_result r;
+            spec sa = in_spec(v6, 0x12), al = in_spec(v6, 0x18), f = in_spec(v6, 0x04), s = out_spec(v6);
+            if (decoys) setup(0, RAW_SPLIT_DISORDER, RAW_DESYNC_FAKE, 2, 1, 4, 0);
+            else preset0();
+            f.ipid = 3; f.df = 0; f.flow = 0;
+            len = mk(&sa, NULL, 0);
+            CHECK(run(v6, 0, len, 1000, &r) == DECIDE_PASS);
+            len = mk(&al, ALERT, 7);
+            CHECK(run(v6, 0, len, 1001, &r) == DECIDE_PASS);
+            len = mk(&f, NULL, 0);
+            CHECK(run(v6, 0, len, 1002, &r) == DECIDE_PASS);          /* never desynced: passes */
+            CHECK(!rawscope_touched(rem, alen, 1003) && !rawscope_nodecoy(rem, alen, 1003));
+            hello(pay, 300, "discord.com");
+            len = mk(&s, pay, 300);
+            CHECK(run(v6, 1, len, 1004, &r) == DECIDE_SEND && out.fake[0] == decoys);
+            len = mk(&f, NULL, 0);
+            CHECK(run(v6, 0, len, 1005, &r) == DECIDE_DROP);          /* now it was */
+        }
+}
+
+/* ---------- 9. large first segments and the IP length field ----------
+ * A captured segment larger than one wire packet (segmentation offload)
+ * whose IP length field is right, stale (1500) or 0: the whole capture is
+ * the segment - every payload byte goes out exactly once, in pieces of at
+ * most TCPDPI_PIECE_MAX bytes, each with its own correct IP length. Only a
+ * field past the capture is refused (passed unchanged). */
+static uint8_t big[70000];
+
+static int mk_big(int v6, int plen, int field) {
+    int l3 = v6 ? 40 : 20, len = l3 + 20 + plen;
+    memset(big, 0, (size_t)(l3 + 20));
+    if (v6) {
+        big[0] = 0x60; big[6] = 6; big[7] = 64;
+        memcpy(big + 8, LOC6, 16); memcpy(big + 24, REM6, 16);
+        wr16(big + 4, (unsigned)(field < 0 ? 20 + plen : field));
+    } else {
+        big[0] = 0x45; big[6] = 0x40; big[8] = 128; big[9] = 6;
+        memcpy(big + 12, LOC4, 4); memcpy(big + 16, REM4, 4);
+        wr16(big + 2, (unsigned)(field < 0 ? len : field));
+    }
+    wr16(big + l3, 50123); wr16(big + l3 + 2, 443); wr32(big + l3 + 4, 0x10000000u); wr32(big + l3 + 8, 0x20000000u);
+    big[l3 + 12] = 0x50; big[l3 + 13] = 0x18; wr16(big + l3 + 14, 64240);
+    hello(big + l3 + 20, plen > 1400 ? 1400 : plen, "discord.com");     /* the name early, then data */
+    for (int i = 1400; i < plen; i++) big[l3 + 20 + i] = (uint8_t)(i * 13 + 5);
+    return len;
+}
+
+static void test_large(void) {
+    static const int sizes[] = { 1460, 3000, 9000, 60000 };
+    static uint8_t orig[70000], seen[70000];
+    for (int preset = 0; preset <= 1; preset++)
+        for (int v6 = 0; v6 <= 1; v6++)
+            for (size_t si = 0; si < sizeof(sizes) / sizeof(sizes[0]); si++)
+                for (int mode = 0; mode < 4; mode++) {
+                    int l3 = v6 ? 40 : 20, plen = sizes[si], len, field, v, ok = 1, real = 0, last = -1;
+                    long sum = 0;
+                    decide_result r;
+                    if (preset == 0) preset0();
+                    else setup(0, RAW_SPLIT_DISORDER, RAW_DESYNC_FAKE, 2, 0, 5, 0);
+                    /* (i) right, (ii) stale 1500, (iii) 0, (iv) past the capture */
+                    field = mode == 0 ? -1 : mode == 1 ? (v6 ? 1460 : 1500) : mode == 2 ? 0
+                          : (v6 ? 20 + plen + 100 : l3 + 20 + plen + 100);
+                    len = mk_big(v6, plen, field);
+                    memcpy(orig, big, (size_t)len);
+                    v = decide_packet(&ctx, &out, big, len, v6, 1, 1000, 1000, &r);
+                    if (mode == 3) {
+                        CHECK(v == DECIDE_PASS && !memcmp(orig, big, (size_t)len));
+                        continue;
+                    }
+                    CHECK(v == DECIDE_SEND && out.replaced && r.kind == PROTO_TLS);
+                    CHECK(r.lenmis == ((field < 0 ? len : v6 ? 40 + field : field) != len));
+                    memset(seen, 0, (size_t)plen);
+                    for (int i = 0; i < out.n; i++) {
+                        const uint8_t *p = out.pkt[i];
+                        int pl = out.len[i] - l3 - 20, off = (int)(rd32(p + l3 + 4) - 0x10000000u);
+                        int iplen = v6 ? 40 + ((p[4] << 8) | p[5]) : (p[2] << 8) | p[3];
+                        ok &= iplen == out.len[i];                     /* its own correct IP length */
+                        if (out.fake[i]) continue;
+                        real++;
+                        sum += pl;
+                        if (len > TCPDPI_WIRE_MAX) ok &= pl <= TCPDPI_PIECE_MAX;
+                        ok &= off >= 0 && off + pl <= plen && !memcmp(p + l3 + 20, orig + l3 + 20 + off, (size_t)pl);
+                        for (int k = 0; ok && k < pl; k++) ok &= !seen[off + k]++;
+                        last = off;
+                    }
+                    CHECK(sum == plen);                                /* every byte, once */
+                    CHECK(ok);
+                    CHECK(last == 0);                                  /* disorder: byte 0 goes last */
+                    CHECK(real >= 2);
+                    if (preset == 1) CHECK(out.fake[0]);               /* the decoy first */
+                    if (!ok || sum != plen)
+                        printf("  large: preset %d IPv%d payload %d field mode %d: sum %ld of %d, n %d\n",
+                               preset, v6 ? 6 : 4, plen, mode, sum, plen, out.n);
+                }
+}
+
 int main(void) {
     test_compose_wiring();
     test_resets();
@@ -590,6 +712,8 @@ int main(void) {
     test_tlsrec();
     test_hurt();
     test_guards();
+    test_large();
+    test_untouched();
     if (fails) { printf("%d of %d checks FAILED\n", fails, checks); return 1; }
     printf("decide_test: all %d checks passed\n", checks);
     return 0;

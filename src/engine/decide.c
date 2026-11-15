@@ -74,16 +74,34 @@ int pkt_view_parse(pkt_view *v, uint8_t *pkt, int len, int v6, int outbound) {
         v->iplen = rd16(pkt + 2);
         if (v->proto != 6 && v->proto != 17) return 0;
     }
-    /* Bytes after the length the IP header gives (link padding, junk) are
-     * not part of the packet; a length below the headers or past the
-     * capture cannot be right and is ignored (the capture counts). A
-     * captured packet whose header agrees with it - every packet the stack
-     * sends - is unchanged by this. */
-    if (v->iplen < v->l3 + (v->proto == 6 ? 20 : 8) || v->iplen > len) {
-        v->badlen = 1;
-        v->iplen = len;
+    /* The IP length field against the capture (WinDivert captures at the
+     * network layer: the IP packet, without the link header):
+     *  - equal: every ordinary packet;
+     *  - smaller, capture <= PKT_PAD_MAX bytes: link padding - Ethernet pads
+     *    its payload, i.e. the IP packet, to 46 bytes (42 with a VLAN tag),
+     *    so only a capture this small can carry it; the view ends at the
+     *    field (a padded 40-byte reset is a reset without payload);
+     *  - smaller (0 included when sending), larger capture: a large-send segment whose
+     *    field is stale or 0, as offloading NICs get them, or junk - the
+     *    WHOLE capture is the segment, as in 2.0.2, so pieces built from it
+     *    carry every captured byte (with IP lengths of their own); never
+     *    cut it to the field, which would drop the rest of a large segment;
+     *  - larger than the capture, or nonzero but below the headers (and a
+     *    0 on a padding-sized capture): cannot be right - badlen (a TCP
+     *    packet is then passed unchanged, decide_packet). */
+    {
+        int hdrs = v->l3 + (v->proto == 6 ? 20 : 8);
+        /* a 0 field is the large-send convention, and only sending makes
+         * large-send segments: inbound it is junk like any other wrong
+         * value (WinDivert's filter does not divert a 0-length packet, so a
+         * reset carrying one must not be judged on its capture) */
+        int zero = v->outbound && (v6 ? v->iplen == 40 : v->iplen == 0);
+        v->lenmis = v->iplen != len;
+        if (v->iplen > len || (v->iplen < hdrs && (!zero || len <= PKT_PAD_MAX))) v->badlen = 1;
+        else if (v->iplen < len && len <= PKT_PAD_MAX) len = v->iplen;
+        v->ipfield = v->iplen;
+        v->iplen = v->len = len;
     }
-    len = v->len = v->iplen;
     v->sport = rd16(pkt + v->l3);
     v->dport = rd16(pkt + v->l3 + 2);
     if (v->proto == 17) {
@@ -296,6 +314,11 @@ int decide_packet(decide_ctx *d, desync_out *out, uint8_t *pkt, int len, int v6,
     memset(r, 0, sizeof(*r));
     if (!pkt_view_parse(&v, pkt, len, v6, outbound)) return r->verdict = DECIDE_PASS;
     if (v.proto == 17) return r->verdict = decide_udp(d, out, &v, tick, now_ms, r);
+    if (v.outbound && v.lenmis) {           /* measured: what does Windows hand over? */
+        r->lenmis = 1;
+        r->ipfield = v.ipfield;
+        r->dport = v.dport;
+    }
     /* an IPv4 TCP fragment is never changed: a desync would cut a partial
      * payload into "complete" segments that still carry MF, and a rewritten
      * sequence number would get a checksum over part of the segment. Nor is

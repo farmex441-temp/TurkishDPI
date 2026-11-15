@@ -1,4 +1,4 @@
-/* MSVC: /Isrc/engine /Isrc/engine/core /Isrc/app tests/presets_test.c src/engine/engine_args.c src/engine/policy.c src/engine/filtercase.c src/engine/decide.c src/engine/desync.c src/engine/core/proto.c src/engine/core/tcpdpi.c src/engine/core/udpdpi.c src/engine/core/rawscope.c */
+/* MSVC: /Isrc/engine /Isrc/engine/core /Isrc/app /Itests tests/presets_test.c src/engine/engine_args.c src/engine/policy.c src/engine/filtercase.c src/engine/decide.c src/engine/desync.c src/engine/core/proto.c src/engine/core/tcpdpi.c src/engine/core/udpdpi.c src/engine/core/rawscope.c */
 /*
  * TurkishDPI: every strategy preset of src/app/presets.h, with every clean
  * DNS server substituted for {DNS} as the app does (hybrid race on and off,
@@ -30,6 +30,7 @@
 #include "filtercase.h"
 #include "core/proto.h"
 #include "presets.h"
+#include "filtereval.h"
 
 static int fails, checks;
 #define CHECK(c) do { checks++; if (!(c)) { printf("FAIL %s:%d %s\n", __FILE__, __LINE__, #c); fails++; } } while (0)
@@ -270,6 +271,85 @@ static void test_addresses(void) {
     CHECK(parse_line("--dns-addr 255.255.255.255", &a) == 0 && !strcmp(a.dns4_text, "255.255.255.255"));
 }
 
+/* ---------- the filter TEXT over the synthetic packets ----------
+ * tests/filtereval.h evaluates the text policy_build_filter wrote for each
+ * preset (DNS server 0 and 5, hybrid on and off, payment on and off) on
+ * every filtercase packet; it must agree with filtercase_expected wherever
+ * that is not EITHER. So a wrong clause fails in every CI job, not only in
+ * the smoke job that has WinDivert.dll. Then the evaluator itself is shown
+ * to notice clause damage (port 80 dropped from the ClientHello test, the
+ * reset test loosened, the clean resolver's address changed). */
+static int text_mismatches(const char *f, const policy_filter_opts *o, const engine_args *a, int quiet) {
+    static uint8_t pkt[1600];
+    filtercase_env env;
+    int bad = 0;
+    memset(&env, 0, sizeof(env));
+    env.dns4 = a->dns4; env.dns6 = a->dns6;
+    memcpy(env.dns4_addr, &a->dns4_addr, 4);
+    memcpy(env.dns6_addr, a->dns6_addr, 16);
+    env.dns4_port = o->dns4_port; env.dns6_port = o->dns6_port;
+    for (int i = 0; i < filtercase_count(); i++) {
+        filtercase_info info;
+        int len = filtercase_build(i, &env, pkt, (int)sizeof(pkt), &info), want, got;
+        if (len <= 0) continue;
+        want = filtercase_expected(pkt, len, &info, o);
+        got = filter_eval(f, pkt, len, info.v6, info.outbound);
+        if (got < 0) { if (!quiet) printf("  evaluator cannot read the filter: %s\n", f); return 1000; }
+        if (want != FILTERCASE_EITHER && got != want) {
+            if (!quiet) printf("  filter text: %s is %sdiverted, must %sbe\n", info.name, got ? "" : "not ", want ? "" : "not ");
+            bad++;
+        }
+    }
+    return bad;
+}
+
+static void replace(char *f, size_t cap, const char *from, const char *to) {
+    char *at = strstr(f, from), tmp[POLICY_FILTER_CAP];
+    if (!at) return;
+    snprintf(tmp, sizeof(tmp), "%.*s%s%s", (int)(at - f), f, to, at + strlen(from));
+    snprintf(f, cap, "%s", tmp);
+}
+
+static void test_filter_text(void) {
+    char line[1024], f[POLICY_FILTER_CAP];
+    engine_args a;
+    policy_filter_opts o;
+    int checked = 0;
+    for (int p = 0; p < PRESET_COUNT; p++)
+        for (int d = 0; d < DNS_SERVER_COUNT; d += 5)
+            for (int h = 0; h <= 1; h++)
+                for (int pay = 0; pay <= 1; pay++) {
+                    build_args(p, d, h, pay, line, sizeof(line));
+                    CHECK(parse_line(line, &a) == 0);
+                    engine_args_filter(&a, a.payment, &o);
+                    CHECK(policy_build_filter(f, sizeof(f), &o) > 0);
+                    CHECK(text_mismatches(f, &o, &a, 0) == 0);
+                    checked++;
+                }
+    printf("filter text evaluated for %d preset lines\n", checked);
+    /* damage is noticed */
+    build_args(0, 5, 1, 1, line, sizeof(line));
+    CHECK(parse_line(line, &a) == 0);
+    engine_args_filter(&a, a.payment, &o);
+    {
+        static const char *const dmg[][2] = {
+            { "(tcp.DstPort == 443 or tcp.DstPort == 80)", "tcp.DstPort == 443" },
+            { "tcp.Rst and tcp.PayloadLength == 0 and", "tcp.Rst and" },
+            { "ip.Id <= 15", "ip.Id <= 16" },
+            { "208.67.220.220", "208.67.220.221" },
+            { "tcp.Payload[5] == 1", "tcp.Payload[5] == 2" },
+            { "tcp.Payload[3] == 32) or (tcp.Payload[0] == 80", "tcp.Payload[3] == 33) or (tcp.Payload[0] == 80" },
+        };
+        for (size_t i = 0; i < sizeof(dmg) / sizeof(dmg[0]); i++) {
+            CHECK(policy_build_filter(f, sizeof(f), &o) > 0);
+            CHECK(strstr(f, dmg[i][0]) != NULL);
+            replace(f, sizeof(f), dmg[i][0], dmg[i][1]);
+            if (text_mismatches(f, &o, &a, 1) == 0) printf("  damage not noticed: %s\n", dmg[i][0]);
+            CHECK(text_mismatches(f, &o, &a, 1) > 0);
+        }
+    }
+}
+
 /* ---------- a class is diverted iff something consumes it ----------
  * One scripted flow per family (SYN, SYN-ACK, ClientHello, alerts, data,
  * resets, port 80, QUIC, Discord voice, a second ClientHello and reset that
@@ -279,12 +359,20 @@ static void test_addresses(void) {
  * real filter text in WinDivert.dll). Every packet the second run sees must
  * get exactly the same verdict and bytes; every packet it does not see must
  * have been passed unchanged by the first. A new reader of a packet class
- * that the filter does not divert fails here. (DNS goes to dns.c, not
- * decide.c: not part of the flow.) */
+ * that the filter does not divert fails here. It starts with an alert,
+ * SYN-ACK and forged-looking reset from a server never desynced, so a reader
+ * that lets those make a server "touched" or "no decoy" fails too.
+ * Not in the flow: DNS (dns.c, not decide.c), and outbound packets whose IP
+ * length field is 0 or below the capture by more than link padding
+ * ("hello-iplen-zero", "http-beyond-iplen"): the engine takes the whole
+ * capture as a large-send segment, while WinDivert's filter judges them by
+ * the field and does not divert them - the engine handles them only in case
+ * Windows ever hands one over. */
 static const char *const FLOW[] = {
+    "alert-in-other", "synack-other", "rst-forged-other", "hello-other", "rst-forged-other",
     "syn-out", "synack-in", "hello", "tls-alert-in", "hello", "ack-in", "ack-out", "appdata-out", "appdata-in",
     "encalert-out", "tls-alert-out", "tls-keyexch", "rst-real", "rst-id0-df", "rst-id16", "rst-payload",
-    "rst-padded", "rst-forged-80", "tls-on-80", "appdata-out-80", "ack-in-80", "http-get", "http-body", "http-beyond-iplen", "http-getx",
+    "rst-padded", "rst-forged-80", "tls-on-80", "appdata-out-80", "ack-in-80", "http-get", "http-body", "http-getx", "hello-iplen-stale",
     "quic-initial", "quic-short", "voice-discovery", "voice-stun", "frag-first", "frag-later", "frag-in",
     "rst-iplen-small", "rst-iplen-big", "hello", "tls-alert-out", "rst-forged", "hello", "rst-forged",
 };
@@ -422,6 +510,7 @@ int main(void) {
     test_presets();
     test_parser();
     test_addresses();
+    test_filter_text();
     test_consumers();
     if (fails) { printf("%d of %d checks FAILED\n", fails, checks); return 1; }
     printf("presets_test: all %d checks passed\n", checks);

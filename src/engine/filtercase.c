@@ -21,9 +21,12 @@ typedef struct {
     const char *text;
     uint8_t frag;              /* FRAG_*: an IPv4 fragment */
     uint8_t ipmode;            /* IPLEN_*: the IP header's length field */
+    uint8_t other;             /* 1: another server (93.184.216.35 / 2001:db8::a) */
 } desc_t;
 enum { FRAG_NONE, FRAG_FIRST, FRAG_LATER };
-enum { IPLEN_RIGHT, IPLEN_SMALL, IPLEN_BIG, IPLEN_HEADERS };   /* < headers, > capture, = headers only */
+/* the field: right; nonzero below the headers; past the capture; the
+ * headers only; 60 payload bytes of a longer capture (stale); 0 */
+enum { IPLEN_RIGHT, IPLEN_SMALL, IPLEN_BIG, IPLEN_HEADERS, IPLEN_STALE, IPLEN_ZERO };
 
 #define TCPF(f) 6, f
 #define OUT 1
@@ -91,6 +94,17 @@ static const desc_t CASES[] = {
     /* IP length fields that cannot be right: the engine uses the capture */
     { "rst-iplen-small", IN, TCPF(0x04), 0, 0, 443, 0, 52, 0, 3, 0, PAY_NONE, NULL, 0, IPLEN_SMALL },
     { "rst-iplen-big",   IN, TCPF(0x04), 0, 0, 443, 0, 52, 0, 3, 0, PAY_NONE, NULL, 0, IPLEN_BIG },
+    /* a ClientHello whose field is stale (smaller than the capture) or 0:
+     * the engine takes the whole capture (a large-send segment); WinDivert
+     * judges by the field - it diverts the first (its first 60 bytes are a
+     * ClientHello), not the second */
+    { "hello-iplen-stale", OUT, TCPF(0x18), 0, 0, 0, 443, 128, 1, 0x424d, 0x12345, PAY_HELLO, NULL, 0, IPLEN_STALE },
+    { "hello-iplen-zero",  OUT, TCPF(0x18), 0, 0, 0, 443, 128, 1, 0x424e, 0x12345, PAY_HELLO, NULL, 0, IPLEN_ZERO },
+    /* a server the engine has not desynced (yet) */
+    { "synack-other",   IN, TCPF(0x12), 0, 0, 443, 0, 52, 1, 0, 0x777, PAY_NONE, NULL, 0, 0, 1 },
+    { "alert-in-other", IN, TCPF(0x18), 0, 0, 443, 0, 52, 1, 0x1116, 0x777, PAY_ALERT, NULL, 0, 0, 1 },
+    { "rst-forged-other", IN, TCPF(0x04), 0, 0, 443, 0, 52, 0, 3, 0, PAY_NONE, NULL, 0, 0, 1 },
+    { "hello-other",    OUT, TCPF(0x18), 0, 0, 0, 443, 128, 1, 0x424f, 0x12345, PAY_HELLO, NULL, 0, 0, 1 },
     { "rst-other-port", IN, TCPF(0x04), 0, 0, 8443, 0, 52, 0, 3, 0, PAY_NONE, NULL },
     /* UDP */
     { "quic-initial", OUT, 17, 0, 0, 0, 0, 443, 128, 0, 1, 7, PAY_QUIC, NULL },
@@ -193,6 +207,8 @@ int filtercase_build(int i, const filtercase_env *env, uint8_t *buf, int cap, fi
     static const uint8_t loc4[4] = { 192, 168, 1, 10 }, rem4[4] = { 93, 184, 216, 34 };
     static const uint8_t loc6[16] = { 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 5 };
     static const uint8_t rem6[16] = { 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 9 };
+    static const uint8_t rem4b[4] = { 93, 184, 216, 35 };
+    static const uint8_t rem6b[16] = { 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x0a };
     const desc_t *d;
     uint8_t pay[200];
     int v6, l3, l4len, plen, len;
@@ -202,7 +218,7 @@ int filtercase_build(int i, const filtercase_env *env, uint8_t *buf, int cap, fi
     d = &CASES[i / 2];
     v6 = i & 1;
     if (v6 && d->v4only) return 0;
-    remote = v6 ? rem6 : rem4;
+    remote = d->other ? (v6 ? rem6b : rem4b) : v6 ? rem6 : rem4;
     sport = d->out ? 50123 : d->sport;
     dport = d->out ? d->dport : 50123;
     if (d->from == FROM_CLEAN) {
@@ -241,6 +257,8 @@ int filtercase_build(int i, const filtercase_env *env, uint8_t *buf, int cap, fi
     if (d->ipmode == IPLEN_SMALL) { if (v6) wr16(buf + 4, 4); else wr16(buf + 2, 10); }
     if (d->ipmode == IPLEN_BIG) { if (v6) wr16(buf + 4, (unsigned)(l4len + plen + 20)); else wr16(buf + 2, (unsigned)(len + 20)); }
     if (d->ipmode == IPLEN_HEADERS) { if (v6) wr16(buf + 4, (unsigned)l4len); else wr16(buf + 2, (unsigned)(l3 + l4len)); }
+    if (d->ipmode == IPLEN_STALE) { if (v6) wr16(buf + 4, (unsigned)(l4len + 60)); else wr16(buf + 2, (unsigned)(l3 + l4len + 60)); }
+    if (d->ipmode == IPLEN_ZERO) wr16(buf + (v6 ? 4 : 2), 0);
     if (d->pay == PAY_PADDED) {            /* link padding after the IP packet */
         memset(buf + len, 0, 6);
         len += 6;

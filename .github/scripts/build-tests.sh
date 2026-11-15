@@ -57,7 +57,7 @@ pieces_test|tests/pieces_test.c src/engine/core/tcpdpi.c src/engine/core/proto.c
 policy_test|tests/policy_test.c src/engine/policy.c src/engine/core/udpdpi.c|-Isrc/engine -Isrc/engine/core|-
 desync_test|tests/desync_test.c src/engine/desync.c src/engine/core/tcpdpi.c src/engine/core/proto.c|-Isrc/engine -Isrc/engine/core|-
 decide_test|tests/decide_test.c src/engine/decide.c src/engine/desync.c src/engine/policy.c $CORE|-Isrc/engine -Isrc/engine/core|-
-presets_test|tests/presets_test.c src/engine/engine_args.c src/engine/policy.c src/engine/filtercase.c src/engine/decide.c src/engine/desync.c $CORE|-Isrc/engine -Isrc/engine/core -Isrc/app
+presets_test|tests/presets_test.c src/engine/engine_args.c src/engine/policy.c src/engine/filtercase.c src/engine/decide.c src/engine/desync.c $CORE|-Isrc/engine -Isrc/engine/core -Isrc/app -Itests
 "
 
 mkdir -p "$OUT"

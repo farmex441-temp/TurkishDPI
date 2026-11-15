@@ -16,6 +16,10 @@
 #include "desync.h"
 #include "policy.h"
 
+/* The largest capture that can carry link padding: Ethernet pads its
+ * payload (the IP packet WinDivert captures) to 46 bytes. */
+#define PKT_PAD_MAX 46
+
 /* One received packet, parsed once. Offsets are from the packet start. */
 typedef struct {
     uint8_t *pkt;
@@ -27,8 +31,10 @@ typedef struct {
     int alen;                /* 4 or 16 */
     int ttl;                 /* TTL / hop limit */
     int frag;                /* IPv4: a fragment (MF set or an offset) */
-    int iplen;               /* length the IP header claims (<= len), else len */
-    int badlen;              /* the IP length field is below the headers or past the capture */
+    int iplen;               /* the packet's length as used (= len; see pkt_view_parse) */
+    int ipfield;             /* the IP length field (IPv6: 40 + payload length) */
+    int lenmis;              /* ipfield is not the captured length */
+    int badlen;              /* the field cannot be right (past the capture, below the headers) */
     uint16_t sport, dport;   /* host order */
     /* UDP: payload at l3 + 8, plen bytes. TCP: */
     int tcphl, poff, plen;
@@ -76,6 +82,9 @@ typedef struct {
     int excluded;            /* payment protection left a first request alone */
     int tls_plen;            /* payload bytes of an outbound ClientHello, else 0 */
     int large;               /* a ClientHello larger than one wire packet (log it) */
+    int lenmis;              /* an outbound TCP packet whose IP length field is not the captured length */
+    int ipfield;             /* ... that field (IPv6: 40 + payload length) */
+    int dport;               /* ... its destination port */
 } decide_result;
 
 /* Decides what happens to one packet. pkt may be changed in place (REWRITE).

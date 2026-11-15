@@ -68,21 +68,23 @@ static HANDLE wd = INVALID_HANDLE_VALUE;
  *            segmentation offload);
  *   in       inbound packets the filter diverted (packets counts both ways);
  *   dropped  packets swallowed (forged resets, QUIC Initials, DNS answers
- *            the hybrid race refused). */
-static struct { volatile LONG packets, https, http, excluded, dns, maxpay, in, dropped; } stats;
-#define NSTATS 8
+ *            the hybrid race refused);
+ *   lenmis   outbound TCP packets whose IP length field is not their
+ *            captured length (what large-send segments look like here). */
+static struct { volatile LONG packets, https, http, excluded, dns, maxpay, in, dropped, lenmis; } stats;
+#define NSTATS 9
 static CRITICAL_SECTION stats_cs;   /* one STATS line at a time; none after the final one */
 static int stats_final;
 
 static void stats_print(int final) {
     LONG now[NSTATS] = { stats.packets, stats.https, stats.http, stats.excluded, stats.dns, stats.maxpay,
-                         stats.in, stats.dropped };
-    static LONG last[NSTATS] = { -1, -1, -1, -1, -1, -1, -1, -1 };
+                         stats.in, stats.dropped, stats.lenmis };
+    static LONG last[NSTATS] = { -1, -1, -1, -1, -1, -1, -1, -1, -1 };
     EnterCriticalSection(&stats_cs);
     if (!stats_final && (final || memcmp(now, last, sizeof(now)))) {
         memcpy(last, now, sizeof(now));
-        printf("STATS packets=%ld https=%ld http=%ld excluded=%ld dns=%ld maxpay=%ld in=%ld dropped=%ld\n",
-               now[0], now[1], now[2], now[3], now[4], now[5], now[6], now[7]);
+        printf("STATS packets=%ld https=%ld http=%ld excluded=%ld dns=%ld maxpay=%ld in=%ld dropped=%ld lenmis=%ld\n",
+               now[0], now[1], now[2], now[3], now[4], now[5], now[6], now[7], now[8]);
         fflush(stdout);
     }
     if (final) stats_final = 1;
@@ -134,6 +136,18 @@ static void note_large(int plen, int v6, const desync_out *o, int excluded) {
     else
         printf("Large first segment: %d bytes (IPv%d), passed unchanged%s\n", plen, v6 ? 6 : 4,
                o->n > 0 ? " after a decoy" : "");
+}
+
+/* An outbound TCP packet whose IP length field is not its captured length:
+ * the first LENMIS_NOTES per run get a line (the app copies every line but
+ * STATS into its log), so a real run shows what Windows hands over for
+ * large-send segments. IPv6: the field is 40 + the payload length field. */
+#define LENMIS_NOTES 5
+static void note_lenmis(int captured, int field, int port, int v6) {
+    static int notes;
+    if (notes >= LENMIS_NOTES) return;
+    notes++;
+    printf("Length field differs: captured %d, IP field %d, port %d (IPv%d)\n", captured, field, port, v6 ? 6 : 4);
 }
 
 /* ================= DNS ================= */
@@ -253,6 +267,10 @@ static int run_loop(void) {
         if (r.excluded) InterlockedIncrement(&stats.excluded);
         else if (r.kind) InterlockedIncrement(r.kind == PROTO_TLS ? &stats.https : &stats.http);
         if (r.large) note_large(r.tls_plen, addr.IPv6, &dout, r.excluded);
+        if (r.lenmis) {
+            InterlockedIncrement(&stats.lenmis);
+            note_lenmis((int)len, r.ipfield, r.dport, addr.IPv6);
+        }
     }
 }
 
