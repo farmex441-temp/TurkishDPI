@@ -481,14 +481,24 @@ int tcpdpi_build_tlsrec_pair(tcpdpi_seg segs[2], int *nsegs,
 }
 
 /* ───────────────────────── sequence-number translation ───────────────────────── */
+/* TurkishDPI: 40 bytes. Times are the low 32 bits of the millisecond clock,
+ * compared as differences (right for spans up to 24 days; an entry silent for
+ * 49 days can look fresh again - it is then kept until reused or reset). */
 typedef struct {
   uint32_t sa, da; uint16_t sp, dp;   /* the outbound four-tuple (network order) */
-  tcpdpi_xlate_split s;               /* TurkishDPI: where the growth sits, what it is */
-  uint64_t t;                         /* last touched */
-  int      fins;                      /* TurkishDPI: FIN seen, bit 0 out, bit 1 in */
-  uint64_t dead_at;                   /* TurkishDPI: both FINs seen: retire after this */
-  uint64_t rst_at;                    /* TurkishDPI: a reset passed: retire after this */
+  uint32_t start, ins;                /* TurkishDPI: tcpdpi_xlate_split */
+  uint32_t t;                         /* last touched */
+  uint32_t retire;                    /* TurkishDPI: closed: retire after this (XL_RETIRE set) */
+  uint16_t len1;
+  uint8_t  growth, known;
+  uint8_t  st;                        /* TurkishDPI: XL_* below */
+  uint8_t  bytes[TCPDPI_TLSREC_GROWTH];
 } xl_ent;
+#define XL_FIN_OUT 1                  /* a FIN went out */
+#define XL_FIN_IN  2                  /* a FIN came in */
+#define XL_RETIRE  4                  /* retire is set */
+#define XL_BY_RST  8                  /* ... by a reset (the client going on clears it) */
+static int xl_older(uint64_t now_ms, uint32_t t, uint32_t span) { return (uint32_t)now_ms - t > span; }
 /* TurkishDPI: the entries are kept dense in g_xl[0, g_xl_n) and found through
  * a hash index (open addressing, linear probing): g_xi holds entry index + 1,
  * 0 for an empty slot. Twice as many slots as entries keep the probe runs
@@ -577,18 +587,21 @@ static xl_ent *xl_find(uint32_t sa, uint32_t da, uint16_t sp, uint16_t dp) {
 /* TurkishDPI: an entry whose connection is closed: both FINs seen, or a reset
  * passed, and the grace period after that is over. */
 static int xl_closed(const xl_ent *e, uint64_t now_ms) {
-  return (e->dead_at && now_ms > e->dead_at) || (e->rst_at && now_ms > e->rst_at);
+  return (e->st & XL_RETIRE) && (int32_t)((uint32_t)now_ms - e->retire) > 0;
+}
+
+static void xl_store(xl_ent *e, const tcpdpi_xlate_split *sp, uint64_t now_ms) {
+  e->start = sp->start; e->ins = sp->ins; e->len1 = sp->len1;
+  e->growth = (uint8_t)sp->growth; e->known = sp->known ? 1 : 0;
+  memcpy(e->bytes, sp->bytes, sizeof(e->bytes));
+  e->t = (uint32_t)now_ms; e->st = 0; e->retire = 0;
 }
 
 int tcpdpi_xlate_begin_split(uint32_t saddr, uint32_t daddr, uint16_t sport, uint16_t dport,
                              const tcpdpi_xlate_split *sp, uint64_t now_ms) {
   if (!sp || sp->growth <= 0 || sp->growth > TCPDPI_TLSREC_GROWTH) return 0;
   xl_ent *e = xl_find(saddr, daddr, sport, dport);
-  if (e) {                                  /* refresh */
-    e->s = *sp; e->s.rst_pending = 0;
-    e->t = now_ms; e->fins = 0; e->dead_at = 0; e->rst_at = 0;
-    return 1;
-  }
+  if (e) { xl_store(e, sp, now_ms); return 1; }   /* refresh */
   /* TurkishDPI: every closed connection's entry goes; one that has been
    * silent longer than TCPDPI_XLATE_TTL_MS only when room is needed (the
    * table is full, or no index slot is free near the new one's hash) - an
@@ -598,7 +611,7 @@ int tcpdpi_xlate_begin_split(uint32_t saddr, uint32_t daddr, uint16_t sport, uin
   for (int pass = 0; pass < 2; pass++) {
     int k = 0;
     for (int i = 0; i < g_xl_n;) {
-      if (xl_closed(&g_xl[i], now_ms) || (pass && now_ms - g_xl[i].t > TCPDPI_XLATE_TTL_MS)) xl_free_at(i);
+      if (xl_closed(&g_xl[i], now_ms) || (pass && xl_older(now_ms, g_xl[i].t, TCPDPI_XLATE_TTL_MS))) xl_free_at(i);
       else i++;
     }
     pos = h & XI_MASK;
@@ -609,7 +622,7 @@ int tcpdpi_xlate_begin_split(uint32_t saddr, uint32_t daddr, uint16_t sport, uin
   xl_ent *s = &g_xl[g_xl_n];
   memset(s, 0, sizeof(*s));
   s->sa = saddr; s->da = daddr; s->sp = sport; s->dp = dport;
-  s->s = *sp; s->s.rst_pending = 0; s->t = now_ms;
+  xl_store(s, sp, now_ms);
   g_xh[g_xl_n] = h;
   g_xi[pos] = (uint16_t)(g_xl_n + 1);
   g_xl_n++;
@@ -629,9 +642,11 @@ int tcpdpi_xlate_get(uint32_t saddr, uint32_t daddr, uint16_t sport, uint16_t dp
                      tcpdpi_xlate_split *s, uint64_t now_ms) {
   xl_ent *e = xl_find(saddr, daddr, sport, dport);
   if (!e) return 0;
-  e->t = now_ms;
-  *s = e->s;
-  s->rst_pending = e->rst_at != 0;
+  e->t = (uint32_t)now_ms;
+  s->start = e->start; s->ins = e->ins; s->growth = e->growth;
+  memcpy(s->bytes, e->bytes, sizeof(s->bytes));
+  s->len1 = e->len1; s->known = e->known;
+  s->rst_pending = (e->st & XL_BY_RST) != 0;
   return 1;
 }
 
@@ -763,8 +778,11 @@ void tcpdpi_xlate_fin(uint32_t saddr, uint32_t daddr, uint16_t sport, uint16_t d
                       int inbound, uint64_t now_ms) {
   xl_ent *e = xl_find(saddr, daddr, sport, dport);
   if (!e) return;
-  e->fins |= inbound ? 2 : 1;
-  if (e->fins == 3 && !e->dead_at) e->dead_at = now_ms + TCPDPI_XLATE_CLOSE_MS;
+  e->st |= inbound ? XL_FIN_IN : XL_FIN_OUT;
+  if ((e->st & (XL_FIN_IN | XL_FIN_OUT)) == (XL_FIN_IN | XL_FIN_OUT) && !(e->st & XL_RETIRE)) {
+    e->st |= XL_RETIRE;
+    e->retire = (uint32_t)now_ms + TCPDPI_XLATE_CLOSE_MS;
+  }
 }
 
 void tcpdpi_xlate_flags(uint32_t saddr, uint32_t daddr, uint16_t sport, uint16_t dport,
@@ -772,16 +790,22 @@ void tcpdpi_xlate_flags(uint32_t saddr, uint32_t daddr, uint16_t sport, uint16_t
   xl_ent *e = xl_find(saddr, daddr, sport, dport);
   if (!e) return;
   if (flags & TCPF_RST) {
-    if (!e->rst_at) e->rst_at = now_ms + TCPDPI_XLATE_RST_MS;
+    if (!(e->st & XL_RETIRE)) {
+      e->st |= XL_RETIRE | XL_BY_RST;
+      e->retire = (uint32_t)now_ms + TCPDPI_XLATE_RST_MS;
+    }
     return;
   }
-  if (!inbound) e->rst_at = 0;              /* the client goes on: a reset did not end it */
+  if (!inbound && (e->st & XL_BY_RST))      /* the client goes on: the reset did not end it */
+    e->st &= (uint8_t)~(XL_RETIRE | XL_BY_RST);
   if (flags & TCPF_FIN) tcpdpi_xlate_fin(saddr, daddr, sport, dport, inbound, now_ms);
+  else if ((e->st & (XL_FIN_IN | XL_FIN_OUT)) == (XL_FIN_IN | XL_FIN_OUT) && !(e->st & XL_RETIRE))
+    tcpdpi_xlate_fin(saddr, daddr, sport, dport, inbound, now_ms);   /* both FINs seen before the reset */
 }
 
 int tcpdpi_xlate_live(uint64_t now_ms) {
   int n = 0;
   for (int i = 0; i < g_xl_n; i++)
-    if (now_ms - g_xl[i].t <= TCPDPI_XLATE_TTL_MS && !xl_closed(&g_xl[i], now_ms)) n++;
+    if (!xl_older(now_ms, g_xl[i].t, TCPDPI_XLATE_TTL_MS) && !xl_closed(&g_xl[i], now_ms)) n++;
   return n;
 }
