@@ -49,7 +49,23 @@ extern HANDLE g_engine_active;
 extern volatile LONG g_engine_err;
 void engine_stop(void);
 int  engine_alive(void);
+/* engine_start results: 1 the filter is active, 0 failed (g_engine_err may
+ * be set), -1 cancelled through the event of engine_set_cancel_event (no
+ * engine runs then). Note -1 is non-zero: test "== ENGINE_START_OK". */
+#define ENGINE_START_OK         1
+#define ENGINE_START_FAILED     0
+#define ENGINE_START_CANCELLED (-1)
 int  engine_start(int preset, int dns);
+/* ev: a MANUAL-reset event (only waited on here, never reset) that makes
+ * engine_start give up promptly; NULL = none (the default). It must stay
+ * valid until it is replaced or cleared. */
+void engine_set_cancel_event(HANDLE ev);
+/* g_engine_err codes set by the app itself when the engine process could not
+ * be started safely (application-defined: bit 29, never a Windows code);
+ * engine_fatal treats them like driver errors: no preset can fix them. */
+#define ENGINE_ERR_JOB   0x20000101L   /* not inside the job object */
+#define ENGINE_ERR_IMAGE 0x20000102L   /* not the locked exe (path or image check) */
+#define ENGINE_ERR_SPAWN 0x20000103L   /* CreateProcess failed */
 const wchar_t *windivert_error_text(long e);
 
 /* autostart.c */
