@@ -70,21 +70,26 @@ static HANDLE wd = INVALID_HANDLE_VALUE;
  *   dropped  packets swallowed (forged resets, QUIC Initials, DNS answers
  *            the hybrid race refused);
  *   lenmis   outbound TCP packets whose IP length field is not their
- *            captured length (what large-send segments look like here). */
-static struct { volatile LONG packets, https, http, excluded, dns, maxpay, in, dropped, lenmis; } stats;
-#define NSTATS 9
+ *            captured length (what large-send segments look like here);
+ *   held     clean NXDOMAIN answers held for the asked resolver (dns.h,
+ *            "Holding");
+ *   heldsent of those, delivered later (the others lost to that resolver's
+ *            own answer). dns counts a held answer when it is delivered. */
+static struct { volatile LONG packets, https, http, excluded, dns, maxpay, in, dropped, lenmis, held, heldsent; } stats;
+#define NSTATS 11
 static CRITICAL_SECTION stats_cs;   /* one STATS line at a time; none after the final one */
 static int stats_final;
 
 static void stats_print(int final) {
     LONG now[NSTATS] = { stats.packets, stats.https, stats.http, stats.excluded, stats.dns, stats.maxpay,
-                         stats.in, stats.dropped, stats.lenmis };
-    static LONG last[NSTATS] = { -1, -1, -1, -1, -1, -1, -1, -1, -1 };
+                         stats.in, stats.dropped, stats.lenmis, stats.held, stats.heldsent };
+    static LONG last[NSTATS] = { -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1 };
     EnterCriticalSection(&stats_cs);
     if (!stats_final && (final || memcmp(now, last, sizeof(now)))) {
         memcpy(last, now, sizeof(now));
-        printf("STATS packets=%ld https=%ld http=%ld excluded=%ld dns=%ld maxpay=%ld in=%ld dropped=%ld lenmis=%ld\n",
-               now[0], now[1], now[2], now[3], now[4], now[5], now[6], now[7], now[8]);
+        printf("STATS packets=%ld https=%ld http=%ld excluded=%ld dns=%ld maxpay=%ld in=%ld dropped=%ld lenmis=%ld "
+               "held=%ld heldsent=%ld\n",
+               now[0], now[1], now[2], now[3], now[4], now[5], now[6], now[7], now[8], now[9], now[10]);
         fflush(stdout);
     }
     if (final) stats_final = 1;
@@ -151,18 +156,95 @@ static void note_lenmis(int captured, int field, int port, int v6) {
 }
 
 /* ================= DNS ================= */
+/* dns.c is called from the loop and, for held answers (the hybrid race, see
+ * dns.h "Holding"), from hold_releaser: dns_cs serialises every call into it.
+ * A held answer is sent while dns_cs is held, so once hold_release_all has
+ * set hold_stop under dns_cs no thread sends one any more. The loop itself
+ * sends, right away, held answers that a packet made due (the asked
+ * resolver's forged answer, a replaced question); hold_releaser sends those
+ * whose window ended, also when no further packet arrives. */
+static CRITICAL_SECTION dns_cs;
+static HANDLE hold_wake;               /* set when a new answer is held */
+static int hold_stop;                  /* under dns_cs: no more sending */
+
+/* Sends every held answer due at now (UINT64_MAX: all). Called with dns_cs held. */
+static void hold_send_due(uint64_t now) {
+    static uint8_t buf[DNS_HOLD_PKT];
+    WINDIVERT_ADDRESS a;
+    unsigned len, mlen;
+    while (dns_hold_take_due(now, buf, sizeof(buf), &len, &a, sizeof(a), &mlen)) {
+        if (len == 0 || mlen != sizeof(a)) continue;
+        pass(buf, len, &a);
+        InterlockedIncrement(&stats.heldsent);
+        InterlockedIncrement(&stats.dns);
+    }
+}
+
+static DWORD WINAPI hold_releaser(LPVOID unused) {
+    (void)unused;
+    for (;;) {
+        uint64_t now, next;
+        DWORD wait;
+        EnterCriticalSection(&dns_cs);
+        if (hold_stop) {
+            LeaveCriticalSection(&dns_cs);
+            return 0;
+        }
+        now = GetTickCount64();
+        hold_send_due(now);
+        next = dns_hold_next_due();
+        LeaveCriticalSection(&dns_cs);
+        wait = next == UINT64_MAX ? INFINITE : next - now > 1000 ? 1000 : (DWORD)(next - now);
+        WaitForSingleObject(hold_wake, wait);
+    }
+}
+
+/* Holding needs hold_releaser: without it a clean NXDOMAIN is
+ * delivered at once, as before. */
+static void start_hold_releaser(void) {
+    HANDLE t;
+    hold_wake = CreateEventW(NULL, FALSE, FALSE, NULL);
+    if (!hold_wake) return;
+    t = CreateThread(NULL, 64 * 1024, hold_releaser, NULL, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
+    if (!t) return;
+    CloseHandle(t);
+    EnterCriticalSection(&dns_cs);
+    dns_set_hold(1);
+    LeaveCriticalSection(&dns_cs);
+}
+
+/* The loop ended (graceful stop, the handle gone): every held answer is
+ * delivered now, none later. Nothing here relies on how the engine is
+ * stopped; when it is terminated instead (TerminateProcess, the app's job
+ * object), the NXDOMAINs held at that moment - at most DNS_HOLD_SLOTS, each
+ * at most one window old - are lost and those programs ask again after
+ * their resolver timeout (about 1 s for Windows' DNS client). */
+static void hold_release_all(void) {
+    EnterCriticalSection(&dns_cs);
+    hold_stop = 1;
+    dns_set_hold(0);
+    hold_send_due(UINT64_MAX);
+    LeaveCriticalSection(&dns_cs);
+    if (hold_wake) SetEvent(hold_wake);
+}
+
 /* 1 when the packet was consumed (sent changed, or dropped). */
 static int dns_outbound(uint8_t *pkt, UINT len, int v6, int l4, WINDIVERT_ADDRESS *addr) {
     uint32_t src[4] = { 0 }, dst[4] = { 0 };
     uint16_t sport, dport;
     const char *data = (const char *)pkt + l4 + 8;
     unsigned dlen = len - (UINT)l4 - 8;
-    int redirect = v6 ? args.dns6 : args.dns4;
+    int redirect = v6 ? args.dns6 : args.dns4, tracked;
+    uint64_t now = GetTickCount64();
     memcpy(src, pkt + (v6 ? 8 : 12), v6 ? 16 : 4);
     memcpy(dst, pkt + (v6 ? 24 : 16), v6 ? 16 : 4);
     memcpy(&sport, pkt + l4, 2);
     memcpy(&dport, pkt + l4 + 2, 2);
-    if (!dns_handle_outgoing(src, sport, dst, dport, data, dlen, (uint8_t)v6)) return 0;
+    EnterCriticalSection(&dns_cs);
+    tracked = dns_handle_outgoing(src, sport, dst, dport, data, dlen, (uint8_t)v6, now);
+    hold_send_due(now);                           /* the held answer of a question this one replaced */
+    LeaveCriticalSection(&dns_cs);
+    if (!tracked) return 0;
     if (!redirect) return 0;                      /* only remembered (payment learning) */
     if (dns_hybrid_enabled()) pass(pkt, len, addr); /* the network's resolver asked too */
     if (v6) memcpy(pkt + 24, args.dns6_addr, 16);
@@ -180,25 +262,33 @@ static int dns_inbound(uint8_t *pkt, UINT len, int v6, int l4, WINDIVERT_ADDRESS
     const char *data = (const char *)pkt + l4 + 8;
     unsigned dlen = len - (UINT)l4 - 8;
     conntrack_info_t ci;
-    int trusted = 0, rewrite = 0, redirect = v6 ? args.dns6 : args.dns4;
+    int trusted = 0, rewrite = 0, held = 0, redirect = v6 ? args.dns6 : args.dns4;
+    uint64_t now = GetTickCount64();
     memcpy(remote, pkt + (v6 ? 8 : 12), v6 ? 16 : 4);
     memcpy(local, pkt + (v6 ? 24 : 16), v6 ? 16 : 4);
     memcpy(&rport, pkt + l4, 2);
     memcpy(&lport, pkt + l4 + 2, 2);
+    EnterCriticalSection(&dns_cs);
     if (redirect && dns_hybrid_enabled()) {
-        int v = dns_handle_incoming_hybrid(local, lport, remote, rport, data, dlen, &ci, (uint8_t)v6);
-        if (v == DNS_IN_DROP) { InterlockedIncrement(&stats.dropped); return 1; }
-        rewrite = v == DNS_IN_REWRITE;
+        int v = dns_handle_incoming_hybrid(local, lport, remote, rport, data, dlen, &ci, (uint8_t)v6, now);
+        if (v == DNS_IN_DROP) {
+            hold_send_due(now);                   /* a held answer this one made due */
+            LeaveCriticalSection(&dns_cs);
+            InterlockedIncrement(&stats.dropped);
+            return 1;
+        }
+        held = v == DNS_IN_HOLD;
+        rewrite = held || v == DNS_IN_REWRITE;
         trusted = rewrite || v == DNS_IN_PASS;
     } else if (redirect) {
         int from_clean = v6 ? (rport == args.dns6_port && !memcmp(remote, args.dns6_addr, 16))
                             : (rport == args.dns4_port && remote[0] == args.dns4_addr);
-        if (from_clean && dns_handle_incoming(local, lport, data, dlen, &ci, (uint8_t)v6)) {
+        if (from_clean && dns_handle_incoming(local, lport, data, dlen, &ci, (uint8_t)v6, now)) {
             rewrite = 1;
             trusted = 1;
         }
     } else {
-        trusted = dns_answer_matches(local, lport, remote, rport, data, dlen, (uint8_t)v6);
+        trusted = dns_answer_matches(local, lport, remote, rport, data, dlen, (uint8_t)v6, now);
     }
     if (rewrite) {
         /* looks like the answer of the resolver the program asked */
@@ -206,8 +296,19 @@ static int dns_inbound(uint8_t *pkt, UINT len, int v6, int l4, WINDIVERT_ADDRESS
         memcpy(pkt + l4, &ci.dstport, 2);
         memcpy(pkt + l4 + 2, &ci.srcport, 2);
         WinDivertHelperCalcChecksums(pkt, len, addr, 0);
+        /* held: sent later by hold_send_due, exactly as it would be now; an
+         * NXDOMAIN teaches payment learning nothing (exclude.c skips
+         * error rcodes), so nothing is lost by skipping it.
+         * When it cannot be held it goes out now like any rewrite. */
+        if (held && dns_hold_put(pkt, len, addr, sizeof(*addr))) {
+            LeaveCriticalSection(&dns_cs);
+            InterlockedIncrement(&stats.held);
+            SetEvent(hold_wake);
+            return 1;
+        }
         if (dns_hybrid_enabled()) InterlockedIncrement(&stats.dns);
     }
+    LeaveCriticalSection(&dns_cs);
     /* payment learning: only answers to our questions from the server asked
      * (or the clean one), and never one that looks forged */
     if (trusted && exclude_enabled() && !dns_answer_is_forged(data, dlen)) exclude_learn_dns(data, dlen);
@@ -412,6 +513,7 @@ int engine_main(int argc, char *argv[]) {
     WSAStartup(MAKEWORD(2, 2), &w);
     setvbuf(stdout, NULL, _IONBF, 0);
     InitializeCriticalSection(&stats_cs);
+    InitializeCriticalSection(&dns_cs);
     if (!slots) {
         printf("Unknown or invalid option: out of memory\n");
         return 2;
@@ -424,7 +526,16 @@ int engine_main(int argc, char *argv[]) {
         free(slots);
         return 2;
     }
-    for (int i = 0; i < args.nblock; i++) dns_add_block_ip(args.block_ips[i]);
+    /* hybrid first: it adds the built-in block page, which must never be
+     * the address a full list leaves out. A full list is reported, not
+     * refused: the engine still protects, and the app passes at most 8
+     * learned addresses (g_block_ips), 9 with the built-in one, of
+     * DNS_BLOCK_MAX per family. */
+    if (engine_args_hybrid(&args)) dns_set_hybrid(1);
+    for (int i = 0; i < args.nblock; i++)
+        if (dns_add_block_ip(args.block_ips[i]) < 0)
+            printf("DNS block list full: %s ignored (at most %d per address family)\n", args.block_ips[i],
+                   DNS_BLOCK_MAX);
     /* the user's lists after the built-in one: until it is loaded, room is
      * reserved for it; without payment protection it is never loaded and the
      * user's lists may use the whole set */
@@ -442,7 +553,6 @@ int engine_main(int argc, char *argv[]) {
     }
     free(slots);                 /* the pointers into argv are not used any more */
     args.xfiles = args.block_ips = NULL;
-    if (engine_args_hybrid(&args)) dns_set_hybrid(1);
     dns_set_clean(args.dns4_addr, args.dns4_port, args.dns6_addr, args.dns6_port);
     engine_args_decide(&args, exclude_enabled(), &dctx);
     dctx.name_listed = exclude_check_hostname;
@@ -480,8 +590,10 @@ int engine_main(int argc, char *argv[]) {
         if (t) CloseHandle(t);
     }
     if (args.stop_on_eof) start_stdin_watch();
+    if (dns_hybrid_enabled()) start_hold_releaser();
     {
         int rc = run_loop();
+        hold_release_all();
         if (stopping && rc == 0) {
             if (engine_report_stats) stats_print(1);
             printf("Engine stopped\n");
