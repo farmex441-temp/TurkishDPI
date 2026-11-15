@@ -59,6 +59,7 @@ desync_test|tests/desync_test.c src/engine/desync.c src/engine/core/tcpdpi.c src
 startplan_test|tests/startplan_test.c src/app/startplan.c|-Isrc/app|-
 dnswire_test|tests/dnswire_test.c src/app/dnswire.c|-Isrc/app|-
 probe_loop_test|tests/probe_loop_test.c src/app/probe.c src/app/dnswire.c src/app/sysdll.c src/app/diag.c|-Isrc/app -Isrc/engine
+learn_test|tests/learn_test.c src/app/learn.c|-Isrc/app|-
 "
 
 mkdir -p "$OUT"
