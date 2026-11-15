@@ -228,10 +228,20 @@ static void ev_line(const wchar_t *what, IUIAutomationElement *sender, const wch
     SysFreeString(name);
 }
 
-static HRESULT STDMETHODCALLTYPE h_qi(IUnknown *This, REFIID riid, void **ppv) {
-    (void)riid;
-    *ppv = This;   /* each object implements IUnknown + exactly the one handler it is registered as */
-    return S_OK;
+/* each object implements IUnknown + exactly the one handler interface it is registered as */
+static HRESULT qi_one(IUnknown *This, REFIID riid, const IID *mine, void **ppv) {
+    if (IsEqualIID(riid, &IID_IUnknown) || IsEqualIID(riid, mine)) { *ppv = This; return S_OK; }
+    *ppv = NULL;
+    return E_NOINTERFACE;
+}
+static HRESULT STDMETHODCALLTYPE qi_focus(IUnknown *This, REFIID riid, void **ppv) {
+    return qi_one(This, riid, &IID_IUIAutomationFocusChangedEventHandler, ppv);
+}
+static HRESULT STDMETHODCALLTYPE qi_prop(IUnknown *This, REFIID riid, void **ppv) {
+    return qi_one(This, riid, &IID_IUIAutomationPropertyChangedEventHandler, ppv);
+}
+static HRESULT STDMETHODCALLTYPE qi_note(IUnknown *This, REFIID riid, void **ppv) {
+    return qi_one(This, riid, &IID_IUIAutomationNotificationEventHandler, ppv);
 }
 static ULONG STDMETHODCALLTYPE h_addref(IUnknown *This) { (void)This; return 2; }
 static ULONG STDMETHODCALLTYPE h_release(IUnknown *This) { (void)This; return 1; }
@@ -267,11 +277,11 @@ static HRESULT STDMETHODCALLTYPE h_note(IUIAutomationNotificationEventHandler *T
 }
 
 static IUIAutomationFocusChangedEventHandlerVtbl v_focus = {
-    (void *)h_qi, (void *)h_addref, (void *)h_release, h_focus };
+    (void *)qi_focus, (void *)h_addref, (void *)h_release, h_focus };
 static IUIAutomationPropertyChangedEventHandlerVtbl v_prop = {
-    (void *)h_qi, (void *)h_addref, (void *)h_release, h_prop };
+    (void *)qi_prop, (void *)h_addref, (void *)h_release, h_prop };
 static IUIAutomationNotificationEventHandlerVtbl v_note = {
-    (void *)h_qi, (void *)h_addref, (void *)h_release, h_note };
+    (void *)qi_note, (void *)h_addref, (void *)h_release, h_note };
 static IUIAutomationFocusChangedEventHandler o_focus = { &v_focus };
 static IUIAutomationPropertyChangedEventHandler o_prop = { &v_prop };
 static IUIAutomationNotificationEventHandler o_note = { &v_note };
@@ -280,13 +290,18 @@ static int listen_events(IUIAutomationElement *win, DWORD ms) {
     PROPERTYID props[] = { UIA_NamePropertyId, UIA_ToggleToggleStatePropertyId, UIA_SelectionItemIsSelectedPropertyId,
                            UIA_IsEnabledPropertyId };
     IUIAutomation5 *u5 = NULL;
+    HRESULT hr;
     InitializeCriticalSection(&g_out_lock);
-    IUIAutomation_AddFocusChangedEventHandler(g_uia, NULL, &o_focus);
-    IUIAutomation_AddPropertyChangedEventHandlerNativeArray(g_uia, win, TreeScope_Subtree, NULL, &o_prop, props, 4);
-    if (SUCCEEDED(IUIAutomation_QueryInterface(g_uia, &IID_IUIAutomation5, (void **)&u5)) && u5)
-        IUIAutomation5_AddNotificationEventHandler(u5, win, TreeScope_Subtree, NULL, &o_note);
-    else
+    hr = IUIAutomation_AddFocusChangedEventHandler(g_uia, NULL, &o_focus);
+    printf("focus handler 0x%08lx\n", (unsigned long)hr);
+    hr = IUIAutomation_AddPropertyChangedEventHandlerNativeArray(g_uia, win, TreeScope_Subtree, NULL, &o_prop, props, 4);
+    printf("property handler 0x%08lx\n", (unsigned long)hr);
+    if (SUCCEEDED(IUIAutomation_QueryInterface(g_uia, &IID_IUIAutomation5, (void **)&u5)) && u5) {
+        hr = IUIAutomation5_AddNotificationEventHandler(u5, win, TreeScope_Subtree, NULL, &o_note);
+        printf("notification handler 0x%08lx\n", (unsigned long)hr);
+    } else {
         puts("(no IUIAutomation5: notification events not available on this system)");
+    }
     puts("listening");
     fflush(stdout);
     Sleep(ms);
@@ -314,7 +329,9 @@ int wmain(int argc, wchar_t **argv) {
         }
     }
     CoInitializeEx(NULL, COINIT_MULTITHREADED);
-    if (FAILED(CoCreateInstance(&CLSID_CUIAutomation, NULL, CLSCTX_INPROC_SERVER, &IID_IUIAutomation, (void **)&g_uia))) {
+    /* CUIAutomation8 (Windows 8+) gives IUIAutomation2..6; CUIAutomation on Windows 7 */
+    if (FAILED(CoCreateInstance(&CLSID_CUIAutomation8, NULL, CLSCTX_INPROC_SERVER, &IID_IUIAutomation, (void **)&g_uia)) &&
+        FAILED(CoCreateInstance(&CLSID_CUIAutomation, NULL, CLSCTX_INPROC_SERVER, &IID_IUIAutomation, (void **)&g_uia))) {
         puts("no UI Automation");
         return 2;
     }
