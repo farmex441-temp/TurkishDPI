@@ -177,6 +177,8 @@ static int g_anim = 0, g_hot = 0, g_spinning = 0, g_layout_n = -1;
 static NOTIFYICONDATAW g_nid;
 static WNDPROC g_edit_proc, g_btn_proc;
 int g_payment_domains = 100;
+/* developer counters, read by --ui-preview --churn (see ui_preview_main) */
+static unsigned long g_cnt_status, g_cnt_ctl, g_cnt_paint, g_cnt_item, g_cnt_a11y, g_cnt_tray;
 
 /* --ui-preview: UI only, mock state, no privileged or persistent action */
 int g_ui_preview = 0;
@@ -693,6 +695,7 @@ static void a11y_update(const ui_state_t *st) {
     size_t n;
     const wchar_t *sub = kind_sub(st);
 
+    g_cnt_a11y++;
     /* status page */
     _snwprintf(b, 599, L"Durum: %ls.%ls%ls", kind_headline(st), sub[0] ? L" " : L"", sub);
     b[599] = 0;
@@ -810,6 +813,7 @@ static void update_controls(void) {
     HWND focus = GetFocus();
 
     if (!g_wnd) return;
+    g_cnt_ctl++;
     snapshot(&st);
     if (st.ntargets != g_layout_n) { g_layout_n = st.ntargets; layout(); }
     bk = banner_kind(&st, &others);
@@ -1134,6 +1138,7 @@ static void draw_item(const DRAWITEMSTRUCT *d) {
     COLORREF under_col;
 
     if (!c) return;
+    g_cnt_item++;
     hot = g_hot == c->id;
     pressed = (d->itemState & ODS_SELECTED) != 0 || c->id == g_preview_press;
     focus = ((d->itemState & ODS_FOCUS) && !(d->itemState & ODS_NOFOCUSRECT)) ||
@@ -1273,7 +1278,6 @@ static void draw_item(const DRAWITEMSTRUCT *d) {
 /* ---------- tray ---------- */
 static void tray_update(void) {
     ui_state_t st;
-    if (g_ui_preview) return;
     snapshot(&st);
     g_nid.uFlags = NIF_TIP | NIF_ICON | NIF_MESSAGE;
     g_nid.hIcon = g_tray_icons[tray_icon_index(st.kind)];
@@ -1282,6 +1286,8 @@ static void tray_update(void) {
     else
         _snwprintf(g_nid.szTip, 127, L"TurkishDPI · %ls", kind_headline(&st));
     g_nid.szTip[127] = 0;
+    g_cnt_tray++;
+    if (g_ui_preview) return;
     Shell_NotifyIconW(NIM_MODIFY, &g_nid);
 }
 
@@ -1683,6 +1689,7 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         RECT cr;
         HDC dc = BeginPaint(h, &ps), mem;
         HBITMAP bmp, old;
+        g_cnt_paint++;
         GetClientRect(h, &cr);
         mem = CreateCompatibleDC(dc);
         bmp = CreateCompatibleBitmap(dc, cr.right, cr.bottom);
@@ -1758,6 +1765,7 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     }
     case WM_STATUS:
+        g_cnt_status++;
         tray_update();
         if (IsWindowVisible(h)) update_controls();
         spinner_update();
@@ -2072,11 +2080,46 @@ static int preview_capture(HWND h, const char *path) {
     return ok;
 }
 
+/* --churn N: what does an idle minute cost? Sends N status refreshes the way
+ * the controller does (the engine counters change, nothing shown changes
+ * except them), lets every paint run, writes the counters to <out>. With
+ * "hidden" the window is hidden first (tray only). */
+static void pump(void) {
+    MSG m;
+    while (PeekMessageW(&m, NULL, 0, 0, PM_REMOVE)) {
+        TranslateMessage(&m);
+        DispatchMessageW(&m);
+    }
+}
+
+static int preview_churn(int n, int hidden, const char *out) {
+    FILE *f;
+    ShowWindow(g_wnd, SW_SHOWNOACTIVATE);
+    pump();
+    if (hidden) ShowWindow(g_wnd, SW_HIDE);
+    pump();
+    g_cnt_status = g_cnt_ctl = g_cnt_paint = g_cnt_item = g_cnt_a11y = g_cnt_tray = 0;
+    for (int i = 0; i < n; i++) {
+        EnterCriticalSection(&g_lock);
+        g_ui.st_packets += 7;
+        g_ui.st_https += 1;
+        LeaveCriticalSection(&g_lock);
+        ui_refresh();
+        pump();
+    }
+    f = fopen(out, "wb");
+    if (!f) return 4;
+    fprintf(f, "refreshes=%d status_msgs=%lu update_controls=%lu a11y_update=%lu parent_paints=%lu "
+               "button_draws=%lu tray_modify=%lu\n",
+            n, g_cnt_status, g_cnt_ctl, g_cnt_a11y, g_cnt_paint, g_cnt_item, g_cnt_tray);
+    return fclose(f) == 0 ? 0 : 4;
+}
+
 /* TurkishDPI.exe --ui-preview <scenario> [--scale F] [--page P] [--shot out.bmp]
  * Exit codes: 0 ok, 2 bad arguments/scenario, 3 window failed, 4 capture failed. */
 int ui_preview_main(int argc, char **argv) {
-    const char *scenario, *shot = NULL;
-    int page = PG_STATUS;
+    const char *scenario, *shot = NULL, *churn_out = NULL;
+    int page = PG_STATUS, churn = 0, churn_hidden = 0;
     MSG m;
 
     if (argc < 3 || argv[2][0] == '-') return 2;
@@ -2094,6 +2137,11 @@ int ui_preview_main(int argc, char **argv) {
         } else if (!strcmp(argv[i], "--focus") && i + 1 < argc) {
             g_preview_focus = ID_TAB0 + atoi(argv[++i]);   /* index into g_ctl ids */
             if (!ctl(g_preview_focus)) return 2;
+        } else if (!strcmp(argv[i], "--churn") && i + 2 < argc) {
+            churn = atoi(argv[++i]);
+            churn_out = argv[++i];
+        } else if (!strcmp(argv[i], "--churn-hidden")) {
+            churn_hidden = 1;
         } else if (!strcmp(argv[i], "--press") && i + 1 < argc) {
             g_preview_press = ID_TAB0 + atoi(argv[++i]);
             if (!ctl(g_preview_press)) return 2;
@@ -2108,6 +2156,7 @@ int ui_preview_main(int argc, char **argv) {
     g_anim = 40;   /* fixed spinner angle: screenshots are reproducible */
     if (!ui_init(GetModuleHandleW(NULL))) return 3;
     show_page(page);
+    if (churn > 0) return preview_churn(churn, churn_hidden, churn_out);
     if (shot) {
         ShowWindow(g_wnd, SW_SHOWNOACTIVATE);
         update_controls();
