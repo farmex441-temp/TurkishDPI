@@ -4,11 +4,15 @@
  * gets. Needs the same integrity level as the app (run it elevated).
  *
  *   uia_probe dump                  list every element on the visible page
- *   uia_probe invoke <name-prefix>  press / toggle the first visible match
+ *   uia_probe invoke <name-prefix> [button]
+ *                                   press / toggle the first visible match; with the
+ *                                   optional word "button" only elements that can be
+ *                                   invoked or toggled count (a status text that starts
+ *                                   with the same words is skipped)
  *   uia_probe focus                 name of the element with keyboard focus
  *   uia_probe tray                  where the shell shows our notification icon
  *
- * Build: x86_64-w64-mingw32-gcc -O1 tests/uia_probe.c -lole32 -loleaut32 -luuid -o build/uia_probe.exe
+ * Build: x86_64-w64-mingw32-gcc -O1 -municode tests/uia_probe.c -lole32 -loleaut32 -luuid -o build/uia_probe.exe
  */
 #define COBJMACROS
 #define INITGUID
@@ -102,6 +106,16 @@ static void walk(IUIAutomationTreeWalker *w, IUIAutomationElement *e, int depth)
     }
 }
 
+static int g_need_action;   /* invoke ... button: only invokable / toggleable matches */
+
+static int has_action(IUIAutomationElement *e) {
+    IUnknown *p = NULL;
+    int r = 0;
+    if (SUCCEEDED(IUIAutomationElement_GetCurrentPattern(e, UIA_InvokePatternId, &p)) && p) { r = 1; IUnknown_Release(p); p = NULL; }
+    if (!r && SUCCEEDED(IUIAutomationElement_GetCurrentPattern(e, UIA_TogglePatternId, &p)) && p) { r = 1; IUnknown_Release(p); }
+    return r;
+}
+
 static IUIAutomationElement *find_prefix(IUIAutomationTreeWalker *w, IUIAutomationElement *e, const wchar_t *pre) {
     IUIAutomationElement *c = NULL, *n, *hit = NULL;
     IUIAutomationTreeWalker_GetFirstChildElement(w, e, &c);
@@ -110,7 +124,7 @@ static IUIAutomationElement *find_prefix(IUIAutomationTreeWalker *w, IUIAutomati
         BOOL off = FALSE;
         IUIAutomationElement_get_CurrentIsOffscreen(c, &off);
         IUIAutomationElement_get_CurrentName(c, &name);
-        if (!off && name && !wcsncmp(name, pre, wcslen(pre))) {
+        if (!off && name && !wcsncmp(name, pre, wcslen(pre)) && (!g_need_action || has_action(c))) {
             hit = c;
             IUIAutomationElement_AddRef(hit);
         } else if (!off) {
@@ -154,7 +168,9 @@ int wmain(int argc, wchar_t **argv) {
     if (!win) { puts("window not found"); return 3; }
     IUIAutomation_get_ControlViewWalker(g_uia, &w);
     if (argc >= 2 && !wcscmp(argv[1], L"invoke") && argc >= 3) {
-        IUIAutomationElement *e = find_prefix(w, win, argv[2]);
+        IUIAutomationElement *e;
+        g_need_action = (argc >= 4 && !wcscmp(argv[3], L"button"));
+        e = find_prefix(w, win, argv[2]);
         IUnknown *p = NULL;
         if (!e) { out(L"not found: "); out(argv[2]); out(L"\n"); return 4; }
         describe(e, 0);
