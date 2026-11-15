@@ -28,6 +28,7 @@ typedef struct {
     int ttl;                 /* TTL / hop limit */
     int frag;                /* IPv4: a fragment (MF set or an offset) */
     int iplen;               /* length the IP header claims (<= len), else len */
+    int badlen;              /* the IP length field is below the headers or past the capture */
     uint16_t sport, dport;   /* host order */
     /* UDP: payload at l3 + 8, plen bytes. TCP: */
     int tcphl, poff, plen;

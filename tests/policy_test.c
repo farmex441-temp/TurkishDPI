@@ -129,8 +129,8 @@ static int count(const char *f, const char *s) {
  * the HTTP request) goes out to user mode, and inbound only resets the
  * reset classifier can call forged (plus DNS). */
 static const char PRESET0[] =
-    "(outbound and !loopback and tcp and ((tcp.DstPort == 443 and tcp.PayloadLength >= 6 and tcp.Payload[1] == 3 and "
-    "tcp.Payload[0] == 22 and tcp.Payload[5] == 1) or (tcp.DstPort == 80 and tcp.PayloadLength >= 4 and "
+    "(outbound and !loopback and tcp and (((tcp.DstPort == 443 or tcp.DstPort == 80) and tcp.PayloadLength >= 6 and "
+    "tcp.Payload[1] == 3 and tcp.Payload[0] == 22 and tcp.Payload[5] == 1) or (tcp.DstPort == 80 and tcp.PayloadLength >= 4 and "
     "((tcp.Payload[0] == 71 and tcp.Payload[1] == 69 and tcp.Payload[2] == 84 and tcp.Payload[3] == 32) or "
     "(tcp.Payload[0] == 80 and ((tcp.Payload[1] == 85 and tcp.Payload[2] == 84 and tcp.Payload[3] == 32) or "
     "(tcp.PayloadLength >= 5 and tcp.Payload[1] == 79 and tcp.Payload[2] == 83 and tcp.Payload[3] == 84 and "
@@ -178,11 +178,18 @@ static void test_consumers(void) {
         /* client alert out, server alert in */
         CHECK(count(f, "tcp.Payload[0] == 21") == (decoy ? 1 : 0) + (o.alert_watch && decoy ? 1 : 0));
         CHECK(has(f, "tcp.Payload[5] == 1") == o.exact);
+        /* exact: a ClientHello to port 80 too (2.0.2 took all of port 80) */
+        CHECK(has(f, "tcp.DstPort == 443 or tcp.DstPort == 80") == o.exact);
         CHECK(has(f, "(tcp.DstPort == 80 and tcp.PayloadLength > 0)") == !o.exact);
         CHECK(has(f, "tcp.Payload[0] == 79 and tcp.Payload[1] == 80") == o.exact);    /* "OP" of OPTIONS */
         CHECK(has(f, "ipv6.FlowLabel == 0") == (o.drop_rst && o.exact));
         CHECK(has(f, "tcp.Rst") == o.drop_rst);
-        CHECK(has(f, "(ip and tcp.SrcPort == 443)") == o.tlsrec && has(f, "(ip and tcp.DstPort == 443)") == o.tlsrec);
+        /* tlsrec: every IPv4 segment of 443 (and, exact, of 80: a ClientHello
+         * sent there grows as well) */
+        CHECK(has(f, "(ip and tcp.SrcPort == 443)") == (o.tlsrec && !o.exact));
+        CHECK(has(f, "(ip and tcp.DstPort == 443)") == (o.tlsrec && !o.exact));
+        CHECK(has(f, "(ip and (tcp.DstPort == 443 or tcp.DstPort == 80)) or ") == (o.tlsrec && o.exact));
+        CHECK(has(f, "tcp.SrcPort == 80) and (ip") == (o.tlsrec && o.exact));
     }
     /* the longest exact filter fits too, and a short buffer never overflows */
     set_opts(&o, 1023);

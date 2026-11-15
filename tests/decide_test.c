@@ -288,6 +288,23 @@ static void test_exclusion_local(void) {
             CHECK(run(v6, 1, len, 1000, &r) == DECIDE_PASS);
         }
     }
+    /* a ClientHello to port 80 is desynced like one to 443 (the reviewer's
+     * case: IPv6, 16 03 01 00 6c 01 00 00 68 03 03 ...): two pieces, the
+     * one from byte 2 first */
+    for (int v6 = 0; v6 <= 1; v6++) {
+        spec s = out_spec(v6);
+        decide_result r;
+        int len, hl = v6 ? 60 : 40;
+        s.dport = 80;
+        preset0();
+        hello(pay, 0x6c + 5, "discord.com");
+        CHECK(pay[0] == 0x16 && pay[3] == 0 && pay[4] == 0x6c && pay[5] == 1 && pay[8] == 0x68);
+        len = mk(&s, pay, 0x6c + 5);
+        CHECK(run(v6, 1, len, 1000, &r) == DECIDE_SEND && r.kind == PROTO_TLS && out.n == 2 && out.replaced);
+        CHECK(out.len[0] == hl + 0x6c + 3 && out.len[1] == hl + 2);
+        CHECK(rd32(out.pkt[0] + hl - 16) == s.seq + 2 && rd32(out.pkt[1] + hl - 16) == s.seq);
+        CHECK(rawscope_touched(v6 ? REM6 : REM4, v6 ? 16 : 4, 1000));    /* its resets may be dropped */
+    }
     /* an HTTP request on 80 */
     {
         static const char get[] = "GET / HTTP/1.1\r\nHost: discord.com\r\n\r\n";
@@ -376,6 +393,21 @@ static void test_tlsrec(void) {
     a.ack = s.seq + TCPDPI_TLSREC_GROWTH;
     len = mk(&a, NULL, 0);
     CHECK(run(0, 0, len, 1002, &r) == DECIDE_REWRITE && rd32(pkt + 28) == s.seq);
+    /* a ClientHello sent to port 80 grows too: that connection's later
+     * segments (and the server's acks) are translated the same way, so the
+     * filter must divert IPv4 port 80 in both directions under tlsrec */
+    {
+        spec s80 = out_spec(0), a80 = in_spec(0, 0x10);
+        s80.dport = 80; s80.sport = 50200; a80.sport = 80; a80.dport = 50200;
+        len = mk(&s80, pay, 300);
+        CHECK(run(0, 1, len, 1010, &r) == DECIDE_SEND && out.grew);
+        s80.seq += 300; s80.flags = 0x10;
+        len = mk(&s80, NULL, 0);                                         /* a pure ACK */
+        CHECK(run(0, 1, len, 1011, &r) == DECIDE_REWRITE && rd32(pkt + 24) == s80.seq + TCPDPI_TLSREC_GROWTH);
+        a80.ack = s80.seq + TCPDPI_TLSREC_GROWTH;
+        len = mk(&a80, NULL, 0);
+        CHECK(run(0, 0, len, 1012, &r) == DECIDE_REWRITE && rd32(pkt + 28) == s80.seq);
+    }
     /* IPv6: never translated (a later application data segment) */
     {
         static const uint8_t data[50] = { 0x17, 3, 3, 0, 45 };
@@ -433,6 +465,64 @@ static void test_guards(void) {
         len = mk(&s, pay, 300);
         CHECK(run(0, 1, len, 1000, &r) == DECIDE_PASS && !r.kind);
     }
+    /* a non-first fragment to 443 (offset 1480, its bytes look like a TCP
+     * header): passed unchanged */
+    {
+        spec s = out_spec(0);
+        static uint8_t copy[4096];
+        s.df = 0;
+        len = mk(&s, pay, 300);
+        wr16(pkt + 6, 185);
+        memcpy(copy, pkt, (size_t)len);
+        CHECK(run(0, 1, len, 1000, &r) == DECIDE_PASS && !r.kind && !memcmp(copy, pkt, (size_t)len));
+    }
+    /* an inbound first fragment on a tlsrec flow: no ack translation */
+    {
+        spec s = out_spec(0), a = in_spec(0, 0x10);
+        static uint8_t copy[4096];
+        setup(0, RAW_SPLIT_ON, RAW_DESYNC_FAKE, 0, 1, 4, 1);
+        len = mk(&s, pay, 300);
+        CHECK(run(0, 1, len, 1000, &r) == DECIDE_SEND && out.grew);
+        a.ack = s.seq + 300 + TCPDPI_TLSREC_GROWTH;
+        a.df = 0; a.mf = 1;
+        len = mk(&a, pay, 100);
+        memcpy(copy, pkt, (size_t)len);
+        CHECK(run(0, 0, len, 1001, &r) == DECIDE_PASS && !memcmp(copy, pkt, (size_t)len));
+        a.mf = 0;                                                        /* the same segment whole: translated */
+        len = mk(&a, pay, 100);
+        CHECK(run(0, 0, len, 1002, &r) == DECIDE_REWRITE && rd32(pkt + 28) == s.seq + 300);
+        preset0();
+    }
+    /* IP length fields below the headers or past the capture: such a TCP
+     * packet is passed unchanged, even a forged-looking reset from a
+     * desynced server (WinDivert's filter may or may not divert it, so what
+     * happens must not depend on that; the stack drops it anyway) */
+    for (int v6 = 0; v6 <= 1; v6++) {
+        spec f = in_spec(v6, 0x04);
+        f.ipid = 3; f.df = 0; f.flow = 0;
+        preset0();
+        rawscope_touch(v6 ? REM6 : REM4, v6 ? 16 : 4, 1000);
+        len = mk(&f, NULL, 0);
+        CHECK(run(v6, 0, len, 1000, &r) == DECIDE_DROP);                  /* the right length: dropped */
+        len = mk(&f, NULL, 0);
+        if (v6) wr16(pkt + 4, 4); else wr16(pkt + 2, 10);
+        CHECK(run(v6, 0, len, 1000, &r) == DECIDE_PASS);
+        len = mk(&f, NULL, 0);
+        if (v6) wr16(pkt + 4, 40); else wr16(pkt + 2, 60);
+        CHECK(run(v6, 0, len, 1000, &r) == DECIDE_PASS);
+    }
+    /* an IP length shorter than the capture with an HTTP request line after
+     * it: the bytes past the IP packet are not payload - not desynced */
+    for (int v6 = 0; v6 <= 1; v6++) {
+        static const char get[] = "GET / HTTP/1.1\r\nHost: discord.com\r\n\r\n";
+        spec s = out_spec(v6);
+        s.dport = 80;
+        preset0();
+        len = mk(&s, (const uint8_t *)get, (int)sizeof(get) - 1);
+        if (v6) wr16(pkt + 4, 20); else wr16(pkt + 2, 40);
+        CHECK(run(v6, 1, len, 1000, &r) == DECIDE_PASS && !r.kind);
+    }
+    preset0();
     /* IPv6 with an extension header: not parsed, passed */
     {
         spec s = out_spec(1);

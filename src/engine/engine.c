@@ -300,13 +300,14 @@ static int check_filter(const char *filter, const policy_filter_opts *fo) {
         want = filtercase_expected(pkt, len, &info, fo);
         got = WinDivertHelperEvalFilter(filter, pkt, (UINT)len, &a) ? 1 : 0;
         cases++;
-        if (got != want) {
+        if (want != FILTERCASE_EITHER && got != want) {
             printf("Filter check: %s is %s, but must %sbe\n", info.name, got ? "diverted" : "not diverted",
                    want ? "" : "not ");
             wrong++;
         }
-        if (got) {
-            int n = snprintf(diverted + dl, sizeof(diverted) - dl, "%s%s", dl ? ", " : "", info.name);
+        if (got || want == FILTERCASE_EITHER) {
+            int n = snprintf(diverted + dl, sizeof(diverted) - dl, "%s%s%s", dl ? ", " : "", info.name,
+                             want == FILTERCASE_EITHER ? (got ? " [either: yes]" : " [either: no]") : "");
             if (n > 0 && (size_t)n < sizeof(diverted) - dl) dl += (size_t)n;
         }
     }

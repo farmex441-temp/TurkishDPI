@@ -74,7 +74,16 @@ int pkt_view_parse(pkt_view *v, uint8_t *pkt, int len, int v6, int outbound) {
         v->iplen = rd16(pkt + 2);
         if (v->proto != 6 && v->proto != 17) return 0;
     }
-    if (v->iplen < v->l3 || v->iplen > len) v->iplen = len;
+    /* Bytes after the length the IP header gives (link padding, junk) are
+     * not part of the packet; a length below the headers or past the
+     * capture cannot be right and is ignored (the capture counts). A
+     * captured packet whose header agrees with it - every packet the stack
+     * sends - is unchanged by this. */
+    if (v->iplen < v->l3 + (v->proto == 6 ? 20 : 8) || v->iplen > len) {
+        v->badlen = 1;
+        v->iplen = len;
+    }
+    len = v->len = v->iplen;
     v->sport = rd16(pkt + v->l3);
     v->dport = rd16(pkt + v->l3 + 2);
     if (v->proto == 17) {
@@ -173,11 +182,9 @@ static int decide_udp(decide_ctx *d, desync_out *out, const pkt_view *v, uint32_
 }
 
 /* ---------- TCP, inbound ---------- */
-/* The reset classifier on the IP packet only: bytes after the length the IP
- * header gives (link padding) are not payload. */
+/* The reset classifier on the IP packet (v->len, without link padding). */
 static int injected_rst(const pkt_view *v) {
-    int n = v->iplen >= v->poff ? v->iplen : v->len;
-    return v->v6 ? tcpdpi_is_injected_rst6(v->pkt, n) : tcpdpi_is_injected_rst4(v->pkt, n);
+    return v->v6 ? tcpdpi_is_injected_rst6(v->pkt, v->len) : tcpdpi_is_injected_rst4(v->pkt, v->len);
 }
 
 static int decide_tcp_in(decide_ctx *d, pkt_view *v, uint64_t now) {
@@ -283,8 +290,11 @@ int decide_packet(decide_ctx *d, desync_out *out, uint8_t *pkt, int len, int v6,
     if (v.proto == 17) return r->verdict = decide_udp(d, out, &v, tick, now_ms, r);
     /* an IPv4 TCP fragment is never changed: a desync would cut a partial
      * payload into "complete" segments that still carry MF, and a rewritten
-     * sequence number would get a checksum over part of the segment */
-    if (v.frag) return r->verdict = DECIDE_PASS;
+     * sequence number would get a checksum over part of the segment. Nor is
+     * a TCP packet whose IP length field cannot be right (below its headers,
+     * past the capture): the stack drops it anyway, and WinDivert's filter
+     * may or may not divert it - so its fate never depends on the filter. */
+    if (v.frag || v.badlen) return r->verdict = DECIDE_PASS;
     if (!v.outbound) return r->verdict = decide_tcp_in(d, &v, now_ms);
     return r->verdict = decide_tcp_out(d, out, &v, now_ms, r);
 }

@@ -19,7 +19,11 @@ typedef struct {
     uint32_t flow;
     uint8_t pay;
     const char *text;
+    uint8_t frag;              /* FRAG_*: an IPv4 fragment */
+    uint8_t ipmode;            /* IPLEN_*: the IP header's length field */
 } desc_t;
+enum { FRAG_NONE, FRAG_FIRST, FRAG_LATER };
+enum { IPLEN_RIGHT, IPLEN_SMALL, IPLEN_BIG, IPLEN_HEADERS };   /* < headers, > capture, = headers only */
 
 #define TCPF(f) 6, f
 #define OUT 1
@@ -58,6 +62,17 @@ static const desc_t CASES[] = {
     { "http-trace5",  OUT, TCPF(0x18), 0, 0, 0, 80, 128, 1, 1, 7, PAY_TEXT, "TRACE" },
     { "http-connect", OUT, TCPF(0x18), 0, 0, 0, 80, 128, 1, 1, 7, PAY_TEXT, "CONNECT a:443 HTTP/1.1\r\n" },
     { "http-body",    OUT, TCPF(0x18), 0, 0, 0, 80, 128, 1, 1, 7, PAY_TEXT, "name=value&other=1" },
+    /* a ClientHello to port 80: desynced like one to 443 (proto_inspect) */
+    { "tls-on-80",    OUT, TCPF(0x18), 0, 0, 0, 80, 128, 1, 0x4249, 0x12345, PAY_HELLO, NULL },
+    /* later segments of such a connection (with tlsrec their numbers move) */
+    { "appdata-out-80", OUT, TCPF(0x18), 0, 0, 0, 80, 128, 1, 0x424c, 0x12345, PAY_APPDATA, NULL },
+    { "ack-in-80",    IN, TCPF(0x10), 0, 0, 80, 0, 52, 1, 0x1115, 0x777, PAY_NONE, NULL },
+    /* an HTTP request line after the end the IP header gives: not payload */
+    { "http-beyond-iplen", OUT, TCPF(0x18), 0, 0, 0, 80, 128, 1, 1, 7, PAY_TEXT, "GET / HTTP/1.1\r\n", 0, IPLEN_HEADERS },
+    /* IPv4 fragments: never changed (decide.c); diverting them is harmless */
+    { "frag-first",   OUT, TCPF(0x18), 1, 0, 0, 443, 128, 0, 0x424a, 0, PAY_HELLO, NULL, FRAG_FIRST },
+    { "frag-later",   OUT, TCPF(0x18), 1, 0, 0, 443, 128, 0, 0x424b, 0, PAY_HELLO, NULL, FRAG_LATER },
+    { "frag-in",      IN, TCPF(0x18), 1, 0, 443, 0, 52, 0, 0x1114, 0, PAY_APPDATA, NULL, FRAG_FIRST },
     /* inbound from 443 / 80 */
     { "synack-in",    IN, TCPF(0x12), 0, 0, 443, 0, 52, 1, 0, 0x777, PAY_NONE, NULL },
     { "tls-alert-in", IN, TCPF(0x18), 0, 0, 443, 0, 52, 1, 0x1111, 0x777, PAY_ALERT, NULL },
@@ -72,6 +87,9 @@ static const desc_t CASES[] = {
     { "rst-id16",     IN, TCPF(0x04), 1, 0, 443, 0, 52, 1, 16, 0x5a5a5, PAY_NONE, NULL },
     { "rst-payload",  IN, TCPF(0x04), 0, 0, 443, 0, 52, 0, 3, 0, PAY_RSTDATA, NULL },
     { "rst-padded",   IN, TCPF(0x04), 0, 0, 443, 0, 52, 0, 3, 0, PAY_PADDED, NULL },
+    /* IP length fields that cannot be right: the engine uses the capture */
+    { "rst-iplen-small", IN, TCPF(0x04), 0, 0, 443, 0, 52, 0, 3, 0, PAY_NONE, NULL, 0, IPLEN_SMALL },
+    { "rst-iplen-big",   IN, TCPF(0x04), 0, 0, 443, 0, 52, 0, 3, 0, PAY_NONE, NULL, 0, IPLEN_BIG },
     { "rst-other-port", IN, TCPF(0x04), 0, 0, 8443, 0, 52, 0, 3, 0, PAY_NONE, NULL },
     /* UDP */
     { "quic-initial", OUT, 17, 0, 0, 0, 0, 443, 128, 0, 1, 7, PAY_QUIC, NULL },
@@ -217,6 +235,11 @@ int filtercase_build(int i, const filtercase_env *env, uint8_t *buf, int cap, fi
         wr16(buf + l3 + 4, (unsigned)(8 + plen));
     }
     memcpy(buf + l3 + l4len, pay, (size_t)plen);
+    if (!v6 && d->frag == FRAG_FIRST) buf[6] |= 0x20;                 /* MF */
+    if (!v6 && d->frag == FRAG_LATER) wr16(buf + 6, 185);             /* offset 1480 */
+    if (d->ipmode == IPLEN_SMALL) { if (v6) wr16(buf + 4, 4); else wr16(buf + 2, 10); }
+    if (d->ipmode == IPLEN_BIG) { if (v6) wr16(buf + 4, (unsigned)(l4len + plen + 20)); else wr16(buf + 2, (unsigned)(len + 20)); }
+    if (d->ipmode == IPLEN_HEADERS) { if (v6) wr16(buf + 4, (unsigned)l4len); else wr16(buf + 2, (unsigned)(l3 + l4len)); }
     if (d->pay == PAY_PADDED) {            /* link padding after the IP packet */
         memset(buf + len, 0, 6);
         len += 6;
@@ -240,28 +263,36 @@ int filtercase_expected(const uint8_t *pkt, int len, const filtercase_info *info
     int decoy = !o->no_decoy, dnsany = o->dns4 || o->dns6 || o->exclude;
     int hybrid = o->dns_hybrid && (o->dns4 || o->dns6);
     unsigned sport = rd16(pkt + l3), dport = rd16(pkt + l3 + 2);
-    /* the IP packet: link padding after it is not payload (decide.c) */
+    /* the IP packet: bytes after the length the IP header gives are not
+     * payload (decide.c); a length field below the headers or past the
+     * capture is ignored there - WinDivert may treat it either way, and the
+     * engine passes such a packet like any other it does not act on */
+    int l4min = proto == 6 ? 20 : 8;
     int iplen = v6 ? 40 + (int)rd16(pkt + 4) : (int)rd16(pkt + 2);
-    if (iplen < len) len = iplen;
+    if (iplen < l3 + l4min || iplen > len) return FILTERCASE_EITHER;
+    len = iplen;
+    /* IPv4 fragments: decide.c never changes one */
+    if (!v6 && proto == 6 && (rd16(pkt + 6) & 0x3fff)) return FILTERCASE_EITHER;
     if (proto == 6) {
         int tcphl = ((pkt[l3 + 12] >> 4) & 0x0f) * 4, plen = len - l3 - tcphl;
         const uint8_t *p = pkt + l3 + tcphl;
         uint8_t flags = pkt[l3 + 13];
         if (info->outbound) {
-            if (dport == 443) {
-                proto_info pi;
-                int rec = plen >= 6 && p[1] == 3;
-                if (o->tlsrec && !v6) return 1;                       /* sequence translation */
-                proto_inspect(p, (size_t)(plen > 0 ? plen : 0), &pi);
-                if (o->exact ? pi.kind == PROTO_TLS : rec && p[0] == 22) return 1;   /* the desync */
-                return decoy && rec && p[0] == 21;                    /* decoy-hurt watch */
-            }
-            if (dport == 80)
-                return plen > 0 && (!o->exact || http_is_request(p, (size_t)plen));
-            return 0;
+            proto_info pi;
+            int rec = plen >= 6 && p[1] == 3;
+            if (dport != 443 && dport != 80) return 0;
+            /* sequence translation: a ClientHello to 443 or 80 may grow */
+            if ((dport == 443 || o->exact) && o->tlsrec && !v6) return 1;
+            if (!o->exact)                                            /* the 2.0.2 filter */
+                return dport == 80 ? plen > 0 : rec && (p[0] == 22 || (decoy && p[0] == 21));
+            proto_inspect(p, (size_t)(plen > 0 ? plen : 0), &pi);
+            /* the desync: a ClientHello on either port, an HTTP request on
+             * 80 (one on 443 was never diverted, before 2.1.0 either) */
+            if (pi.kind == PROTO_TLS || (dport == 80 && pi.kind == PROTO_HTTP)) return 1;
+            return dport == 443 && decoy && rec && p[0] == 21;        /* decoy-hurt watch */
         }
         if (sport != 443 && sport != 80) return 0;
-        if (o->tlsrec && !v6 && sport == 443) return 1;               /* ack translation */
+        if (o->tlsrec && !v6 && (sport == 443 || o->exact)) return 1; /* ack translation */
         if (o->drop_rst && (flags & 0x04) &&
             (!o->exact || (v6 ? tcpdpi_is_injected_rst6(pkt, len) : tcpdpi_is_injected_rst4(pkt, len))))
             return 1;                                                 /* forged resets */

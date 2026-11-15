@@ -35,7 +35,11 @@ int filtercase_count(void);
  * a resolver of that family). */
 int filtercase_build(int i, const filtercase_env *env, uint8_t *buf, int cap, filtercase_info *info);
 
-/* 1 when the filter for o must divert case i (built as above, len bytes). */
+/* 1 when the filter for o must divert case i (built as above, len bytes), 0
+ * when it must not, FILTERCASE_EITHER when the engine passes the packet
+ * unchanged whether it sees it or not (IPv4 fragments, IP length fields
+ * below the headers or past the capture): not compared. */
+#define FILTERCASE_EITHER 2
 int filtercase_expected(const uint8_t *pkt, int len, const filtercase_info *info, const policy_filter_opts *o);
 
 #endif
