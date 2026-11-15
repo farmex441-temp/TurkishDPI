@@ -237,6 +237,22 @@ jobs:
           path: build/*/TurkishDPI.map
           retention-days: 14
 
+      - name: Check that zero-initialised data is not stored in the exe
+        run: |
+          # With GCC/GNU ld, -fdata-sections once put ~0.9 MB of zero-filled
+          # statics into .data (file bytes) instead of .bss (see the Makefile).
+          # The real .data of this program is a few KB; warn when it grows
+          # again (a warning, not an error, so an unforeseen toolchain
+          # difference can never block a tag's release job).
+          for a in x86_64 i686; do
+            sz=$($a-w64-mingw32-objdump -h build/$a/TurkishDPI.exe | awk '$2 == ".data" { print "0x" $3 }')
+            [ -n "$sz" ] || { echo "::error::$a: no .data section found"; exit 1; }
+            echo "$a: .data file size $((sz)) bytes" | tee -a "$GITHUB_STEP_SUMMARY"
+            if [ $((sz)) -gt 262144 ]; then
+              echo "::warning::$a: .data is $((sz)) bytes: zero-filled statics are stored in the exe again (look for -fdata-sections or new large static arrays)"
+            fi
+          done
+
       - name: Check imports and header flags
         run: |
           # winhttp/iphlpapi/dnsapi/bcrypt/gdiplus must not be static imports: they are not
@@ -406,6 +422,65 @@ jobs:
           if-no-files-found: warn
           retention-days: 14
 
+  reproducible:
+    # The same commit, built twice from two different folders at different
+    # times, must give byte-identical exes (no build time, no build path in
+    # them: Makefile -Wl,--no-insert-timestamp and -ffile-prefix-map). Anyone
+    # can then rebuild a release and compare it with the attested zip.
+    # Deliberately NOT in the release job's needs: tags are never re-pushed, so
+    # a check that fails for a reason of its own must not be able to block a
+    # tag's release. It runs on every push and pull request, i.e. before any tag.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Install MinGW-w64
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends gcc-mingw-w64
+      - name: Download WinDivert
+        run: |
+          for i in 1 2 3 4 5; do
+            curl -fsSL --retry 3 --retry-all-errors --max-time 120 -o windivert.zip "$WINDIVERT_URL" &&
+              echo "$WINDIVERT_SHA256  windivert.zip" | sha256sum -c && break
+            echo "attempt $i failed, retrying"; rm -f windivert.zip; sleep 10
+          done
+          echo "$WINDIVERT_SHA256  windivert.zip" | sha256sum -c
+          unzip -q windivert.zip
+      - name: Build twice (two folders, different times) and compare
+        run: |
+          set -euo pipefail
+          first="$PWD"
+          second="$RUNNER_TEMP/second-build-folder/TurkishDPI-copy"
+          for a in x86_64 i686; do
+            make ARCH=$a WINDIVERT=$WINDIVERT_DIR OUT=build/$a REQUIRE_WINDIVERT_HASH=1 -j4
+          done
+          sleep 3                                  # a build timestamp would differ now
+          mkdir -p "$second"
+          rsync -a --exclude=.git --exclude=build ./ "$second"/
+          cd "$second"
+          for a in x86_64 i686; do
+            make ARCH=$a WINDIVERT=$WINDIVERT_DIR OUT=build/$a REQUIRE_WINDIVERT_HASH=1 -j4
+          done
+          cd "$first"
+          rc=0
+          for a in x86_64 i686; do
+            h1=$(sha256sum build/$a/TurkishDPI.exe | cut -c1-64)
+            h2=$(sha256sum "$second/build/$a/TurkishDPI.exe" | cut -c1-64)
+            echo "$a first : $h1  ($first)"
+            echo "$a second: $h2  ($second)"
+            if [ "$h1" = "$h2" ]; then
+              echo "$a: identical" | tee -a "$GITHUB_STEP_SUMMARY"
+            else
+              echo "::error::$a: two builds of the same commit differ"
+              cmp -l build/$a/TurkishDPI.exe "$second/build/$a/TurkishDPI.exe" | head -40 || true
+              diff <($a-w64-mingw32-objdump -x build/$a/TurkishDPI.exe) \
+                   <($a-w64-mingw32-objdump -x "$second/build/$a/TurkishDPI.exe") | head -60 || true
+              rc=1
+            fi
+          done
+          exit $rc
+
   release:
     needs: [build, smoke]
     # Only for the push of a tag: "Re-run all jobs" and workflow_dispatch on a
@@ -416,6 +491,8 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: write
+      id-token: write       # build provenance: the OIDC token Sigstore signs with
+      attestations: write   # build provenance: storing the attestation
     steps:
       - name: Refuse to touch a published release
         env:
@@ -490,3 +567,19 @@ jobs:
           gh api --method PATCH "repos/$GITHUB_REPOSITORY/releases/$REL_ID" -F draft=false -f make_latest="$latest" > published.json
           jq -e '.draft == false' published.json > /dev/null || { echo "::error::the release is still a draft"; exit 1; }
           echo "published (make_latest=$latest): $(jq -r '.html_url' published.json)"
+      # Build provenance: a signed statement (Sigstore, stored by GitHub, not a
+      # release asset) that these exact files were built by this workflow from
+      # this commit. Anyone can check a download with
+      #   gh attestation verify TurkishDPI-<tag>-x64.zip --repo <owner>/TurkishDPI
+      # It is the LAST step, after the draft was verified and published, on
+      # purpose: it changes nothing about the draft -> verify -> publish order,
+      # and a hiccup of the signing service can never leave a tag without a
+      # release (tags are never re-pushed). If it fails, the job is red but the
+      # release is already out and correct. Needs the id-token / attestations
+      # permissions of this job only.
+      - name: Attest build provenance of the release files
+        uses: actions/attest-build-provenance@96278af6caaf10aea03fd8d33a09a777ca52d62f # v3.2.0
+        with:
+          subject-path: |
+            dist/TurkishDPI-*.zip
+            dist/SHA256SUMS.txt

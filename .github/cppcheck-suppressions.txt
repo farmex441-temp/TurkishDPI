@@ -1,0 +1,12 @@
+# cppcheck suppressions (see .github/workflows/static-analysis.yml).
+# Format: <message id>[:<file>[:<line>]]  - every entry says why.
+#
+# The Windows SDK / MinGW headers are not given to cppcheck on the Linux
+# runner, so every #include of them is "missing"; those are informational
+# messages about cppcheck's own set-up, not about the code.
+missingIncludeSystem
+missingInclude
+#
+# Add a line here only for a reviewed false positive, with the reason, never to
+# silence a real finding. Single lines in the code can use
+#   // cppcheck-suppress <id>   (--inline-suppr is on)

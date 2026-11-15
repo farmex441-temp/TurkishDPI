@@ -1,0 +1,69 @@
+name: CodeQL
+
+# CodeQL for the C sources, "security-extended" queries only (security and the
+# correctness queries that matter for security; no style suites). Findings go
+# to the repository's Code scanning page; the job fails only when the build or
+# the analysis itself breaks, never because of a finding.
+#
+# Why a Windows runner with MSVC (manual build mode): CodeQL builds its model
+# by watching the compiler. `cl.exe` on Windows is its best-supported compiler,
+# the program is Windows-only code (windows.h, winsock, WinHTTP, GDI+), and the
+# release exes are cross-compiled with MinGW on Ubuntu, a compiler setup whose
+# tracing CodeQL does not document. The sources already compile with MSVC (the
+# "test-asan-windows" job builds dns.c and exclude.c with it; the same flags
+# compile every file here). Nothing is linked: only the compiler's view of each
+# file matters, so no WinDivert DLL or driver is needed (header only).
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: '23 4 * * 3'      # weekly: new queries and a new database even without commits
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: codeql-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  analyze:
+    runs-on: windows-2025
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      security-events: write    # upload the results to Code scanning
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Initialize CodeQL
+        uses: github/codeql-action/init@24c54180a607b1449ed407dd24f251e4e9147c8d # v4.38.3
+        with:
+          languages: c-cpp
+          build-mode: manual
+          queries: security-extended
+          config: |
+            paths-ignore:
+              - tests
+              - third_party
+              - docs
+      - name: Build (cl /c every source)
+        shell: cmd
+        run: |
+          set "VSWHERE=%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe"
+          if not exist "%VSWHERE%" (echo vswhere.exe not found & exit /b 1)
+          set "VSDIR="
+          for /f "usebackq tokens=*" %%i in (`"%VSWHERE%" -latest -property installationPath`) do set "VSDIR=%%i"
+          if not defined VSDIR (echo vswhere found no Visual Studio & exit /b 1)
+          call "%VSDIR%\VC\Auxiliary\Build\vcvars64.bat" || exit /b 1
+          cd /d "%GITHUB_WORKSPACE%" || exit /b 1
+          mkdir build\codeql
+          rem /c: compile only. Same language mode as the other MSVC steps (C17, C11 atomics for rawscope.c).
+          cl /nologo /c /W3 /std:c17 /experimental:c11atomics /utf-8 /D_CRT_SECURE_NO_WARNINGS /D_WIN32_WINNT=0x0601 /DWINVER=0x0601 /DWINDIVERTEXPORT=extern /Dssize_t=intptr_t /Ithird_party\WinDivert\include /Isrc\engine /Isrc\app /Fobuild\codeql\ src\app\*.c src\engine\*.c src\engine\core\*.c || exit /b 1
+      - name: Analyze
+        uses: github/codeql-action/analyze@24c54180a607b1449ed407dd24f251e4e9147c8d # v4.38.3
+        with:
+          category: /language:c-cpp

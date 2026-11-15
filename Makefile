@@ -16,10 +16,16 @@ CFLAGS  := -std=gnu11 -O2 -pipe -Wall -Wextra -Wno-unused-parameter \
            -DWINDIVERTEXPORT=extern \
            -D_WIN32_WINNT=0x0601 -DWINVER=0x0601 \
            -I$(WINDIVERT)/include -Isrc/engine -Isrc/app \
-           -ffunction-sections -fdata-sections
+           -ffunction-sections -ffile-prefix-map=$(CURDIR)=.
+# No -fdata-sections: with GCC/GNU ld on MinGW it puts every large zero-initialised
+# static (the .bss arrays of dns.c, tcpdpi.c, engine.c, system.c ...) into its
+# own ".data$name" input section, so ~0.9 MB of zeros lands in the file's .data
+# section instead of .bss (CI step "Exe sizes and sections" shows .data).
+# -ffile-prefix-map and --no-insert-timestamp make the exe independent of the
+# build folder and the build time (reproducible build, checked in CI).
 # -S drops only the DWARF debug info that the static MinGW libraries bring
 # in; the symbol table stays on purpose (never -s: see CLAUDE.md, VirusTotal).
-LDFLAGS := -mwindows -static -Wl,--gc-sections -Wl,-S \
+LDFLAGS := -mwindows -static -Wl,--gc-sections -Wl,-S -Wl,--no-insert-timestamp \
            -Wl,--dynamicbase,--nxcompat,--tsaware
 # MAP=<file> writes a linker map (CI uploads it to inspect section sizes)
 ifneq ($(MAP),)
