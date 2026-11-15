@@ -56,13 +56,19 @@ typedef struct {
     int proxy_broken;           /* system proxy points at nothing      */
     wchar_t update_tag[32];     /* newer release available             */
     int update_state;           /* 0 offered, 1 installing, 2 failed   */
-    /* Number of commands the controller has finished handling (one bump per
-     * popped command, whatever its outcome, after it ran). The UI uses it to
-     * tell "answered" from "not answered yet" for clicks it shows at once. */
+    /* Ticket of the last command the controller has finished handling
+     * (post_cmd / post_site_test return the tickets). Written under g_lock
+     * after the command's visible effects (state first, ticket second) and
+     * followed by ui_refresh(), whatever the outcome: done, failed, ignored,
+     * refused while paused or held. Never for work the controller starts by
+     * itself (a scan it finishes after the command is the controller's own).
+     * Commands are handled in queue order, so a ticket t is finished once
+     * cmd_done has reached t (compare as (int)(cmd_done - t) >= 0). 0 until
+     * the first command is done. */
     unsigned cmd_done;
 } ui_state_t;
 
-/* app.c */
+/* app.c (autostart_enabled/autostart_set: autostart.c, app_update_done: update.c) */
 extern CRITICAL_SECTION g_lock;
 extern ui_state_t g_ui;
 extern int g_auto, g_preset, g_paused, g_payment_protect;
@@ -70,8 +76,15 @@ extern int g_auto, g_preset, g_paused, g_payment_protect;
  * a click, while g_payment_protect belongs to the controller (CMD_PAYMENT). */
 extern int g_payment_shown;
 extern wchar_t g_log[MAX_PATH], g_ini[MAX_PATH];
-int  post_cmd(LONG cmd, LONG arg);   /* 0 if dropped (queue full) */
-void post_site_test(const wchar_t *host);
+/* Queue a command for the controller. Returns 0 when it was dropped (queue
+ * full, exiting), otherwise the TICKET of the queue entry that will carry it
+ * out: tickets start at 1 and increase by 1 for every entry put in the queue
+ * (assigned under g_lock; after 0xFFFFFFFF comes 1, never 0). A CMD_RESCAN
+ * merged into a rescan still waiting in the queue returns that entry's
+ * ticket. The command also interrupts whatever the controller is doing
+ * (its probes are cancelled), so it is served within about a second. */
+unsigned post_cmd(LONG cmd, LONG arg);
+unsigned post_site_test(const wchar_t *host);   /* the same, for CMD_TESTSITE */
 int  autostart_enabled(void);
 void autostart_set(int on);
 void app_exit(void);
