@@ -48,3 +48,17 @@ verify_t startplan_verdict(int score, int ntargets, int ctl_ok, int ctl_probed) 
 int startplan_dns_restart(int old_dns, int new_dns, int running_preset, int fast_preset) {
     return running_preset >= 0 && running_preset == fast_preset && new_dns >= 0 && new_dns != old_dns;
 }
+
+int startplan_ctl_reuse(int valid, unsigned long then_tick, unsigned long now_tick,
+                        unsigned long then_engine, unsigned long now_engine, unsigned long fresh_ms) {
+    unsigned long age = (now_tick - then_tick) & 0xFFFFFFFFul;   /* 32-bit tick counts */
+    if (!valid || then_engine != now_engine) return 0;
+    /* an age in the upper half is a "now" before "then", not a long wait */
+    if (age >= 0x80000000ul) return 0;
+    return age < fresh_ms;
+}
+
+unsigned startplan_next_ticket(unsigned t) {
+    t++;
+    return t ? t : 1u;
+}

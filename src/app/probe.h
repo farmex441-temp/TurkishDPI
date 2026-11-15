@@ -5,16 +5,51 @@
 
 #define PROBE_MAX_HOSTS 8
 
-/* Parallel HTTPS reachability test. Returns how many hosts answered. */
-/* results[i]=1/0, lat_ms[i]=ms or -1 (both optional). */
+/*
+ * Cancellation. One process-wide signal (a manual-reset event inside probe.c):
+ * probe_cancel() sets it, probe_cancel_reset() clears it. Every probe below
+ * that waits (HTTPS, DNS, block-page learning, site facts) watches it and
+ * returns PROBE_CANCELLED within a few milliseconds: an HTTPS request in
+ * flight is aborted (its WinHTTP request handle is closed by the thread that
+ * owns it), a UDP/TCP wait ends, the parallel learning stops waiting for its
+ * workers. A cancelled result is "no answer was obtained", never "failed":
+ * no caller may record it, count it or change a state because of it.
+ * While the signal is set, a new probe returns PROBE_CANCELLED at once.
+ * Not cancellable on purpose: probe_tcp_connect_ms (the 400 ms loopback
+ * proxy check in system.c, which would read "cancelled" as "nothing
+ * listens"), probe_normalize_host and probe_flush_dns_cache (no waits).
+ */
+#define PROBE_CANCELLED (-100)
+void probe_cancel(void);
+void probe_cancel_reset(void);          /* no effect once latched */
+int  probe_cancelled(void);              /* 1 while the signal is set */
+/* Exit: sets the signal for good. No probe_cancel_reset, however it
+ * interleaves with this call, can clear it afterwards. */
+void probe_cancel_latch(void);
+
+/* Parallel HTTPS reachability test. Returns how many hosts answered, or
+ * PROBE_CANCELLED. results[i]=1/0, lat_ms[i]=ms or -1 (both optional; on
+ * PROBE_CANCELLED all 0 / -1). timeout_ms is ONE deadline for the whole
+ * round: a host that does not answer in time is not tried again; a second
+ * attempt is made only after a fast failure (probe_retry_worth). */
 int  probe_https_many(const wchar_t **hosts, int count, DWORD timeout_ms, int *results, int *lat_ms);
+/* 1 opened, 0 not, PROBE_CANCELLED */
 int  probe_https(const wchar_t *host, DWORD timeout_ms);
-/* 1 if server_v4:port answers an A query for name. Needs WSAStartup. */
+/* The retry rule of one HTTPS probe (pure, exported for the tests): a second
+ * attempt after a failure with WinHTTP error `err` when `left_ms` of the
+ * round's deadline remain. Never after a time-out or a cancellation (the
+ * round's time is what a retry would cost); after a fast failure (reset,
+ * refused, name or TLS error) only when a full attempt still fits. */
+#define PROBE_RETRY_MIN_LEFT_MS 1500u
+int  probe_retry_worth(unsigned long err, DWORD left_ms);
+/* 1 if server_v4:port answers an A query for name, 0 if not, PROBE_CANCELLED. Needs WSAStartup. */
 int  probe_dns(const char *server_v4, unsigned short port, const char *name, DWORD timeout_ms);
-/* Round-trip time in ms of a clean answer, -1 if none; optionally returns its A records. */
+/* Round-trip time in ms of a clean answer, -1 if none, PROBE_CANCELLED;
+ * optionally returns its A records. */
 int  probe_dns_ms(const char *server_v4, unsigned short port, const char *name, DWORD timeout_ms,
                   unsigned long *addrs, int *naddrs);
-/* Block-page IPv4 addresses the network's resolver answers with (see probe.c). */
+/* Block-page IPv4 addresses the network's resolver answers with (see probe.c):
+ * the count, or PROBE_CANCELLED (nothing is to be stored then). */
 int  probe_learn_block_ips(const char *clean_v4, unsigned short clean_port, char out[][16], int max);
 /* The same with the two resolvers replaced (tests). system_a asks the
  * network's resolver for the A records of name, clean_a the clean one (the
@@ -25,7 +60,9 @@ int  probe_learn_block_ips(const char *clean_v4, unsigned short clean_port, char
  * abandoned, not waited for, and keeps running after this function has
  * returned: so the callbacks are plain functions that touch only their
  * arguments (copies owned by the worker) and static data, never the caller's
- * stack. At most 5 names; clean_v4 is at most 15 characters. */
+ * stack. At most 5 names; clean_v4 is at most 15 characters. Returns
+ * PROBE_CANCELLED as soon as the cancel signal is set (the workers are
+ * abandoned the same way). */
 typedef struct { char v4[16]; unsigned short port; } probe_clean_t;
 typedef struct {
     int (*system_a)(const char *name, unsigned long *ips, int max);
@@ -37,6 +74,13 @@ int  probe_learn_block_ips_ex(const probe_resolvers_t *res, const char *clean_v4
 /* Tests only: 1 if the system random generator is available; force_fallback
  * != 0 makes transaction ids come from the counter fallback (0 undoes it). */
 int  probe_test_id_source(int force_fallback);
+/* Tests only: HTTPS request contexts still allocated (each is freed after
+ * WinHTTP's last callback for its request handle, HANDLE_CLOSING). */
+long probe_test_live_requests(void);
+/* Tests only: the port HTTPS probes connect to (default 443; 0 = 443). */
+void probe_test_https_port(unsigned short port);
+/* Tests only: undo probe_cancel_latch. */
+void probe_test_unlatch(void);
 void probe_flush_dns_cache(void);
 /* What the user typed in the site box -> a host name that DNS and WinHTTP
  * accept: trimmed, scheme/user@/port/path/query stripped, lower case, non-ASCII
@@ -47,12 +91,13 @@ void probe_flush_dns_cache(void);
  * fewer than two labels. */
 int  probe_normalize_host(const wchar_t *typed, wchar_t *out, size_t cap);
 /* TCP connection set-up to ip:port (ip in network byte order): ms, -1 if it
- * failed, -2 if no socket could be created. */
+ * failed, -2 if no socket could be created. Not cancellable (see above). */
 int  probe_tcp_connect_ms(unsigned long ip, unsigned short port, DWORD timeout_ms);
 /* Facts for diag_classify about one host: the network's and the clean
  * resolver's answers (block_ips: learned block pages), TCP to port 443 of the
- * real addresses, and a full HTTPS request. */
-void probe_collect_facts(const wchar_t *host, const char *clean_v4, unsigned short clean_port,
+ * real addresses, and a full HTTPS request. Returns 0, or PROBE_CANCELLED
+ * (the facts are then incomplete and must not be classified). */
+int  probe_collect_facts(const wchar_t *host, const char *clean_v4, unsigned short clean_port,
                          const char (*block_ips)[16], int nblock, DWORD timeout_ms,
                          diag_facts_t *out);
 

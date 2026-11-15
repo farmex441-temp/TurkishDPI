@@ -23,6 +23,7 @@ HANDLE g_engine_active;
 volatile LONG g_engine_err = 0;
 
 /* ---------- engine process control ---------- */
+/* tests/presets_test.c carries a copy of this expansion: change both. */
 static void build_args(int preset, int dns, char *out, size_t cap) {
     const char *src = PRESETS[preset].args;
     const char *tag = strstr(src, "{DNS}");

@@ -1,7 +1,7 @@
 /*
  * TurkishDPI - additions to the smart_* functions of app.h (smart.c).
  * The ones in app.h keep their meaning; these are for logging and for the
- * controller's next version (smart_set_winner).
+ * controller (smart_set_winner).
  */
 #ifndef TURKISHDPI_SMART_H
 #define TURKISHDPI_SMART_H
@@ -20,8 +20,10 @@ int smart_pruned(void);
  * a decision is announced). It is the incumbent of smart_order: it keeps
  * first place unless another preset is more than 20% faster or clearly more
  * reliable (learn_order). Stored per network as w=<N>, written only when it
- * changes. Until it is called in a process, the incumbent is the preset that
- * worked most recently (smart_record with ok). */
+ * changes. The controller is the only source of the incumbent: smart_record
+ * never changes it. A network's stored w= is the incumbent until the
+ * controller names another; without one (a network learned before w=
+ * existed) the order has no incumbent (learn_order with -1). */
 void smart_set_winner(int preset);
 
 #endif
