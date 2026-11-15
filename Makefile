@@ -10,13 +10,28 @@ WINDRES   := $(CPREFIX)windres
 WINDIVERT ?= third_party/WinDivert
 OUT       ?= build/$(ARCH)
 
+# make VERSION=X.Y.Z relabels the build (all five version macros of
+# src/app/version.h, so the exe's file version follows): for the update test
+# (tools/e2e_update.ps1). Without VERSION nothing changes. Releases never use it.
+VERSION   ?=
+VER_STAMP := $(OUT)/obj/version.stamp
+ifneq ($(VERSION),)
+ifeq ($(filter 3,$(words $(subst ., ,$(VERSION)))),)
+$(error VERSION must look like X.Y.Z)
+endif
+VER_DEFS := -DTURKISHDPI_VER_MAJOR=$(word 1,$(subst ., ,$(VERSION))) \
+            -DTURKISHDPI_VER_MINOR=$(word 2,$(subst ., ,$(VERSION))) \
+            -DTURKISHDPI_VER_PATCH=$(word 3,$(subst ., ,$(VERSION))) \
+            -DTURKISHDPI_VERSION_TOKEN=$(VERSION)
+endif
 
 CFLAGS  := -std=gnu11 -O2 -pipe -Wall -Wextra -Wno-unused-parameter \
            -Wno-sign-compare -Wno-missing-field-initializers \
            -DWINDIVERTEXPORT=extern \
            -D_WIN32_WINNT=0x0601 -DWINVER=0x0601 \
            -I$(WINDIVERT)/include -Isrc/engine -Isrc/app \
-           -ffunction-sections -fdata-sections
+           -ffunction-sections -fdata-sections \
+           $(VER_DEFS)
 # -S drops only the DWARF debug info that the static MinGW libraries bring
 # in; the symbol table stays on purpose (never -s: see CLAUDE.md, VirusTotal).
 LDFLAGS := -mwindows -static -Wl,--gc-sections -Wl,-S \
@@ -78,7 +93,7 @@ OBJS := $(patsubst src/%.c,$(OUT)/obj/%.o,$(ENGINE_SRC) $(APP_SRC)) $(OUT)/obj/r
 .PHONY: all clean
 all: $(OUT)/TurkishDPI.exe
 
-$(OUT)/obj/%.o: src/%.c $(wildcard src/*/*.h src/*/*/*.h)
+$(OUT)/obj/%.o: src/%.c $(wildcard src/*/*.h src/*/*/*.h) $(VER_STAMP)
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -c $< -o $@
 
@@ -95,10 +110,16 @@ $(WDPIN_STAMP): FORCE
 $(OUT)/obj/engine/windivert_dyn.o: $(WDPIN_STAMP)
 .PHONY: FORCE
 FORCE:
-
-$(OUT)/obj/res.o: src/app/TurkishDPI.rc src/app/TurkishDPI.exe.manifest $(wildcard src/app/res/*.ico) src/app/version.h
+# rewritten only when VERSION changes, so the objects are rebuilt exactly then
+$(VER_STAMP): FORCE
 	@mkdir -p $(dir $@)
-	$(WINDRES) -Isrc/app src/app/TurkishDPI.rc -O coff -o $@
+	@echo "$(VERSION)" > $@.tmp
+	@cmp -s $@.tmp $@ || cp -f $@.tmp $@
+	@rm -f $@.tmp
+
+$(OUT)/obj/res.o: src/app/TurkishDPI.rc src/app/TurkishDPI.exe.manifest $(wildcard src/app/res/*.ico) src/app/version.h $(VER_STAMP)
+	@mkdir -p $(dir $@)
+	$(WINDRES) $(VER_DEFS) -Isrc/app src/app/TurkishDPI.rc -O coff -o $@
 
 $(OUT)/TurkishDPI.exe: $(OBJS)
 	$(CC) $(OBJS) $(LDFLAGS) $(LIBS) -o $@
