@@ -21,6 +21,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <wchar.h>
+#include <wctype.h>
 #include "syslib.h"
 #include "sysdll.h"
 #include "app.h"
@@ -745,29 +746,115 @@ static void remove_stale_new(const wchar_t *dir) {
  * GoodbyeDPI-derived code, which the owner wants gone everywhere). */
 #define KEEP_MIN_VERSION ((unsigned long long)2 << 48)
 
-int sys_autostart_plan(int copy_ok, int existing, unsigned long long existing_ver, int task_exists) {
+
+int sys_autostart_plan(int copy_ok, int existing, unsigned long long existing_ver, int task) {
     if (copy_ok) return AS_PLAN_REGISTER;
-    /* cannot tell (a file held by an antivirus scan): the task points at the
-     * admin-only folder either way; losing autostart is the worse outcome */
-    if (existing < 0) return task_exists ? AS_PLAN_KEEP : AS_PLAN_NONE;
+    if (existing < 0) {
+        /* Cannot tell (a file held open - by an antivirus scan, or by any
+         * program of the user: the folder is readable by Users). Leaving the
+         * task alone is safe only when it is KNOWN to run the protected copy;
+         * otherwise a held file would keep a legacy task that runs elevated
+         * from a writable folder. */
+        if (task == AS_TASK_PROTECTED) return AS_PLAN_KEEP;
+        return task == AS_TASK_NONE ? AS_PLAN_NONE : AS_PLAN_DELETE;
+    }
     if (existing > 0 && existing_ver >= KEEP_MIN_VERSION) return AS_PLAN_REGISTER_EXISTING;
-    return task_exists ? AS_PLAN_DELETE : AS_PLAN_NONE;
+    return task == AS_TASK_NONE ? AS_PLAN_NONE : AS_PLAN_DELETE;
 }
 
-int sys_installed_copy(wchar_t *installed_exe, size_t cap, unsigned long long *ver) {
-    wchar_t dir[MAX_PATH];
-    DWORD attr;
-    *ver = 0;
-    if (!sys_install_dir(dir, MAX_PATH) || !path_join(installed_exe, cap, dir, INSTALL_EXE)) return 0;
-    /* never create the folder just to look into it */
-    attr = GetFileAttributesW(dir);
-    if (attr == INVALID_FILE_ATTRIBUTES || !(attr & FILE_ATTRIBUTE_DIRECTORY) ||
-        (attr & FILE_ATTRIBUTE_REPARSE_POINT))
-        return 0;
-    /* the same folder rules as for a new copy: admin-owned, protected DACL,
-     * nothing of anybody else's left inside */
-    if (!sys_secure_dir(dir, 1)) return 0;
-    return installed_set_ok(dir, ver);
+/* XML text between <tag> and </tag> (the first one), entities resolved and
+ * outer white space / quotes removed; 0 when absent or too long. */
+static int xml_value(const wchar_t *x, const wchar_t *tag, wchar_t *out, size_t cap) {
+    wchar_t open[32], close[32];
+    const wchar_t *a, *b;
+    size_t o = 0;
+    if (!wfmt(open, 32, L"<%ls>", tag) || !wfmt(close, 32, L"</%ls>", tag)) return 0;
+    if (!(a = wcsstr(x, open))) return 0;
+    a += wcslen(open);
+    if (!(b = wcsstr(a, close))) return 0;
+    while (a < b && iswspace(*a)) a++;
+    while (b > a && iswspace(b[-1])) b--;
+    while (a < b) {
+        static const struct { const wchar_t *e; wchar_t c; } ENT[] = {
+            { L"&amp;", L'&' }, { L"&lt;", L'<' }, { L"&gt;", L'>' }, { L"&quot;", L'"' }, { L"&apos;", L'\'' },
+        };
+        wchar_t c = *a;
+        size_t step = 1;
+        if (c == L'&') {
+            size_t k;
+            for (k = 0; k < sizeof(ENT) / sizeof(ENT[0]); k++) {
+                size_t l = wcslen(ENT[k].e);
+                if ((size_t)(b - a) >= l && !wcsncmp(a, ENT[k].e, l)) { c = ENT[k].c; step = l; break; }
+            }
+            if (k == sizeof(ENT) / sizeof(ENT[0])) return 0;   /* numeric or unknown entity: not ours */
+        }
+        if (o + 1 >= cap) return 0;
+        out[o++] = c;
+        a += step;
+    }
+    out[o] = 0;
+    if (o >= 2 && out[0] == L'"' && out[o - 1] == L'"') {   /* a quoted command */
+        memmove(out, out + 1, (o - 2) * sizeof(wchar_t));
+        out[o - 2] = 0;
+    }
+    return 1;
+}
+
+static size_t count_of(const wchar_t *x, const wchar_t *s) {
+    size_t n = 0;
+    for (const wchar_t *p = x; (p = wcsstr(p, s)) != NULL; p += wcslen(s)) n++;
+    return n;
+}
+
+/* The decoded task XML (wide): does its one action run installed_exe? */
+static int task_kind_wide(const wchar_t *x, const wchar_t *installed_exe) {
+    wchar_t cmd[MAX_PATH * 2], args[64];
+    if (!wcsstr(x, L"<Task") || !wcsstr(x, L"<Actions")) return AS_TASK_UNREADABLE;
+    /* exactly one action, and it is an Exec (no COM handler, mail, message) */
+    if (count_of(x, L"<Exec>") != 1 || wcsstr(x, L"<ComHandler") || wcsstr(x, L"<SendEmail") ||
+        wcsstr(x, L"<ShowMessage"))
+        return AS_TASK_ELSEWHERE;
+    if (!xml_value(x, L"Command", cmd, sizeof(cmd) / sizeof(cmd[0]))) return AS_TASK_UNREADABLE;
+    if (_wcsicmp(cmd, installed_exe) != 0) return AS_TASK_ELSEWHERE;
+    if (wcsstr(x, L"<Arguments>")) {
+        if (!xml_value(x, L"Arguments", args, sizeof(args) / sizeof(args[0]))) return AS_TASK_ELSEWHERE;
+        if (args[0] && wcscmp(args, L"--tray") != 0) return AS_TASK_ELSEWHERE;
+    }
+    return AS_TASK_PROTECTED;
+}
+
+/*
+ * What the logon task runs, from `schtasks /Query /XML` output (raw bytes):
+ * AS_TASK_PROTECTED when its single Exec action is installed_exe (full path,
+ * case-insensitive, optionally quoted) with no arguments or only "--tray";
+ * AS_TASK_ELSEWHERE for anything else; AS_TASK_UNREADABLE when no command can
+ * be found. UTF-16 (BOM) or single-byte text: schtasks writes the console
+ * code page when redirected, so both the OEM and the ANSI code page are tried
+ * - a path that matches in neither counts as elsewhere.
+ */
+int sys_task_command_kind(const char *xml, size_t len, const wchar_t *installed_exe) {
+    static wchar_t w[32768];   /* controller thread only */
+    static const UINT CPS[2] = { CP_OEMCP, CP_ACP };
+    int best = AS_TASK_UNREADABLE;
+    if (!xml || !len || !installed_exe || !installed_exe[0]) return AS_TASK_UNREADABLE;
+    if (len >= 2 && (unsigned char)xml[0] == 0xFF && (unsigned char)xml[1] == 0xFE) {
+        size_t n = (len - 2) / 2;
+        if (n >= sizeof(w) / sizeof(w[0])) return AS_TASK_UNREADABLE;
+        memcpy(w, xml + 2, n * 2);
+        w[n] = 0;
+        return task_kind_wide(w, installed_exe);
+    }
+    if (len >= sizeof(w) / sizeof(w[0])) return AS_TASK_UNREADABLE;
+    for (int i = 0; i < 2; i++) {
+        int n = MultiByteToWideChar(CPS[i], 0, xml, (int)len, w, (int)(sizeof(w) / sizeof(w[0])) - 1);
+        int k;
+        if (n <= 0) continue;
+        w[n] = 0;
+        k = task_kind_wide(w, installed_exe);
+        if (k == AS_TASK_PROTECTED) return k;
+        if (k == AS_TASK_ELSEWHERE) best = k;
+    }
+    return best;
 }
 
 
@@ -786,13 +873,16 @@ int sys_installed_copy(wchar_t *installed_exe, size_t cap, unsigned long long *v
  * other file is opened without write/delete sharing and copied from that
  * handle; WinDivert.dll must match the SHA-256 pinned at build time.
  */
-int sys_install_copy(HANDLE self_exe, const wchar_t *running_exe, wchar_t *installed_exe, size_t cap) {
+int sys_install_copy(HANDLE self_exe, const wchar_t *running_exe, wchar_t *installed_exe, size_t cap,
+                     int *existing, unsigned long long *existing_ver) {
     wchar_t dst_dir[MAX_PATH], src_dir[MAX_PATH], src[MAX_PATH], dst[MAX_PATH];
     wchar_t *slash;
     int have_driver = 0;
     /* the driver WinDivert loads on this system must be part of the copy */
     const wchar_t *needed_driver = install_needed_driver();
 
+    *existing = 0;
+    *existing_ver = 0;
     if (self_exe == NULL || self_exe == INVALID_HANDLE_VALUE) return 0;
     if (!sys_install_dir(dst_dir, MAX_PATH)) return 0;
     if (!GetFullPathNameW(running_exe, MAX_PATH, src_dir, NULL)) return 0;
@@ -806,9 +896,16 @@ int sys_install_copy(HANDLE self_exe, const wchar_t *running_exe, wchar_t *insta
      * logon task ran it): an older exe started from elsewhere never
      * replaces it. The task keeps pointing at the newer copy - only if that
      * copy is complete (the version is read from a checked handle). */
+    /* The verdict on the copy that is there is also handed back: when this
+     * copy fails, the caller decides on it without a second check (and
+     * without paying the busy wait twice). Files copied below before a
+     * failure are this build's pinned ones, the exe comes last: the verdict
+     * cannot get worse through them. */
     {
         unsigned long long have = 0;
         int complete = installed_set_ok(dst_dir, &have);
+        *existing = complete;
+        *existing_ver = have;
         if (have > THIS_VERSION()) {
             /* -1 (a file held by another process): the caller decides */
             if (complete != 1) SetLastError(complete < 0 ? ERROR_SHARING_VIOLATION : ERROR_FILE_NOT_FOUND);

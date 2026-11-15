@@ -45,6 +45,86 @@ DWORD run_hidden(const wchar_t *exe, const wchar_t *args) {
     return code;
 }
 
+#ifndef PROC_THREAD_ATTRIBUTE_HANDLE_LIST
+#define PROC_THREAD_ATTRIBUTE_HANDLE_LIST 0x00020002
+#endif
+
+/* Like run_hidden, with the program's stdout (and stderr) collected into
+ * out[cap] (*got bytes). The only handle it inherits is the write end of its
+ * own pipe (a handle list, made inheritable under engine_spawn_lock). At most
+ * 15 s; returns the exit code, 1 on failure, STILL_ACTIVE on a timeout. */
+static DWORD run_hidden_output(const wchar_t *exe, const wchar_t *args, char *out, DWORD cap, DWORD *got) {
+    wchar_t buf[2048], path[MAX_PATH];
+    UINT n = GetSystemDirectoryW(path, MAX_PATH);
+    HANDLE rd = NULL, wr = NULL, list[1];
+    STARTUPINFOEXW si;
+    PROCESS_INFORMATION pi;
+    LPPROC_THREAD_ATTRIBUTE_LIST attr = NULL;
+    SIZE_T sz = 0;
+    DWORD code = 1, t0;
+    BOOL started = FALSE;
+    *got = 0;
+    if (n == 0 || n + wcslen(exe) + 2 >= MAX_PATH || !cap) return 1;
+    wcscat(path, L"\\");
+    wcscat(path, exe);
+    _snwprintf(buf, 2047, L"\"%ls\" %ls", path, args);
+    buf[2047] = 0;
+    if (!CreatePipe(&rd, &wr, NULL, 64 * 1024)) return 1;
+    InitializeProcThreadAttributeList(NULL, 1, 0, &sz);
+    attr = sz ? (LPPROC_THREAD_ATTRIBUTE_LIST)HeapAlloc(GetProcessHeap(), 0, sz) : NULL;
+    list[0] = wr;
+    if (attr && InitializeProcThreadAttributeList(attr, 1, 0, &sz)) {
+        if (UpdateProcThreadAttribute(attr, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, list, sizeof(list), NULL, NULL)) {
+            ZeroMemory(&si, sizeof(si));
+            si.StartupInfo.cb = sizeof(si);
+            si.StartupInfo.dwFlags = STARTF_USESHOWWINDOW | STARTF_USESTDHANDLES;
+            si.StartupInfo.wShowWindow = SW_HIDE;
+            si.StartupInfo.hStdOutput = wr;
+            si.StartupInfo.hStdError = wr;
+            si.lpAttributeList = attr;
+            engine_spawn_lock();
+            if (SetHandleInformation(wr, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT))
+                started = CreateProcessW(path, buf, NULL, NULL, TRUE, CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT,
+                                         NULL, NULL, &si.StartupInfo, &pi);
+            CloseHandle(wr);   /* the child holds the only write end now */
+            engine_spawn_unlock();
+            wr = NULL;
+        }
+        DeleteProcThreadAttributeList(attr);
+    }
+    if (attr) HeapFree(GetProcessHeap(), 0, attr);
+    if (wr) CloseHandle(wr);
+    if (!started) { CloseHandle(rd); return 1; }
+    /* read without ever blocking past the deadline */
+    t0 = GetTickCount();
+    for (;;) {
+        DWORD avail = 0, r = 0, done = WaitForSingleObject(pi.hProcess, 0) == WAIT_OBJECT_0;
+        while (PeekNamedPipe(rd, NULL, 0, NULL, &avail, NULL) && avail && *got < cap - 1) {
+            if (!ReadFile(rd, out + *got, min(avail, cap - 1 - *got), &r, NULL) || !r) break;
+            *got += r;
+        }
+        if (done || GetTickCount() - t0 > 15000) break;
+        Sleep(20);
+    }
+    out[*got] = 0;
+    GetExitCodeProcess(pi.hProcess, &code);
+    CloseHandle(rd);
+    CloseHandle(pi.hProcess);
+    CloseHandle(pi.hThread);
+    return code;
+}
+
+/* What the existing logon task runs, compared with the protected exe. */
+static int autostart_task_kind(const wchar_t *installed_exe) {
+    static char xml[65536];   /* controller thread only */
+    DWORD got = 0, code = run_hidden_output(L"schtasks.exe", L"/Query /TN \"TurkishDPI\" /XML", xml, sizeof(xml), &got);
+    int kind = code == 0 ? sys_task_command_kind(xml, got, installed_exe) : AS_TASK_UNREADABLE;
+    log_line("autostart: the logon task %s", kind == AS_TASK_PROTECTED ? "runs the Program Files copy"
+                                             : kind == AS_TASK_ELSEWHERE ? "runs something else"
+                                             : "could not be read");
+    return kind;
+}
+
 /* Known from the controller thread (schtasks can take seconds): the UI only
  * reads the cached value. -1 = not known yet. */
 static volatile LONG g_autostart_cache = -1;
@@ -92,22 +172,27 @@ static int autostart_register(int on, int quiet) {
         DWORD w;
         /* The task runs elevated without a UAC prompt, so it must never point
          * at a folder ordinary programs can write to (see sys_install_copy). */
-        int copied = sys_install_copy(g_self_exe, g_exe, installed, MAX_PATH), existing = 0;
+        /* existing: the verdict on the copy that was already there (e.g.
+         * started from a folder without the driver file: that copy may
+         * still be complete), from the same single check */
+        int existing = 0, task = g_autostart_cache == 1 ? AS_TASK_UNREADABLE : AS_TASK_NONE;
         unsigned long long ver = 0;
-        if (!copied) {
-            log_line("autostart: could not install into Program Files (%lu)", GetLastError());
-            /* e.g. started from a folder without the driver file: the copy
-             * already in Program Files may still be complete */
-            existing = sys_installed_copy(installed, MAX_PATH, &ver);
-        }
-        plan = sys_autostart_plan(copied, existing, ver, g_autostart_cache == 1);
+        int copied = sys_install_copy(g_self_exe, g_exe, installed, MAX_PATH, &existing, &ver);
+        if (!copied) log_line("autostart: could not install into Program Files (%lu)", GetLastError());
+        /* only "cannot tell" needs to know what the task runs */
+        if (!copied && existing < 0 && task != AS_TASK_NONE) task = autostart_task_kind(installed);
+        plan = sys_autostart_plan(copied, existing, ver, task);
         if (plan == AS_PLAN_KEEP) {
-            /* an antivirus scan holding a file says nothing about the copy */
-            log_line("autostart: the Program Files copy could not be checked (a file is in use): "
-                     "logon task left unchanged");
+            /* a file held open says nothing about the copy, and the task
+             * already runs it */
+            log_line("autostart: the Program Files copy could not be checked (a file is in use); "
+                     "the logon task runs it: left unchanged");
             autostart_query();
             return 0;
         }
+        if (!copied && existing < 0)
+            log_line("autostart: the Program Files copy could not be checked (a file is in use); "
+                     "the logon task does not provably run it (%d)", task);
         if (plan == AS_PLAN_REGISTER_EXISTING) {
             log_line("autostart: keeping the protected copy already in Program Files (version %u.%u.%u)",
                      (unsigned)(ver >> 48), (unsigned)(ver >> 32 & 0xFFFF), (unsigned)(ver >> 16 & 0xFFFF));

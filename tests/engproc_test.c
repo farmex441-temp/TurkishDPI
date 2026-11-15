@@ -5,17 +5,19 @@
  * real processes - no elevation, no driver, no network. The engine child is
  * this test exe itself: started as "<exe> --engine --stop-on-stdin-eof ARGS"
  * it plays the engine (mode from ENGPROC_MODE):
- *   ok     prints "Filter activated", waits for end-of-file on stdin, then
- *          "Engine stopping: stdin closed", a final STATS line,
- *          "Engine stopped", exit 0 (the contract in src/engine/engine.h)
- *   noeof  prints "Filter activated" and ignores stdin (never stops)
+ *   ok     prints "Engine: stdin watch active" and "Filter activated", waits
+ *          for end-of-file on stdin, then "Engine stopping: stdin closed", a
+ *          final STATS line, "Engine stopped", exit 0 (the contract in
+ *          src/engine/engine.h)
+ *   noeof  prints only "Filter activated" (no watcher) and ignores stdin
  *   hang   never prints "Filter activated", ignores stdin
  *   fail   prints "Error opening filter: 2", exit 1
- *   slowstart  like ok, 500 ms before "Filter activated" (stdin is watched
- *          only after it, as in the real engine)
- *   crash  prints "Filter activated", exits with 0xC0000005
- *   note   prints "Filter activated" and the engine's "--stop-on-stdin-eof
- *          ignored" note, then ignores stdin
+ *   slowstart  like ok, 500 ms before the confirmation and activation
+ *          (stdin is watched only once the filter is open, as in the engine)
+ *   crash  confirms, prints "Filter activated", exits with 0xC0000005
+ *   note   prints the engine's "--stop-on-stdin-eof ignored" note and
+ *          "Filter activated", then ignores stdin
+ *   liar   confirms, prints "Filter activated", then ignores stdin
  * The Windows 7 / outer-job paths and the start-path fallbacks are forced
  * with hooks on the Win32 calls engine_proc.c makes.
  * Every child appends "<pid> <mode>" to ENGPROC_MARKER when it runs, so a
@@ -82,12 +84,23 @@ static DWORD WINAPI test_gfpn(HANDLE h, LPWSTR out, DWORD n, DWORD flags) {
     if ((t_final_fail & 2) && guid) { SetLastError(ERROR_PATH_NOT_FOUND); return 0; }
     return GetFinalPathNameByHandleW(h, out, n, flags);
 }
+static DWORD t_os_major, t_os_minor;    /* RtlGetVersion says this (0: the real one) */
+static LONG WINAPI test_rtlgv(OSVERSIONINFOW *v) {
+    v->dwMajorVersion = t_os_major;
+    v->dwMinorVersion = t_os_minor;
+    return 0;
+}
+static FARPROC WINAPI test_gpa(HMODULE m, LPCSTR name) {
+    if (t_os_major && !strcmp(name, "RtlGetVersion")) return (FARPROC)(void *)test_rtlgv;
+    return GetProcAddress(m, name);
+}
 #define UpdateProcThreadAttribute test_upta
 #define AssignProcessToJobObject test_assign
 #define IsProcessInJob test_ipij
 #define QueryFullProcessImageNameW test_qfpin
 #define CreateProcessW test_cp
 #define GetFinalPathNameByHandleW test_gfpn
+#define GetProcAddress test_gpa
 
 #include "../src/app/engine_proc.c"   /* the code under test */
 
@@ -97,6 +110,7 @@ static DWORD WINAPI test_gfpn(HANDLE h, LPWSTR out, DWORD n, DWORD flags) {
 #undef QueryFullProcessImageNameW
 #undef CreateProcessW
 #undef GetFinalPathNameByHandleW
+#undef GetProcAddress
 
 /* ---------- what engine_proc.c links against (app.c, log.c, ui.c) ---------- */
 wchar_t g_dir[MAX_PATH], g_exe[MAX_PATH];
@@ -174,16 +188,26 @@ static int child_main(void) {
     printf("TurkishDPI engine test\n");
     if (!strcmp(mode, "fail")) { printf("Error opening filter: 2\n"); return 1; }
     if (!strcmp(mode, "hang")) { Sleep(INFINITE); return 3; }
-    /* like the real engine: stdin is watched only after the filter opened */
+    /* like the real engine: stdin is watched only once the filter is open,
+     * confirmed before "Filter activated" */
     if (!strcmp(mode, "slowstart")) Sleep(500);
-    printf("Filter activated\n");
-    if (!strcmp(mode, "noeof")) { Sleep(INFINITE); return 3; }
-    if (!strcmp(mode, "crash")) ExitProcess(0xC0000005u);   /* what a crash looks like from outside */
     if (!strcmp(mode, "note")) {   /* what the engine prints when stdin is not a pipe */
         printf("Engine note: --stop-on-stdin-eof ignored, stdin is not a pipe\n");
+        printf("Filter activated\n");
         Sleep(INFINITE);
         return 3;
     }
+    if (!strcmp(mode, "noeof")) {   /* no watcher, no confirmation */
+        printf("Filter activated\n");
+        Sleep(INFINITE);
+        return 3;
+    }
+    printf("Engine: stdin watch active\n");
+    printf("Filter activated\n");
+    /* a stand-in that confirms and then does not watch: what nothing could
+     * save outside the job (the real engine's watcher reads until EOF) */
+    if (!strcmp(mode, "liar")) { Sleep(INFINITE); return 3; }
+    if (!strcmp(mode, "crash")) ExitProcess(0xC0000005u);   /* what a crash looks like from outside */
     {
         char b[64];
         DWORD n;
@@ -256,7 +280,7 @@ static int fails, checks;
 
 static void reset_hooks(void) {
     t_no_job_list = 0; t_assign_err = 0; t_assign_fail_count = 0; t_fake_in_job = 0; t_bad_image = 0;
-    t_no_breakaway = 0; t_final_fail = 0;
+    t_no_breakaway = 0; t_final_fail = 0; t_os_major = t_os_minor = 0;
 }
 
 static int engine_in_our_job(void) {
@@ -333,21 +357,30 @@ static void case_assign_fails(void) {
     reset_hooks();
 }
 
-/* the app runs in a job that does not nest (Windows 7) */
-static void hooks_outer_job(int breakaway_ok) {
+/* The app runs in a job that does not nest. win7: the system really cannot
+ * nest jobs (RtlGetVersion 6.1 and no JOB_LIST): both parts are forced. */
+static void hooks_outer_job(int breakaway_ok, int win7) {
     reset_hooks();
     t_no_job_list = 1;
     t_assign_err = ERROR_ACCESS_DENIED;
     t_assign_fail_count = 1000;   /* every assignment */
     t_fake_in_job = 1;
     t_no_breakaway = !breakaway_ok;
+    t_os_major = win7 ? 6 : 10;
+    t_os_minor = win7 ? 1 : 0;
+}
+
+/* nothing of this test's engines may be left: the last marker pid is gone */
+static int last_engine_gone(DWORD ms) {
+    DWORD pid = marker_last_pid();
+    return pid && pid_gone_within(pid, ms);
 }
 
 static void case_win7(void) {
     int before, r;
     /* outer job allows breakaway: the engine leaves it and joins ours */
     log_clear();
-    hooks_outer_job(1);
+    hooks_outer_job(1, 1);
     t_assign_fail_count = 1;
     set_mode("ok");
     r = engine_start(0, 0);
@@ -364,7 +397,7 @@ static void case_win7(void) {
     /* breakaway allowed but our job still refuses it: a genuine job failure */
     log_clear();
     before = marker_lines();
-    hooks_outer_job(1);
+    hooks_outer_job(1, 1);
     t_assign_fail_count = 2;
     r = engine_start(0, 0);
     if (log_has("outside the job")) {   /* (the real job here forbids the breakaway) */
@@ -374,40 +407,53 @@ static void case_win7(void) {
         CHECK(r == ENGINE_START_FAILED && g_engine_err == ENGINE_ERR_JOB, "refused");
         CHECK(marker_lines() == before, "the child never ran");
     }
-    /* outer job, no nesting, no breakaway: runs outside g_job (F1) */
+
+    /* outer job, no nesting, no breakaway, engine confirms its stdin watch:
+     * runs outside g_job */
     log_clear();
-    hooks_outer_job(0);
+    hooks_outer_job(0, 1);
     set_mode("ok");
     CHECK(engine_start(0, 0) == ENGINE_START_OK, "starts outside the job");
     CHECK(log_has("engine: pid") && log_has("outside the job (outer job, no nesting): stops when the app's pipe closes"),
           "logged");
+    CHECK(log_has("Engine: stdin watch active"), "confirmation logged");
     CHECK(g_engine.hProcess && !engine_in_our_job(), "NOT in g_job");
     CHECK(g_engine_err == 0, "not an error");
     engine_stop();
     CHECK(log_has("engine stopped: exit code 0"), "graceful stop outside the job");
-    /* an engine that says it ignores the option must not run outside the job */
-    log_clear();
-    hooks_outer_job(0);
-    set_mode("note");
-    {
-        DWORD pid;
-        r = engine_start(0, 0);
-        pid = marker_last_pid();
-        CHECK(pid && pid_gone_within(pid, 1000), "that engine is gone");
-        CHECK(g_noeof_seen, "remembered");
-        if (r == ENGINE_START_OK) engine_stop();   /* (the reader killed it after the start returned) */
-        else CHECK(g_engine_err == ENGINE_ERR_JOB, "refused");
-        printf("engine ignoring stdin outside the job: %s\n",
-               r == ENGINE_START_OK ? "killed by the reader" : "start refused");
+
+    /* outside, NO confirmation (the engine's note, or no watcher at all):
+     * refused at activation, nothing left running */
+    for (int m = 0; m < 2; m++) {
+        log_clear();
+        hooks_outer_job(0, 1);
+        set_mode(m ? "noeof" : "note");
+        CHECK(engine_start(0, 0) == ENGINE_START_FAILED && g_engine_err == ENGINE_ERR_JOB, "unconfirmed outside: refused");
+        CHECK(log_has("outside the job without a confirmed stdin watch: terminated"), "logged");
+        CHECK(last_engine_gone(1000), "nothing left running");
+        CHECK(!g_engine.hProcess && !engine_alive(), "state cleared");
     }
+
+    /* Windows 8 and later nest jobs: the same denial is a genuine failure */
     log_clear();
     before = marker_lines();
+    hooks_outer_job(0, 0);
     set_mode("ok");
-    CHECK(engine_start(0, 0) == ENGINE_START_FAILED && g_engine_err == ENGINE_ERR_JOB,
-          "from then on never outside the job");
+    CHECK(engine_start(0, 0) == ENGINE_START_FAILED && g_engine_err == ENGINE_ERR_JOB, "Windows 8+: refused");
+    CHECK(log_has("our job refused it although jobs nest"), "logged");
     CHECK(marker_lines() == before, "nothing ran");
-    InterlockedExchange(&g_noeof_seen, 0);
     reset_hooks();
+}
+
+/* inside the job an unconfirmed engine runs: logged only */
+static void case_unconfirmed_inside(void) {
+    log_clear();
+    set_mode("noeof");
+    CHECK(engine_start(0, 0) == ENGINE_START_OK, "runs");
+    CHECK(engine_in_our_job(), "in the job");
+    CHECK(log_has("engine: no stdin watch confirmed"), "logged");
+    engine_stop();   /* terminated after the grace time: no watcher */
+    CHECK(log_has("engine terminated"), "terminated");
 }
 
 /* F6: the paths the engine is started from */
@@ -615,7 +661,7 @@ static void case_app_killed(const char *mode, int outside, int survives, const c
     for (int i = 0; i < 200 && marker_lines() == before; i++) Sleep(20);
     pid = marker_lines() > before ? marker_last_pid() : 0;
     CHECK(pid != 0, "the sub-app's engine runs");
-    if (!strcmp(mode, "ok") || !strcmp(mode, "noeof")) Sleep(200);   /* past "Filter activated" */
+    if (strcmp(mode, "hang") && strcmp(mode, "slowstart")) Sleep(200);   /* past "Filter activated" */
     TerminateProcess(pi.hProcess, 9);
     WaitForSingleObject(pi.hProcess, 5000);
     t0 = GetTickCount();
@@ -662,7 +708,7 @@ static void case_cycles(int n) {
 
 static int sub_main(const char *mode, int outside) {
     app_setup();
-    if (outside) hooks_outer_job(0);
+    if (outside) hooks_outer_job(0, 1);
     set_mode(mode);
     engine_start(0, 0);
     Sleep(INFINITE);
@@ -709,6 +755,7 @@ int main(int argc, char **argv) {
     case_legacy();
     case_assign_fails();
     case_win7();
+    case_unconfirmed_inside();
     case_paths();
     case_bad_image();
     case_engine_error();
@@ -720,7 +767,7 @@ int main(int argc, char **argv) {
     case_app_killed("ok", 0, 0, "app killed while the engine runs");
     case_app_killed("slowstart", 1, 0, "outside the job: app killed during the start");
     case_app_killed("ok", 1, 0, "outside the job: app killed while the engine runs");
-    case_app_killed("noeof", 1, 1, "outside the job: engine that ignores stdin");
+    case_app_killed("liar", 1, 1, "outside the job: a stand-in that confirms, then ignores stdin");
     case_cycles(cycles);
 
     CloseHandle(probe);

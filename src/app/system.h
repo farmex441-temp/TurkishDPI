@@ -15,26 +15,29 @@ int  sys_set_default_owner(void);
 /* Protected %ProgramFiles%\TurkishDPI copy used by the elevated logon task. */
 int  sys_install_dir(wchar_t *out, size_t cap);
 /* self_exe: handle to the running exe file (see g_self_exe in app.c) */
-int  sys_install_copy(void *self_exe, const wchar_t *running_exe, wchar_t *installed_exe, size_t cap);
-/* The protected copy already in %ProgramFiles%\TurkishDPI, checked by the
- * rules sys_install_copy applies to a copy it makes (folder secured first;
- * exe, DLL and the driver this system loads present, plain single-link
- * Administrators/SYSTEM-owned files; for a copy not newer than this build,
- * DLL and drivers matching this build's pins - a newer copy is judged by
- * structure only). 1 complete, 0 not, -1 cannot tell (a file stayed held by
- * another process); installed_exe = its exe path, *ver = its file version
- * (0 unknown). Never creates the folder. */
-int  sys_installed_copy(wchar_t *installed_exe, size_t cap, unsigned long long *ver);
+/* existing / existing_ver: the verdict on the protected copy that was there
+ * before this call - checked by the rules used for a copy it makes (folder
+ * secured; exe, DLL and the driver this system loads present, plain
+ * single-link Administrators/SYSTEM-owned files; for a copy not newer than
+ * this build, DLL and drivers matching this build's pins - a newer copy is
+ * judged by structure only): 1 complete, 0 not (or not checked), -1 cannot
+ * tell (a file stayed held by another process); its exe's file version. */
+int  sys_install_copy(void *self_exe, const wchar_t *running_exe, wchar_t *installed_exe, size_t cap,
+                      int *existing, unsigned long long *existing_ver);
+/* What the existing logon task runs (sys_task_command_kind). */
+enum { AS_TASK_NONE = 0, AS_TASK_PROTECTED, AS_TASK_ELSEWHERE, AS_TASK_UNREADABLE };
+int  sys_task_command_kind(const char *xml, size_t len, const wchar_t *installed_exe);
 /* What to do with the logon task after sys_install_copy (pure):
  *   REGISTER           the copy is this exe's: (re-)register the task for it
  *   REGISTER_EXISTING  the copy failed, but the protected copy that is there
  *                      is complete and at least 2.0.0: (re-)register for it
- *   KEEP               the copy failed and the one there cannot be judged
- *                      now (existing = -1): leave the task as it is
- *   DELETE             no usable protected copy, a task exists: delete it
- *   NONE               no usable protected copy and no task */
+ *   KEEP               the copy failed, the one there cannot be judged now
+ *                      (existing = -1) and the task is known to run it
+ *   DELETE             a task exists and nothing above applies
+ *   NONE               no task and nothing to register
+ * task: AS_TASK_*; pass AS_TASK_UNREADABLE for "exists, not looked at". */
 enum { AS_PLAN_NONE = 0, AS_PLAN_REGISTER, AS_PLAN_REGISTER_EXISTING, AS_PLAN_DELETE, AS_PLAN_KEEP };
-int  sys_autostart_plan(int copy_ok, int existing, unsigned long long existing_ver, int task_exists);
+int  sys_autostart_plan(int copy_ok, int existing, unsigned long long existing_ver, int task);
 void sys_uninstall_install_dir(const wchar_t *running_exe);
 /*
  * One-click update to release tag (e.g. L"v2.0.2") in the exe's own folder.

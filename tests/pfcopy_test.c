@@ -124,23 +124,91 @@ int main(void) {
 
     /* ---- the decision ---- */
     g_case = "plan";
-    for (int task = 0; task < 2; task++) {
+    for (int task = AS_TASK_NONE; task <= AS_TASK_UNREADABLE; task++) {
+        int del_or_none = task == AS_TASK_NONE ? AS_PLAN_NONE : AS_PLAN_DELETE;
         EXPECT(sys_autostart_plan(1, 0, 0, task) == AS_PLAN_REGISTER, "copy made: register for it");
         EXPECT(sys_autostart_plan(1, 1, 0x0002000200000000ull, task) == AS_PLAN_REGISTER, "copy made wins");
+        EXPECT(sys_autostart_plan(1, -1, 0, task) == AS_PLAN_REGISTER, "copy made wins over cannot tell");
         EXPECT(sys_autostart_plan(0, 1, 0x0002000200000000ull, task) == AS_PLAN_REGISTER_EXISTING,
-               "copy failed, complete 2.0.2 there: keep it");
+               "copy failed, complete 2.0.2 there: register for it");
         EXPECT(sys_autostart_plan(0, 1, 0x0002000000000000ull, task) == AS_PLAN_REGISTER_EXISTING, "2.0.0 is enough");
         EXPECT(sys_autostart_plan(0, 1, 0x0003000000000000ull, task) == AS_PLAN_REGISTER_EXISTING, "newer is fine");
-        EXPECT(sys_autostart_plan(0, 1, 0x00010002ffffffffull, task) == (task ? AS_PLAN_DELETE : AS_PLAN_NONE),
+        EXPECT(sys_autostart_plan(0, 1, 0x00010002ffffffffull, task) == del_or_none,
                "1.x (GoodbyeDPI-derived) is never kept");
-        EXPECT(sys_autostart_plan(0, 1, 0, task) == (task ? AS_PLAN_DELETE : AS_PLAN_NONE), "unknown version");
-        EXPECT(sys_autostart_plan(0, 0, 0x0002000200000000ull, task) == (task ? AS_PLAN_DELETE : AS_PLAN_NONE),
-               "incomplete copy");
-        EXPECT(sys_autostart_plan(0, -1, 0x0002000200000000ull, task) == (task ? AS_PLAN_KEEP : AS_PLAN_NONE),
-               "cannot tell: the task is kept");
-        EXPECT(sys_autostart_plan(0, -1, 0, task) == (task ? AS_PLAN_KEEP : AS_PLAN_NONE),
-               "cannot tell, version unknown: kept");
-        EXPECT(sys_autostart_plan(1, -1, 0, task) == AS_PLAN_REGISTER, "copy made wins over cannot tell");
+        EXPECT(sys_autostart_plan(0, 1, 0, task) == del_or_none, "unknown version");
+        EXPECT(sys_autostart_plan(0, 0, 0x0002000200000000ull, task) == del_or_none, "incomplete copy");
+        /* cannot tell: kept only when the task provably runs the protected copy */
+        EXPECT(sys_autostart_plan(0, -1, 0x0002000200000000ull, task) ==
+               (task == AS_TASK_PROTECTED ? AS_PLAN_KEEP : del_or_none), "cannot tell");
+        EXPECT(sys_autostart_plan(0, -1, 0, task) == (task == AS_TASK_PROTECTED ? AS_PLAN_KEEP : del_or_none),
+               "cannot tell, version unknown");
+    }
+
+    /* ---- what the task runs ---- */
+    g_case = "task command";
+    {
+        static const wchar_t *PF = L"C:\\Program Files\\TurkishDPI\\TurkishDPI.exe";
+        static const struct { const char *xml; int kind; const char *what; } X[] = {
+#define T(body) "<?xml version=\"1.0\" encoding=\"UTF-16\"?>\r\n<Task version=\"1.2\"><Actions Context=\"Author\">" body "</Actions></Task>\r\n"
+            { T("<Exec><Command>C:\\Program Files\\TurkishDPI\\TurkishDPI.exe</Command><Arguments>--tray</Arguments></Exec>"),
+              AS_TASK_PROTECTED, "ours, as autostart_register writes it" },
+            { T("<Exec>\r\n  <Command>c:\\program files\\turkishdpi\\TURKISHDPI.EXE</Command>\r\n</Exec>"),
+              AS_TASK_PROTECTED, "case-insensitive, no arguments, white space" },
+            { T("<Exec><Command>\"C:\\Program Files\\TurkishDPI\\TurkishDPI.exe\"</Command><Arguments>--tray</Arguments></Exec>"),
+              AS_TASK_PROTECTED, "quoted command" },
+            { T("<Exec><Command>C:\\Users\\u\\Downloads\\TurkishDPI\\TurkishDPI.exe</Command><Arguments>--tray</Arguments></Exec>"),
+              AS_TASK_ELSEWHERE, "v1.1.0 style: the extraction folder" },
+            { T("<Exec><Command>%ProgramFiles%\\TurkishDPI\\TurkishDPI.exe</Command></Exec>"),
+              AS_TASK_ELSEWHERE, "environment variable: not provably ours" },
+            { T("<Exec><Command>C:\\Program Files\\TurkishDPI\\TurkishDPI.exe</Command><Arguments>--tray --x</Arguments></Exec>"),
+              AS_TASK_ELSEWHERE, "other arguments" },
+            { T("<Exec><Command>C:\\Program Files\\TurkishDPI\\TurkishDPI.exe.bat</Command></Exec>"),
+              AS_TASK_ELSEWHERE, "a longer path" },
+            { T("<Exec><Command>C:\\Program Files\\TurkishDPI\\TurkishDPI.exe</Command></Exec>"
+                "<Exec><Command>C:\\Users\\u\\evil.exe</Command></Exec>"),
+              AS_TASK_ELSEWHERE, "a second action" },
+            { T("<Exec><Command>C:\\Program Files\\TurkishDPI\\TurkishDPI.exe</Command></Exec><ComHandler><ClassId>{1}</ClassId></ComHandler>"),
+              AS_TASK_ELSEWHERE, "a COM handler as well" },
+            { T("<Exec><Command>C:\\Program Files\\TurkishDPI&#92;TurkishDPI.exe</Command></Exec>"),
+              AS_TASK_UNREADABLE, "numeric entity: not read (never kept)" },
+            { T("<Exec><Arguments>--tray</Arguments></Exec>"), AS_TASK_UNREADABLE, "no command" },
+            { "ERROR: The system cannot find the file specified.\r\n", AS_TASK_UNREADABLE, "not XML" },
+#undef T
+        };
+        for (size_t i = 0; i < sizeof(X) / sizeof(X[0]); i++) {
+            int k = sys_task_command_kind(X[i].xml, strlen(X[i].xml), PF);
+            if (k != X[i].kind) printf("  %s: got %d\n", X[i].what, k);
+            EXPECT(k == X[i].kind, X[i].what);
+        }
+        /* an entity in OUR path */
+        {
+            const char *amp = "<Task><Actions><Exec><Command>C:\\A&amp;B\\TurkishDPI.exe</Command></Exec></Actions></Task>";
+            EXPECT(sys_task_command_kind(amp, strlen(amp), L"C:\\A&B\\TurkishDPI.exe") == AS_TASK_PROTECTED, "&amp;");
+        }
+        /* UTF-16 with a byte-order mark, as some tools write it */
+        {
+            static const wchar_t wx[] = L"\xFEFF<Task><Actions><Exec><Command>C:\\Program Files\\TurkishDPI\\"
+                                        L"TurkishDPI.exe</Command></Exec></Actions></Task>";
+            EXPECT(sys_task_command_kind((const char *)wx, sizeof(wx) - sizeof(wchar_t), PF) == AS_TASK_PROTECTED,
+                   "UTF-16");
+        }
+        EXPECT(sys_task_command_kind("", 0, PF) == AS_TASK_UNREADABLE, "empty");
+        /* the real schtasks output (a system task, read-only query) */
+        {
+            static char out[65536];
+            size_t n = 0;
+            FILE *p = _popen("schtasks /Query /TN \"\\Microsoft\\Windows\\Defrag\\ScheduledDefrag\" /XML 2>NUL", "rb");
+            if (p) {
+                n = fread(out, 1, sizeof(out) - 1, p);
+                _pclose(p);
+            }
+            if (n > 100) {
+                EXPECT(sys_task_command_kind(out, n, PF) == AS_TASK_ELSEWHERE, "real output: a command is found");
+                printf("real schtasks /XML output: %u bytes, parsed\n", (unsigned)n);
+            } else {
+                printf("note: no schtasks output here, real-output case skipped\n");
+            }
+        }
     }
 
     /* ---- the copy that is there: this version or older (the pins apply) ---- */

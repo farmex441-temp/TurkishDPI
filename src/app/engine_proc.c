@@ -75,14 +75,13 @@ static void build_args(int preset, int dns, char *out, size_t cap) {
  * is the newest one. A reader that was left behind (its pipe held open by a
  * third process, see engine_stop_ex) can then never confuse a later start. */
 static volatile LONG g_engine_gen;
-/* Sticky: an engine said it ignores --stop-on-stdin-eof. From then on no
- * engine is ever run outside the job (it would have no dead-man switch). */
-static volatile LONG g_noeof_seen;
+/* Generation of the newest engine that confirmed its stdin watch ("Engine:
+ * stdin watch active", printed before "Filter activated"). */
+static volatile LONG g_watch_confirmed;
 static int g_engine_outside;          /* the running engine is not in g_job (controller thread) */
 
 typedef struct {
     HANDLE pipe;      /* read end of the engine's stdout (closed by the reader) */
-    HANDLE proc;      /* outside the job only: the engine, to kill it if it ignores EOF; else NULL */
     LONG gen;
 } reader_ctx;
 
@@ -125,13 +124,8 @@ static DWORD WINAPI engine_reader(LPVOID p) {
                 ll = 0;
                 continue;
             }
-            if (!strncmp(line, "Engine note: --stop-on-stdin-eof ignored", 40)) {
-                InterlockedExchange(&g_noeof_seen, 1);
-                /* outside the job this engine would outlive a dead app */
-                if (ctx->proc) {
-                    log_line("engine: ignores stdin end-of-file outside the job: terminated");
-                    TerminateProcess(ctx->proc, 1);
-                }
+            if (current && !strcmp(line, "Engine: stdin watch active")) {
+                InterlockedExchange(&g_watch_confirmed, ctx->gen);
             } else if (current && strstr(line, "Filter activated")) {
                 SetEvent(g_engine_active);
             } else if (current && !strncmp(line, "Error opening filter: ", 22)) {
@@ -141,7 +135,6 @@ static DWORD WINAPI engine_reader(LPVOID p) {
         }
     }
     CloseHandle(ctx->pipe);
-    if (ctx->proc) CloseHandle(ctx->proc);
     HeapFree(GetProcessHeap(), 0, ctx);
     return 0;
 }
@@ -187,9 +180,10 @@ static void log_exit(const char *how, DWORD code, DWORD ms) {
 /* graceful: close the engine's stdin and give it ENGINE_STOP_GRACE_MS to
  * stop by itself (see engine.h), then terminate; otherwise terminate at
  * once (a start that failed, timed out or was cancelled). Bounded: worst
- * case grace 1 s + 3 s for the terminated process + 2 s for the reader =
- * 6 s; normally a few ms. */
-static void engine_stop_ex(int graceful) {
+ * case grace 1 s + 3 s for the terminated process + reader_ms (2 s) = 6 s;
+ * normally a few ms. reader_ms: 0 when the caller already waited for the
+ * reader (one bounded wait in total). */
+static void engine_stop_ex(int graceful, DWORD reader_ms) {
     PROCESS_INFORMATION pi;
     HANDLE reader, in;
     DWORD t0 = GetTickCount(), code = 0;
@@ -225,7 +219,7 @@ static void engine_stop_ex(int graceful) {
      * only process-lifetime state and, being an old generation, no longer
      * changes the app's state). */
     if (reader) {
-        if (WaitForSingleObject(reader, 2000) != WAIT_OBJECT_0)
+        if (WaitForSingleObject(reader, reader_ms) != WAIT_OBJECT_0)
             log_line("engine: stdout reader still blocked (pipe held elsewhere): left behind");
         CloseHandle(reader);
     }
@@ -238,7 +232,7 @@ static void engine_stop_ex(int graceful) {
 }
 
 void engine_stop(void) {
-    engine_stop_ex(1);
+    engine_stop_ex(1, 2000);
 }
 
 /* Reads g_engine under g_lock: engine_stop on the UI thread (exit) may close
@@ -429,17 +423,40 @@ enum { SPAWN_OK = 0, SPAWN_OUTSIDE, SPAWN_FAILED, SPAWN_NO_JOB };
  *    moment in which it exists outside it;
  *  - older systems (or when that fails): created suspended, then assigned;
  *    a process that cannot be assigned is terminated, never resumed;
- *  - the app itself runs in a job that neither nests (Windows 7: Task
- *    Scheduler runs the logon task in its own job) nor lets the engine break
- *    away: SPAWN_OUTSIDE, the engine runs without g_job. It still cannot
- *    outlive the app: our end of its stdin is never inheritable, so it sees
- *    end-of-file and stops itself (--stop-on-stdin-eof) whenever the app
- *    exits or dies. Never when an engine ever ignored that option.
+ *  - only on systems that cannot nest jobs (older than Windows 8, which
+ *    also have no JOB_LIST): the app itself runs in a job (Windows 7: Task
+ *    Scheduler runs the logon task in its own job) that lets the engine
+ *    neither in nor break away: SPAWN_OUTSIDE, the engine runs without
+ *    g_job. It still cannot outlive the app: our end of its stdin is never
+ *    inheritable, so it sees end-of-file and stops itself
+ *    (--stop-on-stdin-eof) whenever the app exits or dies - engine_start
+ *    accepts such an engine only when it confirmed its stdin watch before
+ *    "Filter activated". On Windows 8 and later jobs nest: a denial there is
+ *    unexpected and stays SPAWN_NO_JOB.
+ *    Honest window: the engine is created suspended (the image check needs
+ *    that). If the app dies between that and ResumeThread - a few ms, the
+ *    image check and the reader start - the suspended engine never runs its
+ *    watcher and stays until reboot: a process with no filter open, holding
+ *    the exe image open (it cannot be deleted meanwhile). Nothing else can
+ *    end it, as it is in no job of ours.
  * SPAWN_NO_JOB: our job could not take it for another reason.
  * how: what happened, for the log.
  */
+typedef LONG (WINAPI *rtl_get_version_fn)(OSVERSIONINFOW *);
+static int os_before_win8(void) {
+    OSVERSIONINFOW v;
+    HMODULE nt = GetModuleHandleW(L"ntdll.dll");
+    /* RtlGetVersion tells the truth; GetVersionEx lies without a manifest entry */
+    rtl_get_version_fn f = nt ? (rtl_get_version_fn)(void *)GetProcAddress(nt, "RtlGetVersion") : NULL;
+    ZeroMemory(&v, sizeof(v));
+    v.dwOSVersionInfoSize = sizeof(v);
+    if (!f || f(&v) != 0) return 0;   /* unknown: assume jobs nest (no outside mode) */
+    return v.dwMajorVersion < 6 || (v.dwMajorVersion == 6 && v.dwMinorVersion < 2);
+}
+
 static int spawn_in_job(const spawn_t *sp, PROCESS_INFORMATION *pi, const char **how) {
     int r = create_engine(sp, 1, 0, pi);
+    int no_job_list = r == -1;
     BOOL in_a_job = FALSE;
     DWORD e;
     if (r == 1) { *how = "created in the job"; return SPAWN_OK; }
@@ -460,8 +477,8 @@ static int spawn_in_job(const spawn_t *sp, PROCESS_INFORMATION *pi, const char *
             return SPAWN_NO_JOB;
         }
         /* the outer job allows no breakaway either */
-        if (g_noeof_seen) {
-            log_line("engine: not started outside the job (an engine ignored --stop-on-stdin-eof)");
+        if (!no_job_list || !os_before_win8()) {
+            log_line("engine: our job refused it although jobs nest on this system (%lu)", e);
             g_spawn_err = e;
             return SPAWN_NO_JOB;
         }
@@ -488,7 +505,8 @@ int engine_start(int preset, int dns) {
     char args[1024];
     wchar_t wargs[1024];
     static spawn_t sp;   /* controller thread only; too big for its stack budget */
-    HANDLE out_rd = NULL, out_wr = NULL, in_rd = NULL, in_wr = NULL, proc_dup = NULL;
+    HANDLE out_rd = NULL, out_wr = NULL, in_rd = NULL, in_wr = NULL;
+    LONG ctx_gen;   /* ctx belongs to the reader once it runs */
     HANDLE t = NULL, th, wproc = NULL, wreader = NULL, waits[3], cancel = g_cancel_ev;
     PROCESS_INFORMATION pi;
     reader_ctx *ctx;
@@ -543,7 +561,7 @@ int engine_start(int preset, int dns) {
 
     ResetEvent(g_engine_active);
     InterlockedExchange(&g_engine_err, 0);
-    ctx->gen = InterlockedIncrement(&g_engine_gen);   /* older readers stop acting from here */
+    ctx_gen = ctx->gen = InterlockedIncrement(&g_engine_gen);   /* older readers stop acting from here */
     EnterCriticalSection(&g_lock);
     g_ui.st_packets = g_ui.st_https = g_ui.st_http = g_ui.st_excluded = g_ui.st_dns = 0;
     LeaveCriticalSection(&g_lock);
@@ -582,13 +600,7 @@ int engine_start(int preset, int dns) {
         return ENGINE_START_FAILED;
     }
     ctx->pipe = out_rd;
-    /* outside the job the reader may have to kill it (it ignores EOF) */
-    if (s == SPAWN_OUTSIDE &&
-        !DuplicateHandle(GetCurrentProcess(), pi.hProcess, GetCurrentProcess(), &proc_dup, PROCESS_TERMINATE, FALSE, 0))
-        proc_dup = NULL;
-    ctx->proc = proc_dup;
-    if (s != SPAWN_OUTSIDE || proc_dup)
-        t = CreateThread(NULL, 64 * 1024, engine_reader, ctx, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
+    t = CreateThread(NULL, 64 * 1024, engine_reader, ctx, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
     /* own handles for the waits below: a concurrent engine_stop (the UI
      * thread on exit) may close the published ones meanwhile */
     if (!t || !DuplicateHandle(GetCurrentProcess(), pi.hProcess, GetCurrentProcess(), &wproc, SYNCHRONIZE, FALSE, 0) ||
@@ -600,7 +612,6 @@ int engine_start(int preset, int dns) {
             CloseHandle(t);
         } else {
             CloseHandle(out_rd);
-            if (proc_dup) CloseHandle(proc_dup);
             HeapFree(GetProcessHeap(), 0, ctx);
         }
         if (wproc) CloseHandle(wproc);
@@ -621,7 +632,7 @@ int engine_start(int preset, int dns) {
     if (g_quitting || cancel_signalled()) {
         int quitting = g_quitting != 0;
         CloseHandle(th);   /* never resumed */
-        engine_stop_ex(0);
+        engine_stop_ex(0, 2000);
         CloseHandle(wproc); CloseHandle(wreader);
         return quitting ? ENGINE_START_FAILED : ENGINE_START_CANCELLED;
     }
@@ -632,12 +643,17 @@ int engine_start(int preset, int dns) {
     waits[1] = wproc;
     if (cancel) waits[nw++] = cancel;
     r = WaitForMultipleObjects(nw, waits, FALSE, ENGINE_START_WAIT_MS);
-    if (r == WAIT_OBJECT_0 && g_engine_outside && g_noeof_seen) {
-        /* already said it ignores stdin: it must not run outside the job */
-        CloseHandle(wproc); CloseHandle(wreader);
-        engine_stop_ex(0);
-        start_refused(ENGINE_ERR_JOB);
-        return ENGINE_START_FAILED;
+    /* "Engine: stdin watch active" comes before "Filter activated" on the
+     * same pipe, read by one thread in order: decided here, at activation */
+    if (r == WAIT_OBJECT_0 && g_watch_confirmed != ctx_gen) {
+        if (g_engine_outside) {
+            log_line("engine: outside the job without a confirmed stdin watch: terminated");
+            CloseHandle(wproc); CloseHandle(wreader);
+            engine_stop_ex(0, 2000);
+            start_refused(ENGINE_ERR_JOB);
+            return ENGINE_START_FAILED;
+        }
+        log_line("engine: no stdin watch confirmed (no graceful stop; the job still ends it)");
     }
     if (r == WAIT_OBJECT_0) {
         CloseHandle(wproc); CloseHandle(wreader);
@@ -654,16 +670,16 @@ int engine_start(int preset, int dns) {
     if (r == WAIT_OBJECT_0 + 2) {
         log_line("engine start cancelled");
         CloseHandle(wproc); CloseHandle(wreader);
-        engine_stop_ex(0);
+        engine_stop_ex(0, 2000);
         return ENGINE_START_CANCELLED;
     }
     /* The engine printed its error and exited: let the reader finish the
      * pipe before g_engine_err is read, otherwise the reason is lost. */
-    if (r == WAIT_OBJECT_0 + 1)
-        WaitForSingleObject(wreader, 2000);
+    if (r == WAIT_OBJECT_0 + 1) WaitForSingleObject(wreader, 2000);
     CloseHandle(wproc); CloseHandle(wreader);
     log_line("engine did not start (wait=%lu, err=%ld)", r, g_engine_err);
-    engine_stop_ex(0);
+    /* one bounded reader wait in total: already done above when it exited */
+    engine_stop_ex(0, r == WAIT_OBJECT_0 + 1 ? 0 : 2000);
     return ENGINE_START_FAILED;
 }
 

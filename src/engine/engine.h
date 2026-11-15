@@ -34,6 +34,12 @@
  *     and "Engine stopped", and exits with 0; if the queue does not drain in
  *     5 s it exits with 1;
  *   - if the app dies, its handles close: the same end-of-file;
+ *   - the watcher starts once the filter is open and BEFORE "Filter
+ *     activated" is printed; it confirms with "Engine: stdin watch active"
+ *     (also printed before "Filter activated"), so the app knows at
+ *     activation whether the engine will stop by itself. When it cannot be
+ *     started although the option was given, "Engine note:
+ *     --stop-on-stdin-eof unavailable (<why>)" is printed instead;
  *   - without the option, or when stdin is not a pipe ("Engine note: ...
  *     ignored" is printed), the engine behaves as before (killed by the app's
  *     job object / TerminateProcess). */
