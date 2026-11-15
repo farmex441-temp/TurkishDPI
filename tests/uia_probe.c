@@ -9,7 +9,8 @@
  *                                   with the optional word "button" only elements that
  *                                   can be invoked, toggled or selected count (a status
  *                                   text that starts with the same words is skipped)
- *   uia_probe focus                 name of the element with keyboard focus
+ *   uia_probe focus                 name of the element with keyboard focus (with --class:
+ *                                   only if that window is in front, else "focus is elsewhere")
  *   uia_probe tray                  where the shell shows our notification icon
  *   uia_probe listen <ms>           prints the focus, property (name, toggle state,
  *                                   selection, enabled) and notification events of the
@@ -377,8 +378,16 @@ int wmain(int argc, wchar_t **argv) {
         IUIAutomationElement_Release(e);
     } else if (argc >= 2 && !wcscmp(argv[1], L"focus")) {
         IUIAutomationElement *f = NULL;
-        IUIAutomation_GetFocusedElement(g_uia, &f);
-        if (f) { describe(f, 0); IUIAutomationElement_Release(f); }
+        wchar_t cls[64] = L"";
+        HWND fg = GetForegroundWindow();
+        /* with --class: only when a window of that class is in the foreground;
+         * the focused element of another program is never asked for */
+        if (g_class && (!fg || !GetClassNameW(GetAncestor(fg, GA_ROOT), cls, 64) || wcscmp(cls, g_class))) {
+            out(L"focus is elsewhere\n");
+        } else {
+            IUIAutomation_GetFocusedElement(g_uia, &f);
+            if (f) { describe(f, 0); IUIAutomationElement_Release(f); }
+        }
     } else if (argc >= 3 && !wcscmp(argv[1], L"listen")) {
         rc = listen_events(win, (DWORD)_wtoi(argv[2]));
     } else {

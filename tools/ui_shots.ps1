@@ -10,6 +10,10 @@
   palette; the Windows theme is not touched) and "-hc-<value>" to every name:
 
     powershell -ExecutionPolicy Bypass -File tools\ui_shots.ps1 -HighContrast black -Pages status,details,settings
+
+  -Unthemed adds "--sim-unthemed" (visual styles off for the preview process only, as
+  on Windows 7 Classic / High Contrast) and "-unthemed" to every name; the pictures
+  must equal the themed ones.
 #>
 param(
     [string]$Exe = "build\x86_64\TurkishDPI.exe",
@@ -22,7 +26,8 @@ param(
                              "autostart-unknown"),
     [string[]]$Pages = @("status"),
     [string[]]$FullScaleScenarios = @("active", "active-long"),
-    [ValidateSet("", "black", "white", "system")][string]$HighContrast = ""
+    [ValidateSet("", "black", "white", "system")][string]$HighContrast = "",
+    [switch]$Unthemed
 )
 $ErrorActionPreference = "Stop"
 # "powershell -File" passes "a,b" as one string: split lists ourselves
@@ -44,12 +49,13 @@ try {
             $sc = if ($FullScaleScenarios -contains $s) { $Scales } else { @(1) }
             foreach ($k in $sc) {
                 $pct = [int][math]::Round($k * 100)
-                $hcTag = if ($HighContrast) { "-hc-$HighContrast" } else { "" }
+                $hcTag = $(if ($HighContrast) { "-hc-$HighContrast" } else { "" }) + $(if ($Unthemed) { "-unthemed" } else { "" })
                 $name = if ($p -eq "status") { "$s$hcTag@$pct" } else { "$s-$p$hcTag@$pct" }
                 $bmp = Join-Path $tmp "$name.bmp"
                 $kArg = $k.ToString([Globalization.CultureInfo]::InvariantCulture)
                 $a = @("--ui-preview", $s, "--scale", $kArg, "--page", $p, "--shot", "`"$bmp`"")
                 if ($HighContrast) { $a += @("--hc", $HighContrast) }
+                if ($Unthemed) { $a += "--sim-unthemed" }
                 $proc = Start-Process -FilePath $Exe -Wait -PassThru -NoNewWindow -ArgumentList $a
                 if ($proc.ExitCode -ne 0) { Write-Warning "$name exit $($proc.ExitCode)"; $failed++; continue }
                 & python -I tools\bmp_to_png.py $bmp (Join-Path $Out "$name.png")
