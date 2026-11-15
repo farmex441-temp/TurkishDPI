@@ -7,6 +7,7 @@
 #include <ctype.h>
 #include "policy.h"
 #include "core/udpdpi.h"
+#include "core/tcpdpi.h"      /* TCPDPI_INJ_RST_IPID_MAX (header only) */
 
 /* A bounded text buffer: an append that does not fit marks it as overflowed
  * and leaves the text as it was (terminated); nothing is written past cap. */
@@ -34,19 +35,63 @@ static void tb_add(textbuf *t, const char *fmt, ...) {
     t->len += (size_t)n;
 }
 
+/* exact: what proto_inspect (core/proto.c) calls an HTTP request - a payload
+ * that starts with one of its METHODS ("GET ", "POST ", ...; case and the
+ * space matter). Single payload bytes only: their indexing is the same in
+ * every WinDivert 2.x (as udp_windivert_clause does). */
+static const char HTTP_EXACT[] =
+    "(tcp.DstPort == 80 and tcp.PayloadLength >= 4 and ("
+    "(tcp.Payload[0] == 71 and tcp.Payload[1] == 69 and tcp.Payload[2] == 84 and tcp.Payload[3] == 32) or "
+    "(tcp.Payload[0] == 80 and ("
+    "(tcp.Payload[1] == 85 and tcp.Payload[2] == 84 and tcp.Payload[3] == 32) or "
+    "(tcp.PayloadLength >= 5 and tcp.Payload[1] == 79 and tcp.Payload[2] == 83 and tcp.Payload[3] == 84 and "
+    "tcp.Payload[4] == 32) or "
+    "(tcp.PayloadLength >= 6 and tcp.Payload[1] == 65 and tcp.Payload[2] == 84 and tcp.Payload[3] == 67 and "
+    "tcp.Payload[4] == 72 and tcp.Payload[5] == 32))) or "
+    "(tcp.PayloadLength >= 5 and tcp.Payload[0] == 72 and tcp.Payload[1] == 69 and tcp.Payload[2] == 65 and "
+    "tcp.Payload[3] == 68 and tcp.Payload[4] == 32) or "
+    "(tcp.PayloadLength >= 6 and tcp.Payload[0] == 84 and tcp.Payload[1] == 82 and tcp.Payload[2] == 65 and "
+    "tcp.Payload[3] == 67 and tcp.Payload[4] == 69 and tcp.Payload[5] == 32) or "
+    "(tcp.PayloadLength >= 7 and tcp.Payload[0] == 68 and tcp.Payload[1] == 69 and tcp.Payload[2] == 76 and "
+    "tcp.Payload[3] == 69 and tcp.Payload[4] == 84 and tcp.Payload[5] == 69 and tcp.Payload[6] == 32) or "
+    "(tcp.PayloadLength >= 8 and tcp.Payload[0] == 79 and tcp.Payload[1] == 80 and tcp.Payload[2] == 84 and "
+    "tcp.Payload[3] == 73 and tcp.Payload[4] == 79 and tcp.Payload[5] == 78 and tcp.Payload[6] == 83 and "
+    "tcp.Payload[7] == 32)))";
+
 int policy_build_filter(char *f, size_t cap, const policy_filter_opts *o) {
     char udp[1024] = "", subbuf[512];
     textbuf t, sub;
+    /* Who reads what (decide.c):
+     *   ClientHello out (443/80) the desync (always)
+     *   client TLS alert out     the decoy-hurt watch: only with decoys
+     *   HTTP request out         the desync (always)
+     *   reset in                 --drop-rst (and the tlsrec translation)
+     *   SYN-ACK in               the hop table, read only for a decoy's TTL
+     *                            (--autottl with TCP decoys or UDP decoys)
+     *   TLS alert in             the decoy-hurt watch: only with decoys
+     *   every IPv4 443 in/out    the tlsrec translation (decide.c applies
+     *                            the record split only on 443) */
+    int decoy;
     if (!f || !o) return -1;
+    decoy = !o->no_decoy;
     tb_init(&t, f, cap);
     /* outbound web: the first request (TLS handshake records, HTTP), and the
      * client's own TLS alerts (a decoy that upset the server); with the TLS
      * record split, every IPv4 443 segment (their sequence numbers move) */
-    tb_add(&t, "(outbound and !loopback and tcp and (%s"
-               "(tcp.DstPort == 443 and tcp.PayloadLength >= 6 and tcp.Payload[1] == 3 and "
-               "(tcp.Payload[0] == 22 or tcp.Payload[0] == 21)) or "
-               "(tcp.DstPort == 80 and tcp.PayloadLength > 0)))",
-           o->tlsrec ? "(ip and tcp.DstPort == 443) or " : "");
+    /* exact: a ClientHello to 443 or 80 (proto_inspect desyncs one on either
+     * port; the 2.0.2 filter took every port-80 segment with payload) */
+    tb_add(&t, "(outbound and !loopback and tcp and (%s%s or %s))",
+           o->tlsrec ? "(ip and tcp.DstPort == 443) or " : "",
+           o->exact ? (decoy ? "(tcp.PayloadLength >= 6 and tcp.Payload[1] == 3 and ((tcp.Payload[0] == 22 and "
+                               "tcp.Payload[5] == 1 and (tcp.DstPort == 443 or tcp.DstPort == 80)) or "
+                               "(tcp.DstPort == 443 and tcp.Payload[0] == 21)))"
+                             : "((tcp.DstPort == 443 or tcp.DstPort == 80) and tcp.PayloadLength >= 6 and "
+                               "tcp.Payload[1] == 3 and tcp.Payload[0] == 22 and tcp.Payload[5] == 1)")
+                    : (decoy ? "(tcp.DstPort == 443 and tcp.PayloadLength >= 6 and tcp.Payload[1] == 3 and "
+                               "(tcp.Payload[0] == 22 or tcp.Payload[0] == 21))"
+                             : "(tcp.DstPort == 443 and tcp.PayloadLength >= 6 and tcp.Payload[1] == 3 and "
+                               "tcp.Payload[0] == 22)"),
+           o->exact ? HTTP_EXACT : "(tcp.DstPort == 80 and tcp.PayloadLength > 0)");
     /* QUIC Initials (both families) and Discord voice (IPv4) */
     if (o->quic_block && udp_windivert_clause(udp, sizeof(udp), 1, 0, UDP_PREFILTER_PAYLOAD) > 0)
         tb_add(&t, " or (outbound and !loopback and udp and %s)", udp);
@@ -69,9 +114,17 @@ int policy_build_filter(char *f, size_t cap, const policy_filter_opts *o) {
      * acknowledgements of a connection whose record was split */
     tb_init(&sub, subbuf, sizeof(subbuf));
     if (o->tlsrec) tb_add(&sub, "(ip and tcp.SrcPort == 443)");
-    if (o->drop_rst) tb_add(&sub, "%stcp.Rst", sub.len ? " or " : "");
-    if (o->autottl) tb_add(&sub, "%s(tcp.Syn and tcp.Ack)", sub.len ? " or " : "");
-    if (o->alert_watch)
+    /* exact: only what tcpdpi_is_injected_rst4/6 can call forged - no
+     * payload; IPv4 an IP id in the injector's small window, except id 0
+     * with DF (a real Linux reset); IPv6 a zero flow label */
+    if (o->drop_rst && o->exact)
+        tb_add(&sub, "%s(tcp.Rst and tcp.PayloadLength == 0 and ((ip and ip.Id <= %d and (ip.Id != 0 or ip.DF == 0)) or "
+                     "(ipv6 and ipv6.FlowLabel == 0)))",
+               sub.len ? " or " : "", TCPDPI_INJ_RST_IPID_MAX);
+    else if (o->drop_rst)
+        tb_add(&sub, "%stcp.Rst", sub.len ? " or " : "");
+    if (o->autottl && (decoy || o->udp_fake)) tb_add(&sub, "%s(tcp.Syn and tcp.Ack)", sub.len ? " or " : "");
+    if (o->alert_watch && decoy)
         tb_add(&sub, "%s(tcp.SrcPort == 443 and tcp.PayloadLength >= 7 and tcp.Payload[0] == 21 and tcp.Payload[1] == 3)",
                sub.len ? " or " : "");
     if (sub.over) return -1;
