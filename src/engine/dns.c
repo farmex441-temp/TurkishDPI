@@ -5,6 +5,10 @@
  * asking socket (address, port) and the transaction ID. An entry lives for a
  * few seconds - long enough for both answers of the race - and is replaced
  * when the same socket asks again with the same ID.
+ *
+ * Held answers (see "Holding" in dns.h) live in a separate small table with
+ * their own copy of the packet, so an entry can be replaced while its answer
+ * is held: the answer is then due at once instead of being lost.
  */
 #include <winsock2.h>
 #include <ws2tcpip.h>
@@ -16,19 +20,45 @@
 #define DNS_SLOTS     2048          /* power of two */
 #define DNS_TTL_MS    6000          /* a question is answered within this */
 #define DNS_PROBES    16            /* linear probing limit */
-#define MAX_BLOCK     32
+#define MAX_BLOCK     DNS_BLOCK_MAX
+#define DNS_RESOLVERS 8             /* answer-time stats of asked resolvers */
 
 typedef struct {
     uint8_t  used, is_ipv6, answered;
+    uint8_t  asked_seen;            /* the asked resolver answered this question (anything) */
+    uint8_t  hold;                  /* held clean answer: slot + 1, 0 none */
     uint16_t txid;
     uint32_t local_ip[4];
     uint16_t local_port;
     uint32_t server_ip[4];          /* where the program sent it */
     uint16_t server_port;
-    ULONGLONG at;
+    uint64_t at;
 } dns_entry;
 
+typedef struct {
+    uint8_t  used, filled, forced, is_ipv6;
+    int      entry;                 /* index into table, -1 once the entry let go of it */
+    uint64_t due;
+    uint32_t server_ip[4];          /* the asked resolver (silence accounting) */
+    uint16_t server_port;
+    unsigned len, mlen;
+    uint8_t  pkt[DNS_HOLD_PKT];
+    uint8_t  meta[DNS_HOLD_META];
+} dns_hold;
+
+typedef struct {
+    uint8_t  used, is_ipv6, misses;
+    uint32_t ip[4];
+    uint16_t port;
+    uint32_t srtt;                  /* smoothed answer time, ms; 0 = no sample yet */
+    uint64_t last;                  /* last use, for replacement */
+} dns_resolver;
+
 static dns_entry table[DNS_SLOTS];
+static dns_hold holds[DNS_HOLD_SLOTS];
+static dns_resolver resolvers[DNS_RESOLVERS];
+static int hold_on, reserved = -1;
+static unsigned long n_held, n_held_sent;
 static int hybrid;
 static uint32_t clean_v4, clean_v6[4];
 static uint16_t clean_v4_port, clean_v6_port;
@@ -62,11 +92,19 @@ int dns_add_block_ip(const char *ip) {
     struct in6_addr a6;
     if (!ip) return 0;
     if (inet_pton(AF_INET, ip, &a4) == 1) {
-        if (n_block_v4 < MAX_BLOCK) memcpy(&block_v4[n_block_v4++], &a4, 4);
+        uint32_t v;
+        memcpy(&v, &a4, 4);
+        for (int i = 0; i < n_block_v4; i++)
+            if (block_v4[i] == v) return 1;
+        if (n_block_v4 >= MAX_BLOCK) return -1;
+        block_v4[n_block_v4++] = v;
         return 1;
     }
     if (inet_pton(AF_INET6, ip, &a6) == 1) {
-        if (n_block_v6 < MAX_BLOCK) memcpy(block_v6[n_block_v6++], &a6, 16);
+        for (int i = 0; i < n_block_v6; i++)
+            if (!memcmp(block_v6[i], &a6, 16)) return 1;
+        if (n_block_v6 >= MAX_BLOCK) return -1;
+        memcpy(block_v6[n_block_v6++], &a6, 16);
         return 1;
     }
     return 0;
@@ -192,7 +230,7 @@ static unsigned slot_of(const uint32_t ip[4], uint16_t port, uint16_t txid, int 
     return h & (DNS_SLOTS - 1);
 }
 
-static dns_entry *find(const uint32_t ip[4], uint16_t port, uint16_t txid, int v6, ULONGLONG now) {
+static dns_entry *find(const uint32_t ip[4], uint16_t port, uint16_t txid, int v6, uint64_t now) {
     unsigned s = slot_of(ip, port, txid, v6);
     for (int i = 0; i < DNS_PROBES; i++) {
         dns_entry *e = &table[(s + i) & (DNS_SLOTS - 1)];
@@ -204,7 +242,7 @@ static dns_entry *find(const uint32_t ip[4], uint16_t port, uint16_t txid, int v
     return NULL;
 }
 
-static dns_entry *insert(const uint32_t ip[4], uint16_t port, uint16_t txid, int v6, ULONGLONG now) {
+static dns_entry *insert(const uint32_t ip[4], uint16_t port, uint16_t txid, int v6, uint64_t now) {
     unsigned s = slot_of(ip, port, txid, v6);
     dns_entry *victim = NULL;
     for (int i = 0; i < DNS_PROBES; i++) {
@@ -217,16 +255,193 @@ static dns_entry *insert(const uint32_t ip[4], uint16_t port, uint16_t txid, int
     return victim;                                     /* full run: replace the oldest */
 }
 
-static ULONGLONG now_ms(void) { return GetTickCount64(); }
+static int from_clean(const uint32_t ip[4], uint16_t port, int v6) {
+    return v6 ? (port == clean_v6_port && !memcmp(ip, clean_v6, 16))
+              : (port == clean_v4_port && ip[0] == clean_v4);
+}
+
+/* ---------- held answers ---------- */
+static int is_negative(const char *data, unsigned int len) {
+    const unsigned char *m = (const unsigned char *)data;
+    return len < 12 || (m[3] & 0x0F) != 0 || rd16(m + 6) == 0;
+}
+
+static dns_resolver *resolver_find(const uint32_t ip[4], uint16_t port, int v6) {
+    for (int i = 0; i < DNS_RESOLVERS; i++) {
+        dns_resolver *r = &resolvers[i];
+        if (r->used && r->is_ipv6 == v6 && r->port == port && addr_eq(r->ip, ip, v6)) return r;
+    }
+    return NULL;
+}
+
+static dns_resolver *resolver_get(const uint32_t ip[4], uint16_t port, int v6, uint64_t now) {
+    dns_resolver *r = resolver_find(ip, port, v6), *victim = &resolvers[0];
+    if (r) { r->last = now; return r; }
+    for (int i = 0; i < DNS_RESOLVERS; i++) {
+        if (!resolvers[i].used) { victim = &resolvers[i]; break; }
+        if (resolvers[i].last < victim->last) victim = &resolvers[i];
+    }
+    memset(victim, 0, sizeof(*victim));
+    victim->used = 1;
+    victim->is_ipv6 = (uint8_t)v6;
+    memcpy(victim->ip, ip, v6 ? 16 : 4);
+    victim->port = port;
+    victim->last = now;
+    return victim;
+}
+
+/* How long a clean negative answer waits for this resolver. */
+static uint64_t hold_window(const dns_resolver *r) {
+    uint64_t w;
+    if (!r || !r->srtt) return DNS_HOLD_DEF_MS;
+    w = 3ull * r->srtt + 100;
+    return w < DNS_HOLD_MIN_MS ? DNS_HOLD_MIN_MS : w > DNS_HOLD_MAX_MS ? DNS_HOLD_MAX_MS : w;
+}
+
+/* e's held answer is due now (not a timeout). detach: e is being replaced
+ * and lets go of it; otherwise taking it out still ends e's race. */
+static void hold_due_now(dns_entry *e, uint64_t now, int detach) {
+    if (e->hold) {
+        dns_hold *h = &holds[e->hold - 1];
+        h->forced = 1;
+        if (h->due > now) h->due = now;
+        if (detach) {
+            h->entry = -1;
+            e->hold = 0;
+        }
+    }
+}
+
+/* A HOLD verdict whose packet never came (dns_hold_put not called): the slot
+ * is freed and the race ends as if the answer had been sent. */
+static void unreserve(void) {
+    if (reserved >= 0) {
+        dns_hold *h = &holds[reserved];
+        if (h->entry >= 0) {
+            table[h->entry].hold = 0;
+            table[h->entry].answered = 1;
+        }
+        memset(h, 0, sizeof(*h));
+        reserved = -1;
+    }
+}
+
+/* The race threw the held answer away: never delivered. */
+static void hold_discard(dns_entry *e) {
+    if (e->hold) {
+        memset(&holds[e->hold - 1], 0, sizeof(dns_hold));
+        e->hold = 0;
+    }
+}
+
+void dns_set_hold(int on) { hold_on = on ? 1 : 0; }
+
+int dns_hold_put(const void *pkt, unsigned len, const void *meta, unsigned mlen) {
+    dns_hold *h;
+    if (reserved < 0) return 0;
+    if (!pkt || len == 0 || len > DNS_HOLD_PKT || mlen > DNS_HOLD_META || (mlen && !meta)) {
+        unreserve();                   /* cannot hold it: the race ends with this answer, sent now */
+        return 0;
+    }
+    h = &holds[reserved];
+    reserved = -1;
+    memcpy(h->pkt, pkt, len);
+    h->len = len;
+    if (mlen) memcpy(h->meta, meta, mlen);
+    h->mlen = mlen;
+    h->filled = 1;
+    n_held++;
+    return 1;
+}
+
+int dns_hold_take_due(uint64_t now, void *pkt, unsigned cap, unsigned *len,
+                      void *meta, unsigned mcap, unsigned *mlen) {
+    dns_hold *h = NULL;
+    for (int i = 0; i < DNS_HOLD_SLOTS; i++) {
+        dns_hold *c = &holds[i];
+        if (c->used && c->filled && c->due <= now && (!h || c->due < h->due)) h = c;
+    }
+    if (!h) return 0;
+    if (h->entry >= 0) {
+        dns_entry *e = &table[h->entry];
+        e->hold = 0;
+        e->answered = 1;
+        if (!h->forced && !e->asked_seen && now != UINT64_MAX) {
+            /* the window ran out and the asked resolver said nothing */
+            dns_resolver *r = resolver_get(h->server_ip, h->server_port, h->is_ipv6, now);
+            if (r->misses < 255) r->misses++;
+        }
+    }
+    if (h->len <= cap && h->mlen <= mcap) {
+        memcpy(pkt, h->pkt, h->len);
+        if (h->mlen) memcpy(meta, h->meta, h->mlen);
+        *len = h->len;
+        *mlen = h->mlen;
+    } else {
+        *len = 0;                      /* a caller buffer too small: nothing to send */
+        *mlen = 0;
+    }
+    memset(h, 0, sizeof(*h));
+    n_held_sent++;
+    return 1;
+}
+
+uint64_t dns_hold_next_due(void) {
+    uint64_t next = UINT64_MAX;
+    for (int i = 0; i < DNS_HOLD_SLOTS; i++)
+        if (holds[i].used && holds[i].filled && holds[i].due < next) next = holds[i].due;
+    return next;
+}
+
+void dns_hold_counts(unsigned long *held, unsigned long *delivered) {
+    if (held) *held = n_held;
+    if (delivered) *delivered = n_held_sent;
+}
+
+/* Reserves a slot for e's clean negative answer, or returns 0 (deliver now). */
+static int hold_reserve(dns_entry *e, unsigned int len, uint64_t now) {
+    dns_resolver *r;
+    uint64_t due, end = e->at + DNS_TTL_MS;
+    int slot = -1;
+    /* nothing to wait for when the program asked the clean resolver itself
+     * (its answers all count as the clean one's); 68: IPv4 with options, UDP */
+    if (!hold_on || e->asked_seen || len + 68 > DNS_HOLD_PKT ||
+        from_clean(e->server_ip, e->server_port, e->is_ipv6))
+        return 0;
+    r = resolver_find(e->server_ip, e->server_port, e->is_ipv6);
+    if (r && r->misses >= DNS_HOLD_SILENT) return 0;
+    due = now + hold_window(r);
+    if (due > end) due = end;
+    if (due <= now) return 0;
+    for (int i = 0; i < DNS_HOLD_SLOTS; i++)
+        if (!holds[i].used) { slot = i; break; }
+    if (slot < 0) return 0;
+    memset(&holds[slot], 0, sizeof(dns_hold));
+    holds[slot].used = 1;
+    holds[slot].entry = (int)(e - table);
+    holds[slot].due = due;
+    holds[slot].is_ipv6 = e->is_ipv6;
+    memcpy(holds[slot].server_ip, e->server_ip, sizeof(e->server_ip));
+    holds[slot].server_port = e->server_port;
+    e->hold = (uint8_t)(slot + 1);
+    reserved = slot;
+    return 1;
+}
 
 int dns_handle_outgoing(const uint32_t srcip[4], uint16_t srcport,
                         const uint32_t dstip[4], uint16_t dstport,
-                        const char *data, unsigned int len, uint8_t is_ipv6) {
+                        const char *data, unsigned int len, uint8_t is_ipv6, uint64_t now) {
     const unsigned char *m = (const unsigned char *)data;
-    ULONGLONG now = now_ms();
     dns_entry *e;
     if (!dns_is_dns_packet(data, len, 1)) return 0;
     e = insert(srcip, srcport, (uint16_t)rd16(m), is_ipv6, now);
+    if (e->used && e->hold) {
+        if (now - e->at <= DNS_TTL_MS && e->is_ipv6 == is_ipv6 && e->txid == rd16(m) &&
+            e->local_port == srcport && addr_eq(e->local_ip, srcip, is_ipv6) &&
+            e->server_port == dstport && addr_eq(e->server_ip, dstip, is_ipv6))
+            return 1;                  /* a retransmission: the race and its hold go on */
+        hold_due_now(e, now, 1);       /* replaced: the held answer is due now */
+    }
     memset(e, 0, sizeof(*e));
     e->used = 1;
     e->is_ipv6 = is_ipv6;
@@ -250,36 +465,42 @@ static void fill(conntrack_info_t *ci, const dns_entry *e) {
 
 int dns_handle_incoming(const uint32_t local_ip[4], uint16_t local_port,
                         const char *data, unsigned int len,
-                        conntrack_info_t *ci, uint8_t is_ipv6) {
+                        conntrack_info_t *ci, uint8_t is_ipv6, uint64_t now) {
     dns_entry *e;
     if (!dns_is_dns_packet(data, len, 0)) return 0;
-    e = find(local_ip, local_port, (uint16_t)rd16((const unsigned char *)data), is_ipv6, now_ms());
+    e = find(local_ip, local_port, (uint16_t)rd16((const unsigned char *)data), is_ipv6, now);
     if (!e) return 0;
     fill(ci, e);
     e->answered = 1;
     return 1;
 }
 
-static int from_clean(const uint32_t ip[4], uint16_t port, int v6) {
-    return v6 ? (port == clean_v6_port && !memcmp(ip, clean_v6, 16))
-              : (port == clean_v4_port && ip[0] == clean_v4);
-}
-
 int dns_handle_incoming_hybrid(const uint32_t local_ip[4], uint16_t local_port,
                                const uint32_t remote_ip[4], uint16_t remote_port,
                                const char *data, unsigned int len,
-                               conntrack_info_t *ci, uint8_t is_ipv6) {
+                               conntrack_info_t *ci, uint8_t is_ipv6, uint64_t now) {
     dns_entry *e;
+    unreserve();
     if (!dns_is_dns_packet(data, len, 0)) return DNS_IN_NOT_OURS;
-    e = find(local_ip, local_port, (uint16_t)rd16((const unsigned char *)data), is_ipv6, now_ms());
+    e = find(local_ip, local_port, (uint16_t)rd16((const unsigned char *)data), is_ipv6, now);
     if (!e) return DNS_IN_NOT_OURS;
     if (from_clean(remote_ip, remote_port, is_ipv6)) {
-        /* The clean resolver's first answer always reaches the program, also
-         * NXDOMAIN or a private address: a name that does not exist (or a LAN
-         * name like plex.direct) must fail or resolve at once instead of
-         * waiting for Windows' DNS timeout. The caller decides about trust
-         * (payment learning skips answers that look forged). */
+        /* The clean resolver's first positive answer reaches the program at
+         * once, also a private address (a LAN name like plex.direct). A
+         * negative one (NXDOMAIN, NODATA, SERVFAIL...) waits for the asked
+         * resolver for a bounded time while that one has not answered (a VPN
+         * or split-DNS name only it knows); once the asked resolver answered
+         * with something forged - a censored or really nonexistent name - it
+         * is delivered at once, so such a name still fails fast. The caller
+         * decides about trust (payment learning skips forged-looking ones). */
         if (e->answered) return DNS_IN_DROP;
+        if (e->hold) {
+            if (is_negative(data, len)) return DNS_IN_DROP;   /* the held one stands */
+            hold_discard(e);                                  /* a positive one replaces it */
+        } else if (is_negative(data, len) && hold_reserve(e, len, now)) {
+            fill(ci, e);
+            return DNS_IN_HOLD;
+        }
         e->answered = 1;
         fill(ci, e);
         return DNS_IN_REWRITE;
@@ -290,8 +511,22 @@ int dns_handle_incoming_hybrid(const uint32_t local_ip[4], uint16_t local_port,
          * VPN, local filter - LAN addresses in its answer are legitimate:
          * local names must keep resolving. Error codes, block-list addresses,
          * 0/8, loopback and multicast stay forged for every resolver. */
-        if (e->answered || answer_forged(data, len, resolver_is_local(e->server_ip, e->is_ipv6)))
+        int forged = answer_forged(data, len, resolver_is_local(e->server_ip, e->is_ipv6));
+        dns_resolver *r = resolver_get(e->server_ip, e->server_port, e->is_ipv6, now);
+        r->misses = 0;                                    /* it is not silent */
+        if (!e->asked_seen) {
+            uint64_t t = now - e->at;
+            uint32_t sample = (uint32_t)(t > DNS_TTL_MS ? DNS_TTL_MS : t);
+            if (!sample) sample = 1;
+            r->srtt = r->srtt ? (3 * r->srtt + sample) / 4 : sample;
+            e->asked_seen = 1;
+        }
+        if (e->answered) return DNS_IN_DROP;              /* a late duplicate */
+        if (forged) {
+            hold_due_now(e, now, 0);                      /* a held clean answer is due now */
             return DNS_IN_DROP;                           /* the clean answer follows */
+        }
+        hold_discard(e);                                  /* beats a held clean negative */
         e->answered = 1;
         return DNS_IN_PASS;
     }
@@ -301,10 +536,10 @@ int dns_handle_incoming_hybrid(const uint32_t local_ip[4], uint16_t local_port,
 
 int dns_answer_matches(const uint32_t local_ip[4], uint16_t local_port,
                        const uint32_t remote_ip[4], uint16_t remote_port,
-                       const char *data, unsigned int len, uint8_t is_ipv6) {
+                       const char *data, unsigned int len, uint8_t is_ipv6, uint64_t now) {
     dns_entry *e;
     if (!dns_is_dns_packet(data, len, 0)) return 0;
-    e = find(local_ip, local_port, (uint16_t)rd16((const unsigned char *)data), is_ipv6, now_ms());
+    e = find(local_ip, local_port, (uint16_t)rd16((const unsigned char *)data), is_ipv6, now);
     return e && remote_port == e->server_port && addr_eq(remote_ip, e->server_ip, is_ipv6);
 }
 

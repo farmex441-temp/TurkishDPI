@@ -8,6 +8,10 @@
 static int fails;
 #define EXPECT(cond, what) do { if (!(cond)) { printf("FAIL: %s\n", what); fails++; } } while (0)
 
+/* The clock handed to dns.c (milliseconds). The tests before test_hold run
+ * with holding off and a fixed time, as the race behaved before holding. */
+static uint64_t T = 1000000;
+
 /* Builds a response: id, rcode, one question (discord.com) and one answer. */
 static int build(unsigned char *m, unsigned short id, int rcode, int type, const unsigned char *rdata, int rdlen) {
     static const unsigned char qname[] = { 7, 'd', 'i', 's', 'c', 'o', 'r', 'd', 3, 'c', 'o', 'm', 0 };
@@ -52,15 +56,440 @@ static void lan_answer_case(const uint32_t local[4], uint16_t lport, const uint3
     conntrack_info_t ci;
     int n;
     char msg[160];
-    EXPECT(dns_handle_outgoing(local, lport, resolver, p53, (const char *)q, 29, (uint8_t)v6), "tracked for edge");
+    EXPECT(dns_handle_outgoing(local, lport, resolver, p53, (const char *)q, 29, (uint8_t)v6, T), "tracked for edge");
     n = build(m, (unsigned short)(q[0] << 8 | q[1]), 0, 1, lan, 4);
     snprintf(msg, sizeof(msg), "%s: %s", what, accepted ? "accepted" : "strict (dropped)");
-    EXPECT(dns_handle_incoming_hybrid(local, lport, resolver, p53, (char *)m, (unsigned)n, &ci, (uint8_t)v6)
+    EXPECT(dns_handle_incoming_hybrid(local, lport, resolver, p53, (char *)m, (unsigned)n, &ci, (uint8_t)v6, T)
            == (accepted ? DNS_IN_PASS : DNS_IN_DROP), msg);
     n = build(m, (unsigned short)(q[0] << 8 | q[1]), 0, 1, real, 4);
     snprintf(msg, sizeof(msg), "%s: clean answer %s", what, accepted ? "dropped as duplicate" : "rewritten");
-    EXPECT(dns_handle_incoming_hybrid(local, lport, clean, cport, (char *)m, (unsigned)n, &ci, (uint8_t)v6)
+    EXPECT(dns_handle_incoming_hybrid(local, lport, clean, cport, (char *)m, (unsigned)n, &ci, (uint8_t)v6, T)
            == (accepted ? DNS_IN_DROP : DNS_IN_REWRITE), msg);
+}
+
+/* ================= holding a clean negative answer ================= */
+/* One question: a socket, a transaction id, the resolver it went to. Every
+ * case uses its own socket port, so cases do not share table entries. */
+typedef struct { uint32_t local[4], res[4]; uint16_t lport, rport; unsigned short id; int v6; } hq;
+
+static uint32_t g_clean[4], g_clean6[4];
+static uint16_t g_cport;
+
+static void hq_init(hq *q, const char *local, const char *res, unsigned short port, unsigned short id) {
+    memset(q, 0, sizeof(*q));
+    q->v6 = strchr(local, ':') != NULL;
+    inet_pton(q->v6 ? AF_INET6 : AF_INET, local, q->local);
+    inet_pton(q->v6 ? AF_INET6 : AF_INET, res, q->res);
+    q->lport = htons(port);
+    q->rport = htons(53);
+    q->id = id;
+}
+
+static int hq_ask_to(const hq *q, const uint32_t res[4], uint16_t rport, uint64_t now) {
+    unsigned char m[64] = { 0, 0, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0,
+                            8, 'i', 'n', 't', 'r', 'a', 'n', 'e', 't', 4, 'c', 'o', 'r', 'p', 0, 0, 1, 0, 1 };
+    m[0] = (unsigned char)(q->id >> 8);
+    m[1] = (unsigned char)q->id;
+    if (q->v6) m[28] = 28;
+    return dns_handle_outgoing(q->local, q->lport, res, rport, (char *)m, 31, (uint8_t)q->v6, now);
+}
+
+static int hq_ask(const hq *q, uint64_t now) { return hq_ask_to(q, q->res, q->rport, now); }
+
+/* An answer to q: rcode, and one A (4 bytes) / AAAA (16 bytes) record or none. */
+static int hq_msg(unsigned char *m, const hq *q, int rcode, const char *addr) {
+    unsigned char a[16];
+    int v6a = addr && strchr(addr, ':') != NULL;
+    if (addr) inet_pton(v6a ? AF_INET6 : AF_INET, addr, a);
+    return build(m, q->id, rcode, v6a || (!addr && q->v6) ? 28 : 1, addr ? a : NULL, v6a ? 16 : 4);
+}
+
+static uint8_t held_pkt[DNS_HOLD_PKT];
+
+/* The verdict for an answer from sender:sport. A HOLD is completed with
+ * dns_hold_put (packet: "HELD" + the transaction id, meta: the local port). */
+static int hq_answer_from(const hq *q, const uint32_t sender[4], uint16_t sport, int rcode, const char *addr,
+                          uint64_t now, conntrack_info_t *ci) {
+    unsigned char m[512];
+    conntrack_info_t c;
+    int n = hq_msg(m, q, rcode, addr);
+    int v = dns_handle_incoming_hybrid(q->local, q->lport, sender, sport, (char *)m, (unsigned)n,
+                                       ci ? ci : &c, (uint8_t)q->v6, now);
+    if (v == DNS_IN_HOLD) {
+        uint8_t pkt[6] = { 'H', 'E', 'L', 'D', (uint8_t)(q->id >> 8), (uint8_t)q->id };
+        EXPECT(dns_hold_put(pkt, sizeof(pkt), &q->lport, sizeof(q->lport)) == 1, "held answer stored");
+    }
+    return v;
+}
+
+static int hq_clean(const hq *q, int rcode, const char *addr, uint64_t now) {
+    return hq_answer_from(q, q->v6 ? g_clean6 : g_clean, g_cport, rcode, addr, now, NULL);
+}
+
+static int hq_sys(const hq *q, int rcode, const char *addr, uint64_t now) {
+    return hq_answer_from(q, q->res, q->rport, rcode, addr, now, NULL);
+}
+
+/* Takes one due answer; 1 and its transaction id in *id when there was one. */
+static int take(uint64_t now, unsigned short *id) {
+    unsigned len = 0, mlen = 0;
+    uint16_t port = 0;
+    int r = dns_hold_take_due(now, held_pkt, sizeof(held_pkt), &len, &port, sizeof(port), &mlen);
+    if (r) {
+        EXPECT(len == 6 && !memcmp(held_pkt, "HELD", 4) && mlen == sizeof(port), "the held packet comes back as stored");
+        if (id) *id = (unsigned short)(held_pkt[4] << 8 | held_pkt[5]);
+    }
+    return r;
+}
+
+/* Drains everything still held (each must come out exactly once). */
+static int drain(void) {
+    int n = 0;
+    while (take(UINT64_MAX, NULL)) n++;
+    return n;
+}
+
+static void test_hold(void) {
+    unsigned short id = 0;
+    unsigned long held0, sent0, held1, sent1;
+    unsigned port = 20000;
+    hq q;
+    uint64_t t;
+    conntrack_info_t ci;
+
+    inet_pton(AF_INET, "94.140.14.140", g_clean);
+    g_cport = htons(5353);
+    inet_pton(AF_INET6, "2a10:50c0::ad1:ff", g_clean6);
+    dns_set_clean(g_clean[0], g_cport, g_clean6, g_cport);
+    dns_set_hold(1);
+    T += 100000;                                   /* every earlier question has expired */
+    dns_hold_counts(&held0, &sent0);
+
+    /* --- the defect: a name only the system's resolver knows --- */
+    /* (a) a LAN resolver (router, local zone) answering with a LAN address */
+    hq_init(&q, "192.168.1.10", "192.168.1.254", (unsigned short)port++, 0x1001);
+    t = T;
+    EXPECT(hq_ask(&q, t), "a: tracked");
+    EXPECT(hq_clean(&q, 3, NULL, t + 20) == DNS_IN_HOLD, "a: clean NXDOMAIN held while the LAN resolver is silent");
+    EXPECT(dns_hold_next_due() == t + 20 + DNS_HOLD_DEF_MS, "a: due after the default window");
+    EXPECT(!take(t + 60, NULL), "a: nothing due yet");
+    EXPECT(hq_sys(&q, 0, "192.168.1.20", t + 60) == DNS_IN_PASS, "a: the LAN answer wins");
+    EXPECT(dns_hold_next_due() == UINT64_MAX && drain() == 0, "a: the held NXDOMAIN is never delivered");
+    EXPECT(hq_clean(&q, 3, NULL, t + 70) == DNS_IN_DROP, "a: a later clean answer is a duplicate");
+
+    /* (b) a public-looking VPN / corporate resolver with a public answer */
+    hq_init(&q, "192.168.1.10", "203.0.113.53", (unsigned short)port++, 0x1002);
+    t = T + 1000;
+    EXPECT(hq_ask(&q, t), "b: tracked");
+    EXPECT(hq_clean(&q, 3, NULL, t + 30) == DNS_IN_HOLD, "b: clean NXDOMAIN held");
+    EXPECT(hq_sys(&q, 0, "203.0.113.10", t + 180) == DNS_IN_PASS, "b: the VPN resolver's answer wins after 180 ms");
+    EXPECT(drain() == 0, "b: nothing delivered from the hold");
+    EXPECT(hq_sys(&q, 0, "203.0.113.10", t + 190) == DNS_IN_DROP, "b: a duplicate of the winner is dropped");
+
+    /* (b2) the same resolver answering with an RFC 1918 address: the existing
+     * forged rule (a public resolver may not answer with LAN addresses)
+     * applies - dropped, and the held NXDOMAIN is delivered at once */
+    hq_init(&q, "192.168.1.10", "203.0.113.53", (unsigned short)port++, 0x1003);
+    t = T + 2000;
+    EXPECT(hq_ask(&q, t), "b2: tracked");
+    EXPECT(hq_clean(&q, 3, NULL, t + 30) == DNS_IN_HOLD, "b2: held");
+    EXPECT(hq_sys(&q, 0, "10.20.30.40", t + 100) == DNS_IN_DROP, "b2: a public resolver's LAN answer is still forged");
+    EXPECT(take(t + 100, &id) && id == 0x1003, "b2: the held NXDOMAIN is due at once");
+    EXPECT(!take(UINT64_MAX, NULL), "b2: ... and comes out once");
+
+    /* (c) the ISP's resolver for a blocked name: a forged answer never wins
+     * and makes the held clean answer due at once */
+    {
+        static const struct { int rcode; const char *addr, *what; } forged[] = {
+            { 0, "195.175.254.2", "c1: block page" },
+            { 3, NULL, "c2: forged NXDOMAIN" },
+            { 2, NULL, "c3: SERVFAIL" },
+            { 5, NULL, "c4: REFUSED" },
+            { 0, "0.0.0.0", "c5: 0.0.0.0" },
+            { 0, "127.0.0.1", "c6: loopback" },
+        };
+        for (unsigned i = 0; i < sizeof(forged) / sizeof(forged[0]); i++) {
+            char msg[96];
+            hq_init(&q, "192.168.1.10", "195.175.39.39", (unsigned short)port++, (unsigned short)(0x1100 + i));
+            t = T + 3000 + 1000 * i;
+            EXPECT(hq_ask(&q, t), "c: tracked");
+            EXPECT(hq_clean(&q, 3, NULL, t + 30) == DNS_IN_HOLD, "c: clean NXDOMAIN held");
+            snprintf(msg, sizeof(msg), "%s from the asked resolver is dropped", forged[i].what);
+            EXPECT(hq_sys(&q, forged[i].rcode, forged[i].addr, t + 45) == DNS_IN_DROP, msg);
+            snprintf(msg, sizeof(msg), "%s: held NXDOMAIN delivered at once", forged[i].what);
+            EXPECT(take(t + 45, &id) && id == 0x1100 + i, msg);
+            EXPECT(!take(UINT64_MAX, NULL), "c: delivered exactly once");
+            EXPECT(hq_sys(&q, 0, "203.0.113.10", t + 60) == DNS_IN_DROP, "c: a later asked answer loses (race over)");
+            EXPECT(hq_clean(&q, 3, NULL, t + 60) == DNS_IN_DROP, "c: a later clean answer loses");
+        }
+    }
+    /* (c') the usual order on a Turkish line: the ISP's forged answer comes
+     * first; the clean negative answer is then delivered without any wait */
+    hq_init(&q, "192.168.1.10", "195.175.39.39", (unsigned short)port++, 0x1200);
+    t = T + 10000;
+    EXPECT(hq_ask(&q, t), "c': tracked");
+    EXPECT(hq_sys(&q, 3, NULL, t + 8) == DNS_IN_DROP, "c': ISP NXDOMAIN dropped");
+    EXPECT(hq_clean(&q, 3, NULL, t + 40) == DNS_IN_REWRITE, "c': clean NXDOMAIN delivered at once (no hold)");
+    /* a blocked name that exists: block page first, clean positive at once */
+    hq_init(&q, "192.168.1.10", "195.175.39.39", (unsigned short)port++, 0x1201);
+    EXPECT(hq_ask(&q, t), "c'': tracked");
+    EXPECT(hq_sys(&q, 0, "195.175.254.2", t + 8) == DNS_IN_DROP, "c'': block page dropped");
+    EXPECT(hq_clean(&q, 0, "162.159.137.232", t + 40) == DNS_IN_REWRITE, "c'': clean answer delivered");
+    /* clean positive first: never held, the ISP's block page later dropped */
+    hq_init(&q, "192.168.1.10", "195.175.39.39", (unsigned short)port++, 0x1202);
+    EXPECT(hq_ask(&q, t), "c''': tracked");
+    EXPECT(hq_clean(&q, 0, "162.159.137.232", t + 5) == DNS_IN_REWRITE, "c''': a positive clean answer is never held");
+    EXPECT(hq_sys(&q, 0, "195.175.254.2", t + 8) == DNS_IN_DROP, "c''': the late block page dropped");
+
+    /* (d) the asked resolver never answers: released when the window ends,
+     * with no further packet (the caller polls dns_hold_next_due) */
+    hq_init(&q, "192.168.1.10", "198.51.100.1", (unsigned short)port++, 0x1300);
+    t = T + 20000;
+    EXPECT(hq_ask(&q, t), "d: tracked");
+    EXPECT(hq_clean(&q, 3, NULL, t + 40) == DNS_IN_HOLD, "d: held");
+    EXPECT(dns_hold_next_due() == t + 40 + DNS_HOLD_DEF_MS, "d: due after the default window");
+    EXPECT(!take(t + 40 + DNS_HOLD_DEF_MS - 1, NULL), "d: not 1 ms early");
+    EXPECT(take(t + 40 + DNS_HOLD_DEF_MS, &id) && id == 0x1300, "d: released when due");
+    EXPECT(!take(UINT64_MAX, NULL), "d: released exactly once");
+    EXPECT(hq_sys(&q, 0, "203.0.113.10", t + 900) == DNS_IN_DROP, "d: a very late system answer is dropped");
+
+    /* --- the window adapts to the asked resolver's answer time --- */
+    /* 198.51.100.1 answered once, after 900 ms (case d): 3 * 900 + 100 -> the 1000 ms cap */
+    hq_init(&q, "192.168.1.10", "198.51.100.1", (unsigned short)port++, 0x1400);
+    t = T + 30000;
+    EXPECT(hq_ask(&q, t), "w: tracked");
+    EXPECT(hq_clean(&q, 3, NULL, t + 10) == DNS_IN_HOLD, "w: held");
+    EXPECT(dns_hold_next_due() == t + 10 + DNS_HOLD_MAX_MS, "w: slow resolver -> the 1000 ms cap");
+    EXPECT(hq_sys(&q, 0, "203.0.113.11", t + 20) == DNS_IN_PASS, "w: answer within the window wins");
+    /* a fast resolver (20 ms): 3 * 20 + 100 = 160 -> the 250 ms floor */
+    hq_init(&q, "192.168.1.10", "198.51.100.2", (unsigned short)port++, 0x1401);
+    t = T + 31000;
+    EXPECT(hq_ask(&q, t), "w2: tracked");
+    EXPECT(hq_sys(&q, 0, "203.0.113.12", t + 20) == DNS_IN_PASS, "w2: fast answer");
+    q.id = 0x1402;
+    EXPECT(hq_ask(&q, t + 100), "w2: next question");
+    EXPECT(hq_clean(&q, 3, NULL, t + 110) == DNS_IN_HOLD, "w2: held");
+    EXPECT(dns_hold_next_due() == t + 110 + DNS_HOLD_MIN_MS, "w2: fast resolver -> the 250 ms floor");
+    EXPECT(take(t + 110 + DNS_HOLD_MIN_MS, NULL), "w2: released at the floor");
+    /* a 100 ms resolver: 3 * 100 + 100 = 400 ms */
+    hq_init(&q, "192.168.1.10", "198.51.100.3", (unsigned short)port++, 0x1403);
+    t = T + 32000;
+    EXPECT(hq_ask(&q, t), "w3: tracked");
+    EXPECT(hq_sys(&q, 0, "203.0.113.13", t + 100) == DNS_IN_PASS, "w3: answer after 100 ms");
+    q.id = 0x1404;
+    EXPECT(hq_ask(&q, t + 200), "w3: next question");
+    EXPECT(hq_clean(&q, 3, NULL, t + 210) == DNS_IN_HOLD, "w3: held");
+    EXPECT(dns_hold_next_due() == t + 210 + 400, "w3: 3 * srtt + 100");
+    EXPECT(drain() == 1, "w3: drained");
+
+    /* --- a silent resolver stops costing time after DNS_HOLD_SILENT misses --- */
+    {
+        uint64_t ts = T + 40000;
+        for (int i = 0; i < DNS_HOLD_SILENT; i++) {
+            hq_init(&q, "192.168.1.10", "198.51.100.9", (unsigned short)port++, (unsigned short)(0x1500 + i));
+            EXPECT(hq_ask(&q, ts), "s: tracked");
+            EXPECT(hq_clean(&q, 3, NULL, ts + 10) == DNS_IN_HOLD, "s: held while not known silent");
+            EXPECT(take(ts + 10 + DNS_HOLD_DEF_MS, NULL), "s: ran out");
+            ts += 1000;
+        }
+        hq_init(&q, "192.168.1.10", "198.51.100.9", (unsigned short)port++, 0x1510);
+        EXPECT(hq_ask(&q, ts), "s: tracked");
+        EXPECT(hq_clean(&q, 3, NULL, ts + 10) == DNS_IN_REWRITE, "s: silent resolver: delivered at once");
+        /* it answers something again (even forged): holding resumes */
+        q.id = 0x1511;
+        EXPECT(hq_ask(&q, ts + 100), "s: tracked");
+        EXPECT(hq_sys(&q, 3, NULL, ts + 120) == DNS_IN_DROP, "s: it answers (forged NXDOMAIN)");
+        q.id = 0x1512;
+        EXPECT(hq_ask(&q, ts + 200), "s: tracked");
+        EXPECT(hq_clean(&q, 3, NULL, ts + 210) == DNS_IN_HOLD, "s: holding again once it answered");
+        EXPECT(drain() == 1, "s: drained");
+        /* forced releases (forged answer, shutdown) are not misses */
+    }
+
+    /* --- retransmissions, replacement, several questions --- */
+    /* the same question again to the same resolver: the hold goes on */
+    hq_init(&q, "192.168.1.10", "203.0.113.53", (unsigned short)port++, 0x1600);
+    t = T + 50000;
+    EXPECT(hq_ask(&q, t), "r: tracked");
+    EXPECT(hq_clean(&q, 3, NULL, t + 30) == DNS_IN_HOLD, "r: held");
+    {
+        uint64_t due = dns_hold_next_due();
+        EXPECT(hq_ask(&q, t + 200), "r: retransmission tracked");
+        EXPECT(dns_hold_next_due() == due, "r: the retransmission keeps the deadline");
+    }
+    EXPECT(hq_clean(&q, 3, NULL, t + 230) == DNS_IN_DROP, "r: clean answer to the retransmission is a duplicate");
+    EXPECT(hq_sys(&q, 0, "203.0.113.10", t + 300) == DNS_IN_PASS, "r: the system answer still wins");
+    EXPECT(drain() == 0, "r: nothing delivered from the hold");
+    /* a clean positive answer (to a retransmission) replaces a held negative */
+    hq_init(&q, "192.168.1.10", "203.0.113.53", (unsigned short)port++, 0x1601);
+    EXPECT(hq_ask(&q, t), "r2: tracked");
+    EXPECT(hq_clean(&q, 2, NULL, t + 30) == DNS_IN_HOLD, "r2: clean SERVFAIL held");
+    EXPECT(hq_answer_from(&q, g_clean, g_cport, 0, "162.159.137.232", t + 60, &ci) == DNS_IN_REWRITE,
+           "r2: a clean positive replaces the held SERVFAIL");
+    EXPECT(ci.dstip[0] == q.res[0] && ci.dstport == q.rport && ci.srcport == q.lport, "r2: rewrite targets the asked resolver");
+    EXPECT(drain() == 0, "r2: the held SERVFAIL is never delivered");
+    EXPECT(hq_sys(&q, 0, "203.0.113.10", t + 90) == DNS_IN_DROP, "r2: the system answer is now late");
+    /* the same socket and id asking another resolver: the held answer is due now */
+    hq_init(&q, "192.168.1.10", "203.0.113.53", (unsigned short)port++, 0x1602);
+    EXPECT(hq_ask(&q, t), "r3: tracked");
+    EXPECT(hq_clean(&q, 3, NULL, t + 30) == DNS_IN_HOLD, "r3: held");
+    {
+        uint32_t other[4] = { 0 };
+        inet_pton(AF_INET, "203.0.113.54", other);
+        EXPECT(hq_ask_to(&q, other, q.rport, t + 100), "r3: asked another resolver");
+    }
+    EXPECT(take(t + 100, &id) && id == 0x1602, "r3: the held answer of the replaced question is due at once");
+    EXPECT(!take(UINT64_MAX, NULL), "r3: exactly once");
+    /* several questions in flight, each with its own hold */
+    {
+        hq a, b;
+        hq_init(&a, "192.168.1.10", "203.0.113.53", (unsigned short)port++, 0x1700);
+        hq_init(&b, "192.168.1.10", "203.0.113.53", (unsigned short)port++, 0x1701);
+        t = T + 60000;
+        EXPECT(hq_ask(&a, t) && hq_ask(&b, t + 1), "m: two tracked");
+        EXPECT(hq_clean(&a, 3, NULL, t + 20) == DNS_IN_HOLD && hq_clean(&b, 0, NULL, t + 21) == DNS_IN_HOLD,
+               "m: NXDOMAIN and NODATA both held");
+        EXPECT(hq_sys(&b, 0, "203.0.113.20", t + 50) == DNS_IN_PASS, "m: b's answer wins");
+        EXPECT(take(UINT64_MAX, &id) && id == 0x1700, "m: only a's hold is left");
+        EXPECT(!take(UINT64_MAX, NULL), "m: and it came out once");
+    }
+    /* earliest due first */
+    {
+        hq a, b;
+        hq_init(&a, "192.168.1.10", "203.0.113.53", (unsigned short)port++, 0x1710);
+        hq_init(&b, "192.168.1.10", "203.0.113.53", (unsigned short)port++, 0x1711);
+        t = T + 61000;
+        EXPECT(hq_ask(&a, t) && hq_ask(&b, t), "o: tracked");
+        EXPECT(hq_clean(&b, 3, NULL, t + 10) == DNS_IN_HOLD && hq_clean(&a, 3, NULL, t + 20) == DNS_IN_HOLD, "o: held");
+        EXPECT(take(UINT64_MAX, &id) && id == 0x1711, "o: the earlier one first");
+        EXPECT(take(UINT64_MAX, &id) && id == 0x1710, "o: then the later one");
+    }
+    /* a clean NODATA (AAAA of an IPv4-only name) and the system's NODATA:
+     * the system's empty answer is trusted as before and wins */
+    hq_init(&q, "fd00::10", "2001:db8::53", (unsigned short)port++, 0x1720);
+    t = T + 62000;
+    EXPECT(hq_ask(&q, t), "n: v6 tracked");
+    EXPECT(hq_clean(&q, 0, NULL, t + 10) == DNS_IN_HOLD, "n: clean NODATA (AAAA) held");
+    EXPECT(hq_sys(&q, 0, NULL, t + 30) == DNS_IN_PASS, "n: the system's NODATA wins");
+    EXPECT(drain() == 0, "n: nothing delivered from the hold");
+    /* IPv6: a VPN-only AAAA name */
+    q.id = 0x1721;
+    EXPECT(hq_ask(&q, t + 100), "n2: tracked");
+    EXPECT(hq_clean(&q, 3, NULL, t + 110) == DNS_IN_HOLD, "n2: v6 clean NXDOMAIN held");
+    EXPECT(hq_sys(&q, 0, "2001:db8::10", t + 200) == DNS_IN_PASS, "n2: the AAAA answer wins");
+    /* the clean resolver down: a SERVFAIL from it no longer beats the system answer */
+    hq_init(&q, "192.168.1.10", "195.175.39.39", (unsigned short)port++, 0x1730);
+    EXPECT(hq_ask(&q, t), "f: tracked");
+    EXPECT(hq_clean(&q, 2, NULL, t + 5) == DNS_IN_HOLD, "f: clean SERVFAIL held");
+    EXPECT(hq_sys(&q, 0, "203.0.113.30", t + 15) == DNS_IN_PASS, "f: the system answer gets through");
+    EXPECT(drain() == 0, "f: the SERVFAIL is never delivered");
+
+    /* --- limits --- */
+    /* the program asked the clean resolver itself: nothing to wait for */
+    {
+        hq c;
+        hq_init(&c, "192.168.1.10", "94.140.14.140", (unsigned short)port++, 0x1800);
+        c.rport = g_cport;
+        EXPECT(hq_ask(&c, t), "l: tracked");
+        EXPECT(hq_clean(&c, 3, NULL, t + 5) == DNS_IN_REWRITE, "l: asked = clean: delivered at once");
+    }
+    /* every hold slot taken: delivered at once */
+    t = T + 70000;
+    for (int i = 0; i < DNS_HOLD_SLOTS; i++) {
+        hq_init(&q, "192.168.1.10", "203.0.113.53", (unsigned short)port++, (unsigned short)(0x1900 + i));
+        EXPECT(hq_ask(&q, t), "l2: tracked");
+        EXPECT(hq_clean(&q, 3, NULL, t + 5) == DNS_IN_HOLD, "l2: held");
+    }
+    hq_init(&q, "192.168.1.10", "203.0.113.53", (unsigned short)port++, 0x1950);
+    EXPECT(hq_ask(&q, t), "l2: tracked");
+    EXPECT(hq_clean(&q, 3, NULL, t + 5) == DNS_IN_REWRITE, "l2: no free slot: delivered at once");
+    EXPECT(drain() == DNS_HOLD_SLOTS, "l2: shutdown releases every held answer once");
+    /* a packet that does not fit: dns_hold_put says no, the race is over */
+    hq_init(&q, "192.168.1.10", "203.0.113.53", (unsigned short)port++, 0x1960);
+    t = T + 71000;
+    EXPECT(hq_ask(&q, t), "l3: tracked");
+    {
+        unsigned char m[512];
+        int n = hq_msg(m, &q, 3, NULL);
+        static uint8_t big[DNS_HOLD_PKT + 1];
+        EXPECT(dns_handle_incoming_hybrid(q.local, q.lport, g_clean, g_cport, (char *)m, (unsigned)n, &ci, 0, t + 5) ==
+               DNS_IN_HOLD, "l3: hold verdict");
+        EXPECT(dns_hold_put(big, sizeof(big), NULL, 0) == 0, "l3: too large: not held");
+        EXPECT(dns_hold_put(big, 10, NULL, 0) == 0, "l3: no HOLD pending: put refuses");
+    }
+    EXPECT(dns_hold_next_due() == UINT64_MAX, "l3: nothing held");
+    EXPECT(hq_sys(&q, 0, "203.0.113.10", t + 30) == DNS_IN_DROP, "l3: race over: the system answer is late");
+    /* a HOLD verdict whose put never came is undone by the next verdict */
+    hq_init(&q, "192.168.1.10", "203.0.113.53", (unsigned short)port++, 0x1961);
+    EXPECT(hq_ask(&q, t), "l4: tracked");
+    {
+        unsigned char m[512];
+        int n = hq_msg(m, &q, 3, NULL);
+        EXPECT(dns_handle_incoming_hybrid(q.local, q.lport, g_clean, g_cport, (char *)m, (unsigned)n, &ci, 0, t + 5) ==
+               DNS_IN_HOLD, "l4: hold verdict");
+    }
+    EXPECT(hq_sys(&q, 0, "203.0.113.10", t + 30) == DNS_IN_DROP && dns_hold_next_due() == UINT64_MAX,
+           "l4: the unfinished hold is dropped, nothing leaks");
+    /* a question whose clean answer comes late: the hold never outlives it */
+    hq_init(&q, "192.168.1.10", "203.0.113.53", (unsigned short)port++, 0x1962);
+    t = T + 72000;
+    EXPECT(hq_ask(&q, t), "l5: tracked");
+    EXPECT(hq_clean(&q, 3, NULL, t + 5800) == DNS_IN_HOLD, "l5: held");
+    EXPECT(dns_hold_next_due() == t + 6000, "l5: due when the question expires");
+    EXPECT(drain() == 1, "l5: drained");
+    /* the table replacing an entry whose answer is held: due now, not lost */
+    hq_init(&q, "192.168.1.10", "203.0.113.53", (unsigned short)port++, 0x1970);
+    t = T + 80000;
+    EXPECT(hq_ask(&q, t), "e: tracked");
+    EXPECT(hq_clean(&q, 3, NULL, t + 1) == DNS_IN_HOLD, "e: held");
+    {
+        hq f;
+        int got = 0;
+        hq_init(&f, "192.168.1.11", "203.0.113.53", 1, 0);
+        for (unsigned i = 0; i < 40000 && !got; i++) {
+            f.lport = htons((unsigned short)(1 + i % 60000));
+            f.id = (unsigned short)(i * 7919u);
+            hq_ask(&f, t + 2);
+            got = dns_hold_next_due() <= t + 2;
+        }
+        EXPECT(got, "e: flooding the table replaced the held entry, its answer became due at once");
+        EXPECT(take(t + 2, &id) && id == 0x1970, "e: released");
+        EXPECT(!take(UINT64_MAX, NULL), "e: exactly once");
+    }
+    /* holding off: the old behaviour */
+    dns_set_hold(0);
+    hq_init(&q, "192.168.1.10", "203.0.113.53", (unsigned short)port++, 0x1980);
+    t = T + 90000;
+    EXPECT(hq_ask(&q, t), "off: tracked");
+    EXPECT(hq_clean(&q, 3, NULL, t + 5) == DNS_IN_REWRITE, "off: delivered at once");
+    EXPECT(hq_sys(&q, 0, "203.0.113.10", t + 20) == DNS_IN_DROP, "off: the system answer loses");
+
+    dns_hold_counts(&held1, &sent1);
+    EXPECT(held1 >= held0 && sent1 <= held1 - held0 + sent0, "counts: never more delivered than held");
+    T += 200000;
+}
+
+/* --dns-block-ip: a full list says so instead of dropping silently */
+static void test_block_list(void) {
+    char ip[32];
+    int added = 0, r = 1;
+    EXPECT(dns_add_block_ip("195.175.254.2") == 1, "built-in again: already listed");
+    for (int i = 0; i < 64 && r == 1; i++) {
+        snprintf(ip, sizeof(ip), "198.18.0.%d", i + 1);
+        r = dns_add_block_ip(ip);
+        if (r == 1) added++;
+    }
+    EXPECT(r == -1, "a full IPv4 list reports -1");
+    EXPECT(added == DNS_BLOCK_MAX - 2, "room for 32 IPv4 addresses (built-in + 10.1.2.3 + 30)");
+    EXPECT(dns_add_block_ip("198.18.0.1") == 1, "an address already listed is still reported as listed");
+    EXPECT(dns_add_block_ip("2001:db8::1") == 1, "IPv6 has its own list");
+    {
+        unsigned char m[512], a[4];
+        inet_pton(AF_INET, ip, a);           /* the one that did not fit */
+        EXPECT(!dns_answer_is_forged((char *)m, (unsigned)build(m, 1, 0, 1, a, 4)), "the refused address is not on the list");
+        inet_pton(AF_INET, "198.18.0.30", a);
+        EXPECT(dns_answer_is_forged((char *)m, (unsigned)build(m, 1, 0, 1, a, 4)), "a listed address is");
+    }
 }
 
 int main(void) {
@@ -98,17 +527,17 @@ int main(void) {
         dns_set_clean(clean[0], cport, v6, 0);
 
         /* 1) ISP answers first with a clean answer -> passes, clean answer later dropped */
-        EXPECT(dns_handle_outgoing(local, lport, isp, p53, (char *)q, 29, 0), "query tracked");
+        EXPECT(dns_handle_outgoing(local, lport, isp, p53, (char *)q, 29, 0, T), "query tracked");
         n = build(m, 0x1234, 0, 1, real, 4);
-        EXPECT(dns_handle_incoming_hybrid(local, lport, isp, p53, (char *)m, (unsigned)n, &ci, 0) == DNS_IN_PASS, "clean ISP answer passes");
-        EXPECT(dns_handle_incoming_hybrid(local, lport, clean, cport, (char *)m, (unsigned)n, &ci, 0) == DNS_IN_DROP, "late duplicate dropped");
+        EXPECT(dns_handle_incoming_hybrid(local, lport, isp, p53, (char *)m, (unsigned)n, &ci, 0, T) == DNS_IN_PASS, "clean ISP answer passes");
+        EXPECT(dns_handle_incoming_hybrid(local, lport, clean, cport, (char *)m, (unsigned)n, &ci, 0, T) == DNS_IN_DROP, "late duplicate dropped");
 
         /* 2) ISP forges -> dropped, clean answer rewritten to look like the ISP */
-        EXPECT(dns_handle_outgoing(local, lport, isp, p53, (char *)q, 29, 0), "query re-tracked on same port");
+        EXPECT(dns_handle_outgoing(local, lport, isp, p53, (char *)q, 29, 0, T), "query re-tracked on same port");
         n = build(m, 0x1234, 0, 1, blk, 4);
-        EXPECT(dns_handle_incoming_hybrid(local, lport, isp, p53, (char *)m, (unsigned)n, &ci, 0) == DNS_IN_DROP, "forged ISP answer dropped");
+        EXPECT(dns_handle_incoming_hybrid(local, lport, isp, p53, (char *)m, (unsigned)n, &ci, 0, T) == DNS_IN_DROP, "forged ISP answer dropped");
         n = build(m, 0x1234, 0, 1, real, 4);
-        EXPECT(dns_handle_incoming_hybrid(local, lport, clean, cport, (char *)m, (unsigned)n, &ci, 0) == DNS_IN_REWRITE, "clean answer rewritten");
+        EXPECT(dns_handle_incoming_hybrid(local, lport, clean, cport, (char *)m, (unsigned)n, &ci, 0, T) == DNS_IN_REWRITE, "clean answer rewritten");
         EXPECT(ci.dstip[0] == isp[0] && ci.dstport == p53 && ci.srcport == lport, "rewrite targets original resolver");
 
         /* 2b) a clean-looking answer from a third address neither wins the race
@@ -116,16 +545,16 @@ int main(void) {
         {
             uint32_t other[4] = { 0 };
             inet_pton(AF_INET, "10.9.9.9", other);
-            EXPECT(dns_handle_outgoing(local, lport, isp, p53, (char *)q, 29, 0), "tracked for 2b");
+            EXPECT(dns_handle_outgoing(local, lport, isp, p53, (char *)q, 29, 0, T), "tracked for 2b");
             n = build(m, 0x1234, 0, 1, real, 4);
-            EXPECT(dns_handle_incoming_hybrid(local, lport, other, p53, (char *)m, (unsigned)n, &ci, 0) == DNS_IN_PASS_OTHER,
+            EXPECT(dns_handle_incoming_hybrid(local, lport, other, p53, (char *)m, (unsigned)n, &ci, 0, T) == DNS_IN_PASS_OTHER,
                    "third-party answer is untrusted");
-            EXPECT(dns_handle_incoming_hybrid(local, lport, isp, p53, (char *)m, (unsigned)n, &ci, 0) == DNS_IN_PASS,
+            EXPECT(dns_handle_incoming_hybrid(local, lport, isp, p53, (char *)m, (unsigned)n, &ci, 0, T) == DNS_IN_PASS,
                    "resolver answer still wins after a third-party one");
             /* query tracking used without redirection */
-            EXPECT(dns_handle_outgoing(local, lport, isp, p53, (char *)q, 29, 0), "tracked for match");
-            EXPECT(dns_answer_matches(local, lport, isp, p53, (char *)m, (unsigned)n, 0), "answer matches its query");
-            EXPECT(!dns_answer_matches(local, lport, other, p53, (char *)m, (unsigned)n, 0), "other sender does not match");
+            EXPECT(dns_handle_outgoing(local, lport, isp, p53, (char *)q, 29, 0, T), "tracked for match");
+            EXPECT(dns_answer_matches(local, lport, isp, p53, (char *)m, (unsigned)n, 0, T), "answer matches its query");
+            EXPECT(!dns_answer_matches(local, lport, other, p53, (char *)m, (unsigned)n, 0, T), "other sender does not match");
             /* malformed answers are never trusted */
             n = build(m, 0x1234, 0, 1, real, 4);
             EXPECT(dns_answer_is_forged((char *)m, (unsigned)n - 2), "truncated answer is untrusted");
@@ -134,27 +563,27 @@ int main(void) {
         /* 2c) a name that does not exist: the network's NXDOMAIN is held back
          *     (it may be censorship), the clean resolver's NXDOMAIN gets through
          *     at once instead of the program waiting for a timeout */
-        EXPECT(dns_handle_outgoing(local, lport, isp, p53, (char *)q, 29, 0), "tracked for 2c");
+        EXPECT(dns_handle_outgoing(local, lport, isp, p53, (char *)q, 29, 0, T), "tracked for 2c");
         n = build(m, 0x1234, 3, 1, NULL, 0);
-        EXPECT(dns_handle_incoming_hybrid(local, lport, isp, p53, (char *)m, (unsigned)n, &ci, 0) == DNS_IN_DROP,
+        EXPECT(dns_handle_incoming_hybrid(local, lport, isp, p53, (char *)m, (unsigned)n, &ci, 0, T) == DNS_IN_DROP,
                "network NXDOMAIN held back");
-        EXPECT(dns_handle_incoming_hybrid(local, lport, clean, cport, (char *)m, (unsigned)n, &ci, 0) == DNS_IN_REWRITE,
+        EXPECT(dns_handle_incoming_hybrid(local, lport, clean, cport, (char *)m, (unsigned)n, &ci, 0, T) == DNS_IN_REWRITE,
                "clean NXDOMAIN delivered");
-        EXPECT(dns_handle_incoming_hybrid(local, lport, clean, cport, (char *)m, (unsigned)n, &ci, 0) == DNS_IN_DROP,
+        EXPECT(dns_handle_incoming_hybrid(local, lport, clean, cport, (char *)m, (unsigned)n, &ci, 0, T) == DNS_IN_DROP,
                "clean duplicate dropped");
         /* a LAN-style name whose real answer is a private address */
-        EXPECT(dns_handle_outgoing(local, lport, isp, p53, (char *)q, 29, 0), "tracked for private");
+        EXPECT(dns_handle_outgoing(local, lport, isp, p53, (char *)q, 29, 0, T), "tracked for private");
         {
             unsigned char lan[4] = { 192, 168, 1, 50 };
             n = build(m, 0x1234, 0, 1, lan, 4);
         }
-        EXPECT(dns_handle_incoming_hybrid(local, lport, clean, cport, (char *)m, (unsigned)n, &ci, 0) == DNS_IN_REWRITE,
+        EXPECT(dns_handle_incoming_hybrid(local, lport, clean, cport, (char *)m, (unsigned)n, &ci, 0, T) == DNS_IN_REWRITE,
                "clean private answer delivered");
 
         /* 3) wrong transaction ID is not ours */
-        EXPECT(dns_handle_outgoing(local, lport, isp, p53, (char *)q, 29, 0), "tracked again");
+        EXPECT(dns_handle_outgoing(local, lport, isp, p53, (char *)q, 29, 0, T), "tracked again");
         n = build(m, 0x9999, 0, 1, real, 4);
-        EXPECT(dns_handle_incoming_hybrid(local, lport, isp, p53, (char *)m, (unsigned)n, &ci, 0) == DNS_IN_NOT_OURS, "foreign txid ignored");
+        EXPECT(dns_handle_incoming_hybrid(local, lport, isp, p53, (char *)m, (unsigned)n, &ci, 0, T) == DNS_IN_NOT_OURS, "foreign txid ignored");
 
         /* 4) local names: a resolver on the LAN/VPN answers with LAN addresses */
         {
@@ -169,11 +598,11 @@ int main(void) {
                 unsigned char a[4];
                 inet_pton(AF_INET, ok[i].resolver, res);
                 inet_pton(AF_INET, ok[i].answer, a);
-                EXPECT(dns_handle_outgoing(local, lport, res, p53, (char *)q, 29, 0), "tracked for local name");
+                EXPECT(dns_handle_outgoing(local, lport, res, p53, (char *)q, 29, 0, T), "tracked for local name");
                 n = build(m, 0x1234, 0, 1, a, 4);
-                EXPECT(dns_handle_incoming_hybrid(local, lport, res, p53, (char *)m, (unsigned)n, &ci, 0) == DNS_IN_PASS, ok[i].what);
+                EXPECT(dns_handle_incoming_hybrid(local, lport, res, p53, (char *)m, (unsigned)n, &ci, 0, T) == DNS_IN_PASS, ok[i].what);
                 n = build(m, 0x1234, 3, 1, NULL, 0);
-                EXPECT(dns_handle_incoming_hybrid(local, lport, clean, cport, (char *)m, (unsigned)n, &ci, 0) == DNS_IN_DROP,
+                EXPECT(dns_handle_incoming_hybrid(local, lport, clean, cport, (char *)m, (unsigned)n, &ci, 0, T) == DNS_IN_DROP,
                        "clean NXDOMAIN after a local answer is a late duplicate");
             }
         }
@@ -185,30 +614,30 @@ int main(void) {
             for (unsigned i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
                 unsigned char a[4];
                 inet_pton(AF_INET, bad[i], a);
-                EXPECT(dns_handle_outgoing(local, lport, isp, p53, (char *)q, 29, 0), "tracked for 4b");
+                EXPECT(dns_handle_outgoing(local, lport, isp, p53, (char *)q, 29, 0, T), "tracked for 4b");
                 n = build(m, 0x1234, 0, 1, a, 4);
-                EXPECT(dns_handle_incoming_hybrid(local, lport, isp, p53, (char *)m, (unsigned)n, &ci, 0) == DNS_IN_DROP,
+                EXPECT(dns_handle_incoming_hybrid(local, lport, isp, p53, (char *)m, (unsigned)n, &ci, 0, T) == DNS_IN_DROP,
                        bad[i]);
                 n = build(m, 0x1234, 0, 1, real, 4);
-                EXPECT(dns_handle_incoming_hybrid(local, lport, clean, cport, (char *)m, (unsigned)n, &ci, 0) == DNS_IN_REWRITE,
+                EXPECT(dns_handle_incoming_hybrid(local, lport, clean, cport, (char *)m, (unsigned)n, &ci, 0, T) == DNS_IN_REWRITE,
                        "clean answer rewritten after a LAN resolver's forged one");
                 EXPECT(ci.dstip[0] == isp[0] && ci.dstport == p53, "rewrite targets the LAN resolver");
             }
         }
         /* 4c) a LAN resolver's NXDOMAIN is still held back (the router may
          *     forward the ISP's censorship); the clean NXDOMAIN gets through */
-        EXPECT(dns_handle_outgoing(local, lport, isp, p53, (char *)q, 29, 0), "tracked for 4c");
+        EXPECT(dns_handle_outgoing(local, lport, isp, p53, (char *)q, 29, 0, T), "tracked for 4c");
         n = build(m, 0x1234, 3, 1, NULL, 0);
-        EXPECT(dns_handle_incoming_hybrid(local, lport, isp, p53, (char *)m, (unsigned)n, &ci, 0) == DNS_IN_DROP,
+        EXPECT(dns_handle_incoming_hybrid(local, lport, isp, p53, (char *)m, (unsigned)n, &ci, 0, T) == DNS_IN_DROP,
                "LAN resolver NXDOMAIN held back");
-        EXPECT(dns_handle_incoming_hybrid(local, lport, clean, cport, (char *)m, (unsigned)n, &ci, 0) == DNS_IN_REWRITE,
+        EXPECT(dns_handle_incoming_hybrid(local, lport, clean, cport, (char *)m, (unsigned)n, &ci, 0, T) == DNS_IN_REWRITE,
                "clean NXDOMAIN delivered after a LAN NXDOMAIN");
         /* 4d) malformed answers from a LAN resolver are still dropped */
         {
             unsigned char lan[4] = { 192, 168, 1, 20 };
-            EXPECT(dns_handle_outgoing(local, lport, isp, p53, (char *)q, 29, 0), "tracked for 4d");
+            EXPECT(dns_handle_outgoing(local, lport, isp, p53, (char *)q, 29, 0, T), "tracked for 4d");
             n = build(m, 0x1234, 0, 1, lan, 4);
-            EXPECT(dns_handle_incoming_hybrid(local, lport, isp, p53, (char *)m, (unsigned)n - 2, &ci, 0) == DNS_IN_DROP,
+            EXPECT(dns_handle_incoming_hybrid(local, lport, isp, p53, (char *)m, (unsigned)n - 2, &ci, 0, T) == DNS_IN_DROP,
                    "truncated LAN answer dropped");
             /* the public check itself is unchanged: a private address is
              * forged when the sender is unknown (payment learning relies on it) */
@@ -218,7 +647,7 @@ int main(void) {
             {
                 uint32_t other[4] = { 0 };
                 inet_pton(AF_INET, "192.168.1.2", other);
-                EXPECT(dns_handle_incoming_hybrid(local, lport, other, p53, (char *)m, (unsigned)n, &ci, 0) == DNS_IN_DROP,
+                EXPECT(dns_handle_incoming_hybrid(local, lport, other, p53, (char *)m, (unsigned)n, &ci, 0, T) == DNS_IN_DROP,
                        "third-party LAN answer still dropped");
             }
         }
@@ -229,12 +658,12 @@ int main(void) {
             uint32_t pub[4] = { 0 };
             unsigned char lan[4] = { 192, 168, 1, 20 };
             inet_pton(AF_INET, "195.175.39.39", pub);
-            EXPECT(dns_handle_outgoing(local, lport, pub, p53, (char *)q, 29, 0), "tracked for 4f");
+            EXPECT(dns_handle_outgoing(local, lport, pub, p53, (char *)q, 29, 0, T), "tracked for 4f");
             n = build(m, 0x1234, 0, 1, lan, 4);
-            EXPECT(dns_handle_incoming_hybrid(local, lport, pub, p53, (char *)m, (unsigned)n, &ci, 0) == DNS_IN_DROP,
+            EXPECT(dns_handle_incoming_hybrid(local, lport, pub, p53, (char *)m, (unsigned)n, &ci, 0, T) == DNS_IN_DROP,
                    "public resolver's private answer dropped");
             n = build(m, 0x1234, 3, 1, NULL, 0);
-            EXPECT(dns_handle_incoming_hybrid(local, lport, clean, cport, (char *)m, (unsigned)n, &ci, 0) == DNS_IN_REWRITE,
+            EXPECT(dns_handle_incoming_hybrid(local, lport, clean, cport, (char *)m, (unsigned)n, &ci, 0, T) == DNS_IN_REWRITE,
                    "clean answer rewritten after a public resolver's private one");
             EXPECT(ci.dstip[0] == pub[0], "rewrite targets the public resolver");
         }
@@ -245,11 +674,11 @@ int main(void) {
             uint32_t pub[4] = { 0 };
             unsigned char lan[4] = { 192, 168, 1, 20 };
             inet_pton(AF_INET, "8.8.8.8", pub);
-            EXPECT(dns_handle_outgoing(local, lport, pub, p53, (char *)q, 29, 0), "tracked for 4g");
+            EXPECT(dns_handle_outgoing(local, lport, pub, p53, (char *)q, 29, 0, T), "tracked for 4g");
             n = build(m, 0x1234, 0, 1, lan, 4);
-            EXPECT(dns_handle_incoming_hybrid(local, lport, isp, p53, (char *)m, (unsigned)n, &ci, 0) == DNS_IN_DROP,
+            EXPECT(dns_handle_incoming_hybrid(local, lport, isp, p53, (char *)m, (unsigned)n, &ci, 0, T) == DNS_IN_DROP,
                    "LAN sender cannot answer a public question with a LAN address");
-            EXPECT(dns_handle_incoming_hybrid(local, lport, pub, p53, (char *)m, (unsigned)n, &ci, 0) == DNS_IN_DROP,
+            EXPECT(dns_handle_incoming_hybrid(local, lport, pub, p53, (char *)m, (unsigned)n, &ci, 0, T) == DNS_IN_DROP,
                    "public resolver's LAN answer still dropped");
         }
         /* 4h) a CGNAT resolver (100.64/10) is usually the carrier's own one:
@@ -258,9 +687,9 @@ int main(void) {
             uint32_t cg[4] = { 0 };
             inet_pton(AF_INET, "100.64.0.1", cg);
             lan_answer_case(local, lport, cg, clean, cport, q, 0, 0, "CGNAT resolver answers a LAN name");
-            EXPECT(dns_handle_outgoing(local, lport, cg, p53, (char *)q, 29, 0), "tracked for 4h");
+            EXPECT(dns_handle_outgoing(local, lport, cg, p53, (char *)q, 29, 0, T), "tracked for 4h");
             n = build(m, 0x1234, 0, 1, real, 4);
-            EXPECT(dns_handle_incoming_hybrid(local, lport, clean, cport, (char *)m, (unsigned)n, &ci, 0) == DNS_IN_REWRITE &&
+            EXPECT(dns_handle_incoming_hybrid(local, lport, clean, cport, (char *)m, (unsigned)n, &ci, 0, T) == DNS_IN_REWRITE &&
                    ci.dstip[0] == cg[0], "rewrite targets the CGNAT resolver");
         }
         /* 4i) port check: the question went to 192.168.1.1:53; an answer from
@@ -270,12 +699,12 @@ int main(void) {
         {
             unsigned char lan[4] = { 192, 168, 1, 20 };
             uint16_t p5353 = htons(5353);
-            EXPECT(dns_handle_outgoing(local, lport, isp, p53, (char *)q, 29, 0), "tracked for 4i");
+            EXPECT(dns_handle_outgoing(local, lport, isp, p53, (char *)q, 29, 0, T), "tracked for 4i");
             n = build(m, 0x1234, 0, 1, lan, 4);
-            EXPECT(dns_handle_incoming_hybrid(local, lport, isp, p5353, (char *)m, (unsigned)n, &ci, 0) == DNS_IN_DROP,
+            EXPECT(dns_handle_incoming_hybrid(local, lport, isp, p5353, (char *)m, (unsigned)n, &ci, 0, T) == DNS_IN_DROP,
                    "LAN answer from the resolver's address but another port dropped");
             n = build(m, 0x1234, 0, 1, real, 4);
-            EXPECT(dns_handle_incoming_hybrid(local, lport, clean, cport, (char *)m, (unsigned)n, &ci, 0) == DNS_IN_REWRITE,
+            EXPECT(dns_handle_incoming_hybrid(local, lport, clean, cport, (char *)m, (unsigned)n, &ci, 0, T) == DNS_IN_REWRITE,
                    "race not ended by the wrong-port answer: clean answer rewritten");
             EXPECT(ci.dstip[0] == isp[0] && ci.dstport == p53, "rewrite targets 192.168.1.1:53");
         }
@@ -296,17 +725,17 @@ int main(void) {
          *     page in one message -> dropped, the clean answer rewritten */
         {
             unsigned char lan[4] = { 192, 168, 1, 20 };
-            EXPECT(dns_handle_outgoing(local, lport, isp, p53, (char *)q, 29, 0), "tracked for 4k");
+            EXPECT(dns_handle_outgoing(local, lport, isp, p53, (char *)q, 29, 0, T), "tracked for 4k");
             n = build2(m, 0x1234, lan, blk);
-            EXPECT(dns_handle_incoming_hybrid(local, lport, isp, p53, (char *)m, (unsigned)n, &ci, 0) == DNS_IN_DROP,
+            EXPECT(dns_handle_incoming_hybrid(local, lport, isp, p53, (char *)m, (unsigned)n, &ci, 0, T) == DNS_IN_DROP,
                    "LAN address plus block page from a LAN resolver dropped");
             n = build(m, 0x1234, 0, 1, real, 4);
-            EXPECT(dns_handle_incoming_hybrid(local, lport, clean, cport, (char *)m, (unsigned)n, &ci, 0) == DNS_IN_REWRITE,
+            EXPECT(dns_handle_incoming_hybrid(local, lport, clean, cport, (char *)m, (unsigned)n, &ci, 0, T) == DNS_IN_REWRITE,
                    "clean answer rewritten after a mixed answer");
             /* the second record is really parsed: two LAN addresses pass */
-            EXPECT(dns_handle_outgoing(local, lport, isp, p53, (char *)q, 29, 0), "tracked for 4k2");
+            EXPECT(dns_handle_outgoing(local, lport, isp, p53, (char *)q, 29, 0, T), "tracked for 4k2");
             n = build2(m, 0x1234, lan, lan);
-            EXPECT(dns_handle_incoming_hybrid(local, lport, isp, p53, (char *)m, (unsigned)n, &ci, 0) == DNS_IN_PASS,
+            EXPECT(dns_handle_incoming_hybrid(local, lport, isp, p53, (char *)m, (unsigned)n, &ci, 0, T) == DNS_IN_PASS,
                    "two LAN addresses from a LAN resolver pass");
         }
     }
@@ -332,25 +761,25 @@ int main(void) {
         /* Regression guards: the next two cases (ULA and link-local AAAA from
          * a ULA / link-local resolver) also passed before the local-resolver
          * rule - bad_v6 never rejected those addresses. */
-        EXPECT(dns_handle_outgoing(local6, lport, res6, p53, (char *)q, 29, 1), "v6 tracked");
+        EXPECT(dns_handle_outgoing(local6, lport, res6, p53, (char *)q, 29, 1, T), "v6 tracked");
         n = build(m, 0x4321, 0, 28, ula, 16);
-        EXPECT(dns_handle_incoming_hybrid(local6, lport, res6, p53, (char *)m, (unsigned)n, &ci, 1) == DNS_IN_PASS,
+        EXPECT(dns_handle_incoming_hybrid(local6, lport, res6, p53, (char *)m, (unsigned)n, &ci, 1, T) == DNS_IN_PASS,
                "ULA resolver answers a ULA address");
-        EXPECT(dns_handle_incoming_hybrid(local6, lport, clean6, cport, (char *)m, (unsigned)n, &ci, 1) == DNS_IN_DROP,
+        EXPECT(dns_handle_incoming_hybrid(local6, lport, clean6, cport, (char *)m, (unsigned)n, &ci, 1, T) == DNS_IN_DROP,
                "v6 clean late duplicate dropped");
 
-        EXPECT(dns_handle_outgoing(local6, lport, ll6, p53, (char *)q, 29, 1), "v6 tracked link-local");
+        EXPECT(dns_handle_outgoing(local6, lport, ll6, p53, (char *)q, 29, 1, T), "v6 tracked link-local");
         n = build(m, 0x4321, 0, 28, lla, 16);
-        EXPECT(dns_handle_incoming_hybrid(local6, lport, ll6, p53, (char *)m, (unsigned)n, &ci, 1) == DNS_IN_PASS,
+        EXPECT(dns_handle_incoming_hybrid(local6, lport, ll6, p53, (char *)m, (unsigned)n, &ci, 1, T) == DNS_IN_PASS,
                "link-local resolver answers a link-local address");
 
         /* an IPv4 private address in an A answer carried over IPv6 from a ULA resolver */
-        EXPECT(dns_handle_outgoing(local6, lport, res6, p53, (char *)q, 29, 1), "v6 tracked for A");
+        EXPECT(dns_handle_outgoing(local6, lport, res6, p53, (char *)q, 29, 1, T), "v6 tracked for A");
         {
             unsigned char lan[4] = { 192, 168, 1, 20 };
             n = build(m, 0x4321, 0, 1, lan, 4);
         }
-        EXPECT(dns_handle_incoming_hybrid(local6, lport, res6, p53, (char *)m, (unsigned)n, &ci, 1) == DNS_IN_PASS,
+        EXPECT(dns_handle_incoming_hybrid(local6, lport, res6, p53, (char *)m, (unsigned)n, &ci, 1, T) == DNS_IN_PASS,
                "ULA resolver answers a private A record");
 
         /* IPv6 range edges, each asked resolver answering A 192.168.1.20 */
@@ -367,35 +796,37 @@ int main(void) {
         }
 
         /* block page from a ULA resolver: dropped, clean rewritten */
-        EXPECT(dns_handle_outgoing(local6, lport, res6, p53, (char *)q, 29, 1), "v6 tracked for block");
+        EXPECT(dns_handle_outgoing(local6, lport, res6, p53, (char *)q, 29, 1, T), "v6 tracked for block");
         n = build(m, 0x4321, 0, 28, v6blk, 16);
-        EXPECT(dns_handle_incoming_hybrid(local6, lport, res6, p53, (char *)m, (unsigned)n, &ci, 1) == DNS_IN_DROP,
+        EXPECT(dns_handle_incoming_hybrid(local6, lport, res6, p53, (char *)m, (unsigned)n, &ci, 1, T) == DNS_IN_DROP,
                "ULA resolver's IPv6 block page dropped");
         n = build(m, 0x4321, 0, 28, v6real, 16);
-        EXPECT(dns_handle_incoming_hybrid(local6, lport, clean6, cport, (char *)m, (unsigned)n, &ci, 1) == DNS_IN_REWRITE,
+        EXPECT(dns_handle_incoming_hybrid(local6, lport, clean6, cport, (char *)m, (unsigned)n, &ci, 1, T) == DNS_IN_REWRITE,
                "v6 clean answer rewritten");
         EXPECT(!memcmp(ci.dstip, res6, 16) && ci.dstport == p53, "v6 rewrite targets the ULA resolver");
 
         /* a ULA resolver's NXDOMAIN is still held back */
-        EXPECT(dns_handle_outgoing(local6, lport, res6, p53, (char *)q, 29, 1), "v6 tracked for NX");
+        EXPECT(dns_handle_outgoing(local6, lport, res6, p53, (char *)q, 29, 1, T), "v6 tracked for NX");
         n = build(m, 0x4321, 3, 28, NULL, 0);
-        EXPECT(dns_handle_incoming_hybrid(local6, lport, res6, p53, (char *)m, (unsigned)n, &ci, 1) == DNS_IN_DROP,
+        EXPECT(dns_handle_incoming_hybrid(local6, lport, res6, p53, (char *)m, (unsigned)n, &ci, 1, T) == DNS_IN_DROP,
                "ULA resolver NXDOMAIN held back");
 
         /* public IPv6 resolver: unchanged - ULA AAAA was never forged and still
          * passes; a private A record is still forged */
-        EXPECT(dns_handle_outgoing(local6, lport, pub6, p53, (char *)q, 29, 1), "v6 tracked public");
+        EXPECT(dns_handle_outgoing(local6, lport, pub6, p53, (char *)q, 29, 1, T), "v6 tracked public");
         n = build(m, 0x4321, 0, 28, ula, 16);
-        EXPECT(dns_handle_incoming_hybrid(local6, lport, pub6, p53, (char *)m, (unsigned)n, &ci, 1) == DNS_IN_PASS,
+        EXPECT(dns_handle_incoming_hybrid(local6, lport, pub6, p53, (char *)m, (unsigned)n, &ci, 1, T) == DNS_IN_PASS,
                "public v6 resolver's ULA answer passes (as before)");
-        EXPECT(dns_handle_outgoing(local6, lport, pub6, p53, (char *)q, 29, 1), "v6 tracked public A");
+        EXPECT(dns_handle_outgoing(local6, lport, pub6, p53, (char *)q, 29, 1, T), "v6 tracked public A");
         {
             unsigned char lan[4] = { 10, 0, 0, 20 };
             n = build(m, 0x4321, 0, 1, lan, 4);
         }
-        EXPECT(dns_handle_incoming_hybrid(local6, lport, pub6, p53, (char *)m, (unsigned)n, &ci, 1) == DNS_IN_DROP,
+        EXPECT(dns_handle_incoming_hybrid(local6, lport, pub6, p53, (char *)m, (unsigned)n, &ci, 1, T) == DNS_IN_DROP,
                "public v6 resolver's private A answer dropped (as before)");
     }
+    test_hold();
+    test_block_list();
     printf(fails ? "%d failures\n" : "all passed\n", fails);
     return fails != 0;
 }
