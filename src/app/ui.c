@@ -1399,9 +1399,7 @@ static void apply_view(int hidden_ok) {
             if (!enable && g_hot == c->id) g_hot = 0;
             EnableWindow(c->hwnd, enable);
         }
-        /* not while the control runs a quiet call (btn_proc: its WS_VISIBLE is
-         * cleared for the moment; showing it would end the quiet drawing) */
-        if (!g_quiet[i]) ShowWindow(c->hwnd, show ? SW_SHOWNA : SW_HIDE);
+        ShowWindow(c->hwnd, show ? SW_SHOWNA : SW_HIDE);
     }
     ShowWindow(g_edit, g_page == PG_DETAILS ? SW_SHOWNA : SW_HIDE);
     a11y_update(&st);
@@ -2154,15 +2152,17 @@ static LRESULT CALLBACK edit_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
  * Contrast, or --sim-unthemed) the button would draw the system look. So for
  * these controls btn_proc answers WM_PAINT / WM_PRINTCLIENT itself, and every
  * message on which the classic button draws directly through GetDC (state,
- * focus, mouse, keyboard, text, enable, UI state, theme) runs with redraw
- * switched off (WM_SETREDRAW FALSE clears WS_VISIBLE, so a GetDC drawing has
- * an empty visible region) and the control is invalidated afterwards if
- * anything it shows may have changed. The control's behaviour (check state,
- * BN_CLICKED, focus, the state-change events for screen readers) is the
- * button's own. A control that is hidden is left alone (WM_SETREDRAW TRUE
- * would show it).
+ * focus, mouse, keyboard, text, enable, UI state, theme) runs with an empty
+ * window region: anything drawn then is clipped away, nothing of the system
+ * look reaches the screen. The control stays visible and keeps its size, so
+ * its behaviour (check state, BN_CLICKED, focus) and the events it raises for
+ * screen readers (state change -> UIA ToggleState / IsSelected, name, focus)
+ * are the button's own and unchanged. (WM_SETREDRAW FALSE would also hide the
+ * drawing, but it clears WS_VISIBLE and the button then raises no state-change
+ * event: the switch's new state would not be announced.) Afterwards the
+ * region is removed and the control invalidated if what it shows may have
+ * changed.
  */
-
 static void paint_custom(HWND h, HDC dc) {
     DRAWITEMSTRUCT d;
     LRESULT st = SendMessageW(h, BM_GETSTATE, 0, 0);
@@ -2214,18 +2214,21 @@ static LRESULT CALLBACK btn_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         paint_custom(h, (HDC)wp);
         return 0;
     }
-    if (!draws_directly(msg)) return btn_proc_inner(h, msg, wp, lp);
+    /* a mouse move draws only while the button holds the capture (pressed and
+     * dragged in / out); the other moves stay cheap (no region change) */
+    if (!draws_directly(msg) || (msg == WM_MOUSEMOVE && GetCapture() != h)) return btn_proc_inner(h, msg, wp, lp);
     i = (int)(c - g_ctl);
     if (g_quiet[i]++ == 0) {
-        g_quiet_on[i] = IsWindowVisible(h) != 0;
-        if (g_quiet_on[i]) CallWindowProcW(g_btn_proc, h, WM_SETREDRAW, FALSE, 0);
+        HRGN none = CreateRectRgn(0, 0, 0, 0);
+        g_quiet_on[i] = none && SetWindowRgn(h, none, FALSE);   /* the system owns the region now */
+        if (none && !g_quiet_on[i]) DeleteObject(none);
     }
     before = SendMessageW(h, BM_GETSTATE, 0, 0) | (IsWindowEnabled(h) ? 0x10000 : 0);
     r = btn_proc_inner(h, msg, wp, lp);
     after = SendMessageW(h, BM_GETSTATE, 0, 0) | (IsWindowEnabled(h) ? 0x10000 : 0);
     if (--g_quiet[i] == 0 && g_quiet_on[i]) {
         g_quiet_on[i] = 0;
-        CallWindowProcW(g_btn_proc, h, WM_SETREDRAW, TRUE, 0);
+        SetWindowRgn(h, NULL, FALSE);
         if (before != after || msg == WM_SETTEXT || msg == WM_UPDATEUISTATE || msg == WM_CHANGEUISTATE ||
             msg == WM_THEMECHANGED || msg == WM_SYSCOLORCHANGE || msg == WM_SETFONT)
             InvalidateRect(h, NULL, FALSE);
@@ -3516,6 +3519,12 @@ static int preview_sim_focus(const char *out) {
     fprintf(f, "focus after activation: %p '%s'\n", (void *)fh, u8(t, a, 600));
     fprintf(f, "announcements: %lu asked, %lu raised to a listening client, last '%s'\n", g_cnt_say, g_cnt_raised,
             u8(g_last_said, a, 600));
+    {
+        BOOL reader = FALSE;
+        SystemParametersInfoW(SPI_GETSCREENREADER, 0, &reader, 0);
+        fprintf(f, "screen reader flag=%d, uiautomationcore.dll loaded=%d, oleaut32.dll loaded=%d\n", reader != 0,
+                GetModuleHandleW(L"uiautomationcore.dll") != NULL, GetModuleHandleW(L"oleaut32.dll") != NULL);
+    }
     /* the focus rule (traypolicy.h): re-activation keeps the last focus, a
      * window shown by ui_show (tray, second start) or after being hidden
      * starts on the selected tab */
@@ -3598,6 +3607,18 @@ static int preview_sim_keys(const char *keys, const char *out) {
         wchar_t before[160];
         next = strchr(k, ',');
         if (next) *next++ = 0;
+        if (!strcmp(k, "HOVER")) {
+            /* 30 mouse moves over the focused control: what do they cost? */
+            HWND fc = GetFocus();
+            unsigned long p0 = g_cnt_paint, i0 = g_cnt_item;
+            for (int m = 0; m < 30 && fc; m++) {
+                PostMessageW(fc, WM_MOUSEMOVE, 0, MAKELPARAM(10 + m, 10));
+                pump_dlg();
+            }
+            UpdateWindow(g_wnd);
+            fprintf(f, "%-6s parent paints %lu, control draws %lu\n", k, g_cnt_paint - p0, g_cnt_item - i0);
+            continue;
+        }
         if (k[0] == 'P' && k[1] >= '0' && k[1] <= '2') {
             show_page(k[1] - '0');
             SetFocus(ctl(ID_TAB0 + g_page)->hwnd);
