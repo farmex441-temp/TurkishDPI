@@ -32,6 +32,21 @@ static void ip_of(uint32_t out[4], uint32_t w, int v6) {
     if (v6) { out[1] = w * 2654435761u; out[2] = w ^ 0x5a5a5a5au; out[3] = w + 17u; }
 }
 
+/* An independent restatement of "the asked resolver is itself local" (RFC 1918,
+ * 169.254/16, 127/8; fc00::/7, fe80::/10, ::1; not CGNAT 100.64/10): written
+ * from the documentation in dns.c, deliberately not shared with it. */
+static int resolver_local_model(const uint32_t ip[4], int v6) {
+    unsigned char a[16];
+    memcpy(a, ip, 16);
+    if (!v6)
+        return a[0] == 10 || a[0] == 127 || (a[0] == 192 && a[1] == 168) ||
+               (a[0] == 172 && a[1] >= 16 && a[1] <= 31) || (a[0] == 169 && a[1] == 254);
+    if ((a[0] & 0xFE) == 0xFC) return 1;
+    if (a[0] == 0xFE && (a[1] & 0xC0) == 0x80) return 1;
+    for (int i = 0; i < 15; i++) if (a[i]) return 0;
+    return a[15] == 1;
+}
+
 int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     enum { H = 14 };
     if (size < H) return 0;
@@ -145,7 +160,8 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
              * forged answer may still pass there; an unforged first one always */
             if (answered) FUZZ_CHECK(r == DNS_IN_DROP);
             else if (!forged) FUZZ_CHECK(r == DNS_IN_PASS);
-            else FUZZ_CHECK(r == DNS_IN_PASS || r == DNS_IN_DROP);
+            else if (resolver_local_model(resolver, v6)) FUZZ_CHECK(r == DNS_IN_PASS || r == DNS_IN_DROP);
+            else FUZZ_CHECK(r == DNS_IN_DROP);          /* a forged answer from a non-local resolver never passes */
             if (r == DNS_IN_PASS) { FUZZ_CHECK(dns_is_dns_packet(a, alen, 0)); answered = 1; }
         } else {
             FUZZ_CHECK(r == (forged ? DNS_IN_DROP : DNS_IN_PASS_OTHER));

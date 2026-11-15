@@ -125,7 +125,10 @@ def make_zip(files, method):
     bio = io.BytesIO()
     with zipfile.ZipFile(bio, "w", method) as z:
         for name, data in files:
-            z.writestr(name, data)
+            zi = zipfile.ZipInfo(name, date_time=(2026, 11, 15, 0, 0, 0))   # fixed: no current time in the output
+            zi.compress_type = method
+            zi.external_attr = 0o644 << 16
+            z.writestr(zi, data)
     return bio.getvalue()
 
 
@@ -200,8 +203,11 @@ def main():
     for flags in (1 | 4, 1 | 4 | 8, 1 | 4 | 16, 4, 1 | 2 | 4, 1 | 4 | 32):
         for order in (0, 2, 3):
             dn.append(nh(flags, len(q), order=order) + q + dns_answer())
-    dn.append(nh(1 | 4, len(q)) + q + dns_answer(ips=((192, 168, 1, 20),)))
-    dn.append(nh(1 | 4, len(q), resolver=0xC0A80101) + q + dns_answer(ips=((192, 168, 1, 20),)))
+    for order in (0, 1, 3, 4):          # the asked resolver answers first from order 1 on
+        dn.append(nh(1 | 4, len(q), order=order) + q + dns_answer(ips=((192, 168, 1, 20),)))          # public resolver, LAN answer
+        dn.append(nh(1 | 4, len(q), resolver=0xC0A80101, order=order) + q + dns_answer(ips=((192, 168, 1, 20),)))   # local resolver
+    dn.append(nh(1 | 4, len(q), order=1) + q + dns_answer(ips=((195, 175, 254, 2),)))               # block page from a public resolver
+    dn.append(nh(1 | 4, len(q), order=1) + q + dns_answer(ips=((127, 0, 0, 1),)))
     dn.append(nh(1 | 4, len(q)) + q + dns_answer(rcode=3, ips=()))
     dn.append(nh(1 | 4, len(q)) + q + dns_answer(ips=((195, 175, 254, 2),)))
     dn.append(nh(1 | 4, len(q)) + q + dns_answer(ips=((10, 0, 0, 1), (1, 2, 3, 4)), v6=bytes(range(16))))
@@ -217,6 +223,7 @@ def main():
     ex.append(bytes([5]) + u16(0) + dns_answer("garanti.com.tr", ips=((9, 9, 9, 9),), v6=bytes(range(16))))
     ex.append(bytes([0]) + u16(5) + b"a\x00b\ncd" + bytes(40))
     write(out, "fuzz_exclude", ex)
+    write(out, "fuzz_exclude_list", ex)
 
     # fuzz_updpkg: [mode][a][b] bytes
     exe = make_pe(False, 0x400, 0x0002000000010007)

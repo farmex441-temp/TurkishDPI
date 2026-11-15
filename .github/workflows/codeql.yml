@@ -45,11 +45,10 @@ jobs:
           languages: c-cpp
           build-mode: manual
           queries: security-extended
-          config: |
-            paths-ignore:
-              - tests
-              - third_party
-              - docs
+          # No paths-ignore: for compiled languages CodeQL analyses what the
+          # build step compiles, and path filters do not apply to them. The
+          # build below compiles only src/ (not tests/ or third_party/), so
+          # only src/ is analysed without any filter.
       - name: Build (cl /c every source)
         shell: cmd
         run: |

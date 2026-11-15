@@ -19,6 +19,7 @@ param(
     [string]$Corpus = ''
 )
 $ErrorActionPreference = 'Stop'
+$Seconds = [Math]::Min(180, [Math]::Max(10, $Seconds))   # bounded: a manual run cannot exceed the job timeout
 $Only = @($Only | ForEach-Object { $_ -split ',' } | Where-Object { $_ })   # -File passes "a,b" as one string
 $repo = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
 $out = Join-Path $repo 'build\fuzz-win'
@@ -44,7 +45,7 @@ $failed = 0
 foreach ($line in Get-Content (Join-Path $PSScriptRoot 'targets.txt')) {
     if ($line -match '^\s*(#|$)') { continue }
     $f = $line.Split('|')
-    $name = $f[0]; $srcs = $f[1]; $flags = $f[2]; $tw = $f[3]; $maxlen = $f[4]; $share = [int]$f[5]
+    $name = $f[0]; $srcs = $f[1]; $flags = $f[2]; $tw = $f[3]; $maxlen = $f[4]; $share = [int]$f[5]; $dictfile = if ($f.Count -gt 6) { $f[6] } else { '' }
     if ($Only.Count -and ($Only -notcontains $name)) { continue }
     if ($Mode -eq 'fuzz' -and $Where -eq 'windows' -and $tw -ne 'windows') { continue }
     $files = ($srcs.Split(' ') | ForEach-Object { '"' + (Join-Path $repo $_) + '"' }) -join ' '
@@ -73,7 +74,7 @@ foreach ($line in Get-Content (Join-Path $PSScriptRoot 'targets.txt')) {
     } else {
         $work = Join-Path $out "work-$name"
         New-Item -ItemType Directory -Force $work | Out-Null
-        $cmd = "cd /d `"$run`" && `"$exe`" -max_total_time=$([Math]::Max(5, [int]($Seconds * $share / 100))) -max_len=$maxlen -print_final_stats=1 -artifact_prefix=`"$art\$name-`" `"$work`" `"$seeds`""
+        $cmd = "cd /d `"$run`" && `"$exe`" -max_total_time=$([Math]::Max(5, [int]($Seconds * $share / 100))) -max_len=$maxlen $(if ($dictfile) { '-dict="' + (Join-Path $PSScriptRoot ('dict\' + $dictfile)) + '"' }) -print_final_stats=1 -artifact_prefix=`"$art\$name-`" `"$work`" `"$seeds`""
     }
     "@echo off`r`ncall `"$vcvars`" >nul 2>&1 || exit /b 1`r`n$cmd > `"$log`" 2>&1" | Set-Content -Encoding ascii (Join-Path $out "run-$name.cmd")
     Write-Host "== run $name ($Mode$(if ($Mode -eq 'fuzz') { ", $Seconds s" }))"

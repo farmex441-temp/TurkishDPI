@@ -35,8 +35,11 @@ jobs:
           persist-credentials: false
       - name: Install clang with the libFuzzer runtime
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends clang-18 libclang-rt-18-dev
+      - name: Replay the seed corpus without libFuzzer (gcc, ASan + UBSan)
+        run: bash tests/fuzz/run-replay.sh
       - name: Fuzz
         env:
+          # clamped to 10..180 by the script, so a manual run cannot exceed the job timeout
           SECONDS_PER_TARGET: ${{ github.event.inputs.seconds || '60' }}
         run: CC=clang-18 bash tests/fuzz/run-linux.sh "$SECONDS_PER_TARGET"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4

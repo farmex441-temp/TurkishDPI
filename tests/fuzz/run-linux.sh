@@ -3,7 +3,7 @@
 # fuzzes every target marked "linux" in targets.txt for a bounded time. Used by
 # the CI job "fuzz-linux"; also runs locally on Linux with clang.
 #
-#   bash tests/fuzz/run-linux.sh [seconds-per-target]     (default 60)
+#   bash tests/fuzz/run-linux.sh [seconds-per-target]     (default 60, clamped to 10..180)
 #   CC=clang-18 bash tests/fuzz/run-linux.sh 30
 #   ONLY="fuzz_desync fuzz_proto" bash tests/fuzz/run-linux.sh 30
 #
@@ -14,6 +14,10 @@
 set -uo pipefail
 
 SECS="${1:-60}"
+# bounded so a manual run cannot exceed the job's timeout (6 targets, shares add up to 4.65x)
+case "$SECS" in ''|*[!0-9]*) SECS=60 ;; esac
+[ "$SECS" -ge 10 ] || SECS=10
+[ "$SECS" -le 180 ] || SECS=180
 CC="${CC:-clang}"
 OUT=build/fuzz-linux
 ART="$OUT/artifacts"
@@ -25,7 +29,7 @@ python3 tests/fuzz/make_corpus.py "$OUT/corpus" || { echo "::error::the seed cor
 
 fail=0
 ran=0
-while IFS='|' read -r name srcs flags where maxlen share; do
+while IFS='|' read -r name srcs flags where maxlen share dict; do
   case "$name" in ''|'#'*) continue ;; esac
   [ "$where" = linux ] || continue
   if [ -n "$ONLY" ]; then case " $ONLY " in *" $name "*) ;; *) continue ;; esac; fi
@@ -37,10 +41,11 @@ while IFS='|' read -r name srcs flags where maxlen share; do
        $flags -Itests/fuzz $srcs -o "$OUT/$name"; then
     echo "::error::$name failed to build"; fail=1; continue
   fi
+  dictopt=""; [ -z "$dict" ] || dictopt="-dict=tests/fuzz/dict/$dict"
   t=$(( SECS * share / 100 )); [ "$t" -ge 5 ] || t=5
   mkdir -p "$OUT/work/$name"
   echo "== fuzz $name for ${t}s (max_len $maxlen)"
-  "$OUT/$name" -max_total_time="$t" -max_len="$maxlen" -print_final_stats=1 \
+  "$OUT/$name" -max_total_time="$t" -max_len="$maxlen" $dictopt -print_final_stats=1 \
       -artifact_prefix="$ART/$name-" "$OUT/work/$name" "$OUT/corpus/$name" > "$OUT/$name.log" 2>&1
   rc=$?
   grep -E "^#[0-9]+\s+(DONE|INITED)|stat::(number_of_executed_units|average_exec_per_sec|new_units_added|peak_rss_mb)|ERROR|SUMMARY|FUZZ_CHECK|runtime error|crash-|Test unit written" "$OUT/$name.log" || true

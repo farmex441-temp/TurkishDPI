@@ -1,17 +1,19 @@
 # The fuzz targets. One line per harness, read by run-linux.sh (CI, clang) and
 # run-windows.ps1 (CI, MSVC; also the local recipe):
-#   name | sources (repo-relative, space separated) | compiler flags | where | max_len | share
+#   name | sources (repo-relative, space separated) | compiler flags | where | max_len | share | dict
 # where: "linux"   fuzzed on Ubuntu (clang, libFuzzer + ASan + UBSan)
 #        "windows" fuzzed on Windows (MSVC libFuzzer + ASan): the source includes
 #                  <windows.h>/<winsock2.h> and builds there as it is, no shim
 # Every target also builds on the other OS with the replay driver where the
 # sources allow it (see README.md). max_len: libFuzzer -max_len (bytes).
 # share: percent of the per-target time budget (tiny input spaces need less).
-fuzz_proto|tests/fuzz/fuzz_proto.c src/engine/core/proto.c|-Isrc/engine|linux|4096|100
-fuzz_udpdpi|tests/fuzz/fuzz_udpdpi.c src/engine/core/udpdpi.c|-Isrc/engine|linux|2048|80
-fuzz_desync|tests/fuzz/fuzz_desync.c src/engine/desync.c src/engine/core/tcpdpi.c src/engine/core/proto.c|-Isrc/engine -Isrc/engine/core|linux|66000|100
-fuzz_rawscope|tests/fuzz/fuzz_rawscope.c src/engine/core/rawscope.c|-Isrc/engine|linux|2048|60
-fuzz_updpkg|tests/fuzz/fuzz_updpkg.c src/app/updpkg.c|-Isrc/app|linux|65536|100
-fuzz_diag|tests/fuzz/fuzz_diag.c src/app/diag.c|-Isrc/app|linux|64|25
-fuzz_dns|tests/fuzz/fuzz_dns.c src/engine/dns.c|-Isrc/engine|windows|2048|100
-fuzz_exclude|tests/fuzz/fuzz_exclude.c src/engine/exclude.c|-Isrc/engine|windows|8192|100
+# dict: optional libFuzzer dictionary under tests/fuzz/dict/ (-dict=).
+fuzz_proto|tests/fuzz/fuzz_proto.c src/engine/core/proto.c|-Isrc/engine|linux|4096|100|tls_http.dict
+fuzz_udpdpi|tests/fuzz/fuzz_udpdpi.c src/engine/core/udpdpi.c|-Isrc/engine|linux|2048|80|
+fuzz_desync|tests/fuzz/fuzz_desync.c src/engine/desync.c src/engine/core/tcpdpi.c src/engine/core/proto.c|-Isrc/engine -Isrc/engine/core|linux|66000|100|tls_http.dict
+fuzz_rawscope|tests/fuzz/fuzz_rawscope.c src/engine/core/rawscope.c|-Isrc/engine|linux|2048|60|
+fuzz_updpkg|tests/fuzz/fuzz_updpkg.c src/app/updpkg.c|-Isrc/app|linux|65536|100|
+fuzz_diag|tests/fuzz/fuzz_diag.c src/app/diag.c|-Isrc/app|linux|64|25|
+fuzz_dns|tests/fuzz/fuzz_dns.c src/engine/dns.c|-Isrc/engine|windows|2048|100|dns.dict
+fuzz_exclude|tests/fuzz/fuzz_exclude.c src/engine/exclude.c|-Isrc/engine|windows|8192|100|dns.dict
+fuzz_exclude_list|tests/fuzz/fuzz_exclude.c src/engine/exclude.c|-DEXCLUDE_LOADER -Isrc/engine|windows|4096|60|
