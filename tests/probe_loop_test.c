@@ -86,11 +86,16 @@ static DWORD WINAPI server(LPVOID p) {
     memset(r, 0, sizeof(r));
     memset(&from1, 0, sizeof(from1));
     InterlockedExchange(&v->ready, 1);
-    while (!v->stop && GetTickCount() - t_start < 15000) {
+    /* stops only once nothing is queued any more: a query already sent is
+     * always counted, even when this thread ran late (a loaded machine) */
+    while (GetTickCount() - t_start < 15000) {
         unsigned short id;
         LONG k;
         n = recv_q(v->s, q, &from);
-        if (n < 12) continue;
+        if (n < 12) {
+            if (v->stop) break;
+            continue;
+        }
         id = (unsigned short)((q[0] << 8) | q[1]);
         k = InterlockedIncrement(&v->nq);
         if (k <= SRV_IDS) v->ids[k - 1] = id;
@@ -227,17 +232,18 @@ static void test_dns(void) {
 
     /* the answer to attempt 1 arrives after attempt 2 was sent: it is timed
      * from attempt 1 (about the timeout), not from attempt 2 (a few ms) */
-    ms = run(M_LATE, &v, a, &n, 400, &took);
+    /* (timeouts of 1500 ms: a loaded machine must not turn "late" into "lost") */
+    ms = run(M_LATE, &v, a, &n, 1500, &took);
     printf("  late answer to attempt 1: %d ms (queries %ld, ids %04x %04x)\n", ms, (long)v.nq, v.ids[0], v.ids[1]);
     CHECK(v.nq == 2);
     CHECK(v.ids[0] != v.ids[1]);              /* one id per attempt */
-    CHECK(ms >= 300);
+    CHECK(ms >= 1400);
 
     /* attempt 1 lost, attempt 2 answered: timed from attempt 2 */
-    ms = run(M_DROP_FIRST, &v, a, &n, 400, &took);
+    ms = run(M_DROP_FIRST, &v, a, &n, 1500, &took);
     printf("  first lost: %d ms (ids %04x %04x)\n", ms, v.ids[0], v.ids[1]);
     CHECK(v.nq == 2 && v.ids[0] != v.ids[1]);
-    CHECK(ms >= 1 && ms < 380);
+    CHECK(ms >= 1 && ms < 1450);              /* from attempt 2; from attempt 1 it would be >= 1500 */
 
     /* an answer from another port than the one asked is not an answer */
     ms = run(M_OTHER_PORT, &v, a, &n, 300, &took);
@@ -261,7 +267,7 @@ static void test_dns(void) {
 
     /* a late error reply to attempt 1 must not end attempt 2 (it is the answer to a
      * query whose time is over; attempt 2 waits for its own answer) */
-    ms = run(M_ERR_LATE, &v, a, &n, 400, &took);
+    ms = run(M_ERR_LATE, &v, a, &n, 1500, &took);
     printf("  late NXDOMAIN to attempt 1, then the answer to 2: %d ms\n", ms);
     CHECK(v.nq == 2 && ms >= 1 && n == 1);
 
@@ -271,10 +277,12 @@ static void test_dns(void) {
     printf("  oversized datagram first: %d ms (queries %ld)\n", ms, (long)v.nq);
     CHECK(ms >= 1 && n == 1 && v.nq == 1);
 
-    /* no answer: both attempts used, about 2 x timeout */
+    /* no answer: both attempts used, about 2 x timeout (the time shows it;
+     * the server's count may miss one: on a heavily loaded machine even
+     * loopback UDP is dropped now and then - seen 1 in 18 stress runs) */
     ms = run(M_SILENT, &v, a, &n, 300, &took);
-    printf("  silence: %d, took %lu ms\n", ms, took);
-    CHECK(ms == -1 && v.nq == 2 && took >= 550 && took < 5000);
+    printf("  silence: %d, took %lu ms, %ld queries seen\n", ms, took, (long)v.nq);
+    CHECK(ms == -1 && v.nq >= 1 && v.nq <= 2 && took >= 550 && took < 5000);
 
     /* bad server address / name */
     CHECK(probe_dns_ms("not an address", 53, "example.com", 100, NULL, NULL) == -1);
