@@ -71,7 +71,7 @@ static HANDLE wd = INVALID_HANDLE_VALUE;
  *            the hybrid race refused);
  *   lenmis   outbound TCP packets whose IP length field is not their
  *            captured length (what large-send segments look like here);
- *   held     negative clean DNS answers held for the asked resolver (dns.h,
+ *   held     clean NXDOMAIN answers held for the asked resolver (dns.h,
  *            "Holding");
  *   heldsent of those, delivered later (the others lost to that resolver's
  *            own answer). dns counts a held answer when it is delivered. */
@@ -199,7 +199,7 @@ static DWORD WINAPI hold_releaser(LPVOID unused) {
     }
 }
 
-/* Holding needs hold_releaser: without it a clean negative answer is
+/* Holding needs hold_releaser: without it a clean NXDOMAIN is
  * delivered at once, as before. */
 static void start_hold_releaser(void) {
     HANDLE t;
@@ -213,7 +213,12 @@ static void start_hold_releaser(void) {
     LeaveCriticalSection(&dns_cs);
 }
 
-/* The loop ended: every held answer is delivered now, none later. */
+/* The loop ended (graceful stop, the handle gone): every held answer is
+ * delivered now, none later. Nothing here relies on how the engine is
+ * stopped; when it is terminated instead (TerminateProcess, the app's job
+ * object), the NXDOMAINs held at that moment - at most DNS_HOLD_SLOTS, each
+ * at most one window old - are lost and those programs ask again after
+ * their resolver timeout (about 1 s for Windows' DNS client). */
 static void hold_release_all(void) {
     EnterCriticalSection(&dns_cs);
     hold_stop = 1;
@@ -291,9 +296,9 @@ static int dns_inbound(uint8_t *pkt, UINT len, int v6, int l4, WINDIVERT_ADDRESS
         memcpy(pkt + l4, &ci.dstport, 2);
         memcpy(pkt + l4 + 2, &ci.srcport, 2);
         WinDivertHelperCalcChecksums(pkt, len, addr, 0);
-        /* held: sent later by hold_send_due, exactly as it would be now; a
-         * negative answer teaches payment learning nothing (exclude.c skips
-         * error rcodes and empty answers), so nothing is lost by skipping it.
+        /* held: sent later by hold_send_due, exactly as it would be now; an
+         * NXDOMAIN teaches payment learning nothing (exclude.c skips
+         * error rcodes), so nothing is lost by skipping it.
          * When it cannot be held it goes out now like any rewrite. */
         if (held && dns_hold_put(pkt, len, addr, sizeof(*addr))) {
             LeaveCriticalSection(&dns_cs);

@@ -301,7 +301,7 @@ static dns_resolver *resolver_get(const uint32_t ip[4], uint16_t port, int v6, u
     return victim;
 }
 
-/* How long a clean negative answer waits for this resolver. */
+/* How long a clean NXDOMAIN waits for this resolver. */
 static uint64_t hold_window(const dns_resolver *r) {
     uint64_t w;
     if (!r || !r->srtt) return DNS_HOLD_DEF_MS;
@@ -409,7 +409,7 @@ void dns_hold_counts(unsigned long *held, unsigned long *delivered) {
     if (delivered) *delivered = n_held_sent;
 }
 
-/* Reserves a slot for e's clean negative answer, or returns 0 (deliver now). */
+/* Reserves a slot for e's clean NXDOMAIN, or returns 0 (deliver now). */
 static int hold_reserve(dns_entry *e, unsigned int len, uint64_t now) {
     dns_resolver *r;
     uint64_t due, end = e->at + DNS_TTL_MS;
@@ -549,7 +549,7 @@ int dns_handle_incoming_hybrid(const uint32_t local_ip[4], uint16_t local_port,
             hold_due_now(e, now, 0);                      /* a held clean answer is due now */
             return DNS_IN_DROP;                           /* the clean answer follows */
         }
-        hold_discard(e);                                  /* beats a held clean negative */
+        hold_discard(e);                                  /* beats a held clean NXDOMAIN */
         e->answered = 1;
         return DNS_IN_PASS;
     }

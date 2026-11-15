@@ -37,7 +37,7 @@ enum {
     DNS_IN_DROP = 2,       /* forged, or a late duplicate: drop */
     DNS_IN_PASS = 3,       /* the asked resolver's own clean answer (LAN addresses allowed from a local resolver): deliver, trusted */
     DNS_IN_PASS_OTHER = 4, /* a clean-looking answer from someone else: deliver, not trusted */
-    DNS_IN_HOLD = 5        /* the clean resolver's negative answer while the asked one is silent:
+    DNS_IN_HOLD = 5        /* the clean resolver's NXDOMAIN while the asked one is silent:
                             * rewrite as for REWRITE, then give the finished packet to
                             * dns_hold_put; dns_hold_take_due hands it back when it is due */
 };
