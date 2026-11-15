@@ -406,7 +406,9 @@ static void case_app_killed(const char *mode, const char *what) {
     PROCESS_INFORMATION pi;
     int before = marker_lines();
     DWORD pid = 0, t0;
-    _snwprintf(cmd, MAX_PATH + 63, L"\"%ls\" --sub %hs", g_exe, mode);
+    wchar_t wmode[16];
+    MultiByteToWideChar(CP_ACP, 0, mode, -1, wmode, 16);
+    _snwprintf(cmd, MAX_PATH + 63, L"\"%ls\" --sub %ls", g_exe, wmode);
     cmd[MAX_PATH + 63] = 0;
     ZeroMemory(&si, sizeof(si));
     si.cb = sizeof(si);
