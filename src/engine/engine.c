@@ -237,8 +237,8 @@ static int run_loop(void) {
         errors = 0;
         InterlockedIncrement(&stats.packets);
         if (!addr.Outbound) InterlockedIncrement(&stats.in);
-        switch (decide_packet(&dctx, &dout, pkt, (int)len, addr.IPv6, addr.Outbound,
-                              GetTickCount64(), (uint32_t)GetTickCount(), &r)) {
+        switch (decide_packet_ck(&dctx, &dout, pkt, (int)len, addr.IPv6, addr.Outbound,
+                                 GetTickCount64(), (uint32_t)GetTickCount(), addr.TCPChecksum ? DECIDE_CK_TCP : 0, &r)) {
         case DECIDE_DROP:
             InterlockedIncrement(&stats.dropped);
             break;
@@ -248,8 +248,7 @@ static int run_loop(void) {
         case DECIDE_DNS_IN:
             dns_inbound(pkt, len, addr.IPv6, r.l4, &addr);
             break;
-        case DECIDE_REWRITE:
-            WinDivertHelperCalcChecksums(pkt, len, &addr, 0);
+        case DECIDE_REWRITE:           /* translated, its checksum updated as the flags say (decide.h) */
             pass(pkt, len, &addr);
             break;
         case DECIDE_SEND:

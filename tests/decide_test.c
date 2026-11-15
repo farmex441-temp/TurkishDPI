@@ -451,6 +451,232 @@ static void test_tlsrec(void) {
     }
 }
 
+/* ---------- 6b. tlsrec translation in depth (2.1.0) ---------- */
+static uint16_t tcp_csum4(const uint8_t *p, int len) {
+    int ihl = (p[0] & 15) * 4, tl = len - ihl;
+    uint32_t s = 6u + (uint32_t)tl;
+    for (int i = 12; i < 20; i += 2) s += (uint32_t)((p[i] << 8) | p[i + 1]);
+    for (int i = 0; i + 1 < tl; i += 2) if (i != 16) s += (uint32_t)((p[ihl + i] << 8) | p[ihl + i + 1]);
+    if (tl & 1) s += (uint32_t)p[ihl + tl - 1] << 8;
+    while (s >> 16) s = (s & 0xffff) + (s >> 16);
+    return (uint16_t)~s;
+}
+static void fix4(uint8_t *p, int len) { wr16(p + 36, tcp_csum4(p, len)); }
+static int csum_ok4(const uint8_t *p, int len) { return ((p[36] << 8) | p[37]) == tcp_csum4(p, len); }
+
+/* pkt: spec s with TCP options opt[0,olen) (olen a multiple of 4) and payload */
+static int mk_opt(const spec *s, const uint8_t *opt, int olen, const uint8_t *pay, int plen) {
+    static uint8_t buf[4096];
+    int len;
+    memcpy(buf, opt, (size_t)olen);
+    if (plen) memcpy(buf + olen, pay, (size_t)plen);
+    len = mk(s, buf, olen + plen);
+    pkt[32] = (uint8_t)((5 + olen / 4) << 4);
+    return len;
+}
+
+static int run_ck(int outbound, int len, uint64_t now, unsigned ck, decide_result *r) {
+    return decide_packet_ck(&ctx, &out, pkt, len, 0, outbound, now, (uint32_t)now, ck, r);
+}
+
+static void test_tlsrec_deep(void) {
+    static uint8_t hello_pay[600], grown[700], wire[1400], copy[4096];
+    uint32_t sa = rd32(LOC4), da = rd32(REM4), S, P;
+    tcpdpi_xlate_split xs;
+    decide_result r;
+    spec s = out_spec(0), a = in_spec(0, 0x10);
+    int len, glen = 0, rec1;
+    setup(0, RAW_SPLIT_ON, RAW_DESYNC_FAKE, 0, 1, 4, 1);
+    hello(hello_pay, 500, "discord.com");
+    len = mk(&s, hello_pay, 500);
+    fix4(pkt, len);
+    CHECK(run_ck(1, len, 1000, DECIDE_CK_TCP, &r) == DECIDE_SEND && out.grew && out.n == 3 && out.fake[0]);
+    /* what went out: the decoy, record 1, record 2 + the rest */
+    for (int i = 1; i < out.n; i++) {
+        CHECK(csum_ok4(out.pkt[i], out.len[i]));
+        memcpy(grown + glen, out.pkt[i] + 40, (size_t)(out.len[i] - 40));
+        glen += out.len[i] - 40;
+    }
+    rec1 = out.len[1] - 40;
+    S = s.seq;
+    P = S + (uint32_t)rec1;
+    CHECK(glen == 505 && rd32(out.pkt[2] + 24) == P);
+    /* the table knows where the 5 bytes went and what they are */
+    CHECK(tcpdpi_xlate_get(sa, da, s.sport, s.dport, &xs, 1000) && xs.known && xs.start == S && xs.ins == P &&
+          xs.growth == 5 && !memcmp(xs.bytes, grown + rec1, 5) && xs.len1 == rec1 - 5);
+
+    /* later data, checksum valid in the capture: translated, checksum right */
+    s.seq = S + 500;
+    len = mk(&s, hello_pay, 200);
+    fix4(pkt, len);
+    CHECK(run_ck(1, len, 1001, DECIDE_CK_TCP, &r) == DECIDE_REWRITE && rd32(pkt + 24) == S + 505 && csum_ok4(pkt, len));
+    /* the same with checksum offload: the field is left for the NIC */
+    len = mk(&s, hello_pay, 200);
+    wr16(pkt + 36, 0xbeef);
+    CHECK(run_ck(1, len, 1002, 0, &r) == DECIDE_REWRITE && rd32(pkt + 24) == S + 505 && pkt[36] == 0xbe && pkt[37] == 0xef);
+
+    /* inbound: ack and SACK blocks, checksum right whatever the flag says */
+    for (unsigned ck = 0; ck <= DECIDE_CK_TCP; ck++) {
+        uint8_t opt[20] = { 1, 1, 5, 18 };
+        wr32(opt + 4, S + 600 + 5); wr32(opt + 8, S + 700 + 5);           /* a block of later data */
+        wr32(opt + 12, P + 1); wr32(opt + 16, P + 50);                    /* one from inside the 5 bytes */
+        a.ack = P;                                                         /* only record 1 arrived */
+        len = mk_opt(&a, opt, 20, hello_pay, 100);
+        fix4(pkt, len);
+        CHECK(run_ck(0, len, 1003, ck, &r) == DECIDE_REWRITE && rd32(pkt + 28) == P && csum_ok4(pkt, len));
+        CHECK(rd32(pkt + 44) == S + 600 && rd32(pkt + 48) == S + 700 && rd32(pkt + 52) == P && rd32(pkt + 56) == P + 45);
+    }
+    /* a partial ACK inside the 5 inserted bytes: the client's bytes up to P,
+     * never more than it sent, never less than before */
+    a.ack = P + 3;
+    len = mk(&a, NULL, 0);
+    fix4(pkt, len);
+    CHECK(run_ck(0, len, 1004, DECIDE_CK_TCP, &r) == DECIDE_REWRITE && rd32(pkt + 28) == P && csum_ok4(pkt, len));
+    a.ack = P + 5;
+    len = mk(&a, NULL, 0);
+    CHECK(run_ck(0, len, 1004, DECIDE_CK_TCP, &r) == DECIDE_REWRITE && rd32(pkt + 28) == P);
+    a.ack = P;
+    len = mk(&a, NULL, 0);
+    CHECK(run_ck(0, len, 1004, DECIDE_CK_TCP, &r) == DECIDE_PASS && rd32(pkt + 28) == P);
+
+    /* the client re-sends from P (record 2 was lost): the server gets record
+     * 2's header and then the rest, exactly the bytes of the first time */
+    {
+        /* from P (2 pieces: the 5 bytes, the rest), from 10 before P (2), from
+         * 3 before P (3), from S+4 (2, with record 1's length byte changed) */
+        const int RS[] = { 0, -10, -3, 4 - rec1 }, NP[] = { 2, 2, 3, 2 };
+        for (size_t k = 0; k < sizeof(RS) / sizeof(RS[0]); k++) {
+            int c0 = RS[k];                                                  /* offset from P */
+            int plen = 500 - (rec1 + c0), cat = 0, ok = 1;
+            uint32_t first = 0;
+            s.seq = P + (uint32_t)c0;
+            len = mk(&s, hello_pay + rec1 + c0, plen);
+            fix4(pkt, len);
+            CHECK(run_ck(1, len, 1005, DECIDE_CK_TCP, &r) == DECIDE_SEND && out.replaced && r.crafted);
+            for (int i = 0; i < out.n; i++) {
+                int pl = out.len[i] - 40;
+                uint32_t sq = rd32(out.pkt[i] + 24);
+                ok &= !out.fake[i] && csum_ok4(out.pkt[i], out.len[i]) && pl <= (plen > 5 ? plen : 5);
+                if (i == 0) first = sq;
+                ok &= sq == first + (uint32_t)cat;                            /* contiguous */
+                memcpy(wire + cat, out.pkt[i] + 40, (size_t)pl);
+                cat += pl;
+            }
+            /* the wire bytes from P + c0 are the grown stream's from there */
+            ok &= out.n == NP[k] && first == P + (uint32_t)c0 && cat == plen + 5 && !memcmp(wire, grown + rec1 + c0, (size_t)cat);
+            if (!ok) printf("  resend from P%+d: %d pieces, %d bytes\n", c0, out.n, cat);
+            CHECK(ok);
+        }
+        /* only record 1's length field (a part before P): changed in place */
+        s.seq = S + 2;
+        len = mk(&s, hello_pay + 2, 6);
+        fix4(pkt, len);
+        CHECK(run_ck(1, len, 1006, DECIDE_CK_TCP, &r) == DECIDE_REWRITE && rd32(pkt + 24) == S + 2 &&
+              !memcmp(pkt + 40, grown + 2, 6) && csum_ok4(pkt, len));
+        /* a part after P: only shifted */
+        s.seq = P + 7;
+        len = mk(&s, hello_pay + rec1 + 7, 20);
+        fix4(pkt, len);
+        CHECK(run_ck(1, len, 1007, DECIDE_CK_TCP, &r) == DECIDE_REWRITE && rd32(pkt + 24) == P + 12 &&
+              !memcmp(pkt + 40, hello_pay + rec1 + 7, 20) && csum_ok4(pkt, len));
+        /* the whole ClientHello again: desynced as the first time */
+        s.seq = S;
+        len = mk(&s, hello_pay, 500);
+        CHECK(run_ck(1, len, 1008, DECIDE_CK_TCP, &r) == DECIDE_SEND && out.grew && out.n == 3);
+    }
+
+    /* the client's own SACK blocks refer to the server's stream: untouched */
+    {
+        uint8_t opt[12] = { 1, 1, 5, 10 };
+        wr32(opt + 4, 0x30000100u); wr32(opt + 8, 0x30000200u);
+        s.seq = S + 500; s.flags = 0x10;
+        len = mk_opt(&s, opt, 12, NULL, 0);
+        fix4(pkt, len);
+        CHECK(run_ck(1, len, 1009, DECIDE_CK_TCP, &r) == DECIDE_REWRITE && rd32(pkt + 24) == S + 505 &&
+              rd32(pkt + 28) == s.ack && !memcmp(pkt + 40, opt, 12) && csum_ok4(pkt, len));
+        s.flags = 0x18;
+    }
+
+    /* an inbound segment whose IP length field is past the capture (2960
+     * data bytes, field = capture + 50) on a translated flow: its ack is
+     * translated before it is passed */
+    {
+        static uint8_t data[2960];
+        a.ack = S + 505 + 100;
+        len = mk(&a, data, 2960);
+        fix4(pkt, len);
+        wr16(pkt + 2, (unsigned)(len + 50));
+        memcpy(copy, pkt, (size_t)len);
+        CHECK(run_ck(0, len, 1010, 0, &r) == DECIDE_REWRITE && rd32(pkt + 28) == S + 600);
+        CHECK(((pkt[2] << 8) | pkt[3]) == len + 50 && csum_ok4(pkt, len) && !memcmp(pkt + 40, copy + 40, 2960));
+        /* the same outbound: seq translated; a reset in it does not end the translation */
+        s.seq = S + 600; s.flags = 0x14;
+        len = mk(&s, data, 100);
+        wr16(pkt + 2, (unsigned)(len + 50));
+        CHECK(run_ck(1, len, 1011, DECIDE_CK_TCP, &r) == DECIDE_REWRITE && rd32(pkt + 24) == S + 605);
+        CHECK(tcpdpi_xlate_get(sa, da, s.sport, s.dport, &xs, 1011) && !xs.rst_pending);
+        s.flags = 0x18;
+    }
+
+    /* a reset from the server (a real one: it passes): the translation goes on
+     * while the client does (RFC 5961 lets it ignore an inexact reset) */
+    {
+        spec rs = in_spec(0, 0x14);
+        rs.ipid = 0x7777; rs.ack = S + 605;
+        len = mk(&rs, NULL, 0);
+        CHECK(run_ck(0, len, 1020, DECIDE_CK_TCP, &r) == DECIDE_REWRITE && rd32(pkt + 28) == S + 600);
+        s.seq = S + 600; s.flags = 0x10;
+        len = mk(&s, NULL, 0);                                               /* its challenge ACK */
+        CHECK(run_ck(1, len, 1021, DECIDE_CK_TCP, &r) == DECIDE_REWRITE && rd32(pkt + 24) == S + 605);
+        /* long after: a new connection begins, this one is still translated */
+        {
+            spec n2 = out_spec(0);
+            n2.sport = 50999;
+            len = mk(&n2, hello_pay, 500);
+            CHECK(run_ck(1, len, 1021 + 3 * TCPDPI_XLATE_RST_MS, DECIDE_CK_TCP, &r) == DECIDE_SEND && out.grew);
+        }
+        len = mk(&s, NULL, 0);
+        CHECK(run_ck(1, len, 1022 + 3 * TCPDPI_XLATE_RST_MS, DECIDE_CK_TCP, &r) == DECIDE_REWRITE);
+        /* the client resets: retired after the grace period */
+        s.flags = 0x14;
+        len = mk(&s, NULL, 0);
+        CHECK(run_ck(1, len, 1030 + 3 * TCPDPI_XLATE_RST_MS, DECIDE_CK_TCP, &r) == DECIDE_REWRITE);
+        {
+            spec n3 = out_spec(0);
+            n3.sport = 50998;
+            len = mk(&n3, hello_pay, 500);
+            CHECK(run_ck(1, len, 1040 + 4 * TCPDPI_XLATE_RST_MS, DECIDE_CK_TCP, &r) == DECIDE_SEND && out.grew);
+        }
+        CHECK(!tcpdpi_xlate_get(sa, da, s.sport, s.dport, &xs, 1041 + 4 * TCPDPI_XLATE_RST_MS));
+        s.flags = 0x18;
+    }
+
+    /* a full table: a new connection is not record-split at all (it needs no
+     * translation then), and nothing of it is translated later */
+    {
+        spec n4 = out_spec(0);
+        decide_result r2;
+        n4.sport = 41000;
+        setup(0, RAW_SPLIT_ON, RAW_DESYNC_FAKE, 0, 1, 4, 1);
+        for (uint32_t i = 0; i < TCPDPI_XLATE_CAP; i++)
+            CHECK(tcpdpi_xlate_begin(0x0a000000u + i, da, 1, 443, 1, 5, 2000));
+        len = mk(&n4, hello_pay, 500);
+        CHECK(run_ck(1, len, 2001, DECIDE_CK_TCP, &r) == DECIDE_SEND && !out.grew && out.replaced && out.fake[0]);
+        {
+            int sum = 0;                                                     /* the plain cut: no growth */
+            for (int i = 1; i < out.n; i++) sum += out.len[i] - 40;
+            CHECK(sum == 500 && desync_real_count(&out) == out.n - 1);
+        }
+        CHECK(!tcpdpi_xlate_get(sa, da, n4.sport, n4.dport, &xs, 2001));
+        n4.seq += 500;
+        len = mk(&n4, hello_pay, 100);
+        pkt[40] = 0x17;
+        memcpy(copy, pkt, (size_t)len);
+        CHECK(run_ck(1, len, 2002, DECIDE_CK_TCP, &r2) == DECIDE_PASS && !memcmp(copy, pkt, (size_t)len));
+        setup(0, RAW_SPLIT_ON, RAW_DESYNC_FAKE, 0, 1, 4, 1);
+    }
+}
+
 /* ---------- 7. decoy-hurt watch: IPv4 / IPv6 parity ---------- */
 static void test_hurt(void) {
     uint8_t pay[300];
@@ -710,6 +936,7 @@ int main(void) {
     test_exclusion_local();
     test_udp();
     test_tlsrec();
+    test_tlsrec_deep();
     test_hurt();
     test_guards();
     test_large();

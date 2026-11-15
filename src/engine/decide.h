@@ -40,6 +40,7 @@ typedef struct {
     int tcphl, poff, plen;
     uint8_t flags;
     uint32_t seq, ack;       /* host order */
+    unsigned ck;             /* DECIDE_CK_* of the capture (decide_packet_ck) */
 } pkt_view;
 
 /* 1 when pkt holds a TCP or UDP packet the engine can look into (headers in
@@ -69,7 +70,8 @@ enum {
     DECIDE_PASS = 0,         /* re-inject unchanged */
     DECIDE_DROP,             /* swallow (forged reset, QUIC Initial) */
     DECIDE_SEND,             /* send out->pkt[0..n) in order, then the original unless out->replaced */
-    DECIDE_REWRITE,          /* changed in place (sequence/ack translation): checksums, then pass */
+    DECIDE_REWRITE,          /* changed in place (sequence/ack translation), its TCP checksum
+                                updated as decide_packet_ck says: pass it as it is */
     DECIDE_DNS_OUT,          /* a DNS question: dns.c decides (pass when it does not take it) */
     DECIDE_DNS_IN            /* a DNS answer: dns.c decides */
 };
@@ -91,6 +93,25 @@ typedef struct {
  * now_ms: a millisecond clock; tick: a 32-bit tick (UDP decoy seeds). */
 int decide_packet(decide_ctx *d, desync_out *out, uint8_t *pkt, int len, int v6, int outbound,
                   uint64_t now_ms, uint32_t tick, decide_result *r);
+
+/* What the capture says of the packet's TCP checksum (WinDivert's
+ * WINDIVERT_ADDRESS.TCPChecksum flag):
+ *   set   - outbound: the field holds the right checksum (no offload);
+ *           inbound: the NIC verified it;
+ *   clear - outbound: checksum offload - the field is not the checksum (the
+ *           stack leaves its pseudo-header sum there) and it is filled in on
+ *           the way out exactly as for every outbound packet the engine
+ *           passes unchanged, so it must not be touched;
+ *           inbound: nobody verified it (the stack does).
+ * A translated packet (REWRITE) keeps the flags it was captured with:
+ *   outbound, set:   the checksum is updated incrementally (RFC 1624);
+ *   outbound, clear: the field is left alone for the NIC / WinDivert;
+ *   inbound, either: updated incrementally - a right checksum stays right, a
+ *                    wrong one stays wrong (the stack still drops it).
+ * decide_packet is decide_packet_ck with DECIDE_CK_TCP. */
+#define DECIDE_CK_TCP 1u
+int decide_packet_ck(decide_ctx *d, desync_out *out, uint8_t *pkt, int len, int v6, int outbound,
+                     uint64_t now_ms, uint32_t tick, unsigned ck, decide_result *r);
 
 /* Hop-table key of an IPv6 address (the table is keyed by 32 bits). */
 uint32_t decide_key6(const uint8_t a[16]);

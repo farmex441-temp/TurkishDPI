@@ -346,22 +346,90 @@ void tcpdpi_refresh_csum4(uint8_t *pkt, int len, int ihl);
  * concurrent long-lived connections (a Discord gateway socket lasts hours);
  * when it is nonetheless full of live entries, _begin returns 0 and the caller
  * does not split that connection's record rather than ever corrupt another.
- * TurkishDPI: entries are found through a hash index on the four-tuple (one
- * or a few probes per packet whatever the number of connections; formerly a
- * linear scan). A new entry frees every entry whose connection is over and is
- * refused when TCPDPI_XLATE_CAP live entries remain (or, never seen in
- * practice, when no index slot is free near its hash). */
+ *
+ * TurkishDPI changes (2.1.0):
+ *  - entries are found through a hash index on the four-tuple (one or a few
+ *    probes per packet whatever the number of connections; formerly a linear
+ *    scan);
+ *  - the table knows where the bytes were inserted (tcpdpi_xlate_split), so an
+ *    acknowledgement or SACK edge inside the grown segment maps to the right
+ *    client number (it never exceeds what the client sent, never goes back),
+ *    and a re-sent part of the grown segment can be rebuilt;
+ *  - lifetime: a closed connection's entry (both FINs, or a reset, plus a
+ *    grace period) is freed by the next _begin; an entry silent longer than
+ *    TCPDPI_XLATE_TTL_MS only when the table needs the room; a live one never.
+ *    A reset does not end the translation at once: the client may ignore it
+ *    (RFC 5961) and go on, and while it does the entry stays.
+ * The packet-level functions (_seq_hdr, _ack_hdr) update the TCP checksum
+ * incrementally (RFC 1624) instead of recomputing it. */
 #define TCPDPI_XLATE_CAP     4096
 #define TCPDPI_XLATE_TTL_MS  (6 * 3600 * 1000) /* a long-lived socket, untouched */
+
+/* TurkishDPI: one connection's growth. The client's bytes before `ins` keep
+ * their sequence numbers; `growth` bytes were inserted before the client's
+ * byte `ins`, which with everything after it moves up by `growth`. For the
+ * TLS record split: start = the ClientHello segment's sequence, ins = start +
+ * the length of record 1 (header included), bytes = record 2's header and
+ * len1 = record 1's new length field (on the wire at start+3, start+4; the
+ * client's segment has the whole record's length there). */
+typedef struct {
+  uint32_t start;                          /* the grown segment's first byte */
+  uint32_t ins;                            /* the inserted bytes went before this client byte */
+  int      growth;                         /* 1..TCPDPI_TLSREC_GROWTH */
+  uint8_t  bytes[TCPDPI_TLSREC_GROWTH];    /* the inserted bytes (known != 0) */
+  uint16_t len1;                           /* record 1's length field on the wire (known != 0) */
+  int      known;                          /* bytes and len1 filled in: a re-sent part can be rebuilt */
+  int      rst_pending;                    /* out (_get): a reset passed and the client was silent since */
+} tcpdpi_xlate_split;
 
 void tcpdpi_xlate_reset(void);
 
 /* A connection grew by `growth` bytes at outbound sequence `at_seq`. Returns 1
  * if remembered (the caller may send the grown segment), 0 if the table is full
  * of live connections (the caller must not grow this one). Refreshing an
- * existing four-tuple always succeeds. */
+ * existing four-tuple always succeeds. TurkishDPI: the bytes are taken as
+ * inserted at at_seq (start = ins = at_seq), not known. */
 int  tcpdpi_xlate_begin(uint32_t saddr, uint32_t daddr, uint16_t sport, uint16_t dport,
                         uint32_t at_seq, int growth, uint64_t now_ms);
+
+/* TurkishDPI: the same with where and what the growth is. */
+int  tcpdpi_xlate_begin_split(uint32_t saddr, uint32_t daddr, uint16_t sport, uint16_t dport,
+                              const tcpdpi_xlate_split *s, uint64_t now_ms);
+
+/* TurkishDPI: the connection's growth into *s (by the outbound four-tuple);
+ * 1 when the connection is translated (its age is refreshed), 0 when not. */
+int  tcpdpi_xlate_get(uint32_t saddr, uint32_t daddr, uint16_t sport, uint16_t dport,
+                      tcpdpi_xlate_split *s, uint64_t now_ms);
+
+/* TurkishDPI: the mappings (pure, serial arithmetic modulo 2^32).
+ *  out: client sequence c -> wire: c at or after ins: c + growth; before: c.
+ *  in:  wire acknowledgement / SACK edge w -> client:
+ *         w <= ins                 -> w      (nothing inserted is covered)
+ *         ins < w < ins + growth   -> ins    (only part of the inserted bytes)
+ *         w >= ins + growth        -> w - growth
+ *       non-decreasing in w, and in(out(c)) == c: never more than the client
+ *       sent, never backwards. */
+uint32_t tcpdpi_xlate_map_out(const tcpdpi_xlate_split *s, uint32_t c);
+uint32_t tcpdpi_xlate_map_in(const tcpdpi_xlate_split *s, uint32_t w);
+
+/* TurkishDPI: the TCP checksum ck after the bytes at offset `off` (from the
+ * start of the TCP header) changed from oldb[0,n) to newb[0,n) - RFC 1624,
+ * any alignment. For a checksum that was right it gives exactly what a full
+ * computation gives (0x0000, never 0xffff). */
+uint16_t tcpdpi_csum_update(uint16_t ck, int off, const uint8_t *oldb, const uint8_t *newb, int n);
+
+/* TurkishDPI: the translation of one TCP header in place (tcp: the header,
+ * tcphl bytes). csum != 0: the TCP checksum is updated incrementally; 0: it is
+ * left as it is (an outbound packet whose checksum the NIC fills in).
+ *  _seq_hdr: an outbound segment's sequence number;
+ *  _ack_hdr: an inbound segment's acknowledgement number (when ACK is set)
+ *            and every edge of its SACK option (RFC 2018); a block that covered
+ *            only inserted bytes is removed (NOPs take its place); malformed
+ *            options end the walk, a SACK option of another length than 2 + 8n
+ *            is left alone.
+ * Return 1 when something changed. */
+int  tcpdpi_xlate_seq_hdr(const tcpdpi_xlate_split *s, uint8_t *tcp, int csum);
+int  tcpdpi_xlate_ack_hdr(const tcpdpi_xlate_split *s, uint8_t *tcp, int tcphl, int csum);
 
 /* Adjust an outbound segment's sequence `*seq` for its connection: += growth
  * when the segment is at or after where the growth began. Returns 1 if changed.
@@ -369,15 +437,15 @@ int  tcpdpi_xlate_begin(uint32_t saddr, uint32_t daddr, uint16_t sport, uint16_t
 int  tcpdpi_xlate_out(uint32_t saddr, uint32_t daddr, uint16_t sport, uint16_t dport,
                       uint32_t *seq, uint64_t now_ms);
 
-/* Adjust an inbound segment's acknowledgement `*ack` for its connection: -=
- * growth when the server is acknowledging bytes past where the growth began.
- * The four-tuple is the inbound one (server -> client); it is matched against
- * the stored outbound tuple reversed. Returns 1 if changed. */
+/* Adjust an inbound segment's acknowledgement `*ack` for its connection
+ * (TurkishDPI: with tcpdpi_xlate_map_in). The four-tuple is the inbound one
+ * (server -> client); it is matched against the stored outbound tuple
+ * reversed. Returns 1 if changed. */
 int  tcpdpi_xlate_in(uint32_t saddr, uint32_t daddr, uint16_t sport, uint16_t dport,
                      uint32_t *ack, uint64_t now_ms);
 
-/* Forget a connection (its RST was seen, or a new SYN reuses the four-tuple),
- * by its outbound four-tuple. */
+/* Forget a connection (TurkishDPI: a new SYN reuses the four-tuple), by its
+ * outbound four-tuple. */
 void tcpdpi_xlate_end(uint32_t saddr, uint32_t daddr, uint16_t sport, uint16_t dport);
 
 /* TurkishDPI: a FIN went out (inbound 0) or came in (inbound 1), by the
@@ -389,7 +457,17 @@ void tcpdpi_xlate_end(uint32_t saddr, uint32_t daddr, uint16_t sport, uint16_t d
 void tcpdpi_xlate_fin(uint32_t saddr, uint32_t daddr, uint16_t sport, uint16_t dport,
                       int inbound, uint64_t now_ms);
 
-/* How many connections are currently remembered (for the raw_stats line). */
+/* TurkishDPI: the TCP flags of a segment of the connection (by the outbound
+ * four-tuple; inbound 1 for one from the server): a reset retires the entry
+ * TCPDPI_XLATE_RST_MS later unless the client sends anything but a reset
+ * before that (it ignored the reset: RFC 5961 lets it); a FIN as
+ * tcpdpi_xlate_fin. */
+#define TCPDPI_XLATE_RST_MS 60000
+void tcpdpi_xlate_flags(uint32_t saddr, uint32_t daddr, uint16_t sport, uint16_t dport,
+                        int inbound, uint8_t flags, uint64_t now_ms);
+
+/* How many connections are currently remembered (for the raw_stats line).
+ * TurkishDPI: not counting closed or silent ones. */
 int  tcpdpi_xlate_live(uint64_t now_ms);
 
 #endif
