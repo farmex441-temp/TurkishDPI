@@ -49,6 +49,15 @@ extern HANDLE g_engine_active;
 extern volatile LONG g_engine_err;
 void engine_stop(void);
 int  engine_alive(void);
+/* A duplicate of the running engine's process handle (SYNCHRONIZE) for the
+ * controller's wait, or NULL; the caller closes it. Unlike g_engine.hProcess
+ * it cannot be closed under the wait by engine_stop on another thread. */
+HANDLE engine_wait_handle(void);
+/* Held while the engine's pipe ends are inheritable. Every other
+ * CreateProcess in the app uses bInheritHandles=FALSE; one that ever needs
+ * TRUE must hold this lock around it (or use its own handle list). */
+void engine_spawn_lock(void);
+void engine_spawn_unlock(void);
 /* engine_start results: 1 the filter is active, 0 failed (g_engine_err may
  * be set), -1 cancelled through the event of engine_set_cancel_event (no
  * engine runs then). Note -1 is non-zero: test "== ENGINE_START_OK". */

@@ -26,10 +26,13 @@
 #define PROC_THREAD_ATTRIBUTE_JOB_LIST 0x0002000D
 #endif
 
-/* How long a graceful stop may take before the engine is terminated. The
- * engine needs a few ms (it stops receiving and re-injects what WinDivert
- * already queued); its own drain limit is 5 s, ours is shorter so pause and
- * exit stay quick even when something is wrong. */
+/* How long a graceful stop may take before the engine is terminated (the
+ * number src/engine/engine.h states). A healthy engine needs a few ms: it
+ * stops receiving and re-injects what WinDivert already queued (at most a
+ * few thousand packets, well under 100 ms). Pause and exit must feel instant,
+ * so 1 s is the most a user waits; an engine still busy after that is
+ * terminated (what was left queued is dropped and retransmitted by TCP).
+ * The engine's own drain limit (5 s) only matters when the app is gone. */
 #define ENGINE_STOP_GRACE_MS 1000
 #define ENGINE_START_WAIT_MS 10000
 
@@ -67,53 +70,79 @@ static void build_args(int preset, int dns, char *out, size_t cap) {
         strcat(out, " --no-payment-exclude");
 }
 
+/* Each start gets a new generation; a reader acts on the app's shared state
+ * ("Filter activated", the error code, the counters) only while its engine
+ * is the newest one. A reader that was left behind (its pipe held open by a
+ * third process, see engine_stop_ex) can then never confuse a later start. */
+static volatile LONG g_engine_gen;
+/* Sticky: an engine said it ignores --stop-on-stdin-eof. From then on no
+ * engine is ever run outside the job (it would have no dead-man switch). */
+static volatile LONG g_noeof_seen;
+static int g_engine_outside;          /* the running engine is not in g_job (controller thread) */
+
+typedef struct {
+    HANDLE pipe;      /* read end of the engine's stdout (closed by the reader) */
+    HANDLE proc;      /* outside the job only: the engine, to kill it if it ignores EOF; else NULL */
+    LONG gen;
+} reader_ctx;
+
 /* Reads the engine's stdout until the pipe breaks, i.e. until the engine has
- * exited (only the engine holds the write end: it is the one inheritable
- * handle it gets), so its last lines ("Engine stopped", the final STATS) are
- * always seen. Never blocks on anything but the pipe. */
+ * exited (only the engine holds the write end: it is one of the two handles
+ * it inherits), so its last lines ("Engine stopped", the final STATS) are
+ * logged. Never blocks on anything but the pipe. Owns and frees ctx; touches
+ * only process-lifetime globals, so it may outlive engine_stop safely. */
 static DWORD WINAPI engine_reader(LPVOID p) {
-    HANDLE pipe = (HANDLE)p;
+    reader_ctx *ctx = (reader_ctx *)p;
     char buf[2048], line[514];
     size_t ll = 0;
     DWORD n;
-    while (ReadFile(pipe, buf, sizeof(buf), &n, NULL) && n) {
+    while (ReadFile(ctx->pipe, buf, sizeof(buf), &n, NULL) && n) {
         for (DWORD i = 0; i < n; i++) {
-            int eol = buf[i] == '\n';
+            int eol = buf[i] == '\n', current;
             if (!eol && buf[i] != '\r' && ll < sizeof(line) - 1) {
                 line[ll++] = buf[i];
                 if (ll < sizeof(line) - 1) continue;
                 eol = 1;   /* over-long line: flush it, nothing is dropped */
             }
-            if (eol) {
+            if (!eol) continue;
+            line[ll] = 0;
+            current = ctx->gen == g_engine_gen;
+            if (strncmp(line, "STATS ", 6) != 0) {   /* counters stay out of the log */
+                line[ll] = '\r';
+                line[ll + 1 < sizeof(line) ? ll + 1 : ll] = '\n';
+                log_write(line, (DWORD)(ll + 2 <= sizeof(line) ? ll + 2 : ll + 1));
                 line[ll] = 0;
-                if (strncmp(line, "STATS ", 6) != 0) {   /* counters stay out of the log */
-                    line[ll] = '\r';
-                    line[ll + 1 < sizeof(line) ? ll + 1 : ll] = '\n';
-                    log_write(line, (DWORD)(ll + 2 <= sizeof(line) ? ll + 2 : ll + 1));
-                    line[ll] = 0;
+            } else {
+                unsigned long a = 0, b = 0, c = 0, d = 0, e = 0;
+                if (current && sscanf(line + 6, "packets=%lu https=%lu http=%lu excluded=%lu dns=%lu",
+                                      &a, &b, &c, &d, &e) == 5) {
+                    EnterCriticalSection(&g_lock);
+                    g_ui.st_packets = a; g_ui.st_https = b; g_ui.st_http = c;
+                    g_ui.st_excluded = d; g_ui.st_dns = e;
+                    LeaveCriticalSection(&g_lock);
+                    ui_refresh();
                 }
-                if (!strncmp(line, "STATS ", 6)) {
-                    unsigned long a = 0, b = 0, c = 0, d = 0, e = 0;
-                    if (sscanf(line + 6, "packets=%lu https=%lu http=%lu excluded=%lu dns=%lu",
-                               &a, &b, &c, &d, &e) == 5) {
-                        EnterCriticalSection(&g_lock);
-                        g_ui.st_packets = a; g_ui.st_https = b; g_ui.st_http = c;
-                        g_ui.st_excluded = d; g_ui.st_dns = e;
-                        LeaveCriticalSection(&g_lock);
-                        ui_refresh();
-                    }
-                    ll = 0;
-                    continue;
-                }
-                if (strstr(line, "Filter activated"))
-                    SetEvent(g_engine_active);
-                else if (!strncmp(line, "Error opening filter: ", 22))
-                    InterlockedExchange(&g_engine_err, atol(line + 22));
                 ll = 0;
+                continue;
             }
+            if (!strncmp(line, "Engine note: --stop-on-stdin-eof ignored", 40)) {
+                InterlockedExchange(&g_noeof_seen, 1);
+                /* outside the job this engine would outlive a dead app */
+                if (ctx->proc) {
+                    log_line("engine: ignores stdin end-of-file outside the job: terminated");
+                    TerminateProcess(ctx->proc, 1);
+                }
+            } else if (current && strstr(line, "Filter activated")) {
+                SetEvent(g_engine_active);
+            } else if (current && !strncmp(line, "Error opening filter: ", 22)) {
+                InterlockedExchange(&g_engine_err, atol(line + 22));
+            }
+            ll = 0;
         }
     }
-    CloseHandle(pipe);
+    CloseHandle(ctx->pipe);
+    if (ctx->proc) CloseHandle(ctx->proc);
+    HeapFree(GetProcessHeap(), 0, ctx);
     return 0;
 }
 
@@ -126,6 +155,18 @@ static int cancel_signalled(void) {
     return ev && WaitForSingleObject(ev, 0) == WAIT_OBJECT_0;
 }
 
+/* The engine's two pipe ends are inheritable only from just before its
+ * CreateProcess until just after it. Any other CreateProcess with
+ * bInheritHandles=TRUE in that window would get copies of them, keep the
+ * engine's stdout open (the reader never ends) or its stdin read end (harmless
+ * for EOF, which needs every write end closed: ours is never inheritable).
+ * Every other CreateProcess in the app uses bInheritHandles=FALSE and
+ * inherits nothing; one that ever needs TRUE must hold this lock around
+ * its CreateProcess (or use its own PROC_THREAD_ATTRIBUTE_HANDLE_LIST). */
+static SRWLOCK g_spawn_lock = SRWLOCK_INIT;
+void engine_spawn_lock(void) { AcquireSRWLockExclusive(&g_spawn_lock); }
+void engine_spawn_unlock(void) { ReleaseSRWLockExclusive(&g_spawn_lock); }
+
 /* A process created suspended that must never run: terminated and closed. */
 static void kill_unstarted(PROCESS_INFORMATION *pi) {
     TerminateProcess(pi->hProcess, 1);
@@ -135,13 +176,24 @@ static void kill_unstarted(PROCESS_INFORMATION *pi) {
     ZeroMemory(pi, sizeof(*pi));
 }
 
+/* "exit code 0" / "exit code 0xC0000005" (an NTSTATUS: a crash) */
+static void log_exit(const char *how, DWORD code, DWORD ms) {
+    if (code >= 0xC0000000u)
+        log_line("engine %s: exit code 0x%08lX (crashed), %lu ms", how, code, ms);
+    else
+        log_line("engine %s: exit code %lu, %lu ms", how, code, ms);
+}
+
 /* graceful: close the engine's stdin and give it ENGINE_STOP_GRACE_MS to
  * stop by itself (see engine.h), then terminate; otherwise terminate at
- * once (a start that failed, timed out or was cancelled). Bounded: at most
- * the grace time + 3 s + 2 s for the reader, normally a few ms. */
+ * once (a start that failed, timed out or was cancelled). Bounded: worst
+ * case grace 1 s + 3 s for the terminated process + 2 s for the reader =
+ * 6 s; normally a few ms. */
 static void engine_stop_ex(int graceful) {
     PROCESS_INFORMATION pi;
     HANDLE reader, in;
+    DWORD t0 = GetTickCount(), code = 0;
+    const char *how = "stopped";
     EnterCriticalSection(&g_lock);
     pi = g_engine;
     ZeroMemory(&g_engine, sizeof(g_engine));
@@ -152,10 +204,9 @@ static void engine_stop_ex(int graceful) {
     g_running_preset = -1;
     g_running_args[0] = 0;
     LeaveCriticalSection(&g_lock);
+    g_engine_outside = 0;
     /* slow part outside the lock, so painting never waits on it */
     if (pi.hProcess) {
-        DWORD t0 = GetTickCount(), code = 0;
-        const char *how = "stopped";
         int ended = WaitForSingleObject(pi.hProcess, 0) == WAIT_OBJECT_0;
         if (in) CloseHandle(in);   /* end-of-file on the engine's stdin */
         in = NULL;
@@ -166,17 +217,23 @@ static void engine_stop_ex(int graceful) {
             TerminateProcess(pi.hProcess, 1);
             WaitForSingleObject(pi.hProcess, 3000);
         }
-        /* the pipe breaks with the process: the reader logs its last lines first */
-        if (reader) WaitForSingleObject(reader, 2000);
-        GetExitCodeProcess(pi.hProcess, &code);
-        log_line("engine %s: exit code %lu, %lu ms", how, code, GetTickCount() - t0);
-        CloseHandle(pi.hProcess);
-        if (pi.hThread) CloseHandle(pi.hThread);
     }
     if (in) CloseHandle(in);
+    /* the pipe breaks with the process: the reader logs the last lines first.
+     * If a third process holds a copy of the engine's stdout, the reader
+     * cannot finish: it is left behind (it frees its own context, touches
+     * only process-lifetime state and, being an old generation, no longer
+     * changes the app's state). */
     if (reader) {
-        WaitForSingleObject(reader, 2000);
+        if (WaitForSingleObject(reader, 2000) != WAIT_OBJECT_0)
+            log_line("engine: stdout reader still blocked (pipe held elsewhere): left behind");
         CloseHandle(reader);
+    }
+    if (pi.hProcess) {
+        GetExitCodeProcess(pi.hProcess, &code);
+        log_exit(how, code, GetTickCount() - t0);
+        CloseHandle(pi.hProcess);
+        if (pi.hThread) CloseHandle(pi.hThread);
     }
 }
 
@@ -184,15 +241,32 @@ void engine_stop(void) {
     engine_stop_ex(1);
 }
 
+/* Reads g_engine under g_lock: engine_stop on the UI thread (exit) may close
+ * the handle meanwhile. The 0 ms wait is not a blocking wait. */
 int engine_alive(void) {
-    return g_engine.hProcess && WaitForSingleObject(g_engine.hProcess, 0) == WAIT_TIMEOUT;
+    int alive;
+    EnterCriticalSection(&g_lock);
+    alive = g_engine.hProcess && WaitForSingleObject(g_engine.hProcess, 0) == WAIT_TIMEOUT;
+    LeaveCriticalSection(&g_lock);
+    return alive;
+}
+
+HANDLE engine_wait_handle(void) {
+    HANDLE h = NULL;
+    EnterCriticalSection(&g_lock);
+    if (g_engine.hProcess &&
+        !DuplicateHandle(GetCurrentProcess(), g_engine.hProcess, GetCurrentProcess(), &h, SYNCHRONIZE, FALSE, 0))
+        h = NULL;
+    LeaveCriticalSection(&g_lock);
+    return h;
 }
 
 /* The job the engine lives in: killed when the app's last handle to it
  * closes (the app exits or dies), no breakaway for the engine or anything it
  * starts, and an engine that crashes ends at once instead of waiting in an
- * error dialog with the filter open. g_job is created by app.c; set up here
- * (again) so a failed set-up there cannot leave the engine unprotected. */
+ * error dialog with the filter open (its exit code then says so: log_exit).
+ * g_job is created by app.c; set up here (again) so a failed set-up there
+ * cannot leave the engine unprotected. */
 static int job_ready(void) {
     const DWORD want = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION;
     const DWORD never = JOB_OBJECT_LIMIT_BREAKAWAY_OK | JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK;
@@ -208,29 +282,55 @@ static int job_ready(void) {
     return SetInformationJobObject(g_job, JobObjectExtendedLimitInformation, &jl, sizeof(jl)) != 0;
 }
 
-/* Real DOS path of the locked running exe (g_self_exe: opened at start-up
- * without write/delete sharing, so this file cannot be renamed, replaced or
- * changed while we run). Not g_exe: a path string taken once at start-up. */
-static int self_exe_path(wchar_t *out, size_t cap) {
-    wchar_t buf[MAX_PATH * 2];
-    const wchar_t *p = buf;
-    DWORD n;
+/*
+ * Paths to start the engine from, best first (at most 3, no duplicates):
+ *  1. the DOS path of the locked running exe (g_self_exe: opened at start-up
+ *     without write/delete sharing), "\\?\" removed;
+ *  2. its volume GUID path ("\\?\Volume{...}\..."): a volume without a drive
+ *     letter (folder mount, VHD) has no DOS path;
+ *  3. the path the app was started with (g_exe): e.g. a mapped network drive
+ *     whose UNC form needs credentials only the non-elevated session has.
+ * Whatever path is used, the started image is compared with g_self_exe
+ * before it may run (image_is_self), so no fallback weakens the check.
+ */
+#define EXE_PATHS 3
+static int self_exe_paths(wchar_t out[EXE_PATHS][MAX_PATH * 2]) {
+    static const DWORD kinds[2] = { FILE_NAME_NORMALIZED | VOLUME_NAME_DOS, FILE_NAME_NORMALIZED | VOLUME_NAME_GUID };
+    int k = 0;
     if (!g_self_exe || g_self_exe == INVALID_HANDLE_VALUE) return 0;
-    n = GetFinalPathNameByHandleW(g_self_exe, buf, MAX_PATH * 2, FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
-    if (n == 0 || n >= MAX_PATH * 2) return 0;
-    if (!wcsncmp(buf, L"\\\\?\\UNC\\", 8)) {   /* \\?\UNC\server\share -> \\server\share */
-        buf[6] = L'\\';
-        p = buf + 6;
-    } else if (!wcsncmp(buf, L"\\\\?\\", 4)) {
-        p = buf + 4;
+    for (int i = 0; i < 2; i++) {
+        wchar_t buf[MAX_PATH * 2];
+        const wchar_t *p = buf;
+        DWORD n = GetFinalPathNameByHandleW(g_self_exe, buf, MAX_PATH * 2, kinds[i]);
+        if (n == 0 || n >= MAX_PATH * 2) continue;
+        if (i == 0 && !wcsncmp(buf, L"\\\\?\\UNC\\", 8)) {   /* \\?\UNC\server\share -> \\server\share */
+            buf[6] = L'\\';
+            p = buf + 6;
+        } else if (i == 0 && !wcsncmp(buf, L"\\\\?\\", 4)) {
+            p = buf + 4;
+        }
+        wcscpy(out[k++], p);
     }
-    if (wcslen(p) >= cap) return 0;
-    wcscpy(out, p);
-    return 1;
+    if (g_exe[0] && wcslen(g_exe) < MAX_PATH * 2) {
+        int dup = 0;
+        for (int i = 0; i < k; i++) dup |= !_wcsicmp(out[i], g_exe);
+        if (!dup) wcscpy(out[k++], g_exe);
+    }
+    return k;
 }
 
-/* 1 when the (suspended) process runs exactly the locked exe file: compared
- * by volume serial and file ID, as app_update_done does for the new exe. */
+/*
+ * 1 when the (suspended) process runs exactly the locked exe file: the file
+ * found at the image path the system reports is compared with g_self_exe by
+ * volume serial and file ID (as app_update_done does for the new exe).
+ * Strength, honestly: this compares the file found at that path NOW - defense
+ * in depth. The guarantee is that g_self_exe is open without delete sharing:
+ * on NTFS the file cannot be renamed or replaced, nor can any folder above it
+ * (a folder with an open file below it refuses a rename), so the path we
+ * start from names this file while we run. A hard link to the locked file
+ * CAN be made by the same user: it is the same file (same ID), so it passes,
+ * rightly - it runs our exe.
+ */
 static int image_is_self(HANDLE proc) {
     wchar_t image[MAX_PATH * 2];
     DWORD il = MAX_PATH * 2;
@@ -248,20 +348,28 @@ static int image_is_self(HANDLE proc) {
     return same;
 }
 
-/* One CreateProcess, suspended and hidden, that inherits exactly in and out
- * (PROC_THREAD_ATTRIBUTE_HANDLE_LIST) and, with in_job, is created inside
- * g_job (PROC_THREAD_ATTRIBUTE_JOB_LIST). Returns 1 created, 0 failed
- * (g_spawn_err), -1 the system does not know the job attribute. */
-static int create_engine(const wchar_t *exe, wchar_t *cmd, HANDLE in, HANDLE out, int in_job, DWORD extra,
-                         PROCESS_INFORMATION *pi) {
+/* What engine_start hands to the spawn functions. */
+typedef struct {
+    wchar_t paths[EXE_PATHS][MAX_PATH * 2];
+    int npaths;
+    const wchar_t *wargs;
+    HANDLE in, out;
+} spawn_t;
+
+/* CreateProcess, suspended and hidden, inheriting exactly sp->in and sp->out
+ * (PROC_THREAD_ATTRIBUTE_HANDLE_LIST) and, with in_job, created inside g_job
+ * (PROC_THREAD_ATTRIBUTE_JOB_LIST); each path of sp is tried in turn until
+ * one starts. Returns 1 created, 0 failed (g_spawn_err), -1 the system does
+ * not know the job attribute. */
+static int create_engine(const spawn_t *sp, int in_job, DWORD extra, PROCESS_INFORMATION *pi) {
     HANDLE list[2];
     HANDLE jobs[1];
     STARTUPINFOEXW si;
     LPPROC_THREAD_ATTRIBUTE_LIST attr;
     SIZE_T sz = 0;
     int r = 0;
-    list[0] = in;
-    list[1] = out;
+    list[0] = sp->in;
+    list[1] = sp->out;
     jobs[0] = g_job;
     InitializeProcThreadAttributeList(NULL, 2, 0, &sz);
     attr = sz ? (LPPROC_THREAD_ATTRIBUTE_LIST)HeapAlloc(GetProcessHeap(), 0, sz) : NULL;
@@ -281,61 +389,85 @@ static int create_engine(const wchar_t *exe, wchar_t *cmd, HANDLE in, HANDLE out
         si.StartupInfo.cb = sizeof(si);
         si.StartupInfo.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
         si.StartupInfo.wShowWindow = SW_HIDE;
-        si.StartupInfo.hStdInput = in;
-        si.StartupInfo.hStdOutput = out;
-        si.StartupInfo.hStdError = out;
+        si.StartupInfo.hStdInput = sp->in;
+        si.StartupInfo.hStdOutput = sp->out;
+        si.StartupInfo.hStdError = sp->out;
         si.lpAttributeList = attr;
-        /* bInheritHandles TRUE is required for the handle list: only the two
-         * listed handles are inherited, nothing else the app has open */
-        if (CreateProcessW(exe, cmd, NULL, NULL, TRUE,
-                           CREATE_NO_WINDOW | CREATE_SUSPENDED | ABOVE_NORMAL_PRIORITY_CLASS |
-                           EXTENDED_STARTUPINFO_PRESENT | extra,
-                           NULL, g_dir, &si.StartupInfo, pi))
-            r = 1;
-        else
-            g_spawn_err = GetLastError();
+        for (int i = 0; i < sp->npaths && r != 1; i++) {
+            /* argv[0] (ignored by the engine) is the path used; no shell */
+            wchar_t cmd[MAX_PATH * 2 + 1100];
+            int n = _snwprintf(cmd, sizeof(cmd) / sizeof(cmd[0]) - 1, L"\"%ls\" --engine --stop-on-stdin-eof %ls",
+                               sp->paths[i], sp->wargs);
+            cmd[sizeof(cmd) / sizeof(cmd[0]) - 1] = 0;
+            if (n < 0 || n >= (int)(sizeof(cmd) / sizeof(cmd[0])) - 1) {
+                g_spawn_err = ERROR_FILENAME_EXCED_RANGE;
+                continue;
+            }
+            /* bInheritHandles TRUE is required for the handle list: only the
+             * two listed handles are inherited, nothing else the app has open */
+            if (CreateProcessW(sp->paths[i], cmd, NULL, NULL, TRUE,
+                               CREATE_NO_WINDOW | CREATE_SUSPENDED | ABOVE_NORMAL_PRIORITY_CLASS |
+                               EXTENDED_STARTUPINFO_PRESENT | extra,
+                               NULL, g_dir, &si.StartupInfo, pi)) {
+                r = 1;
+                if (i > 0) log_line("engine: started from path %d (%ls)", i + 1, sp->paths[i]);
+            } else {
+                g_spawn_err = GetLastError();
+            }
+        }
     }
     DeleteProcThreadAttributeList(attr);
     HeapFree(GetProcessHeap(), 0, attr);
     return r;
 }
 
-enum { SPAWN_OK = 0, SPAWN_FAILED, SPAWN_NO_JOB };
+enum { SPAWN_OK = 0, SPAWN_OUTSIDE, SPAWN_FAILED, SPAWN_NO_JOB };
 
 /*
- * Creates the engine suspended and inside g_job; never returns a process
- * outside the job:
+ * Creates the engine suspended and, wherever possible, inside g_job:
  *  - Windows 10 and later: created inside the job (JOB_LIST), so there is no
  *    moment in which it exists outside it;
  *  - older systems (or when that fails): created suspended, then assigned;
  *    a process that cannot be assigned is terminated, never resumed;
- *  - Windows 7 cannot nest jobs: when the app itself runs in a job,
- *    assigning fails with ERROR_ACCESS_DENIED; if that job allows breakaway
- *    the engine is created out of it (CREATE_BREAKAWAY_FROM_JOB) and then
- *    assigned to ours; if it does not, the engine is not started at all.
+ *  - the app itself runs in a job that neither nests (Windows 7: Task
+ *    Scheduler runs the logon task in its own job) nor lets the engine break
+ *    away: SPAWN_OUTSIDE, the engine runs without g_job. It still cannot
+ *    outlive the app: our end of its stdin is never inheritable, so it sees
+ *    end-of-file and stops itself (--stop-on-stdin-eof) whenever the app
+ *    exits or dies. Never when an engine ever ignored that option.
+ * SPAWN_NO_JOB: our job could not take it for another reason.
  * how: what happened, for the log.
  */
-static int spawn_in_job(const wchar_t *exe, wchar_t *cmd, HANDLE in, HANDLE out, PROCESS_INFORMATION *pi,
-                        const char **how) {
-    int r = create_engine(exe, cmd, in, out, 1, 0, pi);
+static int spawn_in_job(const spawn_t *sp, PROCESS_INFORMATION *pi, const char **how) {
+    int r = create_engine(sp, 1, 0, pi);
     BOOL in_a_job = FALSE;
     DWORD e;
     if (r == 1) { *how = "created in the job"; return SPAWN_OK; }
     if (r == 0) log_line("engine: creating it inside the job failed (%lu), assigning it instead", g_spawn_err);
-    if (create_engine(exe, cmd, in, out, 0, 0, pi) != 1) return SPAWN_FAILED;
+    if (create_engine(sp, 0, 0, pi) != 1) return SPAWN_FAILED;
     if (AssignProcessToJobObject(g_job, pi->hProcess)) { *how = "assigned to the job"; return SPAWN_OK; }
     e = GetLastError();
     kill_unstarted(pi);
     if (e == ERROR_ACCESS_DENIED && IsProcessInJob(GetCurrentProcess(), NULL, &in_a_job) && in_a_job) {
-        /* Windows 7: the app's own job is in the way (no nesting) */
-        if (create_engine(exe, cmd, in, out, 0, CREATE_BREAKAWAY_FROM_JOB, pi) != 1) {
-            log_line("engine: the app runs in a job that allows no breakaway (%lu)", g_spawn_err);
+        /* the app's own job is in the way (no nesting): break away from it */
+        if (create_engine(sp, 0, CREATE_BREAKAWAY_FROM_JOB, pi) == 1) {
+            if (AssignProcessToJobObject(g_job, pi->hProcess)) {
+                *how = "broke away, assigned to the job";
+                return SPAWN_OK;
+            }
+            g_spawn_err = GetLastError();
+            kill_unstarted(pi);
+            return SPAWN_NO_JOB;
+        }
+        /* the outer job allows no breakaway either */
+        if (g_noeof_seen) {
+            log_line("engine: not started outside the job (an engine ignored --stop-on-stdin-eof)");
             g_spawn_err = e;
             return SPAWN_NO_JOB;
         }
-        if (AssignProcessToJobObject(g_job, pi->hProcess)) { *how = "broke away, assigned to the job"; return SPAWN_OK; }
-        e = GetLastError();
-        kill_unstarted(pi);
+        if (create_engine(sp, 0, 0, pi) != 1) return SPAWN_FAILED;
+        *how = "outside the job (outer job, no nesting): stops when the app's pipe closes";
+        return SPAWN_OUTSIDE;
     }
     g_spawn_err = e;
     return SPAWN_NO_JOB;
@@ -354,13 +486,15 @@ static void start_refused(long code) {
  */
 int engine_start(int preset, int dns) {
     char args[1024];
-    wchar_t cmd[2048], wargs[1024], exe[MAX_PATH];
-    HANDLE out_rd = NULL, out_wr = NULL, in_rd = NULL, in_wr = NULL;
+    wchar_t wargs[1024];
+    static spawn_t sp;   /* controller thread only; too big for its stack budget */
+    HANDLE out_rd = NULL, out_wr = NULL, in_rd = NULL, in_wr = NULL, proc_dup = NULL;
     HANDLE t = NULL, th, wproc = NULL, wreader = NULL, waits[3], cancel = g_cancel_ev;
     PROCESS_INFORMATION pi;
+    reader_ctx *ctx;
     const char *how = "";
     DWORD r, nw = 2;
-    int n, s;
+    int s;
 
     EnterCriticalSection(&g_lock);
     g_ui.driver_err = 0;   /* an old driver error must not label a new failure */
@@ -371,7 +505,7 @@ int engine_start(int preset, int dns) {
     /* Already running with exactly these arguments: keep it. Restarting
      * would only drop the user's connections for nothing (a watchdog or
      * rescan that ends on the same preset). --stop-on-stdin-eof is added to
-     * every engine's command line below, never to args. */
+     * every engine's command line (create_engine), never to args. */
     if (g_running_preset >= 0 && engine_alive() && !strcmp(args, g_running_args)) {
         g_running_preset = preset;
         return ENGINE_START_OK;
@@ -384,41 +518,52 @@ int engine_start(int preset, int dns) {
         start_refused(ENGINE_ERR_JOB);
         return ENGINE_START_FAILED;
     }
-    if (!self_exe_path(exe, MAX_PATH)) {
+    ZeroMemory(&sp, sizeof(sp));
+    sp.npaths = self_exe_paths(sp.paths);
+    if (!sp.npaths) {
         log_line("engine: the path of the locked exe could not be read (%lu): not started", GetLastError());
         start_refused(ENGINE_ERR_IMAGE);
         return ENGINE_START_FAILED;
     }
     if (!MultiByteToWideChar(CP_ACP, 0, args, -1, wargs, 1024)) return ENGINE_START_FAILED;
-    n = _snwprintf(cmd, 2047, L"\"%ls\" --engine --stop-on-stdin-eof %ls", exe, wargs);
-    cmd[2047] = 0;
-    if (n < 0 || n >= 2047) return ENGINE_START_FAILED;
+    sp.wargs = wargs;
+    ctx = (reader_ctx *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*ctx));
+    if (!ctx) return ENGINE_START_FAILED;
     log_line("starting engine: preset %d: %s", preset, args);
 
     /* Both pipes are created non-inheritable; only the child's two ends
-     * become inheritable, and the handle list hands exactly those over. */
-    if (!CreatePipe(&out_rd, &out_wr, NULL, 0)) return ENGINE_START_FAILED;
+     * become inheritable, and only while the engine is being created (under
+     * the spawn lock); the handle list hands exactly those two over. */
+    if (!CreatePipe(&out_rd, &out_wr, NULL, 0)) { HeapFree(GetProcessHeap(), 0, ctx); return ENGINE_START_FAILED; }
     if (!CreatePipe(&in_rd, &in_wr, NULL, 0)) {
         CloseHandle(out_rd); CloseHandle(out_wr);
-        return ENGINE_START_FAILED;
-    }
-    if (!SetHandleInformation(out_wr, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) ||
-        !SetHandleInformation(in_rd, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT)) {
-        CloseHandle(out_rd); CloseHandle(out_wr); CloseHandle(in_rd); CloseHandle(in_wr);
+        HeapFree(GetProcessHeap(), 0, ctx);
         return ENGINE_START_FAILED;
     }
 
     ResetEvent(g_engine_active);
     InterlockedExchange(&g_engine_err, 0);
+    ctx->gen = InterlockedIncrement(&g_engine_gen);   /* older readers stop acting from here */
     EnterCriticalSection(&g_lock);
     g_ui.st_packets = g_ui.st_https = g_ui.st_http = g_ui.st_excluded = g_ui.st_dns = 0;
     LeaveCriticalSection(&g_lock);
     ZeroMemory(&pi, sizeof(pi));
-    s = spawn_in_job(exe, cmd, in_rd, out_wr, &pi, &how);
+    sp.in = in_rd;
+    sp.out = out_wr;
+    engine_spawn_lock();
+    if (SetHandleInformation(out_wr, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) &&
+        SetHandleInformation(in_rd, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT)) {
+        s = spawn_in_job(&sp, &pi, &how);
+    } else {
+        g_spawn_err = GetLastError();
+        s = SPAWN_FAILED;
+    }
     CloseHandle(out_wr);   /* the child's ends: the engine holds the only copies now */
     CloseHandle(in_rd);
-    if (s != SPAWN_OK) {
+    engine_spawn_unlock();
+    if (s == SPAWN_FAILED || s == SPAWN_NO_JOB) {
         CloseHandle(out_rd); CloseHandle(in_wr);
+        HeapFree(GetProcessHeap(), 0, ctx);
         if (s == SPAWN_NO_JOB) {
             log_line("engine: could not be put into the job (%lu): not started", g_spawn_err);
             start_refused(ENGINE_ERR_JOB);
@@ -432,17 +577,32 @@ int engine_start(int preset, int dns) {
         log_line("engine: the started image is not the locked exe: terminated");
         kill_unstarted(&pi);
         CloseHandle(out_rd); CloseHandle(in_wr);
+        HeapFree(GetProcessHeap(), 0, ctx);
         start_refused(ENGINE_ERR_IMAGE);
         return ENGINE_START_FAILED;
     }
-    t = CreateThread(NULL, 64 * 1024, engine_reader, out_rd, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
+    ctx->pipe = out_rd;
+    /* outside the job the reader may have to kill it (it ignores EOF) */
+    if (s == SPAWN_OUTSIDE &&
+        !DuplicateHandle(GetCurrentProcess(), pi.hProcess, GetCurrentProcess(), &proc_dup, PROCESS_TERMINATE, FALSE, 0))
+        proc_dup = NULL;
+    ctx->proc = proc_dup;
+    if (s != SPAWN_OUTSIDE || proc_dup)
+        t = CreateThread(NULL, 64 * 1024, engine_reader, ctx, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
     /* own handles for the waits below: a concurrent engine_stop (the UI
      * thread on exit) may close the published ones meanwhile */
     if (!t || !DuplicateHandle(GetCurrentProcess(), pi.hProcess, GetCurrentProcess(), &wproc, SYNCHRONIZE, FALSE, 0) ||
         !DuplicateHandle(GetCurrentProcess(), t, GetCurrentProcess(), &wreader, SYNCHRONIZE, FALSE, 0)) {
         log_line("engine: no reader thread (%lu): not started", GetLastError());
         kill_unstarted(&pi);   /* the reader then sees the pipe break */
-        if (t) { WaitForSingleObject(t, 2000); CloseHandle(t); } else CloseHandle(out_rd);
+        if (t) {
+            WaitForSingleObject(t, 2000);
+            CloseHandle(t);
+        } else {
+            CloseHandle(out_rd);
+            if (proc_dup) CloseHandle(proc_dup);
+            HeapFree(GetProcessHeap(), 0, ctx);
+        }
         if (wproc) CloseHandle(wproc);
         CloseHandle(in_wr);
         return ENGINE_START_FAILED;
@@ -457,6 +617,7 @@ int engine_start(int preset, int dns) {
     g_reader = t;
     g_engine_stdin = in_wr;
     LeaveCriticalSection(&g_lock);
+    g_engine_outside = s == SPAWN_OUTSIDE;
     if (g_quitting || cancel_signalled()) {
         int quitting = g_quitting != 0;
         CloseHandle(th);   /* never resumed */
@@ -471,6 +632,13 @@ int engine_start(int preset, int dns) {
     waits[1] = wproc;
     if (cancel) waits[nw++] = cancel;
     r = WaitForMultipleObjects(nw, waits, FALSE, ENGINE_START_WAIT_MS);
+    if (r == WAIT_OBJECT_0 && g_engine_outside && g_noeof_seen) {
+        /* already said it ignores stdin: it must not run outside the job */
+        CloseHandle(wproc); CloseHandle(wreader);
+        engine_stop_ex(0);
+        start_refused(ENGINE_ERR_JOB);
+        return ENGINE_START_FAILED;
+    }
     if (r == WAIT_OBJECT_0) {
         CloseHandle(wproc); CloseHandle(wreader);
         g_running_preset = preset;
@@ -540,8 +708,8 @@ const wchar_t *windivert_error_text(long e) {
     case 50:   return L"ARM işlemcili Windows desteklenmiyor: WinDivert sürücüsünün ARM64 sürümü yok. "
                       L"x64 veya x86 işlemcili bir bilgisayar gerekir.";
     case ENGINE_ERR_JOB:
-        return L"Motor korumalı başlatılamadı: TurkishDPI başka bir programın iş nesnesi (job) içinde "
-               L"çalışıyor. TurkishDPI'ı doğrudan başlatın.";
+        return L"Motor güvenli biçimde başlatılamadı: Windows iş nesnesi (job) kurulamadı. "
+               L"Bilgisayarı yeniden başlatıp tekrar deneyin; sürerse günlük dosyasına bakın.";
     case ENGINE_ERR_IMAGE:
         return L"Motor başlatılmadı: başlatılan dosya çalışan TurkishDPI.exe değildi (güvenlik "
                L"denetimi). TurkishDPI'ı kapatıp yeniden açın.";

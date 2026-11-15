@@ -24,9 +24,10 @@
  *     0)), pass it as STARTUPINFO.hStdInput together with the option, close
  *     the read end in the app after CreateProcess and keep the write end;
  *     never write to it (bytes are ignored);
- *   - to stop: close the write end, then wait for the process (it exits
- *     within a few hundred ms; give it 3 s), TerminateProcess as before if it
- *     has not;
+ *   - to stop: close the write end, then wait for the process (a healthy
+ *     engine exits within a few ms; the app gives it 1 s,
+ *     ENGINE_STOP_GRACE_MS in src/app/engine_proc.c), TerminateProcess as
+ *     before if it has not;
  *   - the engine then prints "Engine stopping: stdin closed", stops
  *     receiving (WinDivertShutdown RECV), decides and re-injects what was
  *     already queued, prints a final STATS line (with engine_report_stats)
