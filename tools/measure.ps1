@@ -5,6 +5,7 @@
 
 .DESCRIPTION
   Parts (select with -Only / -Skip):
+    task-roundtrip  before anything is stopped: the logon task must be re-creatable (see tools\e2e.ps1)
     startup   time from the "starting" log line to the first "decision: preset"
               line on a known network, several runs, median. Two numbers per run:
               log seconds (timestamps of the two lines, 1 s resolution, what the
@@ -43,7 +44,7 @@
   ini - the learned stats of the measured network are put back, too - and restarts the
   app that was running). Never touches antivirus settings; deletes only its run folder.
 
-  Output: <Out> (text) and <Out>.json. -CompareWith <older json> prints the deltas.
+  Output: <Out> (text; default a new file under %TEMP%\TurkishDPI-e2e-results) and the same name with .json. -CompareWith <older json> prints the deltas.
   Exit codes: 0 done, 1 a part failed or the restore did not match, 2 prerequisites.
 
 .PARAMETER Exe          exe to measure (default: installed Program Files copy)
@@ -81,17 +82,14 @@ $Repo = Split-Path -Parent $PSScriptRoot
 . (Join-Path $PSScriptRoot 'e2e_common.ps1')
 $Only = Split-List $Only; $Skip = Split-List $Skip; $Urls = Split-List $Urls
 
-$Parts = @('startup', 'pause', 'exit', 'packets', 'selftest')
+$Parts = @('task-roundtrip', 'startup', 'pause', 'exit', 'packets', 'selftest')
 Assert-StepNames $Only $Parts '-Only'
 Assert-StepNames $Skip $Parts '-Skip'
 $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
 if (-not $Work) { $Work = Join-Path $env:ProgramData 'TurkishDPI-e2e' }
 $run = Join-Path $Work "run-measure-$stamp"
 if ($RestoreFrom) { exit (Invoke-RestoreFromFolder $RestoreFrom $Work ([bool]$DryRun)) }
-try {
-    if (-not $Out) { $Out = Join-Path $Work "measure-$stamp.txt" } else { $Out = Resolve-OutFile $Out }
-} catch { Write-Host "ERROR: $($_.Exception.Message)"; exit 2 }
-$Json = $Out + '.json'
+try { if ($Out) { $Out = Resolve-OutFile $Out } } catch { Write-Host "ERROR: $($_.Exception.Message)"; exit 2 }
 
 $problems = @()
 if (-not $Exe) { $Exe = $PfExe }
@@ -108,7 +106,7 @@ if ($DryRun) {
     Write-Host "probe: $probeSrc ; runs $Runs, warm-up $Warmup"
     Write-DryState
     foreach ($p in $Parts) { Write-Host ("   {0,-9} {1}" -f $p, $(if (Test-Selected $p $Only $Skip) { 'will run' } else { 'not selected' })) }
-    Write-Host "output: $Out and $Json (protected run folder $run)"
+    Write-Host "output: $(if ($Out) { $Out + ' (+ .json)' } else { '<your TEMP>\TurkishDPI-e2e-results\measure-<time>-<random>.txt (+ .json)' }) ; protected run folder $run"
     if ($problems.Count -gt 0) { Write-Host 'PREREQUISITE PROBLEMS:'; $problems | ForEach-Object { Write-Host "   $_" }; exit 2 }
     Write-Host 'prerequisites: OK'
     exit 0
@@ -116,27 +114,29 @@ if ($DryRun) {
 
 Assert-Elevated $false
 if ($problems.Count -gt 0) { $problems | ForEach-Object { Write-Host "ERROR: $_" }; exit 2 }
-if ((Get-ForeignApps).Count -gt 0) {
-    Write-Host 'ERROR: another TurkishDPI app instance runs that this script does not own (it would hold the single-instance mutex):'
-    Get-ForeignApps | ForEach-Object { Write-Host "   $($_.ProcessId) $($_.ExecutablePath)" }
-    exit 2
-}
+if (-not $Out) { try { $Out = New-ResultFile "measure-$stamp" } catch { Write-Host "ERROR: $($_.Exception.Message)"; exit 2 } }
+$Json = [IO.Path]::ChangeExtension($Out, '.json')
+Assert-NoForeignProcs
+$whyWork = Test-WorkLocation $Work
+if ($whyWork) { Write-Host "ERROR: -Work: $whyWork"; exit 2 }
 try {
     Get-ProtectedDir $Work
     $Work = Get-LongPath $Work
     $run = Join-Path $Work "run-measure-$stamp"
     New-ProtectedDir $run
     $script:RunRoot = $run
-    $script:Probe = Copy-Probe $probeSrc $run
+    $script:ProbeExe = Copy-Probe $probeSrc $run
     # measured exe: the installed copy runs in place, anything else from a copy of its folder inside the run folder
     $mExe = $Exe
-    if ($Exe -ine $PfExe) { $d = Join-Path $run 'pkg'; [void](Copy-Package (Split-Path $Exe) $d); $mExe = Join-Path $d (Split-Path $Exe -Leaf) }
+    if ($Exe -ine $PfExe -and (-not $PfExe86 -or $Exe -ine $PfExe86)) { $d = Join-Path $run 'pkg'; [void](Copy-Package (Split-Path $Exe) $d); $mExe = Join-Path $d (Split-Path $Exe -Leaf) }
     $before = Save-State $run
+    if ($before.Errors.Count -eq 0 -and -not (Save-Manifest $before)) { $before.Errors += 'manifest.json could not be written and read back' }
 } catch { Write-Host "ERROR: $($_.Exception.Message)"; exit 2 }
 if ($before.Errors.Count -gt 0) {
     $before.Errors | ForEach-Object { Write-Host "ERROR: snapshot incomplete: $_" }
     Write-Host 'nothing was stopped or changed'
     Remove-RunFolder $run $Work
+    if (Test-Path -LiteralPath $run) { Write-Host "NOTE: the partial run folder is still there (admin-only): $run" }
     exit 2
 }
 $script:OutFile = $Out
@@ -144,7 +144,7 @@ Set-Content -LiteralPath $Out -Value "== TurkishDPI measure $(Get-Date -Format s
 $ver = Get-FileVer $mExe
 if (-not $Label) { $Label = $ver }
 $sha = Get-FileSha $mExe
-Out-Line "measuring: $Exe (version $ver, sha256 $sha), label '$Label', runs $Runs ; protected run folder $run ; probe copy sha256 $(Get-FileSha $script:Probe)"
+Out-Line "measuring: $Exe (version $ver, sha256 $sha), label '$Label', runs $Runs ; protected run folder $run ; probe copy sha256 $(Get-FileSha $script:ProbeExe)"
 Show-State $before 'state before the measurement'
 
 function Get-Median($values) {
@@ -163,13 +163,17 @@ function Summarize($values) {
 $M = [ordered]@{}
 $finished = $false
 try {
-    Invoke-Step 'prepare' {
-        Chk (Stop-AllApp) 'the installed app and its engine are stopped'
-        Save-Ini $before
-        Chk ($before.Errors.Count -eq 0) 'ini copied again after the app stopped'
-        Save-Manifest $before
-        Ev "manifest written in the protected run folder: $run"
-    } $Only $Skip $false $true
+    $needPrepare = @($Parts | Where-Object { $_ -ne 'task-roundtrip' -and (Test-Selected $_ $Only $Skip) }).Count -gt 0
+    Invoke-Step 'task-roundtrip' { Invoke-TaskRoundtrip $before } $Only $Skip $false $needPrepare
+    if ($needPrepare) {
+        Invoke-Step 'prepare' {
+            $before.Touched = $true
+            Chk (Stop-AllApp) 'the installed app and its engine are stopped'
+            Save-Ini $before
+            Chk ($before.Errors.Count -eq 0) 'ini copied again after the app stopped'
+            Chk (Save-Manifest $before) 'manifest written in the protected run folder'
+        } $Only $Skip $false $true
+    }
 
     # ---------- startup ----------
     Invoke-Step 'startup' {

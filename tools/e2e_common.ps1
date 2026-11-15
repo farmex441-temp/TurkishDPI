@@ -24,12 +24,21 @@ $script:DataDir  = Join-Path $env:ProgramData 'TurkishDPI'
 $script:LogFile  = Join-Path $script:DataDir 'TurkishDPI.log'
 $script:IniFile  = Join-Path $script:DataDir 'TurkishDPI.ini'
 $script:WinClass = 'TurkishDPI_main'
+# a 32-bit process (x86 candidate) installs into Program Files (x86)
+$script:PfDir86  = $null; $script:PfExe86 = $null
+if (${env:ProgramFiles(x86)} -and ((Join-Path ${env:ProgramFiles(x86)} 'TurkishDPI') -ine $script:PfDir)) {
+    $script:PfDir86 = Join-Path ${env:ProgramFiles(x86)} 'TurkishDPI'
+    $script:PfExe86 = Join-Path $script:PfDir86 'TurkishDPI.exe'
+}
+$script:PfSets = @(@{ Key = 'pf'; Dir = $script:PfDir })
+if ($script:PfDir86) { $script:PfSets += @{ Key = 'pf86'; Dir = $script:PfDir86 } }
+$script:TaskMethod = $null
 $script:SidSy    = 'S-1-5-18'
 $script:SidBa    = 'S-1-5-32-544'
 $script:RunRoot  = $null
 $script:KnownExes = @()
 $script:ExpectPid = 0
-$script:Probe    = $null
+$script:ProbeExe = $null   # NOT named like the -Probe parameter of the scripts (dot-sourcing would overwrite it)
 $script:OldConsoleEnc = $null
 $script:Abort    = $false
 
@@ -65,9 +74,37 @@ function Get-LongPath([string]$Path) {
 
 # ---------- output ----------
 $script:OutFile = $null
+# result files must not carry network identity: [net_<id>] ini section names and MAC addresses are masked
+function Hide-Sensitive([string]$s) {
+    $s = [regex]::Replace($s, '\[net_[0-9A-Za-z]+\]', '[net_****]')
+    $s = [regex]::Replace($s, '(?i)\b[0-9a-f]{2}([:-])[0-9a-f]{2}(\1[0-9a-f]{2}){4}\b', 'xx:xx:xx:xx:xx:xx')
+    return $s
+}
 function Out-Line([string]$s) {
+    $s = Hide-Sensitive $s
     Write-Host $s
     if ($script:OutFile) { try { Add-Content -LiteralPath $script:OutFile -Value $s -Encoding UTF8 } catch { } }
+}
+# A fresh, uniquely named result file (and its .json) in a folder under the user's TEMP. CreateNew never
+# follows or reuses an existing path, so a planted link cannot redirect what the elevated script writes.
+function New-ResultFile([string]$Prefix) {
+    $dir = Join-Path $env:TEMP 'TurkishDPI-e2e-results'
+    if (Test-Path -LiteralPath $dir) {
+        if ((Get-Item -LiteralPath $dir -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "$dir is a link" }
+    } else { [void][IO.Directory]::CreateDirectory($dir) }
+    $base = Join-Path $dir ("$Prefix-" + [guid]::NewGuid().ToString('N').Substring(0, 8))
+    foreach ($ext in '.txt', '.json') { [IO.File]::Open($base + $ext, 'CreateNew', 'Write', 'None').Dispose() }
+    return ($base + '.txt')
+}
+# -Work: a custom folder must sit directly in ProgramData / Program Files / the Windows folder or inside
+# another protected folder (the folder itself is checked or created protected by Get-ProtectedDir). '' = fine.
+function Test-WorkLocation([string]$Work) {
+    $parent = (Split-Path -Parent ([IO.Path]::GetFullPath($Work))).TrimEnd('\')
+    foreach ($ok in $env:ProgramData, $env:ProgramFiles, $env:ProgramW6432, $env:SystemRoot) {
+        if ($ok -and $parent -ieq $ok.TrimEnd('\')) { return '' }
+    }
+    if ((Test-Path -LiteralPath $parent) -and -not (Test-ProtectedDir $parent)) { return '' }
+    return "the parent folder $parent is neither ProgramData / Program Files / the Windows folder nor a protected folder"
 }
 
 # -Out must be a file path inside an existing folder; no wildcards. Returns the full path or throws.
@@ -161,7 +198,7 @@ function Invoke-Probe {
     }
     $old = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
     try { if (-not $script:OldConsoleEnc) { $script:OldConsoleEnc = [Console]::OutputEncoding }; [Console]::OutputEncoding = [Text.Encoding]::UTF8 } catch { }
-    $script:ProbeOut = @(& $script:Probe @args 2>&1 | ForEach-Object { "$_" })
+    $script:ProbeOut = @(& $script:ProbeExe @args 2>&1 | ForEach-Object { "$_" })
     $rc = $LASTEXITCODE
     $ErrorActionPreference = $old
     return $rc
@@ -206,8 +243,30 @@ function Wait-Window([double]$Sec) { return (Wait-Until { (Get-AppWindow) -ne [I
 # A mark remembers the length AND the creation time of the current file: the app rotates the log at
 # 1 MB by renaming it to TurkishDPI.log.old, so lines between the mark and the rotation live in the .old file.
 function Get-LogMark {
-    try { $i = Get-Item -LiteralPath $script:LogFile -ErrorAction Stop; return @{ Len = [long]$i.Length; Created = $i.CreationTimeUtc.Ticks } }
-    catch { return @{ Len = 0; Created = 0 } }
+    try {
+        $i = Get-Item -LiteralPath $script:LogFile -ErrorAction Stop
+        $fs = [IO.File]::Open($script:LogFile, 'Open', 'Read', 'ReadWrite')
+        try {
+            $len = $fs.Length
+            $n = [int][Math]::Min(64, $len)
+            $tail = ''
+            if ($n -gt 0) { [void]$fs.Seek($len - $n, 'Begin'); $b = New-Object byte[] $n; [void]$fs.Read($b, 0, $n); $tail = [BitConverter]::ToString($b) }
+        } finally { $fs.Dispose() }
+        return @{ Len = [long]$len; Created = $i.CreationTimeUtc.Ticks; Tail = $tail }
+    } catch { return @{ Len = 0; Created = 0; Tail = '' } }
+}
+# does $File still hold the same content up to $Mark.Len (length and the 64 bytes before it)?
+function Test-LogTail([string]$File, $Mark) {
+    if ($Mark.Len -le 0) { return $true }
+    try {
+        $fs = [IO.File]::Open($File, 'Open', 'Read', 'ReadWrite')
+        try {
+            if ($fs.Length -lt $Mark.Len) { return $false }
+            $n = [int][Math]::Min(64, $Mark.Len)
+            [void]$fs.Seek($Mark.Len - $n, 'Begin'); $b = New-Object byte[] $n; [void]$fs.Read($b, 0, $n)
+            return ([BitConverter]::ToString($b) -eq $Mark.Tail)
+        } finally { $fs.Dispose() }
+    } catch { return $false }
 }
 function Read-LogTail([string]$File, [long]$From) {
     try {
@@ -221,15 +280,22 @@ function Read-LogTail([string]$File, [long]$From) {
     } catch { return '' }
 }
 function Get-LogSince($Mark) {
-    $m = $Mark; if ($m -isnot [hashtable]) { $m = @{ Len = [long]$Mark; Created = 0 } }
+    $m = $Mark; if ($m -isnot [hashtable]) { $m = @{ Len = [long]$Mark; Created = 0; Tail = '' } }
+    if (-not $m.ContainsKey('Tail')) { $m.Tail = '' }
     $text = ''
     $cur = Get-Item -LiteralPath $script:LogFile -ErrorAction SilentlyContinue
     $old = Get-Item -LiteralPath ($script:LogFile + '.old') -ErrorAction SilentlyContinue
-    if ($cur -and ($m.Created -eq 0 -or $cur.CreationTimeUtc.Ticks -eq $m.Created)) {
+    # the file continues if its length is not below the mark and the bytes before the mark are the same
+    # (a same-named file re-created within seconds inherits the creation time: NTFS tunnelling)
+    $continues = $cur -and ($m.Created -eq 0 -or $cur.CreationTimeUtc.Ticks -eq $m.Created) -and ($cur.Length -ge $m.Len) -and (Test-LogTail $cur.FullName $m)
+    if ($continues) {
         $text = Read-LogTail $cur.FullName $m.Len
     } else {
         # rotated since the mark: the old file from the mark (all of it if it is not the marked one), then the new file
-        if ($old) { if ($old.CreationTimeUtc.Ticks -eq $m.Created) { $text = Read-LogTail $old.FullName $m.Len } else { $text = Read-LogTail $old.FullName 0 } }
+        if ($old) {
+            if (($m.Len -gt 0 -and (Test-LogTail $old.FullName $m)) -or ($m.Created -ne 0 -and $old.CreationTimeUtc.Ticks -eq $m.Created)) { $text = Read-LogTail $old.FullName $m.Len }
+            else { $text = Read-LogTail $old.FullName 0 }
+        }
         if ($cur) { $text += "`n" + (Read-LogTail $cur.FullName 0) }
     }
     return @($text -split "`r?`n" | Where-Object { $_ })
@@ -267,6 +333,7 @@ function Test-OurProc($p) {
     $path = [string]$p.ExecutablePath
     if (-not $path) { return $false }
     if ($path -ieq $script:PfExe) { return $true }
+    if ($script:PfExe86 -and $path -ieq $script:PfExe86) { return $true }
     if ($script:RunRoot -and $path.StartsWith($script:RunRoot.TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase)) { return $true }
     foreach ($k in $script:KnownExes) { if ($path -ieq $k) { return $true } }
     return $false
@@ -277,6 +344,18 @@ function Get-AppProcs { return @(Get-AllTdpi | Where-Object { (Test-OurProc $_) 
 function Get-OurApps { return @(Get-AppProcs | Where-Object { $_.CommandLine -notmatch '--engine' -and $_.CommandLine -notmatch '--selftest' }) }
 # real app instances that are NOT ours (they hold the single-instance mutex and would be tested instead of the candidate)
 function Get-ForeignApps { return @(Get-AllTdpi | Where-Object { -not (Test-OurProc $_) -and -not (Test-PreviewProc $_) -and $_.CommandLine -notmatch '--engine' -and $_.CommandLine -notmatch '--selftest' }) }
+
+# elevated engines of other checkouts would divert traffic during the run (neither ours nor the installed app's child)
+function Get-ForeignEngines { return @(Get-AllTdpi | Where-Object { -not (Test-OurProc $_) -and -not (Test-PreviewProc $_) -and $_.CommandLine -match '--engine' }) }
+# exit 2 when anything foreign would disturb the run
+function Assert-NoForeignProcs {
+    $f = @(Get-ForeignApps) + @(Get-ForeignEngines)
+    if ($f.Count -gt 0) {
+        Write-Host 'ERROR: TurkishDPI processes that this script does not own are running (an app holds the single-instance mutex, an engine diverts traffic):'
+        $f | ForEach-Object { Write-Host "   $($_.ProcessId) $($_.ExecutablePath) $($_.CommandLine)" }
+        exit 2
+    }
+}
 
 # The app first, then whatever is left (its engine): killing the engine first
 # would make the app start a new one that is orphaned when the app is killed.
@@ -302,7 +381,7 @@ function Get-TaskDesc {
     if (-not $t) { return 'absent' }
     return ((($t.Actions | ForEach-Object { $_.Execute + ' ' + $_.Arguments }) -join ';').Trim())
 }
-function Get-TaskXmlText { try { return ((Export-ScheduledTask -TaskName $script:TaskName -ErrorAction Stop) | Out-String) } catch { return $null } }
+function Get-TaskXmlText([string]$Name = $script:TaskName) { try { return ((Export-ScheduledTask -TaskName $Name -ErrorAction Stop) | Out-String) } catch { return $null } }
 # hash of the task XML without the registration date / URI (they change when a task is re-created)
 function Get-TaskNormSha([string]$XmlText) {
     try {
@@ -315,38 +394,43 @@ function Get-TaskNormSha([string]$XmlText) {
         return ([BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash($b))).Replace('-', '')
     } catch { return $null }
 }
-function Get-CurrentTaskNorm { $t = Get-TaskXmlText; if ($t) { return (Get-TaskNormSha $t) }; return $null }
+function Get-CurrentTaskNorm([string]$Name = $script:TaskName) { $t = Get-TaskXmlText $Name; if ($t) { return (Get-TaskNormSha $t) }; return $null }
 
 # ---------- state snapshot and restore ----------
 # Everything is copied into <RunDir>\backup (protected folder) and VERIFIED by SHA-256; the hashes are
 # also kept in memory and in <RunDir>\manifest.json. $s.Errors lists whatever could not be saved.
 function Save-State([string]$RunDir) {
     $bk = Join-Path $RunDir 'backup'
-    New-Item -ItemType Directory -Force (Join-Path $bk 'pf') | Out-Null
-    $s = @{ BackupDir = $bk; RunDir = $RunDir; Errors = @() }
+    New-Item -ItemType Directory -Force $bk | Out-Null
+    $s = @{ BackupDir = $bk; RunDir = $RunDir; Errors = @(); Touched = $false }
     $s.Procs = @(Get-OurApps | ForEach-Object { @{ Path = $_.ExecutablePath; Cmd = $_.CommandLine } })
-    $s.PfDirExisted = Test-Path -LiteralPath $script:PfDir
-    $s.PfFiles = @{}
-    if ($s.PfDirExisted) {
-        foreach ($f in (Get-ChildItem -LiteralPath $script:PfDir -File -ErrorAction SilentlyContinue)) {
-            $sha = Get-FileSha $f.FullName
-            if (-not $sha) { $s.Errors += "cannot hash $($f.FullName)"; continue }
-            $s.PfFiles[$f.Name] = $sha
-            try { Copy-Item -LiteralPath $f.FullName -Destination (Join-Path $bk 'pf') -Force -ErrorAction Stop } catch { $s.Errors += "cannot copy $($f.FullName): $($_.Exception.Message)" }
-            if ((Get-FileSha (Join-Path $bk "pf\$($f.Name)")) -ne $sha) { $s.Errors += "backup copy of $($f.Name) does not match" }
+    $s.Pf = @{}
+    foreach ($set in $script:PfSets) {
+        $e = @{ Dir = $set.Dir; Existed = (Test-Path -LiteralPath $set.Dir); Files = @{} }
+        $dest = Join-Path $bk $set.Key
+        New-Item -ItemType Directory -Force $dest | Out-Null
+        if ($e.Existed) {
+            foreach ($f in (Get-ChildItem -LiteralPath $set.Dir -File -ErrorAction SilentlyContinue)) {
+                $sha = Get-FileSha $f.FullName
+                if (-not $sha) { $s.Errors += "cannot hash $($f.FullName)"; continue }
+                $e.Files[$f.Name] = $sha
+                try { Copy-Item -LiteralPath $f.FullName -Destination $dest -Force -ErrorAction Stop } catch { $s.Errors += "cannot copy $($f.FullName): $($_.Exception.Message)" }
+                if ((Get-FileSha (Join-Path $dest $f.Name)) -ne $sha) { $s.Errors += "backup copy of $($f.FullName) does not match" }
+            }
         }
+        $s.Pf[$set.Key] = $e
     }
     $s.PfVersion = Get-FileVer $script:PfExe
     $t = Get-LogonTask
     $s.TaskPresent = [bool]$t
     $s.TaskDesc = Get-TaskDesc
     $s.TaskXmlSha = $null; $s.TaskNormSha = $null
+    $s.TaskXmlFile = Join-Path $bk 'task.xml'
     if ($t) {
         $xml = Get-TaskXmlText
-        $s.TaskXmlFile = Join-Path $bk 'task.xml'
         if (-not $xml) { $s.Errors += 'the logon task exists but its XML could not be exported' }
         else {
-            [IO.File]::WriteAllText($s.TaskXmlFile, $xml, [Text.Encoding]::Unicode)   # UTF-16, closed: schtasks /Create /XML needs that
+            [IO.File]::WriteAllText($s.TaskXmlFile, $xml, [Text.Encoding]::Unicode)   # UTF-16, closed
             $s.TaskXmlSha = Get-FileSha $s.TaskXmlFile
             $s.TaskNormSha = Get-TaskNormSha $xml
             if (-not $s.TaskNormSha) { $s.Errors += 'task.xml is not parsable XML' }
@@ -373,20 +457,30 @@ function Save-Ini($s) {
     }
 }
 function Save-Manifest($s) {
-    $m = @{ pfDirExisted = $s.PfDirExisted; pfFiles = $s.PfFiles; pfVersion = $s.PfVersion; taskPresent = $s.TaskPresent; taskDesc = $s.TaskDesc
+    $pf = @{}
+    foreach ($k in $s.Pf.Keys) { $pf[$k] = @{ dir = $s.Pf[$k].Dir; existed = $s.Pf[$k].Existed; files = $s.Pf[$k].Files } }
+    $m = @{ pf = $pf; pfVersion = $s.PfVersion; taskPresent = $s.TaskPresent; taskDesc = $s.TaskDesc
             taskXmlSha = $s.TaskXmlSha; taskNormSha = $s.TaskNormSha; iniExisted = $s.IniExisted; iniSha = $s.IniSha
             procs = @($s.Procs | ForEach-Object { @{ path = $_.Path; cmd = $_.Cmd } }); saved = (Get-Date -Format s) }
-    $m | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath (Join-Path $s.RunDir 'manifest.json') -Encoding UTF8
+    $file = Join-Path $s.RunDir 'manifest.json'
+    try {
+        $m | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $file -Encoding UTF8
+        $j = Get-Content -LiteralPath $file -Raw | ConvertFrom-Json
+        return ($j -and $j.saved -eq $m.saved -and $j.pf)
+    } catch { return $false }
 }
 # the in-memory state of a run folder written by Save-Manifest (for -RestoreFrom)
 function Read-Manifest([string]$RunDir) {
     $why = Test-ProtectedDir $RunDir
     if ($why) { throw "$RunDir is not a protected run folder: $why" }
     $j = Get-Content -LiteralPath (Join-Path $RunDir 'manifest.json') -Raw | ConvertFrom-Json
-    $s = @{ RunDir = $RunDir; BackupDir = (Join-Path $RunDir 'backup'); Errors = @() }
-    $s.PfDirExisted = [bool]$j.pfDirExisted
-    $s.PfFiles = @{}
-    if ($j.pfFiles) { foreach ($p in $j.pfFiles.PSObject.Properties) { $s.PfFiles[$p.Name] = [string]$p.Value } }
+    $s = @{ RunDir = $RunDir; BackupDir = (Join-Path $RunDir 'backup'); Errors = @(); Touched = $true }
+    $s.Pf = @{}
+    foreach ($p in $j.pf.PSObject.Properties) {
+        $e = @{ Dir = [string]$p.Value.dir; Existed = [bool]$p.Value.existed; Files = @{} }
+        if ($p.Value.files) { foreach ($f in $p.Value.files.PSObject.Properties) { $e.Files[$f.Name] = [string]$f.Value } }
+        $s.Pf[$p.Name] = $e
+    }
     $s.PfVersion = $j.pfVersion; $s.TaskPresent = [bool]$j.taskPresent; $s.TaskDesc = [string]$j.taskDesc
     $s.TaskXmlSha = $j.taskXmlSha; $s.TaskNormSha = $j.taskNormSha; $s.TaskXmlFile = Join-Path $s.BackupDir 'task.xml'
     $s.IniExisted = [bool]$j.iniExisted; $s.IniSha = $j.iniSha; $s.IniBackup = Join-Path $s.BackupDir 'TurkishDPI.ini'
@@ -396,7 +490,11 @@ function Read-Manifest([string]$RunDir) {
 
 function Show-State($s, [string]$Title) {
     Out-Line "-- $Title"
-    Out-Line ("   Program Files copy: version " + $s.PfVersion + ", files: " + (($s.PfFiles.Keys | Sort-Object | ForEach-Object { $_ + ' ' + ([string]$s.PfFiles[$_]).Substring(0, [Math]::Min(12, ([string]$s.PfFiles[$_]).Length)) }) -join ', '))
+    foreach ($k in ($s.Pf.Keys | Sort-Object)) {
+        $e = $s.Pf[$k]
+        Out-Line ("   {0}: {1}; files: {2}" -f $e.Dir, $(if ($e.Existed) { 'exists' } else { 'did not exist' }), (($e.Files.Keys | Sort-Object | ForEach-Object { $_ + ' ' + ([string]$e.Files[$_]).Substring(0, [Math]::Min(12, ([string]$e.Files[$_]).Length)) }) -join ', '))
+    }
+    Out-Line "   installed version (64-bit location): $($s.PfVersion)"
     Out-Line ("   logon task: " + $s.TaskDesc)
     Out-Line ("   app running: " + (($s.Procs | ForEach-Object { $_.Path }) -join '; '))
     Out-Line ("   ini present: " + $s.IniExisted)
@@ -408,16 +506,27 @@ function Restore-File([string]$Src, [string]$Dst, [string]$Sha) {
     if (-not $Sha) { return "no recorded hash for $Dst" }
     if ((Get-FileSha $Src) -ne $Sha) { return "the backup copy of $Dst does not match its recorded hash: NOT restored" }
     $tmp = "$Dst.e2e-" + [guid]::NewGuid().ToString('N').Substring(0, 8) + '.tmp'
+    $err = $null
     try {
         [IO.File]::Copy($Src, $tmp, $false)
         if ((Get-FileSha $tmp) -ne $Sha) { throw 'the temporary copy does not match' }
         if (Test-Path -LiteralPath $Dst) { [IO.File]::Replace($tmp, $Dst, [NullString]::Value) } else { [IO.File]::Move($tmp, $Dst) }
-    } catch {
-        Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
-        return "could not restore ${Dst}: $($_.Exception.Message)"
+    } catch { $err = $_.Exception.Message }
+    $note = Resolve-Temp $tmp $Dst $Sha
+    if ((Get-FileSha $Dst) -eq $Sha) { return $null }
+    if ($err) { return "could not restore ${Dst}: $err $note" }
+    return "$Dst differs from the recorded copy after the restore $note"
+}
+# A verified temporary copy is NEVER deleted while the destination is missing (File.Replace can fail after
+# the original was moved away): it is moved into place instead. Returns a note or $null.
+function Resolve-Temp([string]$Tmp, [string]$Dst, [string]$Sha) {
+    if (-not (Test-Path -LiteralPath $Tmp)) { return $null }
+    if (Test-Path -LiteralPath $Dst) { Remove-Item -LiteralPath $Tmp -Force -ErrorAction SilentlyContinue; return $null }
+    if ((Get-FileSha $Tmp) -eq $Sha) {
+        try { [IO.File]::Move($Tmp, $Dst); return '(the verified temporary copy was moved into place)' }
+        catch { return "(the verified copy is KEPT at $Tmp : $($_.Exception.Message))" }
     }
-    if ((Get-FileSha $Dst) -ne $Sha) { return "$Dst differs from the recorded copy after the restore" }
-    return $null
+    return "(the destination is missing; the temporary file $Tmp is KEPT, its hash is not the recorded one)"
 }
 
 function Restore-Task($s, [ref]$problems) {
@@ -425,16 +534,92 @@ function Restore-Task($s, [ref]$problems) {
     if ($s.TaskPresent) {
         if ($now -and $now -eq $s.TaskNormSha) { return }
         if ((Get-FileSha $s.TaskXmlFile) -ne $s.TaskXmlSha) { $problems.Value += 'the task.xml backup does not match its recorded hash: logon task NOT restored'; return }
-        # schtasks /Create /XML is what the app itself uses (UTF-16 file, closed); it keeps the XML's principal and settings
-        $out = & "$env:SystemRoot\System32\schtasks.exe" /Create /F /TN $script:TaskName /XML $s.TaskXmlFile 2>&1
-        if ($LASTEXITCODE -ne 0) { $problems.Value += "schtasks /Create failed ($LASTEXITCODE): $($out -join ' ')"; return }
-        Out-Line '   restored: logon task (schtasks /Create /XML from the verified backup)'
-        if ((Get-CurrentTaskNorm) -ne $s.TaskNormSha) { $problems.Value += ('logon task differs from the recorded XML after the restore (now: ' + (Get-TaskDesc) + ')') }
+        $xml = [IO.File]::ReadAllText($s.TaskXmlFile)
+        $r = New-TaskFromXml $script:TaskName $xml $s.TaskNormSha $s.BackupDir $script:TaskMethod
+        foreach ($l in $r.Log) { Out-Line "   task restore: $l" }
+        if ($r.Method) { Out-Line "   restored: logon task (method: $($r.Method))" }
+        else { $problems.Value += ('the logon task could not be re-created by any method (' + ($r.Log -join ' | ') + ')') }
     } elseif (Get-LogonTask) {
         & "$env:SystemRoot\System32\schtasks.exe" /Delete /F /TN $script:TaskName 2>&1 | Out-Null
         Out-Line '   removed: logon task created during the test (there was none before)'
         if (Get-LogonTask) { $problems.Value += 'logon task created by the test could not be removed' }
     }
+}
+# Creates task $Name from exported XML; tries, in order, schtasks /Create /XML (what the app uses), the same XML
+# with account SIDs replaced by DOMAIN\user (the app notes that a bare SID is rejected in that form) and
+# Register-ScheduledTask -Xml. After each attempt the normalised export must equal $ExpectNorm; the first
+# that matches wins. Returns @{ Method; Log }.
+function New-TaskFromXml([string]$Name, [string]$XmlText, [string]$ExpectNorm, [string]$WorkDir, [string]$Prefer) {
+    $methods = @('schtasks-xml', 'schtasks-xml-account-names', 'register-scheduledtask')
+    if ($Prefer -and ($methods -contains $Prefer)) { $methods = @($Prefer) + @($methods | Where-Object { $_ -ne $Prefer }) }
+    $log = @()
+    foreach ($m in $methods) {
+        $file = Join-Path $WorkDir ('task-' + [guid]::NewGuid().ToString('N').Substring(0, 8) + '.xml')
+        try {
+            if ($m -eq 'register-scheduledtask') {
+                Register-ScheduledTask -TaskName $Name -Xml $XmlText -Force -ErrorAction Stop | Out-Null
+            } else {
+                $text = $XmlText
+                if ($m -eq 'schtasks-xml-account-names') { $text = Convert-TaskXmlUsers $XmlText }
+                [IO.File]::WriteAllText($file, $text, [Text.Encoding]::Unicode)   # UTF-16, closed before schtasks reads it
+                $o = & "$env:SystemRoot\System32\schtasks.exe" /Create /F /TN $Name /XML $file 2>&1
+                if ($LASTEXITCODE -ne 0) { throw "schtasks exit $LASTEXITCODE $($o -join ' ')" }
+            }
+            $got = Get-CurrentTaskNorm $Name
+            if ($got -and $got -eq $ExpectNorm) { $log += "${m}: worked"; return @{ Method = $m; Log = $log } }
+            $log += "${m}: created, but the exported XML differs from the recorded one"
+        } catch { $log += "${m}: failed ($($_.Exception.Message))" }
+        finally { Remove-Item -LiteralPath $file -Force -ErrorAction SilentlyContinue }
+    }
+    return @{ Method = $null; Log = $log }
+}
+function Convert-TaskXmlUsers([string]$XmlText) {
+    $x = New-Object Xml.XmlDocument
+    $x.LoadXml($XmlText)
+    foreach ($n in @($x.GetElementsByTagName('UserId'))) {
+        if ($n.InnerText -match '^S-1-') {
+            try { $n.InnerText = (New-Object Security.Principal.SecurityIdentifier $n.InnerText).Translate([Security.Principal.NTAccount]).Value } catch { }
+        }
+    }
+    return $x.OuterXml
+}
+# the step body of 'task-roundtrip': a THROWAWAY task is created from the live task's XML with the same function
+# the restore uses, compared, deleted. A machine where this fails cannot restore the real task: stop before any change.
+function Invoke-TaskRoundtrip($before) {
+    if (-not $before.TaskPresent) { Skip-Step 'there is no logon task, nothing to round-trip' }
+    $xml = Get-TaskXmlText
+    $norm = Get-TaskNormSha $xml
+    Chk ($norm -and $norm -eq $before.TaskNormSha) 'the live task equals the snapshot'
+    $name = 'TurkishDPI-e2e-roundtrip-' + [guid]::NewGuid().ToString('N').Substring(0, 6)
+    try {
+        $r = New-TaskFromXml $name $xml $norm $before.BackupDir $null
+        foreach ($l in $r.Log) { Ev "task round-trip: $l" }
+        Chk ([bool]$r.Method) "a method re-created the task identically (method: $($r.Method))"
+        if ($r.Method) { $script:TaskMethod = $r.Method }
+    } finally {
+        & "$env:SystemRoot\System32\schtasks.exe" /Delete /F /TN $name 2>&1 | Out-Null
+        Chk (-not (Get-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue)) 'the throwaway task is deleted'
+    }
+}
+# field checks of the app's logon task against an EXPORTED XML (the export shows the principal as a SID, the
+# trigger user as DOMAIN\user, and omits default values such as <Enabled>true</Enabled>).
+# Returns objects with Ok and What; no user identifiers are put into the text.
+function Get-TaskFieldResults([string]$Xml, [string]$UserSid, [string]$UserName, [string[]]$Commands) {
+    $t = ([xml]$Xml).Task
+    $isUser = { param($u) ([string]$u -ieq $UserSid) -or ([string]$u -ieq $UserName) }
+    $r = @()
+    $en = $t.Triggers.LogonTrigger.Enabled
+    $cmd = ([string]$t.Actions.Exec.Command).Trim('"')
+    $okCmd = $false; foreach ($c in $Commands) { if ($c -and $cmd -ieq $c) { $okCmd = $true } }
+    $r += New-Object PSObject -Property @{ Ok = [bool](& $isUser $t.Principals.Principal.UserId); What = 'task principal is the current user (SID or DOMAIN\user)' }
+    $r += New-Object PSObject -Property @{ Ok = ($t.Principals.Principal.RunLevel -eq 'HighestAvailable'); What = 'RunLevel HighestAvailable' }
+    $r += New-Object PSObject -Property @{ Ok = ($t.Principals.Principal.LogonType -eq 'InteractiveToken'); What = 'LogonType InteractiveToken' }
+    $r += New-Object PSObject -Property @{ Ok = ([bool](& $isUser $t.Triggers.LogonTrigger.UserId) -and ($null -eq $en -or $en -eq 'true')); What = 'logon trigger for the current user, enabled (a missing <Enabled> means true)' }
+    $r += New-Object PSObject -Property @{ Ok = ($t.Settings.DisallowStartIfOnBatteries -eq 'false' -and $t.Settings.StopIfGoingOnBatteries -eq 'false'); What = 'no battery restrictions' }
+    $r += New-Object PSObject -Property @{ Ok = ($t.Settings.ExecutionTimeLimit -eq 'PT0S'); What = 'ExecutionTimeLimit PT0S (no 72 h limit)' }
+    $r += New-Object PSObject -Property @{ Ok = $okCmd; What = 'task command is the installed copy of the candidate''s architecture' }
+    $r += New-Object PSObject -Property @{ Ok = (([string]$t.Actions.Exec.Arguments).Trim() -eq '--tray'); What = 'task arguments are --tray' }
+    return $r
 }
 
 # Restores the snapshot. Returns an array of problem strings (empty = restored).
@@ -442,17 +627,22 @@ function Restore-State($s) {
     $problems = @()
     foreach ($p in $s.Procs) { if ($p.Path) { $script:KnownExes += $p.Path } }
     if (-not (Stop-AllApp)) { $problems += 'could not stop all our TurkishDPI processes' }
-    # Program Files copy: put back every file that changed or vanished (never deletes there)
-    foreach ($name in @($s.PfFiles.Keys)) {
-        $dst = Join-Path $script:PfDir $name
-        if ((Get-FileSha $dst) -ne $s.PfFiles[$name]) {
-            if (-not (Test-Path -LiteralPath $script:PfDir)) { New-Item -ItemType Directory -Path $script:PfDir -Force | Out-Null }
-            $r = Restore-File (Join-Path $s.BackupDir "pf\$name") $dst $s.PfFiles[$name]
-            if ($r) { $problems += $r } else { Out-Line "   restored: $dst" }
+    # Program Files copies (64-bit and, for an x86 candidate, Program Files (x86)): put back every file that
+    # changed or vanished (never deletes there)
+    foreach ($set in $script:PfSets) {
+        $e = $s.Pf[$set.Key]
+        if (-not $e) { continue }
+        foreach ($name in @($e.Files.Keys)) {
+            $dst = Join-Path $set.Dir $name
+            if ((Get-FileSha $dst) -ne $e.Files[$name]) {
+                if (-not (Test-Path -LiteralPath $set.Dir)) { New-Item -ItemType Directory -Path $set.Dir -Force | Out-Null }
+                $r = Restore-File (Join-Path $s.BackupDir "$($set.Key)\$name") $dst $e.Files[$name]
+                if ($r) { $problems += $r } else { Out-Line "   restored: $dst" }
+            }
         }
-    }
-    if (-not $s.PfDirExisted -and (Test-Path -LiteralPath $script:PfDir)) {
-        $problems += ("$($script:PfDir) did not exist before the run; it now holds: " + ((Get-ChildItem -LiteralPath $script:PfDir -Force -ErrorAction SilentlyContinue | ForEach-Object { $_.Name }) -join ', ') + ". NOT deleted - decide yourself.")
+        if (-not $e.Existed -and (Test-Path -LiteralPath $set.Dir)) {
+            $problems += ("$($set.Dir) did not exist before the run; it now holds: " + ((Get-ChildItem -LiteralPath $set.Dir -Force -ErrorAction SilentlyContinue | ForEach-Object { $_.Name }) -join ', ') + ". NOT deleted - decide yourself.")
+        }
     }
     # ini
     if ($s.IniExisted -and (Get-FileSha $script:IniFile) -ne $s.IniSha) {
@@ -488,8 +678,8 @@ function Write-DryState {
     Write-Host "logon task: $(Get-TaskDesc)"
     if ($adm) {
         Write-Host ("our app instances: " + ((Get-OurApps | ForEach-Object { "$($_.ProcessId) $($_.ExecutablePath)" }) -join '; '))
-        $f = Get-ForeignApps
-        if ($f.Count -gt 0) { Write-Host ("WARNING: other TurkishDPI app instances run (a real run would refuse): " + (($f | ForEach-Object { "$($_.ProcessId) $($_.ExecutablePath)" }) -join '; ')) }
+        $f = @(Get-ForeignApps) + @(Get-ForeignEngines)
+        if ($f.Count -gt 0) { Write-Host ("WARNING: other TurkishDPI processes run (a real run would refuse): " + (($f | ForEach-Object { "$($_.ProcessId) $($_.ExecutablePath)" }) -join '; ')) }
         Write-Host "PaymentProtection in the ini: $(Get-IniInt 'PaymentProtection')"
         Write-Host "preset-0 arguments found in the log: $(if (Get-Preset0Args) { 'yes' } else { 'no (a plain fallback is used)' })"
     } else {
@@ -593,7 +783,7 @@ function Test-Selected([string]$Name, [string[]]$Only, [string[]]$Skip) {
     foreach ($s in $Skip) { if ($s -and $Name -like $s) { return $false } }
     return $true
 }
-function Ev([string]$Text) { if ($script:Cur) { [void]$script:Cur.Evidence.Add($Text) } }
+function Ev([string]$Text) { if ($script:Cur) { [void]$script:Cur.Evidence.Add((Hide-Sensitive $Text)) } }
 # a check inside a step: records "ok:" or "FAIL:" evidence, a FAIL fails the step
 function Chk($Cond, [string]$What) {
     if ($Cond) { Ev "ok: $What" } else { Ev "FAIL: $What"; $script:Cur.Failed = $true }
@@ -648,7 +838,9 @@ function Complete-Run($before, [string]$Title, [string]$JsonFile, [string]$Work,
     Out-Line ''
     Out-Line '== restore'
     $problems = @()
-    try { $problems = @(Restore-State $before) } catch { $problems += "restore threw: $($_.Exception.Message)" }
+    if ($before.Touched) {
+        try { $problems = @(Restore-State $before) } catch { $problems += "restore threw: $($_.Exception.Message)" }
+    } else { Out-Line '   nothing was stopped or changed: nothing to restore' }
     if (-not $Finished) { $problems += 'the run was interrupted' }
     $rr = New-Object PSObject -Property @{ Name = 'restore'; Status = $(if ($problems.Count -eq 0) { 'PASS' } else { 'FAIL' }); Evidence = (New-Object System.Collections.ArrayList); Failed = $false; Seconds = 0; Error = '' }
     if ($problems.Count -eq 0) { [void]$rr.Evidence.Add('ok: Program Files copy, logon task, ini and the running app are as before') }
@@ -670,17 +862,31 @@ function Complete-Run($before, [string]$Title, [string]$JsonFile, [string]$Work,
 }
 
 # -RestoreFrom <run folder>: the same restore code path, from the manifest in the protected folder.
+# '' when $Dir is a run-* folder directly under a protected work folder and holds a manifest, else the reason
+function Test-DeletableRunFolder([string]$Dir) {
+    $Dir = $Dir.TrimEnd('')
+    if ((Split-Path -Leaf $Dir) -notlike 'run-*') { return 'its name is not run-*' }
+    $parent = Split-Path -Parent $Dir
+    $why = Test-ProtectedDir $parent
+    if ($why) { return "its parent folder is not a protected work folder: $why" }
+    if (-not (Test-Path -LiteralPath (Join-Path $Dir 'manifest.json'))) { return 'it holds no manifest.json' }
+    return ''
+}
 function Invoke-RestoreFromFolder([string]$Dir, [string]$Work, [bool]$DryRun) {
-    $Dir = (Resolve-Path -LiteralPath $Dir -ErrorAction Stop).Path
+    $Dir = (Resolve-Path -LiteralPath $Dir -ErrorAction Stop).Path.TrimEnd('\')
     $s = Read-Manifest $Dir
     Show-State $s 'recorded state'
     if ($DryRun) { Write-Host 'dry run: nothing restored'; return 0 }
     Assert-Elevated $false
     $problems = @(Restore-State $s)
     foreach ($p in $problems) { Write-Host "PROBLEM: $p" }
-    if ($problems.Count -eq 0) { Write-Host 'restore complete'; Remove-RunFolder $Dir (Split-Path -Parent $Dir); return 0 }
-    Write-Host "restore incomplete; the folder is kept: $Dir"
-    return 1
+    if ($problems.Count -gt 0) { Write-Host "restore incomplete; the folder is kept: $Dir"; return 1 }
+    Write-Host 'restore complete'
+    # delete only a run-* folder directly under a protected work folder that holds a manifest
+    $parent = Split-Path -Parent $Dir
+    $why = Test-DeletableRunFolder $Dir
+    if (-not $why) { Remove-RunFolder $Dir $parent } else { Write-Host "the folder was NOT deleted ($why): $Dir" }
+    return 0
 }
 
 # ---------- UI actions ----------

@@ -5,6 +5,8 @@
 
 .DESCRIPTION
   Steps (select with -Only / -Skip):
+    task-roundtrip      BEFORE anything is stopped: the logon task is re-created from its exported XML
+                        under a throwaway name (the restore's method) and compared; failure = exit 2
     update-relabelled   a build labelled with an older version (make VERSION=1.9.9)
                         runs from a test folder, sees the banner, "Guncelle" is pressed;
                         then it is checked that
@@ -62,6 +64,7 @@
 .PARAMETER Installed    also run update-installed
 .PARAMETER OldPackage   folder with an OLDER published release package (exe + texts) for -Installed
 .PARAMETER RestoreFrom  finish a restore from a kept run folder
+.PARAMETER Out  result file (default: a new file under %TEMP%\TurkishDPI-e2e-results; log excerpts only, ids masked)
 .PARAMETER Probe, Work, Out, Only, Skip, DryRun, KeepWork   as in tools\e2e.ps1
 
 .EXAMPLE
@@ -89,7 +92,7 @@ $ErrorActionPreference = 'Continue'
 $Repo = Split-Path -Parent $PSScriptRoot
 . (Join-Path $PSScriptRoot 'e2e_common.ps1')
 $Only = Split-List $Only; $Skip = Split-List $Skip
-$AllSteps = @('update-relabelled', 'update-failure', 'update-installed')
+$AllSteps = @('task-roundtrip', 'update-relabelled', 'update-failure', 'update-installed')
 Assert-StepNames $Only $AllSteps '-Only'
 Assert-StepNames $Skip $AllSteps '-Skip'
 
@@ -97,10 +100,7 @@ $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
 if (-not $Work) { $Work = Join-Path $env:ProgramData 'TurkishDPI-e2e' }
 $run = Join-Path $Work "run-upd-$stamp"
 if ($RestoreFrom) { exit (Invoke-RestoreFromFolder $RestoreFrom $Work ([bool]$DryRun)) }
-try {
-    if (-not $Out) { $Out = Join-Path $Work "e2e-update-$stamp.txt" } else { $Out = Resolve-OutFile $Out }
-} catch { Write-Host "ERROR: $($_.Exception.Message)"; exit 2 }
-$Json = [IO.Path]::ChangeExtension($Out, '.json')
+try { if ($Out) { $Out = Resolve-OutFile $Out } } catch { Write-Host "ERROR: $($_.Exception.Message)"; exit 2 }
 $TextFiles = @('BENIOKU.txt', 'LICENSE', 'NOTICE', 'THIRD_PARTY_LICENSES.txt', 'WinDivert-LICENSE.txt')
 
 # ---------- prerequisites ----------
@@ -112,6 +112,7 @@ else {
 }
 if (-not $Release -and -not $Fetch) { $problems += 'give -Release <folder> or -Fetch' }
 elseif ($Release -and -not (Test-Path -LiteralPath (Join-Path $Release 'TurkishDPI.exe'))) { $problems += "no TurkishDPI.exe in $Release" }
+if ($Installed -and $Arch -eq 'x86') { $problems += '-Installed works on the 64-bit installed copy: use -Arch x64' }
 if ($Installed -and (-not $OldPackage -or -not (Test-Path -LiteralPath (Join-Path $OldPackage 'TurkishDPI.exe')))) { $problems += '-Installed needs -OldPackage <folder with an older release>' }
 $probeSrc = Find-Probe $Probe $Repo
 if (-not $probeSrc) { $problems += 'a prebuilt uia_probe.exe is required (nothing is built by this script): see tools\README.md, or pass -Probe' }
@@ -124,6 +125,7 @@ if ($DryRun) {
     Write-Host "release package: $(if ($Fetch) { '(will be fetched: latest release, ' + $Arch + ')' } elseif ($Release) { $Release + '  version ' + (Get-FileVer (Join-Path $Release 'TurkishDPI.exe')) } else { '(missing)' })"
     Write-Host "probe: $probeSrc"
     Write-Host "work: $Work (protected run folder $run)"
+    Write-Host "result: $(if ($Out) { $Out + ' (+ .json)' } else { '<your TEMP>\TurkishDPI-e2e-results\e2e-update-<time>-<random>.txt (+ .json)' })"
     Write-DryState
     Write-Host 'planned steps:'
     foreach ($s in $AllSteps) {
@@ -139,36 +141,38 @@ if ($DryRun) {
 
 Assert-Elevated $false
 if ($problems.Count -gt 0) { $problems | ForEach-Object { Write-Host "ERROR: $_" }; exit 2 }
-if ((Get-ForeignApps).Count -gt 0) {
-    Write-Host 'ERROR: another TurkishDPI app instance runs that this script does not own (it would hold the single-instance mutex):'
-    Get-ForeignApps | ForEach-Object { Write-Host "   $($_.ProcessId) $($_.ExecutablePath)" }
-    exit 2
-}
+if (-not $Out) { try { $Out = New-ResultFile "e2e-update-$stamp" } catch { Write-Host "ERROR: $($_.Exception.Message)"; exit 2 } }
+$Json = [IO.Path]::ChangeExtension($Out, '.json')
+Assert-NoForeignProcs
 
 # ---------- protected run folder, copies, snapshot: nothing is stopped before all of it is verified ----------
+$whyWork = Test-WorkLocation $Work
+if ($whyWork) { Write-Host "ERROR: -Work: $whyWork"; exit 2 }
 try {
     Get-ProtectedDir $Work
     $Work = Get-LongPath $Work
     $run = Join-Path $Work "run-upd-$stamp"
     New-ProtectedDir $run
     $script:RunRoot = $run
-    $script:Probe = Copy-Probe $probeSrc $run
+    $script:ProbeExe = Copy-Probe $probeSrc $run
     $buildDir = Join-Path $run 'build'; $buildSha = Copy-Package $Build $buildDir
     $relDir = $null
     if ($Release) { $relDir = Join-Path $run 'release'; [void](Copy-Package $Release $relDir) }
     $oldDir = $null
     if ($Installed) { $oldDir = Join-Path $run 'old'; [void](Copy-Package $OldPackage $oldDir) }
     $before = Save-State $run
+    if ($before.Errors.Count -eq 0 -and -not (Save-Manifest $before)) { $before.Errors += 'manifest.json could not be written and read back' }
 } catch { Write-Host "ERROR: $($_.Exception.Message)"; exit 2 }
 if ($before.Errors.Count -gt 0) {
     $before.Errors | ForEach-Object { Write-Host "ERROR: snapshot incomplete: $_" }
     Write-Host 'nothing was stopped or changed'
     Remove-RunFolder $run $Work
+    if (Test-Path -LiteralPath $run) { Write-Host "NOTE: the partial run folder is still there (admin-only): $run" }
     exit 2
 }
 $script:OutFile = $Out
 Set-Content -LiteralPath $Out -Value "== TurkishDPI e2e update $(Get-Date -Format s)" -Encoding UTF8
-Out-Line "protected run folder: $run ; probe copy sha256 $(Get-FileSha $script:Probe) ; relabelled build copy sha256 $buildSha"
+Out-Line "protected run folder: $run ; probe copy sha256 $(Get-FileSha $script:ProbeExe) ; relabelled build copy sha256 $buildSha"
 Show-State $before 'state before the test'
 
 # one update attempt of the exe at $ExePath (older build); returns after the new version runs or the wait ran out
@@ -245,15 +249,19 @@ function Invoke-UpdateOnce([string]$ExePath, [string]$RelDir) {
 
 $finished = $false
 try {
-    Invoke-Step 'prepare' {
-        Chk (Stop-AllApp) 'the installed app and its engine are stopped'
-        Save-Ini $before
-        Chk ($before.Errors.Count -eq 0) 'ini copied again after the app stopped'
-        Save-Manifest $before
-        Ev "manifest written in the protected run folder: $run"
-    } $Only $Skip $false $true
+    $needPrepare = @($AllSteps | Where-Object { $_ -ne 'task-roundtrip' -and ($_ -ne 'update-installed' -or $Installed) -and (Test-Selected $_ $Only $Skip) }).Count -gt 0
+    Invoke-Step 'task-roundtrip' { Invoke-TaskRoundtrip $before } $Only $Skip $false $needPrepare
+    if ($needPrepare) {
+        Invoke-Step 'prepare' {
+            $before.Touched = $true
+            Chk (Stop-AllApp) 'the installed app and its engine are stopped'
+            Save-Ini $before
+            Chk ($before.Errors.Count -eq 0) 'ini copied again after the app stopped'
+            Chk (Save-Manifest $before) 'manifest written in the protected run folder'
+        } $Only $Skip $false $true
+    }
 
-    if ($Fetch) {
+    if ($Fetch -and $needPrepare) {
         Invoke-Step 'fetch-release' {
             $rel = Get-LatestRelease (Join-Path $run 'fetched')
             $script:relDir = Join-Path $rel.Dir $Arch

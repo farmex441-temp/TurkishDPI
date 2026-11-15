@@ -102,7 +102,7 @@ function Invoke-Step($what, $exe, $argList, [int]$TimeoutSec = 120) {
     $code = 0
     if (-not $p.WaitForExit($TimeoutSec * 1000)) { try { $p.Kill() } catch { }; $code = -9999 } else { $code = $p.ExitCode }
     $r = @()
-    foreach ($f in $so, $se) { if (Test-Path -LiteralPath $f) { $r += Get-Content -LiteralPath $f } }
+    foreach ($f in $so, $se) { if (Test-Path -LiteralPath $f) { $r += Get-Content -LiteralPath $f -Encoding UTF8 } }   # cl writes in the console with /utf-8 (set in the flags) in UTF-8
     $r | ForEach-Object { "$_" } | Where-Object { $_ -match 'error|warning|FAIL|failures|passed|PASSED|AddressSanitizer|SUMMARY' } | ForEach-Object { "    $_" }
     if ($code -eq -9999) { "  !! $what TIMED OUT after $TimeoutSec s"; $script:fail++ }
     elseif ($code -ne 0) { "  !! $what FAILED (exit $code)"; $script:fail++ }

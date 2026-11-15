@@ -8,6 +8,9 @@
   machine state was restored.
 
   Steps (select with -Only / -Skip, wildcards allowed):
+    task-roundtrip              BEFORE anything is stopped: the logon task is re-created from its exported
+                                XML under a throwaway name (the restore's method) and compared; no method
+                                that reproduces it = exit 2 with nothing changed
     selftest-x64, selftest-x86  --selftest of the exe: exit code 0, "SELFTEST PASS",
                                 all blocked targets open, payment sites excluded
     engine                      the engine alone with the preset-0 arguments (taken from
@@ -64,9 +67,12 @@
 
 .PARAMETER Dist     folder with x64\ and/or x86\ package folders
 .PARAMETER Arch     architectures to test (default x64,x86; app steps use the first)
-.PARAMETER Probe    path of uia_probe.exe (default <repo>\build\uia_probe.exe, built if missing)
-.PARAMETER Work     work folder (default %TEMP%\TurkishDPI-e2e); a run-<time> subfolder is created
-.PARAMETER Out      result file (default <Work>\e2e-<time>.txt, JSON next to it)
+.PARAMETER Probe    path of the PREBUILT uia_probe.exe (default <repo>\build\uia_probe.exe; never built here)
+.PARAMETER Work     protected work folder (default %ProgramData%\TurkishDPI-e2e; a custom one must sit in ProgramData /
+                  Program Files / the Windows folder or inside a protected folder); a run-<time> subfolder is created
+.PARAMETER Out      result file (default: a new file under %TEMP%\TurkishDPI-e2e-results, readable without admin; the
+                  JSON goes next to it). It holds log excerpts and step evidence: no ini content; [net_<id>] names
+                  and MAC addresses are masked
 .PARAMETER Only     run only these steps
 .PARAMETER Skip     skip these steps
 .PARAMETER Urls     URLs the engine step opens (default 3 blocked + 2 open sites)
@@ -96,7 +102,7 @@ $Repo = Split-Path -Parent $PSScriptRoot
 . (Join-Path $PSScriptRoot 'e2e_common.ps1')
 $Only = Split-List $Only; $Skip = Split-List $Skip; $Arch = Split-List $Arch; $Urls = Split-List $Urls
 
-$AllSteps = @('selftest-x64', 'selftest-x86', 'engine', 'app-start', 'ui-pages', 'second-start', 'second-tray',
+$AllSteps = @('task-roundtrip', 'selftest-x64', 'selftest-x86', 'engine', 'app-start', 'ui-pages', 'second-start', 'second-tray',
               'pause-resume', 'settings-paused', 'autostart', 'exit', 'no-driver')
 Assert-StepNames $Only $AllSteps '-Only'
 Assert-StepNames $Skip $AllSteps '-Skip'
@@ -106,10 +112,7 @@ $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
 if (-not $Work) { $Work = Join-Path $env:ProgramData 'TurkishDPI-e2e' }
 $run = Join-Path $Work "run-$stamp"
 if ($RestoreFrom) { exit (Invoke-RestoreFromFolder $RestoreFrom $Work ([bool]$DryRun)) }
-try {
-    if (-not $Out) { $Out = Join-Path $Work "e2e-$stamp.txt" } else { $Out = Resolve-OutFile $Out }
-} catch { Write-Host "ERROR: $($_.Exception.Message)"; exit 2 }
-$Json = [IO.Path]::ChangeExtension($Out, '.json')
+try { if ($Out) { $Out = Resolve-OutFile $Out } } catch { Write-Host "ERROR: $($_.Exception.Message)"; exit 2 }
 
 # ---------- prerequisites ----------
 $problems = @()
@@ -133,7 +136,7 @@ if ($DryRun) {
     Write-Host "dist: $Dist ; architectures found: $((@($archDir.Keys) | Sort-Object) -join ', ')"
     Write-Host "probe: $probeSrc"
     Write-Host "work: $Work (protected run folder $run)"
-    Write-Host "result: $Out and $Json"
+    Write-Host "result: $(if ($Out) { $Out + ' (+ .json)' } else { '<your TEMP>\TurkishDPI-e2e-results\e2e-<time>-<random>.txt (+ .json)' })"
     Write-Host "installed copy sha256: $(Get-FileSha $PfExe)"
     Write-DryState
     Write-Host 'planned steps:'
@@ -151,34 +154,36 @@ if ($DryRun) {
 Assert-Elevated $false
 if ($problems.Count -gt 0) { $problems | ForEach-Object { Write-Host "ERROR: $_" }; exit 2 }
 if (-not $mainArch) { Write-Host 'ERROR: no architecture available'; exit 2 }
-if ((Get-ForeignApps).Count -gt 0) {
-    Write-Host 'ERROR: another TurkishDPI app instance runs that this script does not own (it would hold the single-instance mutex):'
-    Get-ForeignApps | ForEach-Object { Write-Host "   $($_.ProcessId) $($_.ExecutablePath)" }
-    exit 2
-}
+if (-not $Out) { try { $Out = New-ResultFile "e2e-$stamp" } catch { Write-Host "ERROR: $($_.Exception.Message)"; exit 2 } }
+$Json = [IO.Path]::ChangeExtension($Out, '.json')
+Assert-NoForeignProcs
 
 # ---------- protected run folder, copies, snapshot: nothing is stopped before all of it is verified ----------
+$whyWork = Test-WorkLocation $Work
+if ($whyWork) { Write-Host "ERROR: -Work: $whyWork"; exit 2 }
 try {
     Get-ProtectedDir $Work
     $Work = Get-LongPath $Work
     $run = Join-Path $Work "run-$stamp"
     New-ProtectedDir $run
     $script:RunRoot = $run
-    $script:Probe = Copy-Probe $probeSrc $run
+    $script:ProbeExe = Copy-Probe $probeSrc $run
     $pkg = @{}; $pkgSha = @{}
     foreach ($a in $archDir.Keys) { $pkg[$a] = Join-Path $run $a; $pkgSha[$a] = Copy-Package $archDir[$a] $pkg[$a] }
     $before = Save-State $run
+    if ($before.Errors.Count -eq 0 -and -not (Save-Manifest $before)) { $before.Errors += 'manifest.json could not be written and read back' }
 } catch { Write-Host "ERROR: $($_.Exception.Message)"; exit 2 }
 if ($before.Errors.Count -gt 0) {
     $before.Errors | ForEach-Object { Write-Host "ERROR: snapshot incomplete: $_" }
     Write-Host 'nothing was stopped or changed'
     Remove-RunFolder $run $Work
+    if (Test-Path -LiteralPath $run) { Write-Host "NOTE: the partial run folder is still there (admin-only): $run" }
     exit 2
 }
 $script:OutFile = $Out
 Set-Content -LiteralPath $Out -Value "== TurkishDPI e2e $(Get-Date -Format s)" -Encoding UTF8
 Out-Line "dist: $Dist ; architectures: $((@($archDir.Keys) | Sort-Object) -join ', ') ; app steps use $mainArch ; protected run folder: $run"
-Out-Line ("probe copy: {0} sha256 {1}" -f $script:Probe, (Get-FileSha $script:Probe))
+Out-Line ("probe copy: {0} sha256 {1}" -f $script:ProbeExe, (Get-FileSha $script:ProbeExe))
 foreach ($a in $archDir.Keys) { Out-Line ("candidate {0}: version {1} sha256 {2} (copy in the run folder)" -f $a, (Get-FileVer (Join-Path $pkg[$a] 'TurkishDPI.exe')), $pkgSha[$a]) }
 $appExe = Join-Path $pkg[$mainArch] 'TurkishDPI.exe'
 Show-State $before 'state before the test'
@@ -197,13 +202,18 @@ function Page([string]$name) { [void](Press (Tr $name)); Start-Sleep -Millisecon
 $finished = $false
 try {
     # ---------- preparation (always runs): stop the installed app, take the ini copy again without a torn write ----------
-    Invoke-Step 'prepare' {
-        Chk (Stop-AllApp) 'the installed app and its engine are stopped'
-        Save-Ini $before
-        Chk ($before.Errors.Count -eq 0) 'ini copied again after the app stopped'
-        Save-Manifest $before
-        Ev "manifest written in the protected run folder: $run"
-    } $Only $Skip $false $true
+    # the logon task must be re-creatable on this machine BEFORE anything is stopped or changed
+    $needPrepare = @($AllSteps | Where-Object { $_ -ne 'task-roundtrip' -and (Test-Selected $_ $Only $Skip) }).Count -gt 0
+    Invoke-Step 'task-roundtrip' { Invoke-TaskRoundtrip $before } $Only $Skip $false $needPrepare
+    if ($needPrepare) {
+        Invoke-Step 'prepare' {
+            $before.Touched = $true
+            Chk (Stop-AllApp) 'the installed app and its engine are stopped'
+            Save-Ini $before
+            Chk ($before.Errors.Count -eq 0) 'ini copied again after the app stopped'
+            Chk (Save-Manifest $before) 'manifest written in the protected run folder'
+        } $Only $Skip $false $true
+    }
 
     # ---------- selftest ----------
     foreach ($a in 'x64', 'x86') {
@@ -380,25 +390,19 @@ try {
         $pfVerBefore = Get-FileVer $PfExe
         Ev "logon task before: $(Get-TaskDesc)"
         $m = Get-LogMark
-        $user = [Security.Principal.WindowsIdentity]::GetCurrent().Name
         # whichever toggle creates the task, its fields are checked (what the app writes: see autostart_set)
+        $expectExe = $PfExe; $expectDir = $PfDir
+        if ($mainArch -eq 'x86' -and $PfExe86) { $expectExe = $PfExe86; $expectDir = $PfDir86 }
+        $pfVerBefore = Get-FileVer $expectExe
+        $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+        $user = [Security.Principal.WindowsIdentity]::GetCurrent().Name
         $checkTask = {
-            $x = [xml](Get-TaskXmlText)
-            $t = $x.Task
-            Chk ($t.Principals.Principal.UserId -ieq $user) "task principal is $user (was $($t.Principals.Principal.UserId))"
-            Chk ($t.Principals.Principal.RunLevel -eq 'HighestAvailable') 'RunLevel HighestAvailable'
-            Chk ($t.Principals.Principal.LogonType -eq 'InteractiveToken') 'LogonType InteractiveToken'
-            Chk (($t.Triggers.LogonTrigger.UserId -ieq $user) -and $t.Triggers.LogonTrigger.Enabled -eq 'true') 'logon trigger for the user, enabled'
-            Chk ($t.Settings.DisallowStartIfOnBatteries -eq 'false' -and $t.Settings.StopIfGoingOnBatteries -eq 'false') 'no battery restrictions'
-            Chk ($t.Settings.ExecutionTimeLimit -eq 'PT0S') 'ExecutionTimeLimit PT0S (no 72 h limit)'
-            $cmd = ([string]$t.Actions.Exec.Command).Trim('"')
-            Chk ($cmd -ieq $PfExe) "task command is the Program Files copy ($cmd)"
-            Chk (([string]$t.Actions.Exec.Arguments).Trim() -eq '--tray') 'task arguments are --tray'
-            Chk (Test-Path -LiteralPath $PfExe) 'Program Files copy exists'
-            if ($pfVerBefore -and $candVer -and ([version]$candVer) -ge ([version]$pfVerBefore)) { Chk ((Get-FileSha $PfExe) -eq $candSha) 'Program Files exe equals the candidate build' }
-            else { Ev 'Program Files exe vs candidate: not compared (the candidate is older than the installed copy, which is never downgraded)' }
+            foreach ($f in (Get-TaskFieldResults (Get-TaskXmlText) $sid $user @($expectExe))) { Chk $f.Ok $f.What }
+            Chk (Test-Path -LiteralPath $expectExe) 'the installed copy exists'
+            if ($pfVerBefore -and $candVer -and ([version]$candVer) -ge ([version]$pfVerBefore)) { Chk ((Get-FileSha $expectExe) -eq $candSha) 'the installed exe equals the candidate build' }
+            else { Ev 'installed exe vs candidate: not compared (the candidate is older than the installed copy, which is never downgraded)' }
             Chk (-not (Test-Path -LiteralPath (Join-Path $DataDir 'autostart.xml'))) 'no task XML left in the data folder'
-            Ev ('Program Files folder ACL: ' + ((& "$env:SystemRoot\System32\icacls.exe" $PfDir 2>&1 | Where-Object { $_ }) -join ' | '))
+            Ev ('installed folder ACL: ' + ((& "$env:SystemRoot\System32\icacls.exe" $expectDir 2>&1 | Where-Object { $_ }) -join ' | '))
         }
         Page 'Ayarlar'
         for ($n = 1; $n -le 2; $n++) {
