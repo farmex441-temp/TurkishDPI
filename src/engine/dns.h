@@ -118,7 +118,15 @@ int  dns_answer_matches(const uint32_t local_ip[4], uint16_t local_port,
  * said NXDOMAIN to (in either order, also late, also a forged answer): a
  * resolver that answers the names it knows but drops the ones it does not
  * stops costing a window per nonexistent name after DNS_HOLD_SILENT. While
- * it is silent, such a question is still noticed, so it can come back. 
+ * it is silent, such a question is still noticed, so it can come back.
+ * Silence also wears off by itself: DNS_HOLD_SILENT_MS after the last miss,
+ * the next clean NXDOMAIN for that resolver is held again as a probe with the
+ * shortest window (DNS_HOLD_MIN_MS, whatever srtt says). A probe that runs
+ * out makes it silent for another DNS_HOLD_SILENT_MS (no escalation); its
+ * answer to an NXDOMAIN question clears the state. So a resolver that never
+ * answers costs one 250 ms wait per 30 s of activity, on nonexistent names
+ * only - and a VPN that stalled for a moment (sleep, reconnect) is waited for
+ * again within 30 s, before Windows caches a negative answer for minutes. 
  * Due answers are taken out exactly once (dns_hold_take_due); the caller sends
  * them as it would have sent the REWRITE. */
 #define DNS_HOLD_SLOTS   32          /* answers held at the same time */
@@ -128,6 +136,7 @@ int  dns_answer_matches(const uint32_t local_ip[4], uint16_t local_port,
 #define DNS_HOLD_MAX_MS  1000
 #define DNS_HOLD_DEF_MS  500
 #define DNS_HOLD_SILENT  3
+#define DNS_HOLD_SILENT_MS 30000     /* how long silence lasts after the last miss */
 
 /* Holding is off until the caller can release held answers on time. */
 void dns_set_hold(int on);

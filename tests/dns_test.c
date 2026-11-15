@@ -555,6 +555,7 @@ static void test_hold_rules(void) {
             v = hq_clean(&x, 3, NULL, ti + 40);
             if (v == DNS_IN_HOLD) {
                 held++;
+                EXPECT(i < DNS_HOLD_SILENT || i == 33, "fwd: held: the first three, then the probe 30 s after the last miss");
                 EXPECT(!take(ti + 40 + DNS_HOLD_MIN_MS - 1, NULL), "fwd: not early");
                 EXPECT(take(ti + 40 + DNS_HOLD_MIN_MS, &id) && id == 0x2500 + i, "fwd: released at the window (srtt 20 -> 250)");
             } else {
@@ -562,7 +563,10 @@ static void test_hold_rules(void) {
                 at_once++;
             }
         }
-        EXPECT(held == DNS_HOLD_SILENT && at_once == 50 - DNS_HOLD_SILENT, "fwd: exactly three windows, then none");
+        /* misses at t+290, t+1290, t+2290; silent until t+32290: the question
+         * at t+33040 is a probe, which runs out (t+33290): silent again */
+        EXPECT(held == DNS_HOLD_SILENT + 1 && at_once == 50 - DNS_HOLD_SILENT - 1,
+               "fwd: three windows, then one probe per 30 s");
         /* it answers an NXDOMAIN name once (a VPN name after all): back */
         hq_init(&q, "192.168.1.10", "203.0.113.53", (unsigned short)port++, 0x2600);
         EXPECT(hq_ask(&q, t + 60000), "fwd: tracked");
@@ -577,7 +581,7 @@ static void test_hold_rules(void) {
             hq_init(&q, "192.168.1.10", "203.0.113.53", (unsigned short)port++, (unsigned short)(0x2610 + i));
             EXPECT(hq_ask(&q, t + 62000 + 1000 * (uint64_t)i), "fwd2: tracked");
             EXPECT(hq_clean(&q, 3, NULL, t + 62010 + 1000 * (uint64_t)i) == DNS_IN_HOLD, "fwd2: held");
-            EXPECT(take(UINT64_MAX - 1, NULL), "fwd2: ran out");
+            EXPECT(take(dns_hold_next_due(), NULL), "fwd2: ran out");
         }
         hq_init(&q, "192.168.1.10", "203.0.113.53", (unsigned short)port++, 0x2620);
         EXPECT(hq_ask(&q, t + 70000), "fwd2: tracked");
@@ -701,6 +705,87 @@ static void test_hold_rules(void) {
                    len == fit + 48, "cap: comes back whole");
         }
     }
+    /* 8. silence wears off (a VPN that stalled for a moment): three run-outs
+     *    make it silent; a VPN name inside 30 s is delivered at once; 30 s
+     *    after the last miss the next NXDOMAIN is a probe with the shortest
+     *    window, and the VPN answer wins */
+    hold_fresh();
+    t += 100000;
+    {
+        uint64_t last = 0;
+        for (int i = 0; i < DNS_HOLD_SILENT; i++) {
+            hq_init(&q, "192.168.1.10", "10.8.0.1", (unsigned short)port++, (unsigned short)(0x2b00 + i));
+            EXPECT(hq_ask(&q, t), "probe: tracked");
+            EXPECT(hq_clean(&q, 3, NULL, t + 10) == DNS_IN_HOLD, "probe: held");
+            last = t + 10 + DNS_HOLD_DEF_MS;
+            EXPECT(take(last, NULL), "probe: ran out");
+            t += 1000;
+        }
+        hq_init(&q, "192.168.1.10", "10.8.0.1", (unsigned short)port++, 0x2b10);
+        EXPECT(hq_ask(&q, last + DNS_HOLD_SILENT_MS - 20), "probe: tracked");
+        EXPECT(hq_clean(&q, 3, NULL, last + DNS_HOLD_SILENT_MS - 1) == DNS_IN_REWRITE,
+               "probe: 1 ms before the 30 s are over: delivered at once");
+        hq_init(&q, "192.168.1.10", "10.8.0.1", (unsigned short)port++, 0x2b11);
+        EXPECT(hq_ask(&q, last + DNS_HOLD_SILENT_MS - 5), "probe: tracked");
+        EXPECT(hq_clean(&q, 3, NULL, last + DNS_HOLD_SILENT_MS) == DNS_IN_HOLD, "probe: after 30 s: held again");
+        EXPECT(dns_hold_next_due() == last + DNS_HOLD_SILENT_MS + DNS_HOLD_MIN_MS, "probe: with the shortest window");
+        EXPECT(hq_sys(&q, 0, "10.8.1.5", last + DNS_HOLD_SILENT_MS + 120) == DNS_IN_PASS, "probe: the VPN answer wins");
+        EXPECT(drain() == 0, "probe: nothing delivered from the hold");
+        /* it answered an NXDOMAIN question: no longer silent, the normal window */
+        hq_init(&q, "192.168.1.10", "10.8.0.1", (unsigned short)port++, 0x2b12);
+        t = last + DNS_HOLD_SILENT_MS + 1000;
+        EXPECT(hq_ask(&q, t), "probe: tracked");
+        EXPECT(hq_clean(&q, 3, NULL, t + 10) == DNS_IN_HOLD, "probe: held as usual");
+        EXPECT(dns_hold_next_due() == t + 10 + 3 * 125 + 100, "probe: the window from its srtt (125 ms) again");
+        EXPECT(drain() == 1, "probe: drained");
+    }
+    /* a dead resolver: exactly one 250 ms hold per 30 s, nothing longer */
+    hold_fresh();
+    t += 100000;
+    {
+        uint64_t last = 0;
+        int probes = 0, wrong = 0;
+        for (int i = 0; i < DNS_HOLD_SILENT; i++) {
+            hq_init(&q, "192.168.1.10", "10.9.0.1", (unsigned short)port++, (unsigned short)(0x2c00 + i));
+            EXPECT(hq_ask(&q, t) && hq_clean(&q, 3, NULL, t + 10) == DNS_IN_HOLD, "dead: held");
+            last = t + 10 + DNS_HOLD_DEF_MS;
+            EXPECT(take(last, NULL), "dead: ran out");
+            t += 1000;
+        }
+        for (int k = 0; k < 120; k++) {                   /* a nonexistent name every second for 2 minutes */
+            uint64_t tk = t + (uint64_t)k * 1000;
+            int v;
+            hq_init(&q, "192.168.1.10", "10.9.0.1", (unsigned short)(port + (unsigned)k), (unsigned short)(0x2d00 + k));
+            EXPECT(hq_ask(&q, tk), "dead: tracked");
+            v = hq_clean(&q, 3, NULL, tk + 10);
+            if (v == DNS_IN_HOLD) {
+                probes++;
+                if (tk + 10 - last < DNS_HOLD_SILENT_MS || dns_hold_next_due() != tk + 10 + DNS_HOLD_MIN_MS) wrong++;
+                EXPECT(take(tk + 10 + DNS_HOLD_MIN_MS, NULL), "dead: the probe ran out");
+                last = tk + 10 + DNS_HOLD_MIN_MS;
+            } else if (v != DNS_IN_REWRITE || tk + 10 - last >= DNS_HOLD_SILENT_MS) {
+                wrong++;
+            }
+        }
+        port += 120;
+        EXPECT(!wrong, "dead: a probe exactly when 30 s have passed since the last miss, with 250 ms");
+        /* last miss at +2510; probes at +33010, +64010, +95010 (each 30 s
+         * after the previous probe ran out): three in 120 s */
+        EXPECT(probes == 3, "dead: three 250 ms probes in 120 s (one per 30 s)");
+    }
+
+    /* 9. a retransmission refreshes the question's send time (K2): the clean
+     *    answer 6.5 s after the first send, 1.5 s after the retransmission,
+     *    still belongs to it */
+    hold_fresh();
+    t += 100000;
+    hq_init(&q, "192.168.1.10", "203.0.113.53", (unsigned short)port++, 0x2e00);
+    EXPECT(hq_ask(&q, t), "k2: tracked");
+    EXPECT(hq_ask(&q, t + 5000), "k2: retransmitted");
+    EXPECT(hq_clean(&q, 3, NULL, t + 6500) == DNS_IN_HOLD, "k2: the clean answer still finds the question");
+    EXPECT(dns_hold_next_due() == t + 6500 + DNS_HOLD_DEF_MS, "k2: the lifetime counts from the retransmission");
+    EXPECT(drain() == 1, "k2: drained");
+
     hold_fresh();
     dns_set_hold(0);
     T = t + 100000;

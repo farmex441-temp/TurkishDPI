@@ -37,7 +37,8 @@
  *   every verdict - when a hold MUST happen and when it must not (NXDOMAIN
  *   only, asked resolver not heard, not silent, not the clean one, window
  *   and lifetime), the windows (srtt EWMA, Karn), the silence rule (misses,
- *   reset only by an answer to an NXDOMAIN question), forced and timed
+ *   reset only by an answer to an NXDOMAIN question, a 250 ms probe 30 s
+ *   after the last miss), forced and timed
  *   releases - and which held answers come out of dns_hold_take_due when, in
  *   order of due time, each exactly once.
  *
@@ -212,7 +213,7 @@ typedef struct {
     uint64_t at;
 } mq;
 typedef struct { int used, slot, gen, linked, forced; uint64_t due; } mh;
-typedef struct { uint32_t srtt; int misses; } mr;
+typedef struct { uint32_t srtt; int misses; uint64_t last_miss; } mr;
 
 static mq Q[NSLOT];
 static mh Hd[MAXH];
@@ -315,7 +316,10 @@ static void take_due_model(uint64_t at) {
             mq *q = &Q[Hd[i].slot];
             q->answered = 1;
             q->hold = -1;
-            if (!Hd[i].forced && !q->asked_seen && at != UINT64_MAX && R[q->res].misses < 255) R[q->res].misses++;
+            if (!Hd[i].forced && !q->asked_seen && at != UINT64_MAX) {
+                if (R[q->res].misses < 255) R[q->res].misses++;
+                R[q->res].last_miss = at;
+            }
         }
         Hd[i].used = 0;
     }
@@ -366,8 +370,11 @@ static void model_clean(int j, int k) {
         if (kind_nx(k)) {
             q->nx_seen = 1;
             if (q->asked_seen) R[q->res].misses = 0;
-            if (hold_model && !q->asked_seen && q->res != CLEAN_RES && R[q->res].misses < 3) {
-                uint64_t due = now_m + window_of(q->res), end = q->at + TTL;
+            /* silent (3 misses) until 30 s after the last one; then a probe
+             * with the shortest window */
+            int silent = R[q->res].misses >= 3, probe = silent && now_m - R[q->res].last_miss >= 30000;
+            if (hold_model && !q->asked_seen && q->res != CLEAN_RES && (!silent || probe)) {
+                uint64_t due = now_m + (probe ? 250 : window_of(q->res)), end = q->at + TTL;
                 if (due > end) due = end;
                 if (due > now_m) {
                     FUZZ_CHECK(nh < MAXH);

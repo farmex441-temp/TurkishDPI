@@ -53,6 +53,7 @@ typedef struct {
     uint32_t ip[4];
     uint16_t port;
     uint32_t srtt;                  /* smoothed answer time, ms; 0 = no sample yet */
+    uint64_t last_miss;             /* when its last hold ran out */
     uint64_t last;                  /* last use, for replacement */
 } dns_resolver;
 
@@ -381,6 +382,7 @@ int dns_hold_take_due(uint64_t now, void *pkt, unsigned cap, unsigned *len,
             /* the window ran out and the asked resolver said nothing */
             dns_resolver *r = resolver_get(h->server_ip, h->server_port, h->is_ipv6, now);
             if (r->misses < 255) r->misses++;
+            r->last_miss = now;
         }
     }
     if (h->len <= cap && h->mlen <= mcap) {
@@ -420,8 +422,15 @@ static int hold_reserve(dns_entry *e, unsigned int len, uint64_t now) {
         from_clean(e->server_ip, e->server_port, e->is_ipv6))
         return 0;
     r = resolver_find(e->server_ip, e->server_port, e->is_ipv6);
-    if (r && r->misses >= DNS_HOLD_SILENT) return 0;
-    due = now + hold_window(r);
+    if (r && r->misses >= DNS_HOLD_SILENT) {
+        /* silent: nothing is held, until DNS_HOLD_SILENT_MS after the last
+         * miss; then one probe with the shortest window. A probe that runs
+         * out is a miss again: silent for another DNS_HOLD_SILENT_MS */
+        if (now - r->last_miss < DNS_HOLD_SILENT_MS) return 0;
+        due = now + DNS_HOLD_MIN_MS;
+    } else {
+        due = now + hold_window(r);
+    }
     if (due > end) due = end;
     if (due <= now) return 0;
     for (int i = 0; i < DNS_HOLD_SLOTS; i++)

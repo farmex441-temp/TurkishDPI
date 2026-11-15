@@ -224,7 +224,13 @@ def main():
         silent = b""
         for i in range(4):                                                         # three misses, then silent
             silent += ev(0, i, 1) + ev(1, i, 0) + ev(5, 0, 10)
-        dn.append(h0 + silent + ev(0, 4, 1) + ev(2, 4, 5) + ev(1, 4, 0))
+        dn.append(h0 + silent + ev(0, 4, 1) + ev(2, 4, 0) + ev(1, 4, 0) + ev(0, 5, 1) + ev(1, 5, 0))   # its NXDOMAIN first, the clean one second: reset (M9c)
+        dn.append(h0 + silent + ev(5, 0, 255) + ev(5, 0, 190) + ev(0, 4, 1) + ev(1, 4, 0))   # 29.3 s after the last miss: still silent
+        dn.append(h0 + ev(0, 0, 1) + ev(5, 0, 77) + ev(0, 0, 1) + ev(5, 0, 22) + ev(1, 0, 0))   # retransmitted after 5 s: lives on (K2)
+        dn.append(h0 + silent + ev(0, 4, 1) + ev(2, 4, 5) + ev(0, 5, 1) + ev(1, 5, 0))   # an answer to another name: still silent (M9)
+        dn.append(h0 + silent + ev(5, 0, 255) + ev(5, 0, 255) + ev(0, 4, 1) + ev(1, 4, 0) + ev(3, 0, 10) + ev(2, 4, 5))   # 30 s later: a probe, the answer wins
+        dn.append(h0 + silent + ev(5, 0, 255) + ev(5, 0, 255) + ev(0, 4, 1) + ev(1, 4, 0) + ev(3, 0, 40)
+                  + ev(0, 5, 1) + ev(1, 5, 0))                                       # the probe runs out: silent again
         dn.append(h0 + ev(0, 5, 1) + ev(3, 0, 100) + ev(0, 5, 1) + ev(2, 5, 5) + ev(1, 5, 0))   # retransmission
     write(out, "fuzz_dns", dn)
 
