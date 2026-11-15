@@ -189,6 +189,13 @@ static int g_preview_shot = 0;       /* render off-screen, capture, exit */
 static int g_preview_focus = 0;      /* --focus: draw this control as focused */
 static int g_preview_press = 0;      /* --press: draw this control as pressed */
 static int g_force_wa_w, g_force_wa_h;   /* --workarea WxH: pretend this is the work area */
+static UINT g_sim_dpi;               /* --sim-dpi-move: the DPI the "monitor" has */
+static int g_unattended;             /* no message box when the window cannot be created */
+static int g_moving;                 /* between WM_ENTERSIZEMOVE and WM_EXITSIZEMOVE */
+static int g_was_min;                /* the last WM_SIZE was a minimize */
+static UINT g_fit_dpi;               /* what the window was last fitted for: its DPI ... */
+static RECT g_fit_wa;                /* ... and the work area of its monitor */
+static HWND g_last_focus;            /* control that had the focus when the window went inactive */
 static void preview_action(const wchar_t *what);
 
 enum { PG_STATUS, PG_DETAILS, PG_SETTINGS, PG_ALL = -1 };
@@ -284,25 +291,83 @@ static LRESULT CALLBACK a11y_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
 /* ---------- clicks whose result arrives later ----------
  * A click on "Güncelle", "Windows açılışında başlat" or "Otomatik yöntem
  * seçimi" only posts a command: the controller runs it (a download, schtasks,
- * a scan that gives way) and the shown state changes seconds later. Until the
- * controller has answered, the view shows the expected result at once and
- * ignores further clicks on that control; if no answer comes within PEND_MS
- * the real state is shown again. UI thread only; the controller never sees
- * this. */
+ * a scan that gives way) and the shown state changes seconds later, or never
+ * (the command fails or is ignored). Until the controller has answered, the
+ * view shows the expected result at once and ignores further clicks on that
+ * control. UI thread only.
+ *
+ * "Answered": the controller counts the commands it has finished in
+ * g_ui.cmd_done (one bump per popped command, after it ran). The UI numbers
+ * the commands it queues (g_posted; the queue is first in, first out and
+ * every command comes from the UI thread), so the command of a pending item,
+ * number k, is finished exactly when cmd_done has reached done0 + k, where
+ * done0 is the counter's value when the window was created. An earlier
+ * command finishing only moves the counter to a smaller number, so it never
+ * ends a later pending item, and two quick clicks on different toggles are
+ * answered one after the other. The controller must bump the counter only for
+ * finished commands and the UI must see every command it posts here (a
+ * back-to-back CMD_RESCAN that post_cmd merges is not counted again).
+ *
+ * While the counter has never moved (a controller that does not count) the
+ * answer cannot be known: the pending display ends after PEND_MS. Once it
+ * has moved, a command may legitimately take minutes (update download), so
+ * only a dead controller is caught, after PEND_MAX_MS.
+ */
 #define PEND_MS 10000
+#define PEND_MAX_MS 300000
 #define TIMER_PEND 3
-typedef struct { int on, want; DWORD since; } pend_t;
+#define TIMER_PV 4        /* --ui-preview mock controller */
+typedef struct { int on, want; DWORD since; unsigned need; } pend_t;
 static pend_t g_pend_update, g_pend_start, g_pend_auto;
+static unsigned g_posted;          /* commands the UI has queued */
+static unsigned g_done0;           /* controller's cmd_done when the UI started counting */
+static int g_done0_set, g_cmd_moved;
+static LONG g_last_posted_cmd;
 
-static int pend_expired(const pend_t *p) {
-    return (DWORD)(GetTickCount() - p->since) > PEND_MS;
+static unsigned cmd_done_now(void) {
+    unsigned d;
+    EnterCriticalSection(&g_lock);
+    d = g_ui.cmd_done;
+    LeaveCriticalSection(&g_lock);
+    if (!g_done0_set) { g_done0 = d; g_done0_set = 1; }
+    else if (d != g_done0) g_cmd_moved = 1;
+    return d;
+}
+
+/* The command was queued: number it. */
+static void note_posted(LONG cmd) {
+    unsigned d = cmd_done_now();
+    if (cmd == CMD_RESCAN && g_last_posted_cmd == CMD_RESCAN && (int)(g_done0 + g_posted - d) > 0)
+        return;   /* merged by post_cmd with the rescan that is still queued */
+    g_posted++;
+    g_last_posted_cmd = cmd;
 }
 
 static void pend_start(pend_t *p, int want) {
+    cmd_done_now();
     p->on = 1;
     p->want = want;
     p->since = GetTickCount();
-    if (g_wnd) SetTimer(g_wnd, TIMER_PEND, 500, NULL);   /* expires it even if no status arrives */
+    p->need = g_done0 + g_posted;   /* the number of the command just queued */
+    if (g_wnd) SetTimer(g_wnd, TIMER_PEND, 500, NULL);   /* ends it even if no status arrives */
+}
+
+static int pv_post(LONG cmd, LONG arg);   /* --ui-preview: mock controller, below */
+static void pv_tick(void);
+
+/* Every command the UI queues goes through here: the real queue (or the
+ * preview's mock controller) and the numbering above. */
+static int ui_post(LONG cmd, LONG arg) {
+    int ok = g_ui_preview ? pv_post(cmd, arg) : post_cmd(cmd, arg);
+    if (ok) note_posted(cmd);
+    return ok;
+}
+
+/* the controller has answered this item's command, or has gone silent */
+static int pend_over(const pend_t *p) {
+    unsigned d = cmd_done_now();
+    if (g_cmd_moved && (int)(d - p->need) >= 0) return 1;
+    return (DWORD)(GetTickCount() - p->since) > (DWORD)(g_cmd_moved ? PEND_MAX_MS : PEND_MS);
 }
 
 /* ---------- state helpers ---------- */
@@ -311,7 +376,7 @@ static void snapshot(ui_state_t *st) {
     *st = g_ui;
     LeaveCriticalSection(&g_lock);
     if (g_pend_update.on) {   /* "Güncelle" clicked: show "Güncelleniyor" until the controller says so */
-        if (st->update_state != 0 || !st->update_tag[0] || pend_expired(&g_pend_update))
+        if (st->update_state != 0 || !st->update_tag[0] || pend_over(&g_pend_update))
             g_pend_update.on = 0;
         else
             st->update_state = 1;
@@ -489,16 +554,20 @@ static int ok_count(const ui_state_t *st) {
 }
 
 /* what the two toggles show: the pending result of a click, else the real value */
+static int autostart_real(void) {
+    return g_ui_preview ? g_ui.autostart == 1 : autostart_enabled();
+}
+
 static int ui_autostart(void) {
-    int real = g_ui_preview ? g_ui.autostart == 1 : autostart_enabled();
-    if (g_pend_start.on && (real == g_pend_start.want || pend_expired(&g_pend_start)))
+    int real = autostart_real();
+    if (g_pend_start.on && (real == g_pend_start.want || pend_over(&g_pend_start)))
         g_pend_start.on = 0;
     return g_pend_start.on ? g_pend_start.want : real;
 }
 
 static int ui_auto(void) {
     int real = g_auto != 0;
-    if (g_pend_auto.on && (real == g_pend_auto.want || pend_expired(&g_pend_auto)))
+    if (g_pend_auto.on && (real == g_pend_auto.want || pend_over(&g_pend_auto)))
         g_pend_auto.on = 0;
     return g_pend_auto.on ? g_pend_auto.want : real;
 }
@@ -899,6 +968,7 @@ static void view_make(view_t *v) {
     v->cnt[3] = v->st.st_excluded; v->cnt[4] = v->st.st_dns;
     v->st.st_packets = v->st.st_https = v->st.st_http = v->st.st_excluded = v->st.st_dns = 0;
     v->st.started_tick = 0;        /* shown nowhere */
+    v->st.cmd_done = 0;
     v->page = g_page;
     v->mode_auto = g_auto != 0;
     v->auto_shown = ui_auto();
@@ -1551,7 +1621,7 @@ static void profile_menu(void) {
 static int g_menu_resume;   /* tray menu showed "Devam et" */
 
 static void post_pause_or_resume(int resume) {
-    post_cmd(resume ? CMD_RESUME : CMD_PAUSE, 0);
+    ui_post(resume ? CMD_RESUME : CMD_PAUSE, 0);
 }
 
 void ui_tray_menu(HWND owner) {
@@ -1583,6 +1653,7 @@ static void do_site_test(void) {
     if (!buf[0]) return;
     if (g_ui_preview) { preview_action(L"Site testi"); return; }
     post_site_test(buf);
+    note_posted(CMD_TESTSITE);
 }
 
 static LRESULT CALLBACK edit_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
@@ -1637,13 +1708,35 @@ static void do_click(int id) {
         }
         break;
     }
+    /* The three clicks that are answered later behave the same in the real app
+     * and in the preview (whose mock controller answers): the result is shown
+     * at once, with the accessible name, and repeat clicks wait. */
+    switch (id) {
+    case ID_BANNER: {
+        int others, bk = banner_kind(&st, &others);
+        if (bk == 1 && st.update_state == 0) {                          /* one-click update */
+            if (ui_post(CMD_UPDATE, 0)) { pend_start(&g_pend_update, 1); update_controls(); }
+            return;
+        }
+        break;
+    }
+    case ID_T_AUTO: {
+        /* off = stay on the current method (manual), on = automatic scan */
+        int was = g_auto != 0;
+        if (g_pend_auto.on) return;       /* the last click is still being carried out */
+        if (ui_post(was ? CMD_SELECT : CMD_AUTO, was ? g_preset : 0)) { pend_start(&g_pend_auto, !was); update_controls(); }
+        return;
+    }
+    case ID_T_START: {
+        int was = autostart_real();
+        if (g_pend_start.on) return;
+        if (ui_post(CMD_AUTOSTART, !was)) { pend_start(&g_pend_start, !was); update_controls(); }
+        return;
+    }
+    }
     if (g_ui_preview) {
-        /* flip local mock values so toggles can be reviewed; nothing is saved */
-        if (id == ID_BANNER && st.update_tag[0] && st.update_state == 0 && !st.proxy_broken && !st.rival[0])
-            pend_start(&g_pend_update, 1);   /* shows the "Güncelleniyor" answer to the click */
-        else if (id == ID_T_AUTO) g_auto = !g_auto;
-        else if (id == ID_T_START) g_ui.autostart = !g_ui.autostart;
-        else if (id == ID_T_PAY) g_payment_shown = !g_payment_shown;
+        /* nothing else runs in the preview; the payment switch flips locally */
+        if (id == ID_T_PAY) g_payment_shown = !g_payment_shown;
         else if (id == ID_EXIT) { PostMessageW(g_wnd, WM_CLOSE, 0, 0); return; }
         else { wchar_t n[200]; GetWindowTextW(ctl(id)->hwnd, n, 200); preview_action(n); return; }
         update_controls();
@@ -1653,7 +1746,7 @@ static void do_click(int id) {
     case ID_POWER:  post_pause_or_resume(st.kind == ST_PAUSED); break;
     case ID_ACTION:
         switch (action_for(&st)) {
-        case A_RETRY:  post_cmd(CMD_RESCAN, 0); break;
+        case A_RETRY:  ui_post(CMD_RESCAN, 0); break;
         case A_FIX:    command(IDM_AVHELP); break;
         case A_RESUME: post_pause_or_resume(1); break;
         case A_DOWNLOAD: command(IDM_UPDATE); break;
@@ -1661,24 +1754,12 @@ static void do_click(int id) {
         break;
     case ID_BANNER: {
         int others, bk = banner_kind(&st, &others);
-        if (bk == 1 && st.update_state == 0) {                          /* one-click update */
-            if (post_cmd(CMD_UPDATE, 0)) pend_start(&g_pend_update, 1);
-        }
-        else if (bk == 1 && st.update_state == 2) command(IDM_UPDATE);  /* failed: release page */
+        if (bk == 1 && st.update_state == 2) command(IDM_UPDATE);       /* failed: release page */
         else if (bk == 2) command(IDM_PROXY);
         break;
     }
-    case ID_RESCAN:    post_cmd(CMD_RESCAN, 0); break;
+    case ID_RESCAN:    ui_post(CMD_RESCAN, 0); break;
     case ID_TEST:      do_site_test(); break;
-    case ID_T_AUTO:
-        /* off = stay on the current method (manual), on = automatic scan */
-        if (g_pend_auto.on) break;       /* the last click is still being carried out */
-        if (post_cmd(g_auto ? CMD_SELECT : CMD_AUTO, g_auto ? g_preset : 0)) pend_start(&g_pend_auto, !g_auto);
-        break;
-    case ID_T_START:
-        if (g_pend_start.on) break;
-        if (post_cmd(CMD_AUTOSTART, !autostart_enabled())) pend_start(&g_pend_start, !autostart_enabled());
-        break;
     case ID_T_PAY:     command(IDM_PAYMENT); break;
     case ID_L_LOG:     command(IDM_LOG); break;
     case ID_L_INI:     command(IDM_INI); break;
@@ -1698,12 +1779,12 @@ static void command(int id) {
         return;
     }
     if (id >= IDM_PRESET && id < IDM_PRESET + PRESET_COUNT) {
-        post_cmd(CMD_SELECT, id - IDM_PRESET);
+        ui_post(CMD_SELECT, id - IDM_PRESET);
         return;
     }
     switch (id) {
-    case IDM_AUTO:      post_cmd(CMD_AUTO, 0); break;
-    case IDM_AUTOSTART: post_cmd(CMD_AUTOSTART, !autostart_enabled()); break;
+    case IDM_AUTO:      ui_post(CMD_AUTO, 0); break;
+    case IDM_AUTOSTART: ui_post(CMD_AUTOSTART, !autostart_enabled()); break;
     case IDM_PAYMENT:
         if (g_payment_shown &&
             MessageBoxW(g_wnd, L"Ödeme koruması kapatılırsa banka ve ödeme sitelerinin trafiği de "
@@ -1711,7 +1792,11 @@ static void command(int id) {
                                L"Yine de kapatılsın mı?", L"TurkishDPI",
                         MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES)
             break;
-        set_payment_protect(!g_payment_shown);
+        {
+            int was = g_payment_shown;
+            set_payment_protect(!g_payment_shown);
+            if (g_payment_shown != was) note_posted(CMD_PAYMENT);   /* queued unless dropped */
+        }
         update_controls();
         break;
     case IDM_LOG:       app_open_file(g_log); break;
@@ -1749,7 +1834,7 @@ static void command(int id) {
         break;
     case IDM_SHOW:      ui_show(); break;
     case IDM_PAUSE:     post_pause_or_resume(g_menu_resume); break;
-    case IDM_RESCAN:    post_cmd(CMD_RESCAN, 0); break;
+    case IDM_RESCAN:    ui_post(CMD_RESCAN, 0); break;
     }
 }
 
@@ -1770,6 +1855,7 @@ static void apply_scale(float sc) {
 
 static UINT window_dpi(HWND h) {
     typedef UINT (WINAPI *dpi_fn)(HWND);
+    if (g_sim_dpi) return g_sim_dpi;
     dpi_fn f = (dpi_fn)(void *)GetProcAddress(GetModuleHandleW(L"user32.dll"), "GetDpiForWindow");
     if (f) return f(h);
     {
@@ -1799,6 +1885,18 @@ static float fit_scale_for(float want, int work_w, int work_h, int frame_w, int 
     return s < 0.5f ? 0.5f : s;
 }
 
+/* Can the user still grab the window? The caption strip (cap_h high) of a
+ * window at (left, top) of width w must overlap this work area by at least
+ * 100 px (or its whole width) horizontally and 10 px vertically. A window
+ * dragged half off a screen edge passes; one whose monitor was unplugged does
+ * not. */
+static int caption_reachable_in(int left, int top, int w, int cap_h, int wl, int wt, int wr, int wb) {
+    int ol = left > wl ? left : wl, or_ = left + w < wr ? left + w : wr;
+    int ot = top > wt ? top : wt, ob = top + cap_h < wb ? top + cap_h : wb;
+    int need = w < 100 ? w : 100;
+    return or_ - ol >= need && ob - ot >= (cap_h < 10 ? cap_h : 10);
+}
+
 /* Position of a window of this size on one axis, kept inside [lo, hi];
  * if it is larger than the range, its start edge wins. */
 static int fit_axis(int pos, int size, int lo, int hi) {
@@ -1822,6 +1920,31 @@ static RECT work_area_near(const RECT *r) {
     return wa;
 }
 
+typedef struct { int left, top, w, cap_h, ok; } reach_t;
+
+static BOOL CALLBACK reach_cb(HMONITOR m, HDC dc, LPRECT r, LPARAM lp) {
+    reach_t *q = (reach_t *)lp;
+    MONITORINFO mi;
+    (void)dc; (void)r;
+    ZeroMemory(&mi, sizeof(mi));
+    mi.cbSize = sizeof(mi);
+    if (GetMonitorInfoW(m, &mi) &&
+        caption_reachable_in(q->left, q->top, q->w, q->cap_h, mi.rcWork.left, mi.rcWork.top,
+                             mi.rcWork.right, mi.rcWork.bottom))
+        q->ok = 1;
+    return TRUE;
+}
+
+/* Is the caption of a window at (x, y) of width w on some work area? */
+static int window_reachable(int x, int y, int w) {
+    reach_t q;
+    q.left = x; q.top = y; q.w = w; q.cap_h = S(24); q.ok = 0;
+    if (g_force_wa_w > 0)
+        return caption_reachable_in(x, y, w, q.cap_h, 0, 0, g_force_wa_w, g_force_wa_h);
+    EnumDisplayMonitors(NULL, NULL, reach_cb, (LPARAM)&q);
+    return q.ok;
+}
+
 /* non-client size of the window at this DPI */
 static void frame_size(UINT dpi, int *fw, int *fh) {
     typedef BOOL (WINAPI *adj_fn)(LPRECT, DWORD, BOOL, DWORD, UINT);
@@ -1837,17 +1960,23 @@ static void frame_size(UINT dpi, int *fw, int *fh) {
 }
 
 /*
- * Sizes the window for its DPI (dpi 0: ask the window), lowers the scale if
- * the work area of its monitor is too small, and keeps the whole window
- * inside that work area (center: place it in the middle first). Called when
- * the window is created, when its DPI changes and every time it is shown
- * again, so a window that was hidden while a monitor was unplugged or the
- * taskbar moved comes back inside the screen. The preview's screenshot mode
- * keeps its exact scale unless --workarea asks for the clamp.
+ * Sizes the window for its DPI (dpi 0: ask the window) and lowers the scale
+ * if the work area of its monitor is too small; the scale is worked out anew
+ * every time, so it also goes back up on a bigger screen. The window is moved
+ * only when it has to be:
+ *   - center: first placement (middle of the work area), or
+ *   - the DPI or the work area differ from what it was last fitted for
+ *     (monitor unplugged, resolution or taskbar changed, dragged to another
+ *     monitor): the whole window is pulled inside the work area, or
+ *   - its caption is on no work area any more.
+ * A window the user placed partly off-screen on the same screen stays put.
+ * Called at creation, on DPI change, after a move, on display / work area
+ * changes, when restored from minimized and when shown. The preview's
+ * screenshot mode keeps its exact scale unless --workarea asks for the clamp.
  */
 static void refit_window(int center, UINT dpi) {
     RECT wr, wa = { 0, 0, 0, 0 };
-    int fw, fh, w, h, x, y, clamp = !g_preview_shot || g_force_wa_w > 0;
+    int fw, fh, w, h, x, y, clamp = !g_preview_shot || g_force_wa_w > 0, stale;
     float sc;
     if (!g_wnd || IsIconic(g_wnd)) return;
     if (!dpi) dpi = window_dpi(g_wnd);
@@ -1858,6 +1987,7 @@ static void refit_window(int center, UINT dpi) {
         wa = work_area_near(&wr);
         sc = fit_scale_for(sc, wa.right - wa.left, wa.bottom - wa.top, fw, fh);
     }
+    stale = center || dpi != g_fit_dpi || !EqualRect(&wa, &g_fit_wa);
     if (fabsf(sc - g_scale) > 0.0001f) apply_scale(sc);
     w = S(BASE_W) + fw;
     h = S(BASE_H) + fh;
@@ -1868,9 +1998,13 @@ static void refit_window(int center, UINT dpi) {
             x = wa.left + ((wa.right - wa.left) - w) / 2;
             y = wa.top + ((wa.bottom - wa.top) - h) / 2;
         }
-        x = fit_axis(x, w, wa.left, wa.right);
-        y = fit_axis(y, h, wa.top, wa.bottom);
+        if (stale || !window_reachable(x, y, w)) {
+            x = fit_axis(x, w, wa.left, wa.right);
+            y = fit_axis(y, h, wa.top, wa.bottom);
+        }
     }
+    g_fit_dpi = dpi;
+    g_fit_wa = wa;
     if (x != wr.left || y != wr.top || w != wr.right - wr.left || h != wr.bottom - wr.top)
         SetWindowPos(g_wnd, NULL, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
 }
@@ -1936,6 +2070,7 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_CREATE:
         g_wnd = h;
         g_scale = g_force_scale > 0 ? g_force_scale : window_dpi(h) / 96.0f;   /* refit_window() clamps it */
+        cmd_done_now();   /* the controller's counter as it is before any click */
         fonts_create();
         load_logo();
         create_controls(h);
@@ -1947,10 +2082,32 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         if (g_force_scale > 0) return 0;   /* preview pins the scale */
         SetWindowPos(h, NULL, r->left, r->top, r->right - r->left, r->bottom - r->top,
                      SWP_NOZORDER | SWP_NOACTIVATE);
-        refit_window(0, HIWORD(wp));       /* scale for the new DPI, inside the new work area */
+        if (g_moving) {
+            /* While the user drags the window across monitors, Windows chooses
+             * the rectangle and the cursor keeps it under the pointer: take the
+             * new scale and that rectangle and nothing more (a clamp here would
+             * be undone by the move loop and start a jitter). The fit comes
+             * at WM_EXITSIZEMOVE. */
+            apply_scale(HIWORD(wp) / 96.0f);
+        } else {
+            refit_window(0, HIWORD(wp));   /* scale for the new DPI, inside the new work area */
+        }
         InvalidateRect(h, NULL, FALSE);
         return 0;
     }
+    case WM_ENTERSIZEMOVE:
+        g_moving = 1;
+        return 0;
+    case WM_EXITSIZEMOVE:
+        g_moving = 0;
+        refit_window(0, 0);               /* the scale may go up or down; pull back only if stale */
+        return 0;
+    case WM_DISPLAYCHANGE:
+        if (IsWindowVisible(h) && !g_moving) refit_window(0, 0);   /* hidden / minimized: ui_show / restore */
+        break;
+    case WM_SETTINGCHANGE:
+        if (wp == SPI_SETWORKAREA && IsWindowVisible(h) && !g_moving) refit_window(0, 0);
+        break;
     case WM_ERASEBKGND:
         return 1;
     case WM_PAINT: {
@@ -1982,13 +2139,15 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         return TRUE;
     case WM_ACTIVATE: {
         /* like a dialog: remember the focused control, restore it (or the
-         * current tab) on activation so the keyboard always has a target */
-        static HWND last;
+         * current tab) on activation so the keyboard always has a target. A
+         * control that was disabled or hidden meanwhile (a banner that went
+         * "Güncelleniyor") cannot take the focus: the tab gets it instead. */
         if (LOWORD(wp) == WA_INACTIVE) {
             HWND f = GetFocus();
-            if (f && GetParent(f) == h) last = f;
+            if (f && GetParent(f) == h) g_last_focus = f;
         } else if (!g_preview_shot) {
-            HWND f = last && IsWindowVisible(last) ? last : ctl(ID_TAB0 + g_page)->hwnd;
+            HWND f = g_last_focus && IsWindowVisible(g_last_focus) && IsWindowEnabled(g_last_focus)
+                         ? g_last_focus : ctl(ID_TAB0 + g_page)->hwnd;
             SetFocus(f);
         }
         return 0;
@@ -2019,10 +2178,19 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     }
     case WM_SIZE:            /* minimize/restore: start or stop the spinner, catch up */
         spinner_update();
-        if (wp != SIZE_MINIMIZED) update_controls();
+        if (wp == SIZE_MINIMIZED) { g_was_min = 1; return 0; }
+        if (g_was_min && !g_moving) {
+            /* the DPI or the work area may have changed while minimized (refit
+             * returns at once for an iconic window): refit if they differ from
+             * what the scale was fitted for */
+            g_was_min = 0;
+            refit_window(0, 0);
+        }
+        update_controls();
         return 0;
     case WM_TIMER:
         if (wp == TIMER_TRAY) { tray_add(); tray_update(); return 0; }
+        if (wp == TIMER_PV) { pv_tick(); return 0; }
         if (wp == TIMER_PEND) {
             view_t v;
             view_make(&v);   /* lets answered or expired clicks drop out */
@@ -2076,9 +2244,15 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
  * nothing else is on screen, so a silent exit looks like a crash. */
 #define UI_FAIL_WINDOW L"TurkishDPI penceresi açılamadı.\n\nBilgisayarı yeniden başlatıp tekrar deneyin."
 static int ui_fail(const wchar_t *why) {
-    if (!g_ui_preview)
+    if (!g_ui_preview && !g_unattended)
         MessageBoxW(NULL, why, L"TurkishDPI", MB_OK | MB_ICONERROR | MB_SETFOREGROUND);
     return 0;
+}
+
+/* --selftest and other unattended runs: nobody can click the box away, so it
+ * is not shown (ui_init still returns 0 and the caller exits). */
+void ui_set_unattended(int on) {
+    g_unattended = on;
 }
 
 int ui_init(HINSTANCE inst) {
@@ -2175,7 +2349,30 @@ HWND ui_hwnd(void) {
  * reviewed and screenshotted without administrator rights. Nothing here
  * touches the data folder, the registry, the network, the engine or the
  * tray; every action is stopped by the gates in do_click(), do_site_test()
- * and command(). */
+ * and command().
+ *
+ *   TurkishDPI.exe --ui-preview <scenario> [options]
+ *     --scale F            pin the scale (0.5 .. 4)
+ *     --page status|details|settings
+ *     --shot out.bmp       render off-screen, write the client area, exit
+ *     --focus N / --press N  draw control N as focused / pressed
+ *     --workarea WxH       pretend the monitor's work area is W x H (tests the
+ *                          fit and clamp of the window, also with --shot)
+ *     --pv-answer MS       the mock controller (see pv_tick) finishes a queued
+ *                          command after MS ms (default 600; -1: never, so the
+ *                          counter never moves); --pv-first MS: the first one
+ *                          takes MS instead; --pv-fail: finished but without
+ *                          effect (a failed toggle)
+ *     --churn N out.txt [--churn-hidden]
+ *                          N status refreshes with only the engine counters
+ *                          changing; writes how many control updates, paints
+ *                          and tray calls they cost (what an idle minute costs)
+ *     --sim-dpi-move out.txt  scripted WM_ENTERSIZEMOVE / WM_DPICHANGED /
+ *                          WM_EXITSIZEMOVE / WM_DISPLAYCHANGE / minimize /
+ *                          show sequence (use with --workarea); rects to out.txt
+ *     --sim-focus out.txt  focus restore with a banner disabled while inactive
+ * Nothing but --shot and the sims exits by itself; the other windows run until
+ * closed. The real app never reads any of this. */
 static void preview_action(const wchar_t *what) {
     EnterCriticalSection(&g_lock);
     _snwprintf(g_ui.site_result, 159, L"Önizleme: \"%ls\" çalıştırılmadı.", what);
@@ -2369,6 +2566,50 @@ static int preview_capture(HWND h, const char *path) {
     return ok;
 }
 
+/* ---- mock controller: what the real controller thread does for the clicks that
+ * are answered later (commands popped in order, an effect, cmd_done bumped) ---- */
+static int g_pv_answer = 600, g_pv_first = -2, g_pv_fail;
+typedef struct { LONG cmd, arg; DWORD at; } pv_cmd_t;
+static pv_cmd_t g_pv_q[16];
+static int g_pv_n, g_pv_done_n;
+static DWORD g_pv_last;
+
+static int pv_post(LONG cmd, LONG arg) {
+    if (g_pv_n >= 16) return 0;
+    g_pv_q[g_pv_n].cmd = cmd;
+    g_pv_q[g_pv_n].arg = arg;
+    g_pv_q[g_pv_n].at = GetTickCount();
+    g_pv_n++;
+    return 1;
+}
+
+static void pv_tick(void) {
+    DWORD now = GetTickCount(), from;
+    int need = g_pv_done_n == 0 && g_pv_first != -2 ? g_pv_first : g_pv_answer;
+    pv_cmd_t c;
+    if (need < 0 || g_pv_n == 0) return;
+    from = g_pv_q[0].at > g_pv_last ? g_pv_q[0].at : g_pv_last;
+    if ((int)(now - from) < need) return;
+    c = g_pv_q[0];
+    memmove(&g_pv_q[0], &g_pv_q[1], sizeof(g_pv_q[0]) * (size_t)(--g_pv_n));
+    g_pv_last = now;
+    g_pv_done_n++;
+    EnterCriticalSection(&g_lock);
+    if (!g_pv_fail) {
+        if (c.cmd == CMD_AUTOSTART) g_ui.autostart = c.arg != 0;
+        else if (c.cmd == CMD_UPDATE) g_ui.update_state = 1;
+    } else if (c.cmd == CMD_UPDATE) {
+        g_ui.update_state = 2;
+    }
+    g_ui.cmd_done++;
+    LeaveCriticalSection(&g_lock);
+    if (!g_pv_fail) {
+        if (c.cmd == CMD_AUTO) g_auto = 1;
+        else if (c.cmd == CMD_SELECT) g_auto = 0;
+    }
+    ui_refresh();
+}
+
 /* --churn N: what does an idle minute cost? Sends N status refreshes the way
  * the controller does (the engine counters change, nothing shown changes
  * except them), lets every paint run, writes the counters to <out>. With
@@ -2404,10 +2645,99 @@ static int preview_churn(int n, int hidden, const char *out) {
     return fclose(f) == 0 ? 0 : 4;
 }
 
-/* TurkishDPI.exe --ui-preview <scenario> [--scale F] [--page P] [--shot out.bmp]
- * Exit codes: 0 ok, 2 bad arguments/scenario, 3 window failed, 4 capture failed. */
+static void sim_rect(FILE *f, const char *tag) {
+    RECT r;
+    GetWindowRect(g_wnd, &r);
+    fprintf(f, "%-44s rect %5ld,%-5ld %4ldx%-4ld scale %.2f\n", tag, r.left, r.top, r.right - r.left,
+            r.bottom - r.top, g_scale);
+}
+
+/* --sim-dpi-move: the messages a drag from a 96-dpi monitor to a 144-dpi one
+ * produces, in the order Windows sends them, then what the other fit triggers
+ * do. Run with --workarea; the "monitor" has that work area and g_sim_dpi. */
+static int preview_sim_dpi(const char *out) {
+    FILE *f = fopen(out, "wb");
+    RECT sug;
+    int fw, fh, w, h;
+    if (!f) return 4;
+    ui_show();
+    pump();
+    sim_rect(f, "start (96 dpi)");
+    SendMessageW(g_wnd, WM_ENTERSIZEMOVE, 0, 0);
+    g_sim_dpi = 144;
+    frame_size(144, &fw, &fh);
+    w = 600 + fw;
+    h = 780 + fh;
+    sug.left = g_force_wa_w - 150;      /* half off the right edge, where the cursor put it */
+    sug.top = 300;
+    sug.right = sug.left + w;
+    sug.bottom = sug.top + h;
+    fprintf(f, "suggested by Windows (144 dpi)               rect %5ld,%-5ld %4ldx%-4ld\n", sug.left, sug.top,
+            sug.right - sug.left, sug.bottom - sug.top);
+    SendMessageW(g_wnd, WM_DPICHANGED, MAKEWPARAM(144, 144), (LPARAM)&sug);
+    pump();
+    sim_rect(f, "during the drag, after WM_DPICHANGED");
+    SendMessageW(g_wnd, WM_EXITSIZEMOVE, 0, 0);
+    pump();
+    sim_rect(f, "after WM_EXITSIZEMOVE (fit, clamp)");
+    g_force_wa_w = 1920;
+    g_force_wa_h = 1080;
+    SendMessageW(g_wnd, WM_DISPLAYCHANGE, 0, 0);
+    pump();
+    sim_rect(f, "work area 1920x1080 (scale goes up)");
+    SetWindowPos(g_wnd, NULL, 1750, 300, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    ShowWindow(g_wnd, SW_HIDE);
+    pump();
+    ui_show();
+    pump();
+    sim_rect(f, "placed half off-screen, hidden, shown");
+    SetWindowPos(g_wnd, NULL, 5000, 300, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    ShowWindow(g_wnd, SW_HIDE);
+    pump();
+    ui_show();
+    pump();
+    sim_rect(f, "caption on no screen, hidden, shown");
+    ShowWindow(g_wnd, SW_MINIMIZE);
+    pump();
+    g_force_wa_w = 1366;
+    g_force_wa_h = 708;
+    ShowWindow(g_wnd, SW_RESTORE);
+    pump();
+    sim_rect(f, "work area 1366x708 while minimized, restored");
+    return fclose(f) == 0 ? 0 : 4;
+}
+
+/* --sim-focus: the focus was on the update banner when the window went
+ * inactive; the click that disabled it came meanwhile; the window is
+ * activated again. */
+static int preview_sim_focus(const char *out) {
+    FILE *f = fopen(out, "wb");
+    wchar_t t[100];
+    HWND fh;
+    if (!f) return 4;
+    ui_show();
+    pump();
+    SetFocus(ctl(ID_BANNER)->hwnd);
+    fh = GetFocus();
+    GetWindowTextW(fh, t, 100);
+    fprintf(f, "focus before: '%ls' enabled=%d\n", t, IsWindowEnabled(fh) != 0);
+    SendMessageW(g_wnd, WM_ACTIVATE, WA_INACTIVE, 0);
+    SetFocus(NULL);
+    do_click(ID_BANNER);
+    pump();
+    SetFocus(NULL);                       /* inactive window: nothing has the focus */
+    fprintf(f, "banner now enabled=%d, focus=%p\n", IsWindowEnabled(ctl(ID_BANNER)->hwnd) != 0, (void *)GetFocus());
+    SendMessageW(g_wnd, WM_ACTIVATE, WA_ACTIVE, 0);
+    fh = GetFocus();
+    t[0] = 0;
+    if (fh) GetWindowTextW(fh, t, 100);
+    fprintf(f, "focus after activation: %p '%ls'\n", (void *)fh, t);
+    return fclose(f) == 0 ? 0 : 4;
+}
+
+/* Exit codes: 0 ok, 2 bad arguments/scenario, 3 window failed, 4 capture failed. */
 int ui_preview_main(int argc, char **argv) {
-    const char *scenario, *shot = NULL, *churn_out = NULL;
+    const char *scenario, *shot = NULL, *churn_out = NULL, *sim_dpi = NULL, *sim_focus = NULL;
     int page = PG_STATUS, churn = 0, churn_hidden = 0;
     MSG m;
 
@@ -2432,6 +2762,16 @@ int ui_preview_main(int argc, char **argv) {
         } else if (!strcmp(argv[i], "--workarea") && i + 1 < argc) {
             if (sscanf(argv[++i], "%dx%d", &g_force_wa_w, &g_force_wa_h) != 2 || g_force_wa_w < 200 ||
                 g_force_wa_h < 200) return 2;
+        } else if (!strcmp(argv[i], "--pv-answer") && i + 1 < argc) {
+            g_pv_answer = atoi(argv[++i]);
+        } else if (!strcmp(argv[i], "--pv-first") && i + 1 < argc) {
+            g_pv_first = atoi(argv[++i]);
+        } else if (!strcmp(argv[i], "--pv-fail")) {
+            g_pv_fail = 1;
+        } else if (!strcmp(argv[i], "--sim-dpi-move") && i + 1 < argc) {
+            sim_dpi = argv[++i];
+        } else if (!strcmp(argv[i], "--sim-focus") && i + 1 < argc) {
+            sim_focus = argv[++i];
         } else if (!strcmp(argv[i], "--churn-hidden")) {
             churn_hidden = 1;
         } else if (!strcmp(argv[i], "--press") && i + 1 < argc) {
@@ -2449,12 +2789,15 @@ int ui_preview_main(int argc, char **argv) {
     if (!ui_init(GetModuleHandleW(NULL))) return 3;
     show_page(page);
     if (churn > 0) return preview_churn(churn, churn_hidden, churn_out);
+    if (sim_dpi) return preview_sim_dpi(sim_dpi);
+    if (sim_focus) return preview_sim_focus(sim_focus);
     if (shot) {
         ShowWindow(g_wnd, SW_SHOWNOACTIVATE);
         update_controls();
         UpdateWindow(g_wnd);
         return preview_capture(g_wnd, shot) ? 0 : 4;
     }
+    SetTimer(g_wnd, TIMER_PV, 100, NULL);   /* the mock controller */
     ui_show();
     while (GetMessageW(&m, NULL, 0, 0) > 0) {
         if (!IsDialogMessageW(g_wnd, &m)) {
