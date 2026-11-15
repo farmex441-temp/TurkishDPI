@@ -1,8 +1,8 @@
 /*
  * TurkishDPI - per-network learning, pure part. See learn.h for the stored
- * format and the rules. No Win32, no file I/O, no floating-point library
- * calls (the ageing weights are a fixed table), so the results are the same
- * with every compiler and C runtime.
+ * format and the rules. No Win32, no file I/O and no floating point in any
+ * decision (the ageing weights are a fixed table, scores are integers), so
+ * the results are the same with every compiler, FPU mode and C runtime.
  */
 #include "learn.h"
 #include <string.h>
@@ -17,6 +17,8 @@ static const int W_TAB[LEARN_HALF_LIFE] = {
     65536, 62370, 59358, 56490, 53761, 51165, 48693, 46341, 44102, 41972, 39945, 38015, 36179, 34431
 };
 
+#define CAP100 (LEARN_MAX_TRIALS * 100)
+
 static int age_of(const learn_rec_t *r, int today) {
     /* no day (v2.0.x) or a day in the future (clock set back): as today's */
     if (r->day == LEARN_DAY_NONE || r->day >= today) return 0;
@@ -30,36 +32,57 @@ static long long weight(int age) {
     return (long long)(W_TAB[age % LEARN_HALF_LIFE] >> q);
 }
 
-/* Counts are kept safe by learn_parse/learn_update; still clamp here so a
- * record a caller filled by hand cannot break the arithmetic. */
 static int clampi(int v, int lo, int hi) { return v < lo ? lo : v > hi ? hi : v; }
 
-static void sanitize(learn_rec_t *r) {
+/* whole results from the exact counts; trials/ok stay >= 1 as flags */
+static void whole(learn_rec_t *r, int worked) {
+    /* successes and failures rounded each (a half success down, a half
+     * failure up): v2.0.2 never sees a failure vanish */
+    int o = (r->o100 + 49) / 100, f = (r->t100 - r->o100 + 50) / 100;
+    if (worked && o < 1) o = 1;                  /* "worked here" flag */
+    if (!worked) o = 0;
+    r->trials = clampi(o + f, 1, LEARN_MAX_TRIALS);
+    r->ok = clampi(o, 0, r->trials - (f > 0 && r->trials > 1));
+}
+
+/* Any record (also one a caller filled by hand) made consistent. */
+static void norm(learn_rec_t *r) {
     r->trials = clampi(r->trials, 0, LEARN_MAX_TRIALS);
     r->ok = clampi(r->ok, 0, r->trials);
     r->ms = clampi(r->ms, 0, LEARN_MAX_MS);
     if (r->day < 0 || r->day > LEARN_MAX_DAY) r->day = LEARN_DAY_NONE;
+    if (r->trials == 0) {
+        r->t100 = r->o100 = 0;
+        return;
+    }
+    if (r->t100 <= 0) {                      /* exact counts not known: from the whole ones */
+        r->t100 = r->trials * 100;
+        r->o100 = r->ok * 100;
+    }
+    r->t100 = clampi(r->t100, 1, CAP100);
+    r->o100 = clampi(r->o100, 0, r->t100);
+    if (r->ok == 0) r->o100 = 0;
 }
 
 /* ---- one record ------------------------------------------------------------ */
 
 #define FIELD_SAT 1000000000LL   /* digits beyond this saturate (no overflow) */
+#define NFIELDS 6
 
 static int is_space(wchar_t c) { return c == L' ' || c == L'\t'; }
 
 int learn_parse(const wchar_t *s, learn_rec_t *r) {
-    long long f[4] = { 0, 0, 0, 0 };
-    int nf = 0;
+    long long f[NFIELDS] = { 0, 0, 0, 0, 0, 0 };
+    int nf = 0, more = 0;
     const wchar_t *p = s;
 
-    r->trials = r->ok = r->ms = 0;
-    r->day = LEARN_DAY_NONE;
+    memset(r, 0, sizeof(*r));
     if (!p) return 0;
     while (is_space(*p)) p++;
     if (!*p) return 0;
-    while (nf < 4) {
+    while (nf < NFIELDS) {
         long long v = 0;
-        if (*p < L'0' || *p > L'9') return 0;          /* "-5", "+5", "x", ",," */
+        if (*p < L'0' || *p > L'9') return 0;          /* "-5", "+5", "x", ",,", "1,2," */
         while (*p >= L'0' && *p <= L'9') {
             v = v * 10 + (*p - L'0');
             if (v > FIELD_SAT) v = FIELD_SAT;
@@ -68,22 +91,36 @@ int learn_parse(const wchar_t *s, learn_rec_t *r) {
         f[nf++] = v;
         if (*p == L',') {
             p++;
-            continue;                                   /* after the 4th: ignored */
+            if (nf == NFIELDS) more = 1;                /* a later version's fields: kept */
+            continue;
         }
         while (is_space(*p)) p++;
-        if (*p) return 0;                               /* "12x", "1e5", "5 trailing" */
+        if (*p) return 0;                               /* "12x", "1e5", "150.5" */
         break;
     }
     if (f[1] > f[0]) f[1] = f[0];
     if (f[0] > LEARN_MAX_TRIALS) {                      /* keep the ratio */
         f[1] = f[1] * LEARN_MAX_TRIALS / f[0];
         f[0] = LEARN_MAX_TRIALS;
+        nf = nf < 4 ? nf : 4;                           /* exact counts no longer match */
     }
     r->trials = (int)f[0];
     r->ok = (int)f[1];
     r->ms = (int)(f[2] > LEARN_MAX_MS ? LEARN_MAX_MS : f[2]);
     r->day = f[3] > LEARN_MAX_DAY ? LEARN_DAY_NONE : (int)f[3];
-    return 1;
+    if (nf == NFIELDS && r->trials > 0 && f[4] >= 1 && f[4] <= CAP100 && f[5] <= f[4]) {
+        /* exact counts only when they match the whole ones (else rebuilt) */
+        learn_rec_t c = *r;
+        c.t100 = (int)f[4];
+        c.o100 = (int)f[5];
+        whole(&c, r->ok > 0);
+        if (c.trials == r->trials && c.ok == r->ok && (r->ok > 0 || f[5] == 0)) {
+            r->t100 = c.t100;
+            r->o100 = c.o100;
+        }
+    }
+    norm(r);
+    return more ? 2 : 1;
 }
 
 static size_t put_uint(wchar_t *out, size_t pos, size_t cap, unsigned v) {
@@ -98,104 +135,121 @@ static size_t put_uint(wchar_t *out, size_t pos, size_t cap, unsigned v) {
 
 size_t learn_format(const learn_rec_t *rin, wchar_t *out, size_t cap) {
     learn_rec_t r = *rin;
+    unsigned v[NFIELDS];
     size_t p = 0;
     if (!cap) return 0;
     out[0] = 0;
-    sanitize(&r);
+    norm(&r);
     if (r.trials == 0) return 0;
-    p = put_uint(out, p, cap, (unsigned)r.trials);
-    if (p != (size_t)-1) out[p++] = L',';
-    p = put_uint(out, p, cap, (unsigned)r.ok);
-    if (p != (size_t)-1) out[p++] = L',';
-    p = put_uint(out, p, cap, (unsigned)r.ms);
-    if (r.day != LEARN_DAY_NONE) {
-        if (p != (size_t)-1) out[p++] = L',';
-        p = put_uint(out, p, cap, (unsigned)r.day);
+    v[0] = (unsigned)r.trials; v[1] = (unsigned)r.ok; v[2] = (unsigned)r.ms;
+    v[3] = (unsigned)r.day; v[4] = (unsigned)r.t100; v[5] = (unsigned)r.o100;
+    for (int i = 0; i < NFIELDS; i++) {
+        if (i && p != (size_t)-1) out[p++] = L',';
+        p = put_uint(out, p, cap, v[i]);
     }
     if (p == (size_t)-1) { out[0] = 0; return 0; }
     out[p] = 0;
     return p;
 }
 
-static int aged_count(int count, long long w) {
-    return (int)((count * w + W_ONE / 2) >> 16);
+void learn_fix_loaded(learn_rec_t *r, int today) {
+    norm(r);
+    if (r->trials && today > 0 && today <= LEARN_MAX_DAY &&
+        (r->day == LEARN_DAY_NONE || r->day > today))
+        r->day = today;
+}
+
+static int aged(int x, long long w) {
+    return (int)((x * w + W_ONE / 2) >> 16);
 }
 
 void learn_age(learn_rec_t *r, int today) {
     long long w;
-    sanitize(r);
+    norm(r);
+    if (r->trials == 0) return;
     w = weight(age_of(r, today));
     if (w != W_ONE) {
-        /* rounding is monotonic, so ok <= trials still holds */
-        r->trials = aged_count(r->trials, w);
-        r->ok = aged_count(r->ok, w);
+        /* successes and failures each scaled: the ratio is kept, nothing grows */
+        int o = aged(r->o100, w), f = aged(r->t100 - r->o100, w);
+        if (o + f == 0) {
+            /* aged to nothing: keep 1/100 of the larger side, so the record
+             * stays "tried" without turning a success into a failure */
+            if (r->o100 >= r->t100 - r->o100) o = 1;
+            else f = 1;
+        }
+        r->o100 = o;
+        r->t100 = o + f;
+        whole(r, r->ok > 0);
     }
     if (today > 0 && today <= LEARN_MAX_DAY) r->day = today;
 }
 
 void learn_update(learn_rec_t *r, int ok, int avg_ms, int today) {
+    int worked;
     learn_age(r, today);
+    worked = r->ok > 0 || ok;
     /* Cap the history so the network can "change its mind" (ISP updates DPI). */
-    if (r->trials >= LEARN_MAX_TRIALS) {
-        r->trials /= 2;
-        r->ok /= 2;
+    if (r->t100 > CAP100 - 100) {
+        r->t100 /= 2;
+        r->o100 /= 2;
     }
-    r->trials++;
+    r->t100 += 100;
     if (ok) {
-        r->ok++;
+        r->o100 += 100;
         if (avg_ms > 0) {
             if (avg_ms > LEARN_MAX_MS) avg_ms = LEARN_MAX_MS;
             r->ms = r->ms ? (r->ms * 7 + avg_ms * 3) / 10 : avg_ms;
         }
     }
+    whole(r, worked);
+    if (today > 0 && today <= LEARN_MAX_DAY) r->day = today;
 }
 
-/* aged counts in 1/65536 */
-static void eff(const learn_rec_t *rin, int today, long long *t, long long *o) {
+static long score_of(const learn_rec_t *rin, int today) {
     learn_rec_t r = *rin;
-    long long w;
-    sanitize(&r);
+    long long w, t, o;
+    norm(&r);
     w = weight(age_of(&r, today));
-    *t = r.trials * w;
-    *o = r.ok * w;
+    t = r.t100 * w;
+    o = r.o100 * w;
+    return (long)((o + 100LL * W_ONE) * LEARN_SCORE_ONE / (t + 200LL * W_ONE));
 }
 
-double learn_score(const learn_rec_t *r, int today) {
-    long long t, o;
-    eff(r, today, &t, &o);
-    return (double)(o + W_ONE) / (double)(t + 2 * W_ONE);
-}
+long learn_score_q(const learn_rec_t *r, int today) { return score_of(r, today); }
+
+double learn_score(const learn_rec_t *r, int today) { return score_of(r, today) / (double)LEARN_SCORE_ONE; }
 
 int learn_known(const learn_rec_t *r, int today) {
-    long long t, o;
-    eff(r, today, &t, &o);
-    return t >= W_ONE / 2;
+    (void)today;
+    return clampi(r->trials, 0, LEARN_MAX_TRIALS) > 0;
 }
 
 /* ---- order ------------------------------------------------------------------ */
 
-void learn_order(const learn_rec_t *recs, int n, int today, int *order) {
-    double score[LEARN_MAX_PRESETS];
-    int ms[LEARN_MAX_PRESETS];                 /* 0 = no measured success */
-    unsigned char left[LEARN_MAX_PRESETS], in_tier[LEARN_MAX_PRESETS];
+void learn_order(const learn_rec_t *recs, int n, int today, int incumbent, int *order) {
+    long score[LEARN_MAX_PRESETS], top = -1;
+    int ms[LEARN_MAX_PRESETS];                 /* 0 = never worked or not measured */
+    unsigned char left[LEARN_MAX_PRESETS], in_tier[LEARN_MAX_PRESETS], worked[LEARN_MAX_PRESETS];
     int k = 0;
 
     if (n <= 0) return;
     if (n > LEARN_MAX_PRESETS) n = LEARN_MAX_PRESETS;
     for (int i = 0; i < n; i++) {
-        long long t, o;
-        eff(&recs[i], today, &t, &o);
-        score[i] = (double)(o + W_ONE) / (double)(t + 2 * W_ONE);
-        ms[i] = (o >= W_ONE / 2) ? clampi(recs[i].ms, 0, LEARN_MAX_MS) : 0;
+        learn_rec_t r = recs[i];
+        norm(&r);
+        score[i] = score_of(&r, today);
+        worked[i] = r.ok > 0;
+        ms[i] = worked[i] ? r.ms : 0;
         left[i] = 1;
+        if (score[i] > top) top = score[i];
     }
     while (k < n) {
         /* 1. tier: the most reliable remaining preset and every one within LEARN_TIER */
-        double top = -1.0;
+        long t = -1;
         for (int i = 0; i < n; i++)
-            if (left[i] && score[i] > top) top = score[i];
+            if (left[i] && score[i] > t) t = score[i];
         for (int i = 0; i < n; i++)
-            in_tier[i] = left[i] && score[i] >= top - LEARN_TIER - 1e-12;
+            in_tier[i] = left[i] && score[i] >= t - LEARN_TIER;
         /* 2. measured presets in speed groups, fastest group first */
         for (;;) {
             int anchor = -1;
@@ -216,15 +270,28 @@ void learn_order(const learn_rec_t *recs, int n, int today, int *order) {
                 in_tier[i] = left[i] = 0;
             }
     }
+    /* 4. the incumbent keeps the lead unless clearly beaten */
+    if (incumbent >= 0 && incumbent < n && order[0] != incumbent &&
+        worked[incumbent] && score[incumbent] >= top - LEARN_TIER) {
+        int beaten = 0, pos = 0;
+        if (ms[incumbent] > 0)
+            for (int i = 0; i < n; i++)
+                if (i != incumbent && score[i] >= top - LEARN_TIER && ms[i] > 0 &&
+                    (long long)ms[i] * 10 < (long long)ms[incumbent] * 8)
+                    beaten = 1;
+        if (!beaten) {
+            while (order[pos] != incumbent) pos++;
+            for (; pos > 0; pos--) order[pos] = order[pos - 1];
+            order[0] = incumbent;
+        }
+    }
 }
 
-int learn_best(const learn_rec_t *recs, int n, int today) {
+int learn_best(const learn_rec_t *recs, int n, int today, int incumbent) {
     int order[LEARN_MAX_PRESETS];
-    long long t, o;
     if (n <= 0) return -1;
-    learn_order(recs, n, today, order);
-    eff(&recs[order[0]], today, &t, &o);
-    return o >= W_ONE / 2 ? order[0] : -1;
+    learn_order(recs, n, today, incumbent, order);
+    return clampi(recs[order[0]].ok, 0, LEARN_MAX_TRIALS) > 0 && recs[order[0]].trials > 0 ? order[0] : -1;
 }
 
 int learn_count_known(const learn_rec_t *recs, int n, int today) {
@@ -235,21 +302,33 @@ int learn_count_known(const learn_rec_t *recs, int n, int today) {
 
 /* ---- network sections ---------------------------------------------------- */
 
-int learn_prune_pick(const int *used_day, const unsigned char *current, int n, int cap,
+int learn_prune_pick(const int *used_day, const unsigned char *keep, int n, int cap, int max_drop,
                      unsigned char *drop) {
     int kept = n, dropped = 0;
     if (cap < 0) cap = 0;
     for (int i = 0; i < n; i++) drop[i] = 0;
-    while (kept > cap) {
+    while (kept > cap && (max_drop < 0 || dropped < max_drop)) {
         int v = -1;
         for (int i = 0; i < n; i++)
-            if (!drop[i] && !current[i] && (v < 0 || used_day[i] < used_day[v])) v = i;
-        if (v < 0) break;                 /* only current ones left */
+            if (!drop[i] && !keep[i] && (v < 0 || used_day[i] < used_day[v])) v = i;
+        if (v < 0) break;                 /* only kept ones left */
         drop[v] = 1;
         kept--;
         dropped++;
     }
     return dropped;
+}
+
+int learn_prune_day(int stored_u, long long bt_secs, int today, int *stamp) {
+    *stamp = 0;
+    if (today <= 0 || today > LEARN_MAX_DAY) return stored_u > 0 ? stored_u : 0;
+    if (stored_u > 0 && stored_u <= today) return stored_u;
+    if (stored_u == 0 && bt_secs > 0) {          /* v2.0.2: block-page learning time */
+        int d = learn_day_from_unix(bt_secs);
+        if (d > 0 && d <= today) return d;
+    }
+    *stamp = 1;
+    return today;
 }
 
 /* ---- network id ------------------------------------------------------------ */
@@ -283,14 +362,21 @@ int learn_net_id(const learn_net_t *n, learn_net_memo_t *memo, wchar_t *out) {
                 memo->gw_family = n->gw_family;
                 memcpy(memo->gw_addr, n->gw_addr, sizeof(memo->gw_addr));
                 memo->if_index = n->if_index;
+                memo->conn = n->conn;
+                memo->used = 0;
                 memcpy(memo->id, out, sizeof(memo->id));
             }
             return LEARN_SRC_MAC;
         }
-        if (memo && memo->valid && memo->gw_family == n->gw_family && memo->if_index == n->if_index &&
+        /* A failed MAC look-up on what is still the same connection (same
+         * gateway, adapter and local address object) is bridged once; the
+         * next look-up must succeed again. */
+        if (memo && memo->valid && !memo->used && n->conn && memo->conn == n->conn &&
+            memo->gw_family == n->gw_family && memo->if_index == n->if_index &&
             !memcmp(memo->gw_addr, n->gw_addr, (size_t)alen)) {
             memcpy(out, memo->id, sizeof(memo->id));
             out[LEARN_ID_CAP - 1] = 0;
+            memo->used = 1;
             return LEARN_SRC_PREV;
         }
         if (n->gw_family == 4) {
