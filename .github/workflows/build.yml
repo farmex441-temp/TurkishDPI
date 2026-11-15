@@ -187,6 +187,9 @@ jobs:
             fi
           fi
 
+      - name: Build timestamp = commit time (reproducible exes)
+        run: echo "SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)" >> "$GITHUB_ENV"
+
       - name: Install MinGW-w64
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends gcc-mingw-w64 zip
 
@@ -236,6 +239,33 @@ jobs:
           overwrite: true
           path: build/*/TurkishDPI.map
           retention-days: 14
+
+      - name: Check that zero-initialised data is not stored in the exe
+        run: |
+          # With GCC/GNU ld, -fdata-sections once put ~0.9 MB of zero-filled
+          # statics into .data (file bytes) instead of .bss (see the Makefile).
+          # The real .data of this program is a few KB. EVERY outcome of this
+          # step is a warning or plain output, never a failure: the release
+          # job needs this job, so an unforeseen toolchain difference must not
+          # be able to block a tag.
+          for a in x86_64 i686; do
+            {
+              echo "### $a sections"
+              echo '```'
+              $a-w64-mingw32-objdump -h build/$a/TurkishDPI.exe || true
+              echo '```'
+            } | tee -a "$GITHUB_STEP_SUMMARY"
+            sz=$($a-w64-mingw32-objdump -h build/$a/TurkishDPI.exe | awk '$2 == ".data" { print "0x" $3 }' || true)
+            if [ -z "$sz" ]; then
+              echo "::warning::$a: no .data section found in the section table"
+            else
+              echo "$a: .data file size $((sz)) bytes" | tee -a "$GITHUB_STEP_SUMMARY"
+              if [ $((sz)) -gt 262144 ]; then
+                echo "::warning::$a: .data is $((sz)) bytes: zero-filled statics are stored in the exe again (look for -fdata-sections or new large static arrays)"
+              fi
+            fi
+          done
+          exit 0
 
       - name: Check imports and header flags
         run: |
@@ -406,6 +436,76 @@ jobs:
           if-no-files-found: warn
           retention-days: 14
 
+  reproducible:
+    # Builds the commit twice inside this one job, from two different folders
+    # and 3 seconds apart, and requires byte-identical exes. That shows the exe
+    # does not depend on the build folder or the build time; it does NOT show
+    # that a build on another machine or with another toolchain version gives
+    # the same bytes (the apt MinGW packages of this runner image are what it
+    # was checked with), and the zips are not reproducible at all (`zip -r`
+    # stores file times). The exes' SHA-256 are printed so they can be compared
+    # by hand with the build job's exe. The PE timestamp is the commit time
+    # (SOURCE_DATE_EPOCH, see the Makefile); if the hashes differ and the
+    # first differing bytes sit at the PE header's TimeDateStamp, this
+    # linker ignores SOURCE_DATE_EPOCH.
+    # Deliberately NOT in the release job's needs: tags are never re-pushed, so
+    # a check that fails for a reason of its own must not be able to block a
+    # tag's release. It runs on every push and pull request, i.e. before any tag.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Build timestamp = commit time
+        run: echo "SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)" >> "$GITHUB_ENV"
+      - name: Install MinGW-w64
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends gcc-mingw-w64
+      - name: Download WinDivert
+        run: |
+          for i in 1 2 3 4 5; do
+            curl -fsSL --retry 3 --retry-all-errors --max-time 120 -o windivert.zip "$WINDIVERT_URL" &&
+              echo "$WINDIVERT_SHA256  windivert.zip" | sha256sum -c && break
+            echo "attempt $i failed, retrying"; rm -f windivert.zip; sleep 10
+          done
+          echo "$WINDIVERT_SHA256  windivert.zip" | sha256sum -c
+          unzip -q windivert.zip
+      - name: Build twice (two folders, different times) and compare
+        run: |
+          set -euo pipefail
+          first="$PWD"
+          second="$RUNNER_TEMP/second-build-folder/TurkishDPI-copy"
+          for a in x86_64 i686; do
+            make ARCH=$a WINDIVERT=$WINDIVERT_DIR OUT=build/$a REQUIRE_WINDIVERT_HASH=1 -j4
+          done
+          sleep 3                                  # a build timestamp would differ now
+          mkdir -p "$second"
+          cp -a . "$second"/
+          rm -rf "$second/build"
+          cd "$second"
+          for a in x86_64 i686; do
+            make ARCH=$a WINDIVERT=$WINDIVERT_DIR OUT=build/$a REQUIRE_WINDIVERT_HASH=1 -j4
+          done
+          cd "$first"
+          rc=0
+          for a in x86_64 i686; do
+            h1=$(sha256sum build/$a/TurkishDPI.exe | cut -c1-64)
+            h2=$(sha256sum "$second/build/$a/TurkishDPI.exe" | cut -c1-64)
+            echo "$a first : $h1  ($first)"
+            echo "$a second: $h2  ($second)"
+            echo "$a: sha256 $h1 (SOURCE_DATE_EPOCH=$SOURCE_DATE_EPOCH)" >> "$GITHUB_STEP_SUMMARY"
+            if [ "$h1" = "$h2" ]; then
+              echo "$a: identical" | tee -a "$GITHUB_STEP_SUMMARY"
+            else
+              echo "::error::$a: two builds of the same commit differ (if the first differing bytes are the PE TimeDateStamp at file offset 0x88 or so, this linker does not honour SOURCE_DATE_EPOCH)"
+              cmp -l build/$a/TurkishDPI.exe "$second/build/$a/TurkishDPI.exe" | head -40 || true
+              diff <($a-w64-mingw32-objdump -x build/$a/TurkishDPI.exe) \
+                   <($a-w64-mingw32-objdump -x "$second/build/$a/TurkishDPI.exe") | head -60 || true
+              rc=1
+            fi
+          done
+          exit $rc
+
   release:
     needs: [build, smoke]
     # Only for the push of a tag: "Re-run all jobs" and workflow_dispatch on a
@@ -490,3 +590,45 @@ jobs:
           gh api --method PATCH "repos/$GITHUB_REPOSITORY/releases/$REL_ID" -F draft=false -f make_latest="$latest" > published.json
           jq -e '.draft == false' published.json > /dev/null || { echo "::error::the release is still a draft"; exit 1; }
           echo "published (make_latest=$latest): $(jq -r '.html_url' published.json)"
+
+  attest:
+    # Build provenance: a signed statement (Sigstore, stored by GitHub, not a
+    # release asset) that these exact files were built by this workflow from
+    # this commit. A user checks a download with
+    #   gh attestation verify TurkishDPI-<tag>-x64.zip --repo <owner>/TurkishDPI
+    # Its own job, after the release is published: the OIDC token
+    # (id-token: write) is then visible to no step of the release job, and a
+    # failure here ("Re-run failed jobs" repeats only this job) changes nothing
+    # about the published release or what users see of it. The files come from
+    # the same build artifact the release job published from; before anything
+    # is signed they are checked against the SHA256SUMS.txt of the PUBLISHED
+    # release, so only bytes that are really the release get attested.
+    needs: release
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: TurkishDPI
+          path: dist
+      - name: The files are the published ones
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir published
+          gh release download "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --pattern SHA256SUMS.txt --dir published
+          cmp published/SHA256SUMS.txt dist/SHA256SUMS.txt
+          (cd dist && sha256sum -c SHA256SUMS.txt)
+          [ "$(ls dist | wc -l)" = 3 ] || { echo "::error::dist does not hold exactly the 3 release files"; ls -l dist; exit 1; }
+      - name: Attest build provenance of the release files
+        uses: actions/attest-build-provenance@96278af6caaf10aea03fd8d33a09a777ca52d62f # v3.2.0
+        with:
+          subject-path: |
+            dist/TurkishDPI-*.zip
+            dist/SHA256SUMS.txt

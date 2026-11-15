@@ -1,0 +1,61 @@
+name: Static analysis
+
+# cppcheck over src/. The gating step reports only cppcheck's "error" severity
+# (real defects: out-of-bounds, null dereference, uninitialised use, ...) and
+# fails the job on it; style/performance/portability findings are printed in a
+# second, never-failing step so they can be read without turning the build red.
+# CodeQL runs in codeql.yml.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: static-analysis-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  cppcheck:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Install cppcheck
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cppcheck
+      - name: cppcheck version
+        run: cppcheck --version
+      - name: cppcheck (errors fail the job)
+        run: |
+          # One configuration (-D...) as the MinGW build sees it, the Windows
+          # library definitions, no style checks: only the default "error"
+          # severity is enabled, and --error-exitcode makes any of those fatal.
+          cppcheck --std=c11 --platform=win64 --library=windows \
+            -D_WIN32 -D_WIN64 -DWINDIVERTEXPORT=extern -D_WIN32_WINNT=0x0601 -DWINVER=0x0601 \
+            -I src/engine -I src/app -I third_party/WinDivert/include \
+            --inline-suppr --suppressions-list=.github/cppcheck-suppressions.txt \
+            --error-exitcode=1 --quiet -j2 \
+            --template='{file}:{line}: {severity}: {message} [{id}]' \
+            src
+      - name: cppcheck warnings, portability, performance (informational)
+        run: |
+          # Never fails: a list to read, not a gate. The first lines go to the
+          # job summary.
+          cppcheck --std=c11 --platform=win64 --library=windows \
+            -D_WIN32 -D_WIN64 -DWINDIVERTEXPORT=extern -D_WIN32_WINNT=0x0601 -DWINVER=0x0601 \
+            -I src/engine -I src/app -I third_party/WinDivert/include \
+            --inline-suppr --suppressions-list=.github/cppcheck-suppressions.txt \
+            --enable=warning,portability,performance --quiet -j2 \
+            --template='{file}:{line}: {severity}: {message} [{id}]' \
+            src 2> cppcheck-info.txt || true
+          {
+            echo "### cppcheck (informational): $(wc -l < cppcheck-info.txt) finding(s)"
+            echo '```'
+            head -n 150 cppcheck-info.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
