@@ -21,7 +21,8 @@ typedef struct {
     uint16_t dns4_port;            /* network order (default 53) */
     uint32_t dns6_addr[4];
     uint16_t dns6_port;
-    char dns4_text[64], dns6_text[64];
+    char dns4_text[64], dns6_text[64];   /* for the filter: written from the parsed bytes
+                                          * (dotted quad; eight hex groups), never as typed */
     int dns_hybrid;                /* --dns-hybrid (only meaningful with a clean resolver) */
     int payment;                   /* 0 after --no-payment-exclude */
     int help;                      /* -h / --help */

@@ -34,20 +34,63 @@
 static int fails, checks;
 #define CHECK(c) do { checks++; if (!(c)) { printf("FAIL %s:%d %s\n", __FILE__, __LINE__, #c); fails++; } } while (0)
 
-/* The app's build_args (src/app/app.c): {DNS} replaced, the block-page
- * addresses after --dns-hybrid, " --no-payment-exclude" appended. */
+/* A COPY of the app's build_args (src/app/engine_proc.c; src/app/app.c
+ * before the split) - keep the two in step. Its literal pieces are below;
+ * test_app_source() finds each of them in the app's source, so a change
+ * there fails this test (when the test runs from the repository root). */
+#define APP_PLACEHOLDER "{DNS}"
+#define APP_DNS_FMT     "--dns-addr %s --dns-port %u --dnsv6-addr %s --dnsv6-port %u%s"
+#define APP_HYBRID      " --dns-hybrid"
+#define APP_BLOCK_FMT   " --dns-block-ip %s"
+#define APP_NO_PAYMENT  " --no-payment-exclude"
+
 static void build_args(int preset, int dns, int hybrid, int payment, char *out, size_t cap) {
-    const char *src = PRESETS[preset].args, *tag = strstr(src, "{DNS}");
+    const char *src = PRESETS[preset].args, *tag = strstr(src, APP_PLACEHOLDER);
     const dns_server_t *d = &DNS_SERVERS[dns];
     char dnsargs[512];
-    snprintf(dnsargs, sizeof(dnsargs), "--dns-addr %s --dns-port %u --dnsv6-addr %s --dnsv6-port %u%s",
-             d->v4, d->port, d->v6, d->port, hybrid ? " --dns-hybrid --dns-block-ip 195.175.254.2" : "");
-    if (tag) snprintf(out, cap, "%.*s%s%s", (int)(tag - src), src, dnsargs, tag + 5);
+    snprintf(dnsargs, sizeof(dnsargs), APP_DNS_FMT, d->v4, d->port, d->v6, d->port, hybrid ? APP_HYBRID : "");
+    if (hybrid) {
+        size_t l = strlen(dnsargs);
+        snprintf(dnsargs + l, sizeof(dnsargs) - l, APP_BLOCK_FMT, "195.175.254.2");
+    }
+    if (tag) snprintf(out, cap, "%.*s%s%s", (int)(tag - src), src, dnsargs, tag + strlen(APP_PLACEHOLDER));
     else snprintf(out, cap, "%s", src);
     if (!payment) {
         size_t n = strlen(out);
-        snprintf(out + n, cap - n, "%s", " --no-payment-exclude");
+        snprintf(out + n, cap - n, "%s", APP_NO_PAYMENT);
     }
+}
+
+/* The copy above against the app's source: every literal piece must be in
+ * the file that defines build_args. */
+static void test_app_source(void) {
+    static const char *const files[] = { "src/app/engine_proc.c", "src/app/app.c",
+                                         "../../src/app/engine_proc.c", "../../src/app/app.c" };
+    static const char *const pieces[] = { "\"" APP_PLACEHOLDER "\"", "\"" APP_DNS_FMT "\"", "\"" APP_HYBRID "\"",
+                                          "\"" APP_BLOCK_FMT "\"", "\"" APP_NO_PAYMENT "\"" };
+    static char text[1 << 20];
+    for (size_t i = 0; i < sizeof(files) / sizeof(files[0]); i++) {
+        FILE *f = fopen(files[i], "rb");
+        size_t n;
+        if (!f) continue;
+        n = fread(text, 1, sizeof(text) - 1, f);
+        fclose(f);
+        text[n] = 0;
+        if (!strstr(text, "build_args(")) continue;
+        for (size_t k = 0; k < sizeof(pieces) / sizeof(pieces[0]); k++) {
+            if (!strstr(text, pieces[k])) printf("  %s no longer has %s: update build_args here\n", files[i], pieces[k]);
+            CHECK(strstr(text, pieces[k]) != NULL);
+        }
+        printf("build_args copy matches %s\n", files[i]);
+        return;
+    }
+    printf("note: the app's build_args source was not found from here (run from the repository root to compare)\n");
+}
+
+/* Every preset uses the placeholder (or no DNS options at all). */
+static void test_placeholder(void) {
+    for (int p = 0; p < PRESET_COUNT; p++)
+        CHECK(strstr(PRESETS[p].args, APP_PLACEHOLDER) != NULL || strstr(PRESETS[p].args, "--dns") == NULL);
 }
 
 /* Splits line in place into argv[1..] (argv[0] = "engine"); returns argc. */
@@ -123,8 +166,9 @@ static void test_presets(void) {
                     /* the table, IPv4 and IPv6 (the tlsrec rows only for IPv4) */
                     for (int v6 = 0; v6 <= 1; v6++) {
                         int t4 = !v6;
-                        CHECK(diverts(&o, "hello", v6) == 1);
-                        CHECK(diverts(&o, "http-get", v6) == 1 && diverts(&o, "http-body", v6) == 0);
+                        CHECK(diverts(&o, "hello", v6) == 1 && diverts(&o, "tls-on-80", v6) == 1);
+                        CHECK(diverts(&o, "http-beyond-iplen", v6) == (t4 ? T[p].datain : 0));   /* tlsrec: all of IPv4 80 */
+                        CHECK(diverts(&o, "http-get", v6) == 1 && diverts(&o, "http-body", v6) == (t4 ? T[p].datain : 0));
                         CHECK(diverts(&o, "synack-in", v6) == T[p].synack);
                         CHECK(diverts(&o, "tls-alert-in", v6) == T[p].alert);
                         CHECK(diverts(&o, "rst-forged", v6) == T[p].rst);
@@ -194,13 +238,189 @@ static void test_parser(void) {
     }
 }
 
+/* The resolver addresses go into the filter written from the parsed bytes,
+ * never as typed: WinDivert's filter language rejects an IPv4 tail in an
+ * IPv6 address (2.0.2 then failed to start with error 87). */
+static void test_addresses(void) {
+    static const struct { const char *in, *want; } V6[] = {
+        { "::ffff:1.2.3.4", "0:0:0:0:0:ffff:102:304" },
+        { "2A02:6B8::FEED:FF", "2a02:6b8:0:0:0:0:feed:ff" },
+        { "2a02:6b8::feed:0ff", "2a02:6b8:0:0:0:0:feed:ff" },
+        { "2a02:06b8:0000:0000:0000:0000:feed:00ff", "2a02:6b8:0:0:0:0:feed:ff" },
+        { "::", "0:0:0:0:0:0:0:0" },
+        { "2620:119:53::53", "2620:119:53:0:0:0:0:53" },
+        { "ffff:ffff:ffff:ffff:ffff:ffff:255.255.255.255", "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff" },
+    };
+    engine_args a;
+    char line[256], f[POLICY_FILTER_CAP];
+    policy_filter_opts o;
+    for (size_t i = 0; i < sizeof(V6) / sizeof(V6[0]); i++) {
+        snprintf(line, sizeof(line), "--dnsv6-addr %s --dnsv6-port 5353", V6[i].in);
+        CHECK(parse_line(line, &a) == 0 && a.dns6);
+        if (strcmp(a.dns6_text, V6[i].want)) printf("  %s -> %s\n", V6[i].in, a.dns6_text);
+        CHECK(!strcmp(a.dns6_text, V6[i].want));
+        engine_args_filter(&a, 1, &o);
+        CHECK(policy_build_filter(f, sizeof(f), &o) > 0 && strstr(f, V6[i].want) &&
+              (!strcmp(V6[i].in, V6[i].want) || !strstr(f, V6[i].in)));
+    }
+    CHECK(parse_line("--dns-addr 94.140.14.140", &a) == 0 && !strcmp(a.dns4_text, "94.140.14.140"));
+    CHECK(parse_line("--dns-addr 0.0.0.0", &a) == 0 && !strcmp(a.dns4_text, "0.0.0.0"));
+    CHECK(parse_line("--dns-addr 255.255.255.255", &a) == 0 && !strcmp(a.dns4_text, "255.255.255.255"));
+}
+
+/* ---------- a class is diverted iff something consumes it ----------
+ * One scripted flow per family (SYN, SYN-ACK, ClientHello, alerts, data,
+ * resets, port 80, QUIC, Discord voice, a second ClientHello and reset that
+ * show the state the first part left) goes through decide_packet twice from
+ * a fresh state: once every packet, once only the packets the filter for
+ * these options diverts (filtercase_expected, which --check-args ties to the
+ * real filter text in WinDivert.dll). Every packet the second run sees must
+ * get exactly the same verdict and bytes; every packet it does not see must
+ * have been passed unchanged by the first. A new reader of a packet class
+ * that the filter does not divert fails here. (DNS goes to dns.c, not
+ * decide.c: not part of the flow.) */
+static const char *const FLOW[] = {
+    "syn-out", "synack-in", "hello", "tls-alert-in", "hello", "ack-in", "ack-out", "appdata-out", "appdata-in",
+    "encalert-out", "tls-alert-out", "tls-keyexch", "rst-real", "rst-id0-df", "rst-id16", "rst-payload",
+    "rst-padded", "rst-forged-80", "tls-on-80", "appdata-out-80", "ack-in-80", "http-get", "http-body", "http-beyond-iplen", "http-getx",
+    "quic-initial", "quic-short", "voice-discovery", "voice-stun", "frag-first", "frag-later", "frag-in",
+    "rst-iplen-small", "rst-iplen-big", "hello", "tls-alert-out", "rst-forged", "hello", "rst-forged",
+};
+#define NFLOW ((int)(sizeof(FLOW) / sizeof(FLOW[0])))
+
+typedef struct { int fed, verdict, changed; uint32_t h; } step_t;
+
+static uint32_t fnv(uint32_t h, const uint8_t *p, int n) {
+    for (int i = 0; i < n; i++) h = (h ^ p[i]) * 16777619u;
+    return h;
+}
+
+static int find_case(const char *name, int v6, uint8_t *pkt, filtercase_info *info) {
+    size_t k = strlen(name);
+    for (int i = 0; i < filtercase_count(); i++) {
+        int len = filtercase_build(i, NULL, pkt, 1600, info);
+        if (len > 0 && info->v6 == v6 && !strncmp(info->name, name, k) && info->name[k] == ' ') return len;
+    }
+    return 0;
+}
+
+static void run_flow(const engine_args *a, const policy_filter_opts *o, int filtered, step_t *st) {
+    static decide_ctx dc;
+    static desync_out out;
+    static uint8_t pkt[1600], before[1600];
+    engine_args_decide(a, a->payment, &dc);
+    decide_reset(&dc);
+    for (int i = 0; i < NFLOW; i++)
+        for (int v6 = 0; v6 <= 1; v6++) {
+            step_t *s = &st[2 * i + v6];
+            filtercase_info info;
+            decide_result r;
+            uint64_t now = 1000 + 10 * (uint64_t)(2 * i + v6);
+            int len = find_case(FLOW[i], v6, pkt, &info), want;
+            memset(s, 0, sizeof(*s));
+            if (len <= 0) continue;                       /* IPv4-only case */
+            want = filtercase_expected(pkt, len, &info, o);
+            if (filtered && want != 1) continue;          /* not diverted (an "either" packet neither) */
+            memcpy(before, pkt, (size_t)len);
+            s->fed = 1;
+            s->verdict = decide_packet(&dc, &out, pkt, len, v6, info.outbound, now, (uint32_t)now, &r);
+            s->changed = memcmp(before, pkt, (size_t)len) != 0;
+            s->h = fnv(2166136261u, pkt, len);
+            if (s->verdict == DECIDE_SEND) {
+                s->h = fnv(s->h, (const uint8_t *)&out.replaced, (int)sizeof(out.replaced));
+                for (int k = 0; k < out.n; k++) s->h = fnv(s->h, out.pkt[k], out.len[k]);
+            }
+        }
+}
+
+/* Returns the number of differences; drop (if set) removes a filter feature
+ * to show the check finds a consumer the filter forgot. */
+static int consumer_diff(const char *line, void (*drop)(policy_filter_opts *), int quiet) {
+    static step_t all[2 * NFLOW], some[2 * NFLOW];
+    engine_args a;
+    policy_filter_opts o;
+    int bad = 0;
+    CHECK(parse_line(line, &a) == 0);
+    engine_args_filter(&a, a.payment, &o);
+    if (drop) drop(&o);
+    run_flow(&a, &o, 0, all);
+    run_flow(&a, &o, 1, some);
+    for (int i = 0; i < 2 * NFLOW; i++) {
+        const char *name = FLOW[i / 2];
+        int v6 = i & 1;
+        if (!all[i].fed) continue;
+        if (some[i].fed) {
+            if (some[i].verdict != all[i].verdict || some[i].h != all[i].h || some[i].changed != all[i].changed) {
+                if (!quiet) printf("  %s: step %d %s (IPv%d) differs when only diverted packets are fed\n", line,
+                                   i / 2, name, v6 ? 6 : 4);
+                bad++;
+            }
+        } else if (all[i].verdict != DECIDE_PASS || all[i].changed) {
+            if (!quiet) printf("  %s: step %d %s (IPv%d) is not diverted but consumed (verdict %d)\n", line, i / 2,
+                               name, v6 ? 6 : 4, all[i].verdict);
+            bad++;
+        }
+    }
+    return bad;
+}
+
+static void consumer_check(const char *line) { CHECK(consumer_diff(line, NULL, 0) == 0); }
+
+/* the check has teeth: each consumer the filter "forgets" is found */
+static void no_synack(policy_filter_opts *o) { o->autottl = 0; }
+static void no_alerts(policy_filter_opts *o) { o->alert_watch = 0; }
+static void no_resets(policy_filter_opts *o) { o->drop_rst = 0; }
+static void no_quic(policy_filter_opts *o) { o->quic_block = 0; }
+static void no_tlsrec(policy_filter_opts *o) { o->tlsrec = 0; }
+static void no_voice(policy_filter_opts *o) { o->udp_fake = 0; }
+static void decoyless(policy_filter_opts *o) { o->no_decoy = 1; }
+
+static void test_consumers(void) {
+    static const struct { const char *line; void (*drop)(policy_filter_opts *); } T[] = {
+        { "--desync fake --split on --autottl 1 --drop-rst 1", no_synack },
+        { "--desync fake --split on --autottl 1 --drop-rst 1", no_alerts },
+        { "--desync fake --split on --autottl 1 --drop-rst 1", decoyless },
+        { "--desync none --split disorder --split-pos 2 --drop-rst 1", no_resets },
+        { "--desync none --split disorder --split-pos 2 --drop-rst 1", no_quic },
+        { "--desync fake --split on --tlsrec 1 --drop-rst 1", no_tlsrec },
+        { "--desync none --split on --udp-fake 1 --autottl 1 --drop-rst 1", no_voice },
+        { "--desync none --split on --udp-fake 1 --autottl 1 --drop-rst 1", no_synack },
+    };
+    for (size_t i = 0; i < sizeof(T) / sizeof(T[0]); i++) {
+        int d = consumer_diff(T[i].line, T[i].drop, 1);
+        if (!d) printf("  forgotten consumer not found: %s (mutation %u)\n", T[i].line, (unsigned)i);
+        CHECK(d > 0);
+    }
+    static const char *const extra[] = {
+        "--desync fake --split on --udp-fake 1 --autottl 1 --drop-rst 1",
+        "--desync none --split on --udp-fake 1 --autottl 1 --drop-rst 1",
+        "--desync none --split disorder --split-pos 2 --drop-rst 0 --autottl 0 --no-quic-block",
+        "--desync fakedsplit --seqovl 3 --autottl 1 --drop-rst 1",
+        "--desync fake --split off --tlsrec 1 --autottl 0 --drop-rst 0",
+        "--desync none --split on --tlsrec 1 --drop-rst 1",
+        "--desync fake --split on --autottl 1 --drop-rst 1 --no-payment-exclude",
+        "--desync fake --split on --seqovl 2 --autottl 1 --fake-ttl 3 --drop-rst 1 --decoy-name www.google.com",
+    };
+    char line[1024];
+    for (int p = 0; p < PRESET_COUNT; p++)
+        for (int pay = 0; pay <= 1; pay++) {
+            build_args(p, 0, 1, pay, line, sizeof(line));
+            consumer_check(line);
+        }
+    for (size_t i = 0; i < sizeof(extra) / sizeof(extra[0]); i++) consumer_check(extra[i]);
+}
+
 int main(void) {
 #ifdef _WIN32
     WSADATA w;
     WSAStartup(MAKEWORD(2, 2), &w);
 #endif
+    test_placeholder();
+    test_app_source();
     test_presets();
     test_parser();
+    test_addresses();
+    test_consumers();
     if (fails) { printf("%d of %d checks FAILED\n", fails, checks); return 1; }
     printf("presets_test: all %d checks passed\n", checks);
     return 0;

@@ -33,6 +33,23 @@ static int parse_port(const char *s, uint16_t *out) {
     return 1;
 }
 
+/* The resolver's address as it goes into the WinDivert filter: written from
+ * the parsed bytes, never the user's text - WinDivert's filter language
+ * rejects forms inet_pton accepts (an IPv4 tail "::ffff:1.2.3.4"), and only
+ * digits, hex letters, dots and colons can end up in the filter. IPv6 as
+ * eight hex groups without "::". */
+static void addr4_text(char *out, size_t cap, const void *a4) {
+    const uint8_t *b = (const uint8_t *)a4;
+    snprintf(out, cap, "%u.%u.%u.%u", b[0], b[1], b[2], b[3]);
+}
+static void addr6_text(char *out, size_t cap, const void *a6) {
+    const uint8_t *b = (const uint8_t *)a6;
+    snprintf(out, cap, "%x:%x:%x:%x:%x:%x:%x:%x",
+             (unsigned)(b[0] << 8 | b[1]), (unsigned)(b[2] << 8 | b[3]), (unsigned)(b[4] << 8 | b[5]),
+             (unsigned)(b[6] << 8 | b[7]), (unsigned)(b[8] << 8 | b[9]), (unsigned)(b[10] << 8 | b[11]),
+             (unsigned)(b[12] << 8 | b[13]), (unsigned)(b[14] << 8 | b[15]));
+}
+
 /* What dns_add_block_ip accepts (dns.c). */
 static int block_ip_ok(const char *s) {
     uint8_t b[16];
@@ -79,13 +96,13 @@ int engine_args_parse(engine_args *a, int argc, char *argv[], const char **slots
         else if (!strcmp(o, "--dns-addr")) {
             NEED();
             if (inet_pton(AF_INET, v, &a->dns4_addr) != 1) a->bad = o;
-            else { a->dns4 = 1; snprintf(a->dns4_text, sizeof(a->dns4_text), "%s", v); }
+            else { a->dns4 = 1; addr4_text(a->dns4_text, sizeof(a->dns4_text), &a->dns4_addr); }
         }
         else if (!strcmp(o, "--dns-port")) { NEED(); if (!parse_port(v, &a->dns4_port)) a->bad = o; }
         else if (!strcmp(o, "--dnsv6-addr")) {
             NEED();
             if (inet_pton(AF_INET6, v, a->dns6_addr) != 1) a->bad = o;
-            else { a->dns6 = 1; snprintf(a->dns6_text, sizeof(a->dns6_text), "%s", v); }
+            else { a->dns6 = 1; addr6_text(a->dns6_text, sizeof(a->dns6_text), a->dns6_addr); }
         }
         else if (!strcmp(o, "--dnsv6-port")) { NEED(); if (!parse_port(v, &a->dns6_port)) a->bad = o; }
         else if (!strcmp(o, "--dns-hybrid")) a->dns_hybrid = 1;
