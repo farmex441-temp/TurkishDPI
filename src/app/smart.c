@@ -40,7 +40,6 @@ static int g_net_src = LEARN_SRC_UNKNOWN;
 static learn_net_memo_t g_memo;
 static learn_rec_t g_stats[PRESET_COUNT];
 static int g_winner = -1;                    /* incumbent of the order, -1 = none */
-static int g_winner_explicit;                /* smart_set_winner was called in this process */
 /* the text each key has in the file right now ("" = absent) */
 static wchar_t g_stored[PRESET_COUNT][LEARN_VALUE_CAP];
 static wchar_t g_stored_name[64], g_stored_used[16], g_stored_dns[16], g_stored_win[16];
@@ -493,9 +492,9 @@ void smart_record(int preset, int ok, int avg_ms) {
     if (preset < 0 || preset >= PRESET_COUNT) return;
     init_keys();
     learn_update(&g_stats[preset], ok, avg_ms, day);
-    /* Without smart_set_winner (controller not updated yet) the incumbent is
-     * the preset that worked most recently. */
-    if (ok && !g_winner_explicit) g_winner = preset;
+    /* The incumbent is never set here: only the controller names it
+     * (smart_set_winner), so neither an explored preset nor a manual choice
+     * that works becomes it. */
     /* what changed: the record, the adapter name, the incumbent, the day of last use */
     section(sec, 64);
     learn_format(&g_stats[preset], val, LEARN_VALUE_CAP);
@@ -514,7 +513,6 @@ void smart_set_winner(int preset) {
     learn_kv_t kv[1];
     int n;
     if (preset < 0 || preset >= PRESET_COUNT) return;
-    g_winner_explicit = 1;
     g_winner = preset;
     section(sec, 64);
     n = queue_winner(kv, 0, win);
