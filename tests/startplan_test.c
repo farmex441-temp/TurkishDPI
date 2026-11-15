@@ -134,6 +134,39 @@ int main(void) {
         }
     }
 
+    /* --- control result reuse: every combination over boundary values --- */
+    {
+        static const unsigned long ticks[] = { 0ul, 1ul, 9999ul, 10000ul, 10001ul, 0x7FFFFFFFul,
+                                               0x80000000ul, 0xFFFFD8F0ul, 0xFFFFFFFFul };
+        static const unsigned long engines[] = { 0ul, 1ul, 4242ul };
+        for (int valid = 0; valid <= 1; valid++)
+        for (size_t a = 0; a < sizeof(ticks) / sizeof(ticks[0]); a++)
+        for (size_t b = 0; b < sizeof(ticks) / sizeof(ticks[0]); b++)
+        for (size_t e1 = 0; e1 < 3; e1++)
+        for (size_t e2 = 0; e2 < 3; e2++) {
+            unsigned long then = ticks[a], now = ticks[b];
+            unsigned long age = (unsigned long)(unsigned)(now - then);   /* 32-bit wrap */
+            int want = valid && engines[e1] == engines[e2] && age < 10000ul;
+            checks++;
+            if (startplan_ctl_reuse(valid, then, now, engines[e1], engines[e2], 10000ul) != want) {
+                printf("FAIL ctl_reuse valid=%d then=%lu now=%lu eng=%lu/%lu (want %d)\n", valid, then, now,
+                       engines[e1], engines[e2], want);
+                fails++;
+            }
+        }
+        /* across the wrap: then just before, now just after 0 */
+        checks += 2;
+        if (!startplan_ctl_reuse(1, 0xFFFFF000ul, 0x00000100ul, 7, 7, 10000ul)) { printf("FAIL wrap fresh\n"); fails++; }
+        if (startplan_ctl_reuse(1, 0x00000100ul, 0xFFFFF000ul, 7, 7, 10000ul)) { printf("FAIL backwards\n"); fails++; }
+    }
+
+    /* --- tickets: +1, never 0 --- */
+    checks += 4;
+    if (startplan_next_ticket(1u) != 2u) { printf("FAIL ticket 1\n"); fails++; }
+    if (startplan_next_ticket(0xFFFFFFFEu) != 0xFFFFFFFFu) { printf("FAIL ticket max-1\n"); fails++; }
+    if (startplan_next_ticket(0xFFFFFFFFu) != 1u) { printf("FAIL ticket wrap\n"); fails++; }
+    if (startplan_next_ticket(0u) != 1u) { printf("FAIL ticket 0\n"); fails++; }
+
     if (fails) printf("%d failures in %d checks\n", fails, checks);
     else printf("all passed (%d checks)\n", checks);
     return fails != 0;

@@ -51,4 +51,15 @@ verify_t startplan_verdict(int score, int ntargets, int ctl_ok, int ctl_probed);
  * never touches the engine. */
 int startplan_dns_restart(int old_dns, int new_dns, int running_preset, int fast_preset);
 
+/* Reuse of the last control-site result instead of a new probe round: only
+ * when there is one (valid), it was taken with the same engine process
+ * (engine ids equal; 0 = no engine) and less than fresh_ms ago (tick counts,
+ * wrap-around safe; a "now" before "then" is never fresh). */
+int startplan_ctl_reuse(int valid, unsigned long then_tick, unsigned long now_tick,
+                        unsigned long then_engine, unsigned long now_engine, unsigned long fresh_ms);
+
+/* The ticket after t for the command queue: t + 1, skipping 0 (0 means
+ * "dropped" to post_cmd's callers), so after 0xFFFFFFFF comes 1. */
+unsigned startplan_next_ticket(unsigned t);
+
 #endif
