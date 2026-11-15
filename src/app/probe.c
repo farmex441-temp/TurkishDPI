@@ -158,11 +158,38 @@ int probe_https(const wchar_t *host, DWORD timeout_ms) {
 
 /* RtlGenRandom (advapi32!SystemFunction036), resolved by hand: its header
  * declaration differs between the MinGW and Microsoft SDKs. */
+static volatile LONG g_force_fallback;
+
+/* advapi32 is a KnownDLL; a process that does not link it (the test exe)
+ * loads it from System32 and keeps it. */
 static int random_bytes(void *buf, ULONG len) {
     typedef BOOLEAN (WINAPI *rtlgen_fn)(PVOID, ULONG);
-    HMODULE adv = GetModuleHandleW(L"advapi32.dll");   /* linked, always loaded */
-    rtlgen_fn f = adv ? (rtlgen_fn)(void *)GetProcAddress(adv, "SystemFunction036") : NULL;
+    static rtlgen_fn f;                      /* resolved once; a race resolves it twice, harmlessly */
+    if (!f) {
+        HMODULE adv = GetModuleHandleW(L"advapi32.dll");
+        if (!adv) adv = load_system_dll(L"advapi32.dll");
+        if (adv) f = (rtlgen_fn)(void *)GetProcAddress(adv, "SystemFunction036");
+    }
     return f && f(buf, len);
+}
+
+/* When no random generator is available: a counter run through an odd
+ * multiplier and a per-process offset. That is a bijection on 16 bits, so no
+ * two ids within 65536 consecutive queries of the process are equal. */
+static unsigned short fallback_id(void) {
+    static volatile LONG counter, offset;
+    LONG c = InterlockedIncrement(&counter);
+    if (!offset) {
+        LONG o = (LONG)((GetTickCount() ^ (GetCurrentProcessId() << 7) ^ GetCurrentThreadId()) | 0x10000u);
+        InterlockedCompareExchange(&offset, o, 0);
+    }
+    return (unsigned short)(((unsigned)c * 40503u) ^ (unsigned)offset);
+}
+
+int probe_test_id_source(int force_fallback) {
+    unsigned short x;
+    InterlockedExchange(&g_force_fallback, force_fallback != 0);
+    return random_bytes(&x, sizeof(x)) ? 1 : 0;
 }
 
 /* A fresh, unpredictable transaction id that differs from `other` (an off-path
@@ -171,8 +198,7 @@ static int random_bytes(void *buf, ULONG len) {
 static unsigned short new_dns_id(int have_other, unsigned short other) {
     unsigned short id = 0;
     for (int k = 0; k < 8; k++) {
-        if (!random_bytes(&id, sizeof(id)))
-            id = (unsigned short)((GetTickCount() ^ GetCurrentThreadId() ^ (unsigned)(k * 40503)) & 0xFFFF);
+        if (g_force_fallback || !random_bytes(&id, sizeof(id))) id = fallback_id();
         if (!have_other || id != other) return id;
     }
     return (unsigned short)(other + 1);
@@ -234,7 +260,10 @@ int probe_dns_ms(const char *server_v4, unsigned short port, const char *name, D
             setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (const char *)&left, sizeof(left));
             alen = recv(s, (char *)a, sizeof(a), 0);
             got = qpc_now();
-            if (alen < 0) break;                    /* time is up, or ICMP unreachable */
+            if (alen < 0) {
+                if (WSAGetLastError() == WSAEMSGSIZE) continue;   /* bigger than any answer we use: junk */
+                break;                              /* time is up, or ICMP unreachable */
+            }
             if (alen < 12) continue;
             for (k = 0; k < tries; k++)
                 if (ids[k] == (unsigned short)((a[0] << 8) | a[1])) break;
@@ -255,7 +284,12 @@ int probe_dns_ms(const char *server_v4, unsigned short port, const char *name, D
                 case DNSW_MISMATCH:
                     break;                          /* junk: keep waiting */
                 default:
-                    over = 1;                       /* a real, unusable reply */
+                    /* A real but unusable reply (error code, forged address, no A
+                     * record) to THIS attempt's query ends the attempt. One to an
+                     * earlier attempt (it arrives after we sent the next query) is
+                     * ignored: that query's time is over and this attempt waits for
+                     * its own answer. */
+                    if (k == attempt) over = 1;
                     break;
                 }
             }
@@ -313,11 +347,17 @@ static int system_dns_a(const char *name, DWORD flags, unsigned long *ips, int m
 #define LEARN_ADDRS    DNSW_LEARN_ADDRS
 #define LEARN_DEADLINE_MS 6000u    /* all queries together */
 
+/*
+ * One job per canary name, on the heap, owned by the worker thread and the
+ * caller together (reference count). A worker whose resolver call returns
+ * after the caller's deadline still reads its job - the name, the clean
+ * resolver's address, the callbacks - so everything it touches is a copy made
+ * before the thread starts, never a pointer into the caller's frame.
+ */
 typedef struct {
-    probe_resolvers_t res;
-    const char *name;
-    const char *clean_v4;
-    unsigned short clean_port;
+    probe_resolvers_t res;         /* function pointers: code, not data */
+    probe_clean_t clean_at;        /* the clean resolver (copy) */
+    char name[DNSW_MAX_NAME + 2];  /* the canary name (copy) */
     volatile LONG refs;            /* the worker and the waiting caller */
     volatile LONG done;            /* set after the results below are written */
     unsigned long isp[LEARN_ADDRS], clean[LEARN_ADDRS];
@@ -328,15 +368,11 @@ static void learn_release(learn_job_t *j) {
     if (InterlockedDecrement(&j->refs) == 0) HeapFree(GetProcessHeap(), 0, j);
 }
 
-static int default_system_a(void *ctx, const char *name, unsigned long *ips, int max) {
-    (void)ctx;
+static int default_system_a(const char *name, unsigned long *ips, int max) {
     return system_dns_a(name, 0, ips, max);
 }
 
-typedef struct { const char *v4; unsigned short port; } clean_ctx_t;
-
-static int default_clean_a(void *ctx, const char *name, unsigned long *ips, int max) {
-    const clean_ctx_t *c = (const clean_ctx_t *)ctx;
+static int default_clean_a(const probe_clean_t *c, const char *name, unsigned long *ips, int max) {
     int n = 0;
     (void)max;                                       /* probe_dns_ms keeps up to 16 */
     if (probe_dns_ms(c->v4, c->port, name, 1500, ips, &n) < 0) return -1;
@@ -345,39 +381,45 @@ static int default_clean_a(void *ctx, const char *name, unsigned long *ips, int 
 
 static DWORD WINAPI learn_worker(LPVOID p) {
     learn_job_t *j = (learn_job_t *)p;
-    int n = j->res.system_a(j->res.system_ctx, j->name, j->isp, LEARN_ADDRS);
-    j->nisp = n > 0 ? n : 0;
+    int n = j->res.system_a(j->name, j->isp, LEARN_ADDRS);
+    j->nisp = n > 0 ? (n < LEARN_ADDRS ? n : LEARN_ADDRS) : 0;     /* a callback may lie about its count */
     j->nclean = 0;
     if (j->nisp > 0) {
-        n = j->res.clean_a(j->res.clean_ctx, j->name, j->clean, LEARN_ADDRS);
-        j->nclean = n < LEARN_ADDRS ? n : LEARN_ADDRS;      /* < 0: the query failed */
+        n = j->res.clean_a(&j->clean_at, j->name, j->clean, LEARN_ADDRS);
+        j->nclean = n < 0 ? -1 : (n < LEARN_ADDRS ? n : LEARN_ADDRS);   /* < 0: the query failed */
     }
     InterlockedExchange(&j->done, 1);
     learn_release(j);
     return 0;
 }
 
-int probe_learn_block_ips_ex(const probe_resolvers_t *res, const char *const *canary, int ncanary,
-                             DWORD deadline_ms, char out[][16], int max) {
+int probe_learn_block_ips_ex(const probe_resolvers_t *res, const char *clean_v4, unsigned short clean_port,
+                             const char *const *canary, int ncanary, DWORD deadline_ms,
+                             char out[][16], int max) {
     HANDLE th[LEARN_CANARIES];
     learn_job_t *job[LEARN_CANARIES];
     uint32_t isp[LEARN_CANARIES][LEARN_ADDRS], clean[LEARN_CANARIES][LEARN_ADDRS];
-    int nisp[LEARN_CANARIES], nclean[LEARN_CANARIES], n, nout;
+    int nisp[LEARN_CANARIES], nclean[LEARN_CANARIES];
     LONGLONG t_end;
     LARGE_INTEGER f;
 
     if (ncanary > LEARN_CANARIES) ncanary = LEARN_CANARIES;
+    if (!res || !clean_v4 || strlen(clean_v4) >= sizeof(((probe_clean_t *)0)->v4)) return 0;
     if (ncanary < 1 || max < 1) return 0;
     QueryPerformanceFrequency(&f);
     t_end = qpc_now() + (LONGLONG)deadline_ms * f.QuadPart / 1000;
 
     /* all queries at once: the engine is stopped meanwhile */
     for (int i = 0; i < ncanary; i++) {
-        job[i] = (learn_job_t *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(learn_job_t));
+        job[i] = NULL;
         th[i] = NULL;
+        if (strlen(canary[i]) > DNSW_MAX_NAME) continue;
+        job[i] = (learn_job_t *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(learn_job_t));
         if (!job[i]) continue;
         job[i]->res = *res;
-        job[i]->name = canary[i];
+        strcpy(job[i]->name, canary[i]);
+        strcpy(job[i]->clean_at.v4, clean_v4);
+        job[i]->clean_at.port = clean_port;
         job[i]->refs = 2;
         th[i] = CreateThread(NULL, 64 * 1024, learn_worker, job[i], STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
         if (!th[i]) learn_worker(job[i]);           /* no thread: run it here */
@@ -402,10 +444,8 @@ int probe_learn_block_ips_ex(const probe_resolvers_t *res, const char *const *ca
         }
         if (job[i]) learn_release(job[i]);          /* a worker that is late frees it itself */
     }
-    n = ncanary;
-    nout = dnsw_pick_block_ips(n, (const uint32_t (*)[LEARN_ADDRS])isp, nisp,
+    return dnsw_pick_block_ips(ncanary, (const uint32_t (*)[LEARN_ADDRS])isp, nisp,
                                (const uint32_t (*)[LEARN_ADDRS])clean, nclean, out, max);
-    return nout;
 }
 
 int probe_learn_block_ips(const char *clean_v4, unsigned short clean_port,
@@ -413,15 +453,11 @@ int probe_learn_block_ips(const char *clean_v4, unsigned short clean_port,
     static const char *const canary[LEARN_CANARIES] = { "discord.com", "www.wattpad.com",
                                                         "www.roblox.com", "pastebin.com",
                                                         "imgur.com" };
-    clean_ctx_t cc;
     probe_resolvers_t r;
-    cc.v4 = clean_v4;
-    cc.port = clean_port;
     r.system_a = default_system_a;
-    r.system_ctx = NULL;
     r.clean_a = default_clean_a;
-    r.clean_ctx = &cc;
-    return probe_learn_block_ips_ex(&r, canary, LEARN_CANARIES, LEARN_DEADLINE_MS, out, max);
+    return probe_learn_block_ips_ex(&r, clean_v4, clean_port, canary, LEARN_CANARIES,
+                                    LEARN_DEADLINE_MS, out, max);
 }
 
 void probe_flush_dns_cache(void) {
@@ -454,7 +490,7 @@ static int idn_to_ascii(const wchar_t *src, int len, wchar_t *dst, int cap) {
 }
 
 int probe_normalize_host(const wchar_t *typed, wchar_t *out, size_t cap) {
-    unsigned short in[1024], host[512];
+    unsigned short in[1024], host[DNSW_MAX_NAME + 2];
     char ascii[DNSW_MAX_NAME + 2];
     int n = 0, len, wide = 0;
 
@@ -466,15 +502,20 @@ int probe_normalize_host(const wchar_t *typed, wchar_t *out, size_t cap) {
         in[n] = (unsigned short)typed[n];
         n++;
     }
-    len = dnsw_host_extract(in, n, host, 512);
-    if (len <= 0) return 0;
+    /* The input is hostile: extract stops at cap-1 units, so what follows never
+     * holds more than DNSW_MAX_NAME characters (a longer name is not a name,
+     * in Unicode or in punycode, which is never shorter). */
+    len = dnsw_host_extract(in, n, host, DNSW_MAX_NAME + 2);
+    if (len <= 0 || len > DNSW_MAX_NAME) return 0;
     for (int i = 0; i < len; i++)
         if (host[i] >= 0x80) wide = 1;
     if (wide) {
-        wchar_t w[512], a[DNSW_MAX_NAME + 2];
+        wchar_t w[DNSW_MAX_NAME + 2], a[DNSW_MAX_NAME + 2];
         int m;
-        /* U+0130 (capital dotted I) would become "i" + a combining dot in IDNA
-         * and name another site; a Turkish typist means plain "i". */
+        /* Deliberate (not a bug): U+0130 (capital dotted I) would become "i" + a
+         * combining dot in IDNA and name another site; a Turkish typist who
+         * writes a capital dotted I means plain "i". Everything else is left to
+         * IdnToAscii (nameprep: case folding, "ss" for sharp s, ...). */
         for (int i = 0; i < len; i++) w[i] = host[i] == 0x130 ? L'i' : (wchar_t)host[i];
         m = idn_to_ascii(w, len, a, DNSW_MAX_NAME + 1);
         if (m <= 0 || m > DNSW_MAX_NAME) return 0;

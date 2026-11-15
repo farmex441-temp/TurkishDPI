@@ -128,14 +128,21 @@ dnsw_status_t dnsw_check_answer(const unsigned char *m, int len, unsigned short 
     if (!m || len < 12) return DNSW_MALFORMED;
     if (be16(m) != id) return DNSW_MISMATCH;
     if (!(m[2] & 0x80) || (m[2] & 0x78)) return DNSW_MISMATCH;   /* not a response / opcode */
-    if ((m[3] & 0x0F) != 0) return DNSW_RCODE;
     if (be16(m + 4) != 1) return DNSW_MISMATCH;
     an = be16(m + 6);
     if (!canon_name(qname, want, sizeof(want))) return DNSW_MISMATCH;
     off = dnsw_read_name(m, len, 12, got, sizeof(got));
     if (off < 0 || off + 4 > len) return DNSW_MALFORMED;
+    /* Deliberate: names are compared as plain C strings (lower-cased); a label
+     * that itself contains '.' or NUL cannot be told from two labels, which only
+     * matters for names a resolver would never be asked for here. */
     if (strcmp(got, want) != 0 || be16(m + off) != 1 || be16(m + off + 2) != 1)
         return DNSW_MISMATCH;
+    /* Only a reply to OUR question (id and question checked above) may report
+     * an error: otherwise a stray or late packet could end a measurement. A
+     * server that answers an error without echoing the question is ignored and
+     * the measurement waits for its time limit. */
+    if ((m[3] & 0x0F) != 0) return DNSW_RCODE;
     off += 4;
     for (int i = 0; i < an; i++) {
         int type, cls, rdlen;
@@ -173,17 +180,19 @@ int dnsw_pick_block_ips(int ncanary, const uint32_t isp[][DNSW_LEARN_ADDRS], con
         }
 
     for (int c = 0; c < ncand && nout < max; c++) {
-        int sites = 0, genuine = 0, unverified = 0;
+        int sites = 0, genuine = 0, verified = 0;
         for (int i = 0; i < ncanary; i++) {
             int has = 0;
             for (int k = 0; k < nisp[i] && k < DNSW_LEARN_ADDRS; k++) has |= isp[i][k] == cand[c];
             if (!has) continue;
             sites++;
-            if (nclean[i] < 0) { unverified = 1; continue; }
+            if (nclean[i] <= 0) continue;     /* clean query failed: neither confirms nor vetoes */
+            verified++;
             for (int k = 0; k < nclean[i] && k < DNSW_LEARN_ADDRS; k++)
                 genuine |= clean[i][k] == cand[c];
         }
-        if (sites >= 2 && !genuine && !unverified) {
+        /* verified: sites with a usable clean answer; with !genuine none of them lists the address */
+        if (sites >= 2 && !genuine && verified >= 2) {
             unsigned char b[4];
             char *o = out[nout++];
             int w = 0;
@@ -206,6 +215,12 @@ int dnsw_pick_block_ips(int ncanary, const uint32_t isp[][DNSW_LEARN_ADDRS], con
 static int is_blank(unsigned short c) {
     return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == 0xA0 || c == 0x3000 ||
            c == 0x200B || c == 0xFEFF;
+}
+
+/* '.', U+3002 ideographic full stop, U+FF0E fullwidth full stop, U+FF61 halfwidth
+ * ideographic full stop: all are label separators for IDNA. */
+static int is_dot(unsigned short c) {
+    return c == '.' || c == 0x3002 || c == 0xFF0E || c == 0xFF61;
 }
 
 int dnsw_host_extract(const unsigned short *in, int n, unsigned short *out, int cap) {
@@ -240,7 +255,7 @@ int dnsw_host_extract(const unsigned short *in, int n, unsigned short *out, int 
     host_end = auth_end;
     for (int i = host_start; i < auth_end; i++)
         if (in[i] == ':') { host_end = i; break; }
-    while (host_end > host_start && in[host_end - 1] == '.') host_end--;
+    while (host_end > host_start && is_dot(in[host_end - 1])) host_end--;     /* any trailing dot */
     len = host_end - host_start;
     if (len <= 0 || len >= cap) return 0;
     for (int i = 0; i < len; i++) {
@@ -252,25 +267,25 @@ int dnsw_host_extract(const unsigned short *in, int n, unsigned short *out, int 
 }
 
 int dnsw_host_check_ascii(char *s) {
-    int labels = 0, total = 0, ll = 0, digits = 0;
+    int labels = 0, total = 0, ll = 0, digit_first = 0;
     char c;
     if (!s || !*s) return 0;
     for (char *p = s; (c = *p) != 0; p++) {
         if (c >= 'A' && c <= 'Z') { c = (char)(c + 32); *p = c; }
         if (c == '.') {
             if (ll == 0 || s[total - 1] == '-') return 0;
-            labels++; ll = 0; digits = 0; total++;
+            labels++; ll = 0; total++;
             continue;
         }
         if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_')) return 0;
         if (c == '-' && ll == 0) return 0;
-        if (c >= '0' && c <= '9') digits++;
+        if (ll == 0) digit_first = c >= '0' && c <= '9';
         ll++; total++;
         if (ll > 63 || total > DNSW_MAX_NAME) return 0;
     }
     if (ll == 0 || s[total - 1] == '-') return 0;
     labels++;
     if (labels < 2) return 0;
-    if (digits == ll) return 0;          /* all-numeric last label */
+    if (digit_first) return 0;           /* a real top-level label never starts with a digit: no IPv4 literal in any spelling */
     return 1;
 }

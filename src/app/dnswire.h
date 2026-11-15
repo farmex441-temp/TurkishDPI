@@ -54,10 +54,12 @@ dnsw_status_t dnsw_check_answer(const unsigned char *m, int len, unsigned short 
 
 /* The block-page decision of probe_learn_block_ips. isp[i] / nisp[i]: what
  * the network's resolver answered for canary site i; clean[i] / nclean[i]:
- * what the clean resolver answered (nclean[i] < 0: that query failed). An
- * address the network gives for two or more sites, which the clean resolver
- * never gives for them, is a block page; if a clean query of a site that
- * carries the address failed, it cannot be verified and is not learned.
+ * what the clean resolver answered (nclean[i] <= 0: that query failed or was
+ * unusable). An address is a block page when at least two sites got it from
+ * the network's resolver, for at least two of those sites the clean resolver
+ * gave a usable answer, and no clean answer of any of them contains it. A
+ * site whose clean query failed neither confirms nor vetoes. At most 16
+ * distinct candidates are looked at (first seen first).
  * Writes dotted strings, returns the count (<= max). ncanary <= 8. */
 #define DNSW_LEARN_ADDRS 16
 int dnsw_pick_block_ips(int ncanary, const uint32_t isp[][DNSW_LEARN_ADDRS], const int *nisp,
@@ -70,12 +72,12 @@ int dnsw_pick_block_ips(int ncanary, const uint32_t isp[][DNSW_LEARN_ADDRS], con
  * "user@", ":port", the path, query and fragment and trailing dots. Copies it
  * to out (NUL-terminated) and returns its length; 0 if there is no host, it
  * is an IPv6 literal, or it does not fit cap (cap >= 1). Characters are not
- * validated here. */
+ * validated here. U+3002, U+FF0E and U+FF61 count as dots (IDNA does). */
 int dnsw_host_extract(const unsigned short *in, int n, unsigned short *out, int cap);
 
 /* Checks an ASCII host and lower-cases it in place: labels of 1..63 letters, underscores,
  * digits and '-' (not at either end), at least two labels, total <= 253, a
- * last label that is not all digits (rejects IPv4 literals). Returns 1 if
+ * last label that does not start with a digit (rejects IPv4 literals in any spelling). Returns 1 if
  * valid. */
 int dnsw_host_check_ascii(char *s);
 

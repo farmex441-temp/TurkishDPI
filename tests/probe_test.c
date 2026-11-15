@@ -38,7 +38,8 @@ int main(void) {
                                           L"b\u00fccher.de", L"\u00dcN\u0130VERS\u0130TE.edu.tr", L"1.2.3.4" };
         for (int i = 0; i < 5; i++) {
             wchar_t n[256];
-            printf("typed %-28ls -> %ls\n", typed[i], probe_normalize_host(typed[i], n, 256) ? n : L"(invalid)");
+            /* print only the ASCII result: %ls stops at the first character the console cannot convert */
+            printf("typed #%d -> %ls\n", i,probe_normalize_host(typed[i], n, 256) ? n : L"(invalid)");
         }
     }
 

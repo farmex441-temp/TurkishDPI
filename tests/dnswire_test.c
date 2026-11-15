@@ -190,6 +190,16 @@ static void test_mismatch(void) {
     CHECK(check(&m, m.n, 0x1234, "example.com") == DNSW_RCODE);
     m.b[3] = 0x85;                                                     /* REFUSED */
     CHECK(check(&m, m.n, 0x1234, "example.com") == DNSW_RCODE);
+    /* an error reply only counts for OUR question: id and question first */
+    m = good(1); m.b[3] = 0x83;
+    CHECK(check(&m, m.n, 0x1235, "example.com") == DNSW_MISMATCH);     /* other id */
+    CHECK(check(&m, m.n, 0x1234, "example.org") == DNSW_MISMATCH);     /* other question */
+    m.b[5] = 0;                                                        /* no question at all */
+    CHECK(check(&m, m.n, 0x1234, "example.com") == DNSW_MISMATCH);
+    m = good(1); m.b[3] = 0x82; m.b[12 + 13 + 1] = 2;                  /* SERVFAIL for an MX question */
+    CHECK(check(&m, m.n, 0x1234, "example.com") == DNSW_MISMATCH);
+    m = good(1); m.b[2] = 0x01; m.b[3] = 0x83;                         /* not a response, with an error code */
+    CHECK(check(&m, m.n, 0x1234, "example.com") == DNSW_MISMATCH);
     m = good(1); m.b[12 + 13 + 1] = 2;                                 /* QTYPE MX */
     CHECK(check(&m, m.n, 0x1234, "example.com") == DNSW_MISMATCH);
     m = good(1); m.b[12 + 13 + 3] = 3;                                 /* QCLASS CH */
@@ -331,14 +341,47 @@ static void test_learn(void) {
     nisp[1] = 0; nisp[2] = 0;
     CHECK(dnsw_pick_block_ips(5, isp, nisp, clean, nclean, out, 8) == 0);
     nisp[1] = 1; nisp[2] = 1;
-    /* a failed clean query for a site that carries it: not verifiable, not learned */
-    nclean[2] = -1;
-    CHECK(dnsw_pick_block_ips(5, isp, nisp, clean, nclean, out, 8) == 0);
-    nclean[2] = 1;
     /* the clean answer of a site that does not carry it does not matter */
     nclean[4] = -1;
     CHECK(dnsw_pick_block_ips(5, isp, nisp, clean, nclean, out, 8) == 1);
     nclean[4] = 1;
+    /* A failed clean query neither confirms nor vetoes: at least two of the
+     * sites that carry the address must have a usable clean answer without it.
+     * Here three sites carry it. */
+    nclean[2] = -1;                                   /* 2 verified + 1 failed: learned */
+    CHECK(dnsw_pick_block_ips(5, isp, nisp, clean, nclean, out, 8) == 1);
+    nclean[1] = -1;                                   /* 1 verified + 2 failed: not learned */
+    CHECK(dnsw_pick_block_ips(5, isp, nisp, clean, nclean, out, 8) == 0);
+    nclean[0] = -1;                                   /* all failed: nothing is learned */
+    CHECK(dnsw_pick_block_ips(5, isp, nisp, clean, nclean, out, 8) == 0);
+    nclean[0] = nclean[1] = nclean[2] = 1;
+    /* a usable clean answer with no address (0) does not count as verified either */
+    nclean[0] = 0; nclean[1] = 0;
+    CHECK(dnsw_pick_block_ips(5, isp, nisp, clean, nclean, out, 8) == 0);
+    nclean[0] = nclean[1] = 1;
+    /* four sites verified, one failed: learned */
+    isp[3][0] = ip(195, 175, 254, 2); clean[3][0] = ip(9, 9, 9, 4);
+    nisp[3] = 1; nclean[3] = 1; nclean[2] = -1;
+    CHECK(dnsw_pick_block_ips(5, isp, nisp, clean, nclean, out, 8) == 1);
+    /* a shared CDN address: the clean resolver gives it for one site, the others
+     * do not list it - still not a block page */
+    clean[3][0] = ip(195, 175, 254, 2); nclean[2] = 1;
+    CHECK(dnsw_pick_block_ips(5, isp, nisp, clean, nclean, out, 8) == 0);
+    isp[3][0] = ip(1, 1, 1, 1); clean[3][0] = ip(1, 1, 1, 1);
+    /* a persistently failing canary elsewhere does not block learning */
+    nisp[4] = 1; nclean[4] = -1; isp[4][0] = ip(2, 2, 2, 2);
+    CHECK(dnsw_pick_block_ips(5, isp, nisp, clean, nclean, out, 8) == 1);
+    nclean[4] = 1;
+    /* more than 16 distinct candidates: only the first 16 are looked at, order kept */
+    {
+        uint32_t big_isp[2][DNSW_LEARN_ADDRS], big_clean[2][DNSW_LEARN_ADDRS];
+        int bn[2] = { 16, 16 }, bc[2] = { 1, 1 };
+        char o2[20][16];
+        for (int k = 0; k < 16; k++) { big_isp[0][k] = ip(60, 0, 0, k + 1); big_isp[1][k] = big_isp[0][k]; }
+        big_clean[0][0] = big_clean[1][0] = ip(9, 9, 9, 9);
+        CHECK(dnsw_pick_block_ips(2, big_isp, bn, big_clean, bc, o2, 20) == 16 && !strcmp(o2[0], "60.0.0.1") &&
+              !strcmp(o2[15], "60.0.0.16"));
+    }
     /* max and order of first appearance */
     isp[0][1] = ip(193, 192, 98, 43); isp[1][1] = ip(193, 192, 98, 43); nisp[0] = 2; nisp[1] = 2;
     n = dnsw_pick_block_ips(5, isp, nisp, clean, nclean, out, 8);
@@ -421,6 +464,11 @@ static void test_host_extract(void) {
         /* U+00A0 and U+3000 count as blanks, embedded NUL stops the text */
         { unsigned short b[] = { 0xA0, 0x3000, 'a', '.', 'b', 0x3000, 0 };
           CHECK(dnsw_host_extract(b, 6, o, 32) == 3); }
+        /* trailing dots of any shape: ASCII, ideographic, fullwidth, halfwidth */
+        { unsigned short b[] = { 'a', '.', 'b', 0x3002, 0xFF0E, 0xFF61, '.', ' ' };
+          CHECK(dnsw_host_extract(b, 8, o, 32) == 3 && o[2] == 'b' && o[3] == 0); }
+        { unsigned short b[] = { 0x3002, 0xFF61 };
+          CHECK(dnsw_host_extract(b, 2, o, 32) == 0); }
         { unsigned short b[] = { 'a', '.', 'b', 0, 'x', 'y' };
           CHECK(dnsw_host_extract(b, 6, o, 32) == 3); }
     }
@@ -459,6 +507,9 @@ static void test_host_check(void) {
     CHECK(!valid("1.2.3.4"));
     CHECK(!valid("999.999.999.999"));
     CHECK(!valid("example.123"));
+    CHECK(!valid("0x7f.0x0.0x0.0x1"));          /* IPv4 literals in other spellings */
+    CHECK(!valid("1.2.3.0x4"));
+    CHECK(!valid("example.1b"));                /* a real last label never starts with a digit */
     /* lower-casing in place */
     strcpy(b, "WwW.RoBlOx.CoM");
     CHECK(dnsw_host_check_ascii(b) && !strcmp(b, "www.roblox.com"));
