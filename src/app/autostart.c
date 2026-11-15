@@ -30,6 +30,12 @@ DWORD run_hidden(const wchar_t *exe, const wchar_t *args) {
     si.cb = sizeof(si);
     si.dwFlags = STARTF_USESHOWWINDOW;
     si.wShowWindow = SW_HIDE;
+    /* bInheritHandles must stay FALSE here (and in every other CreateProcess
+     * of the app): a child that inherits handles while the engine's pipe
+     * ends are inheritable (engine_start, under engine_spawn_lock) would keep
+     * the engine's stdout open - the reader then never ends and a stop waits
+     * for its 2 s bound. A spawn that needs TRUE must hold engine_spawn_lock
+     * or pass its own PROC_THREAD_ATTRIBUTE_HANDLE_LIST. */
     if (CreateProcessW(path, buf, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
         WaitForSingleObject(pi.hProcess, 15000);
         GetExitCodeProcess(pi.hProcess, &code);
@@ -43,8 +49,10 @@ DWORD run_hidden(const wchar_t *exe, const wchar_t *args) {
  * reads the cached value. -1 = not known yet. */
 static volatile LONG g_autostart_cache = -1;
 
+/* 1 the task exists, 0 it does not, -1 not known yet: callers that mean
+ * "exists" compare with == 1. */
 int autostart_enabled(void) {
-    return g_autostart_cache == 1;
+    return (int)g_autostart_cache;
 }
 
 void autostart_query(void) {
@@ -76,7 +84,7 @@ static void xml_escape(const wchar_t *in, wchar_t *out, size_t cap) {
  * which silently turn protection off on laptops.
  */
 static int autostart_register(int on, int quiet) {
-    int ok = 0, plan = AS_PLAN_NONE;
+    int ok = 0, plan = AS_PLAN_NONE, created = 0;
     if (on) {
         wchar_t xml_path[MAX_PATH], exe[MAX_PATH * 2], args[MAX_PATH + 64];
         wchar_t xml[4096], installed[MAX_PATH];
@@ -93,6 +101,13 @@ static int autostart_register(int on, int quiet) {
             existing = sys_installed_copy(installed, MAX_PATH, &ver);
         }
         plan = sys_autostart_plan(copied, existing, ver, g_autostart_cache == 1);
+        if (plan == AS_PLAN_KEEP) {
+            /* an antivirus scan holding a file says nothing about the copy */
+            log_line("autostart: the Program Files copy could not be checked (a file is in use): "
+                     "logon task left unchanged");
+            autostart_query();
+            return 0;
+        }
         if (plan == AS_PLAN_REGISTER_EXISTING) {
             log_line("autostart: keeping the protected copy already in Program Files (version %u.%u.%u)",
                      (unsigned)(ver >> 48), (unsigned)(ver >> 32 & 0xFFFF), (unsigned)(ver >> 16 & 0xFFFF));
@@ -117,27 +132,31 @@ static int autostart_register(int on, int quiet) {
              * from the environment, which the user's programs can change) */
             wchar_t esc[600] = L"";
             HANDLE tok;
-            if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &tok)) {
-                BYTE tbuf[256];
-                DWORD tl = 0;
-                if (GetTokenInformation(tok, TokenUser, tbuf, sizeof(tbuf), &tl)) {
-                    /* DOMAIN\user resolved from the token SID (Task Scheduler
-                     * rejects a bare SID string in this XML form) */
-                    wchar_t acct[256], dom[256], uq[520];
-                    DWORD al = 256, dl = 256;
-                    SID_NAME_USE use;
-                    if (LookupAccountSidW(NULL, ((TOKEN_USER *)tbuf)->User.Sid, acct, &al, dom, &dl, &use)) {
-                        _snwprintf(uq, 519, L"%ls\\%ls", dom, acct);
-                        uq[519] = 0;
-                        xml_escape(uq, esc, 600);
+            /* a few tries: the lookup can fail for a moment (e.g. a domain
+             * account while the network comes up at logon) */
+            for (int tries = 0; tries < 3 && !esc[0]; tries++) {
+                if (tries) Sleep(500);
+                if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &tok)) {
+                    BYTE tbuf[256];
+                    DWORD tl = 0;
+                    if (GetTokenInformation(tok, TokenUser, tbuf, sizeof(tbuf), &tl)) {
+                        /* DOMAIN\user resolved from the token SID (Task Scheduler
+                         * rejects a bare SID string in this XML form) */
+                        wchar_t acct[256], dom[256], uq[520];
+                        DWORD al = 256, dl = 256;
+                        SID_NAME_USE use;
+                        if (LookupAccountSidW(NULL, ((TOKEN_USER *)tbuf)->User.Sid, acct, &al, dom, &dl, &use)) {
+                            _snwprintf(uq, 519, L"%ls\\%ls", dom, acct);
+                            uq[519] = 0;
+                            xml_escape(uq, esc, 600);
+                        }
                     }
+                    CloseHandle(tok);
                 }
-                CloseHandle(tok);
             }
             xml[0] = 0;
-            /* no XML then: handled below like a failed /Create (an old task
-             * that may point elsewhere does not survive) */
-            if (!esc[0]) log_line("autostart: could not read the user SID");
+            /* no XML then: nothing was touched, the task stays as it is */
+            if (!esc[0]) log_line("autostart: could not read the user account (%lu)", GetLastError());
             else _snwprintf(xml, 4095,
                 L"<?xml version=\"1.0\" encoding=\"UTF-16\"?>\r\n"
                 L"<Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">\r\n"
@@ -183,6 +202,7 @@ static int autostart_register(int on, int quiet) {
             if (wr) {
                 _snwprintf(args, MAX_PATH + 63, L"/Create /F /TN \"TurkishDPI\" /XML \"%ls\"", xml_path);
                 args[MAX_PATH + 63] = 0;
+                created = 1;
                 code = run_hidden(L"schtasks.exe", args);
                 ok = code == 0;
                 if (!ok) log_line("autostart: schtasks /Create exit code %lu", code);
@@ -193,6 +213,14 @@ static int autostart_register(int on, int quiet) {
         }
     } else {
         ok = run_hidden(L"schtasks.exe", L"/Delete /F /TN \"TurkishDPI\"") == 0;
+    }
+    if (!ok && on && !created) {
+        /* failed before /Create (account lookup, XML file): the task, if
+         * any, was not touched - it stays as it is */
+        if (g_autostart_cache == 1) log_line("autostart: logon task left unchanged");
+        if (!quiet) notify(L"TurkishDPI", L"Başlangıç görevi ayarlanamadı.");
+        autostart_query();
+        return 0;
     }
     if (!ok) {
         log_line("autostart: schtasks failed (on=%d)", on);

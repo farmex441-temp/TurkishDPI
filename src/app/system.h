@@ -19,18 +19,22 @@ int  sys_install_copy(void *self_exe, const wchar_t *running_exe, wchar_t *insta
 /* The protected copy already in %ProgramFiles%\TurkishDPI, checked by the
  * rules sys_install_copy applies to a copy it makes (folder secured first;
  * exe, DLL and the driver this system loads present, plain single-link
- * Administrators/SYSTEM-owned files, DLL and drivers matching this build's
- * pins). 1 = complete; installed_exe = its exe path, *ver = its file version
+ * Administrators/SYSTEM-owned files; for a copy not newer than this build,
+ * DLL and drivers matching this build's pins - a newer copy is judged by
+ * structure only). 1 complete, 0 not, -1 cannot tell (a file stayed held by
+ * another process); installed_exe = its exe path, *ver = its file version
  * (0 unknown). Never creates the folder. */
 int  sys_installed_copy(wchar_t *installed_exe, size_t cap, unsigned long long *ver);
 /* What to do with the logon task after sys_install_copy (pure):
  *   REGISTER           the copy is this exe's: (re-)register the task for it
  *   REGISTER_EXISTING  the copy failed, but the protected copy that is there
  *                      is complete and at least 2.0.0: (re-)register for it
+ *   KEEP               the copy failed and the one there cannot be judged
+ *                      now (existing = -1): leave the task as it is
  *   DELETE             no usable protected copy, a task exists: delete it
  *   NONE               no usable protected copy and no task */
-enum { AS_PLAN_NONE = 0, AS_PLAN_REGISTER, AS_PLAN_REGISTER_EXISTING, AS_PLAN_DELETE };
-int  sys_autostart_plan(int copy_ok, int existing_ok, unsigned long long existing_ver, int task_exists);
+enum { AS_PLAN_NONE = 0, AS_PLAN_REGISTER, AS_PLAN_REGISTER_EXISTING, AS_PLAN_DELETE, AS_PLAN_KEEP };
+int  sys_autostart_plan(int copy_ok, int existing, unsigned long long existing_ver, int task_exists);
 void sys_uninstall_install_dir(const wchar_t *running_exe);
 /*
  * One-click update to release tag (e.g. L"v2.0.2") in the exe's own folder.

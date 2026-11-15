@@ -617,20 +617,31 @@ static int (*installed_owner_ok)(HANDLE h) = handle_owner_trusted;
 #define INSTALLED_OWNER_OK(h) handle_owner_trusted(h)
 #endif
 
+#ifdef UPD_TEST
+/* tests/pfcopy_test.c: "this build's version" for the newer/older rule */
+static unsigned long long installed_this_ver;   /* 0 = own_version() */
+#define THIS_VERSION() (installed_this_ver ? installed_this_ver : own_version())
+#else
+#define THIS_VERSION() own_version()
+#endif
+
+/* How long a file of the protected copy may be held by another process (an
+ * antivirus scan) before it counts as "cannot tell", for one whole check. */
+#define INSTALLED_BUSY_MS 3000
+
 /*
  * dir\name opened for reading, denying writes and deletes, without following
  * a link. 1 (*out open): a plain file with one name, owned by Administrators
- * or SYSTEM; 0: not there; -1: there but not acceptable, or it could not be
- * opened (also after a few retries while another process holds it without
- * read sharing).
+ * or SYSTEM; 0: not there; -1: there but not acceptable; -2: held by another
+ * process without read sharing until deadline (GetTickCount) - cannot tell.
  */
-static int open_installed(const wchar_t *dir, const wchar_t *name, HANDLE *out) {
+static int open_installed(const wchar_t *dir, const wchar_t *name, HANDLE *out, DWORD deadline) {
     wchar_t p[MAX_PATH];
     BY_HANDLE_FILE_INFORMATION fi;
-    HANDLE h = INVALID_HANDLE_VALUE;
+    HANDLE h;
     *out = INVALID_HANDLE_VALUE;
     if (!path_join(p, MAX_PATH, dir, name)) return -1;
-    for (int i = 0; i < 10; i++) {
+    for (;;) {
         DWORD e;
         h = CreateFileW(p, GENERIC_READ | READ_CONTROL, FILE_SHARE_READ, NULL, OPEN_EXISTING,
                         FILE_FLAG_OPEN_REPARSE_POINT, NULL);
@@ -638,9 +649,9 @@ static int open_installed(const wchar_t *dir, const wchar_t *name, HANDLE *out) 
         e = GetLastError();
         if (e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND) return 0;
         if (e != ERROR_SHARING_VIOLATION) return -1;
+        if ((LONG)(GetTickCount() - deadline) >= 0) return -2;
         Sleep(50);
     }
-    if (h == INVALID_HANDLE_VALUE) return -1;
     if (!GetFileInformationByHandle(h, &fi) || fi.nNumberOfLinks != 1 ||
         (fi.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) ||
         !INSTALLED_OWNER_OK(h)) {
@@ -652,46 +663,63 @@ static int open_installed(const wchar_t *dir, const wchar_t *name, HANDLE *out) 
 }
 
 /*
- * 1 when dir holds a complete protected copy by the rules sys_install_copy
- * applies when it makes one: TurkishDPI.exe, WinDivert.dll and the driver
- * this system loads are there; each of them, and any other pinned driver
- * that is there, is a plain single-link file owned by Administrators or
- * SYSTEM; the DLL and the drivers match this build's SHA-256 pins (checked
- * on the handles, held open - writes and deletes denied - until the end).
- * A build without pins never has a complete copy (sys_install_copy installs
- * no unpinned driver). *ver: the exe's file version, 0 when it has none or
- * the exe is not acceptable; set whatever the result.
+ * Is the protected copy in dir complete, by the rules sys_install_copy
+ * applies when it makes one?
+ *  - always: TurkishDPI.exe, WinDivert.dll and the driver this system loads
+ *    are there, each a plain single-link file owned by Administrators or
+ *    SYSTEM (opened without following links, writes and deletes denied while
+ *    it is checked; the exe's handle is held until the end, the others are
+ *    closed after their own check);
+ *  - a copy of this version or older: the DLL and the drivers (also a pinned
+ *    one this system does not load, if present) match this build's SHA-256
+ *    pins; a build without pins never has a complete copy (sys_install_copy
+ *    installs no unpinned driver);
+ *  - a NEWER copy (an update in place): structure only - its pins are not
+ *    known here, and the folder is admin-only.
+ * Returns 1 complete, 0 not, -1 cannot tell (a file stayed held by another
+ * process for INSTALLED_BUSY_MS). *ver: the exe's file version, 0 when it has
+ * none or cannot be read; set whatever the result.
  */
 static int installed_set_ok(const wchar_t *dir, unsigned long long *ver) {
     static const wchar_t *const DRIVERS[] = { L"WinDivert64.sys", L"WinDivert32.sys" };
     const wchar_t *needed = install_needed_driver();
+    DWORD deadline = GetTickCount() + INSTALLED_BUSY_MS;
     HANDLE exe, h;
-    int ok = 1;
+    int ok = 1, busy = 0, newer, r;
     *ver = 0;
-    if (open_installed(dir, INSTALL_EXE, &exe) != 1) return 0;
+    r = open_installed(dir, INSTALL_EXE, &exe, deadline);
+    if (r == -2) return -1;
+    if (r != 1) return 0;
     *ver = handle_pe_version(exe);
-    if (open_installed(dir, L"WinDivert.dll", &h) != 1) {
+    newer = *ver > THIS_VERSION();
+    r = open_installed(dir, L"WinDivert.dll", &h, deadline);
+    if (r == -2) {
+        busy = 1;
+    } else if (r != 1) {
         ok = 0;
     } else {
-        ok = windivert_handle_ok(h, L"WinDivert.dll");
+        if (!newer) ok = windivert_handle_ok(h, L"WinDivert.dll");
         CloseHandle(h);
     }
     for (size_t i = 0; ok && i < sizeof(DRIVERS) / sizeof(DRIVERS[0]); i++) {
-        int r, is_needed = !_wcsicmp(DRIVERS[i], needed);
-        if (!windivert_file_pinned(DRIVERS[i])) {
+        int is_needed = !_wcsicmp(DRIVERS[i], needed);
+        if (newer && !is_needed) continue;
+        if (!newer && !windivert_file_pinned(DRIVERS[i])) {
             if (is_needed) ok = 0;
             continue;
         }
-        r = open_installed(dir, DRIVERS[i], &h);
+        r = open_installed(dir, DRIVERS[i], &h, deadline);
+        if (r == -2) { busy = 1; continue; }
         if (r == 0) {
             if (is_needed) ok = 0;
             continue;
         }
-        ok = r == 1 && windivert_handle_ok(h, DRIVERS[i]);
+        ok = r == 1 && (newer || windivert_handle_ok(h, DRIVERS[i]));
         if (r == 1) CloseHandle(h);
     }
     CloseHandle(exe);
-    return ok;
+    if (!ok) return 0;
+    return busy ? -1 : 1;
 }
 
 /* Removes <known name>.new left in the protected folder by a copy that was
@@ -717,9 +745,12 @@ static void remove_stale_new(const wchar_t *dir) {
  * GoodbyeDPI-derived code, which the owner wants gone everywhere). */
 #define KEEP_MIN_VERSION ((unsigned long long)2 << 48)
 
-int sys_autostart_plan(int copy_ok, int existing_ok, unsigned long long existing_ver, int task_exists) {
+int sys_autostart_plan(int copy_ok, int existing, unsigned long long existing_ver, int task_exists) {
     if (copy_ok) return AS_PLAN_REGISTER;
-    if (existing_ok && existing_ver >= KEEP_MIN_VERSION) return AS_PLAN_REGISTER_EXISTING;
+    /* cannot tell (a file held by an antivirus scan): the task points at the
+     * admin-only folder either way; losing autostart is the worse outcome */
+    if (existing < 0) return task_exists ? AS_PLAN_KEEP : AS_PLAN_NONE;
+    if (existing > 0 && existing_ver >= KEEP_MIN_VERSION) return AS_PLAN_REGISTER_EXISTING;
     return task_exists ? AS_PLAN_DELETE : AS_PLAN_NONE;
 }
 
@@ -738,6 +769,7 @@ int sys_installed_copy(wchar_t *installed_exe, size_t cap, unsigned long long *v
     if (!sys_secure_dir(dir, 1)) return 0;
     return installed_set_ok(dir, ver);
 }
+
 
 /*
  * Copies the program (exe, WinDivert DLL + driver, licences) into the
@@ -777,9 +809,10 @@ int sys_install_copy(HANDLE self_exe, const wchar_t *running_exe, wchar_t *insta
     {
         unsigned long long have = 0;
         int complete = installed_set_ok(dst_dir, &have);
-        if (have > own_version()) {
-            if (!complete) SetLastError(ERROR_FILE_NOT_FOUND);
-            return complete;
+        if (have > THIS_VERSION()) {
+            /* -1 (a file held by another process): the caller decides */
+            if (complete != 1) SetLastError(complete < 0 ? ERROR_SHARING_VIOLATION : ERROR_FILE_NOT_FOUND);
+            return complete == 1;
         }
     }
 
