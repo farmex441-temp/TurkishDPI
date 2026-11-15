@@ -52,6 +52,7 @@
 #include "desync.h"
 #include "decide.h"
 #include "engine_args.h"
+#include "filtercase.h"
 #include "engine.h"
 #include "version.h"
 
@@ -63,23 +64,37 @@ static desync_out dout;        /* the loop is single-threaded: one output buffer
 static HANDLE wd = INVALID_HANDLE_VALUE;
 
 /* ---------- counters for the app ---------- */
-/* maxpay: the largest TCP payload of an outbound ClientHello segment seen
- * (larger than one MSS means the stack hands segments over before NIC
- * segmentation offload). It is appended at the END of the STATS line: the
- * app's sscanf reads the first five fields and ignores what follows. */
-static struct { volatile LONG packets, https, http, excluded, dns, maxpay; } stats;
+/* After the five fields the app reads (its sscanf ignores what follows):
+ *   maxpay   the largest TCP payload of an outbound ClientHello segment seen
+ *            (larger than one MSS: the stack hands segments over before NIC
+ *            segmentation offload);
+ *   in       inbound packets the filter diverted (packets counts both ways);
+ *   dropped  packets swallowed (forged resets, QUIC Initials, DNS answers
+ *            the hybrid race refused). */
+static struct { volatile LONG packets, https, http, excluded, dns, maxpay, in, dropped; } stats;
+#define NSTATS 8
+static CRITICAL_SECTION stats_cs;   /* one STATS line at a time; none after the final one */
+static int stats_final;
+
+static void stats_print(int final) {
+    LONG now[NSTATS] = { stats.packets, stats.https, stats.http, stats.excluded, stats.dns, stats.maxpay,
+                         stats.in, stats.dropped };
+    static LONG last[NSTATS] = { -1, -1, -1, -1, -1, -1, -1, -1 };
+    EnterCriticalSection(&stats_cs);
+    if (!stats_final && (final || memcmp(now, last, sizeof(now)))) {
+        memcpy(last, now, sizeof(now));
+        printf("STATS packets=%ld https=%ld http=%ld excluded=%ld dns=%ld maxpay=%ld in=%ld dropped=%ld\n",
+               now[0], now[1], now[2], now[3], now[4], now[5], now[6], now[7]);
+        fflush(stdout);
+    }
+    if (final) stats_final = 1;
+    LeaveCriticalSection(&stats_cs);
+}
 
 static DWORD WINAPI stats_reporter(LPVOID unused) {
-    LONG last[6] = { -1, -1, -1, -1, -1, -1 };
     (void)unused;
     for (;;) {
-        LONG now[6] = { stats.packets, stats.https, stats.http, stats.excluded, stats.dns, stats.maxpay };
-        if (memcmp(now, last, sizeof(now))) {
-            memcpy(last, now, sizeof(now));
-            printf("STATS packets=%ld https=%ld http=%ld excluded=%ld dns=%ld maxpay=%ld\n",
-                   now[0], now[1], now[2], now[3], now[4], now[5]);
-            fflush(stdout);
-        }
+        stats_print(0);
         Sleep(2000);
     }
     return 0;
@@ -160,7 +175,7 @@ static int dns_inbound(uint8_t *pkt, UINT len, int v6, int l4, WINDIVERT_ADDRESS
     memcpy(&lport, pkt + l4 + 2, 2);
     if (redirect && dns_hybrid_enabled()) {
         int v = dns_handle_incoming_hybrid(local, lport, remote, rport, data, dlen, &ci, (uint8_t)v6);
-        if (v == DNS_IN_DROP) return 1;
+        if (v == DNS_IN_DROP) { InterlockedIncrement(&stats.dropped); return 1; }
         rewrite = v == DNS_IN_REWRITE;
         trusted = rewrite || v == DNS_IN_PASS;
     } else if (redirect) {
@@ -209,9 +224,11 @@ static int run_loop(void) {
         }
         errors = 0;
         InterlockedIncrement(&stats.packets);
+        if (!addr.Outbound) InterlockedIncrement(&stats.in);
         switch (decide_packet(&dctx, &dout, pkt, (int)len, addr.IPv6, addr.Outbound,
                               GetTickCount64(), (uint32_t)GetTickCount(), &r)) {
         case DECIDE_DROP:
+            InterlockedIncrement(&stats.dropped);
             break;
         case DECIDE_DNS_OUT:
             if (!dns_outbound(pkt, len, addr.IPv6, r.l4, &addr)) pass(pkt, len, &addr);
@@ -241,6 +258,107 @@ static int run_loop(void) {
     }
 }
 
+
+/* ================= --check-args ================= */
+/* The filter for these arguments, checked with WinDivert.dll's own compiler
+ * and evaluator - no driver, no administrator rights: the text compiles, and
+ * every synthetic packet of filtercase.c is diverted exactly when a feature
+ * that is on reads it. Exit 0 when both hold. */
+static int check_filter(const char *filter, const policy_filter_opts *fo) {
+    static uint8_t pkt[1600];
+    char diverted[4096];
+    size_t dl = 0;
+    const char *err = NULL;
+    UINT pos = 0;
+    int wrong = 0, cases = 0;
+    filtercase_env env;
+    printf("Filter: %s\n", filter);
+    if (!WinDivertHelperCompileFilter(filter, WINDIVERT_LAYER_NETWORK, NULL, 0, &err, &pos)) {
+        DWORD e = GetLastError();
+        if (err) {
+            printf("Filter check: FAILED, invalid at byte %u: %s\n", pos, err);
+            return 3;
+        }
+        printf("Filter check: FAILED, WinDivert.dll not usable (error %lu)\n", (unsigned long)e);
+        return 4;
+    }
+    memset(&env, 0, sizeof(env));
+    env.dns4 = args.dns4;
+    env.dns6 = args.dns6;
+    memcpy(env.dns4_addr, &args.dns4_addr, 4);
+    memcpy(env.dns6_addr, args.dns6_addr, 16);
+    env.dns4_port = fo->dns4_port;
+    env.dns6_port = fo->dns6_port;
+    diverted[0] = 0;
+    for (int i = 0; i < filtercase_count(); i++) {
+        filtercase_info info;
+        WINDIVERT_ADDRESS a;
+        int len = filtercase_build(i, &env, pkt, (int)sizeof(pkt), &info), want, got;
+        if (len <= 0) continue;
+        memset(&a, 0, sizeof(a));
+        a.Layer = WINDIVERT_LAYER_NETWORK;
+        a.Outbound = info.outbound ? 1 : 0;
+        a.IPv6 = info.v6 ? 1 : 0;
+        want = filtercase_expected(pkt, len, &info, fo);
+        got = WinDivertHelperEvalFilter(filter, pkt, (UINT)len, &a) ? 1 : 0;
+        cases++;
+        if (got != want) {
+            printf("Filter check: %s is %s, but must %sbe\n", info.name, got ? "diverted" : "not diverted",
+                   want ? "" : "not ");
+            wrong++;
+        }
+        if (got) {
+            int n = snprintf(diverted + dl, sizeof(diverted) - dl, "%s%s", dl ? ", " : "", info.name);
+            if (n > 0 && (size_t)n < sizeof(diverted) - dl) dl += (size_t)n;
+        }
+    }
+    printf("Diverted: %s\n", diverted);
+    printf("Filter check: %s (%u bytes, %d packet cases, %d wrong)\n", wrong ? "FAILED" : "ok",
+           (unsigned)strlen(filter), cases, wrong);
+    return wrong ? 5 : 0;
+}
+
+/* ================= graceful stop ================= */
+/* --stop-on-stdin-eof: the app gives the engine the read end of an anonymous
+ * pipe as stdin and keeps the only write end. Closing it - on purpose or
+ * because the app died - is end-of-file here: receiving stops
+ * (WinDivertShutdown), what WinDivert already queued is still decided and
+ * re-injected, a final STATS line is printed and the engine exits with 0.
+ * Bytes on the pipe are read and ignored. Nothing is named: no other process
+ * can open the pipe or make it reach end-of-file. Without the option, or
+ * when stdin is not a pipe, nothing changes (the app's job object and
+ * TerminateProcess still end the engine). */
+#define STOP_DRAIN_MS 5000
+static HANDLE loop_done;
+static volatile LONG stopping;
+
+static DWORD WINAPI stdin_watch(LPVOID p) {
+    HANDLE in = (HANDLE)p;
+    char b[256];
+    DWORD n;
+    while (ReadFile(in, b, sizeof(b), &n, NULL) && n > 0) { }
+    InterlockedExchange(&stopping, 1);
+    printf("Engine stopping: stdin closed\n");
+    WinDivertShutdown(wd, WINDIVERT_SHUTDOWN_RECV);
+    if (WaitForSingleObject(loop_done, STOP_DRAIN_MS) != WAIT_OBJECT_0) {
+        printf("Engine stopping: the queue did not drain in %d ms\n", STOP_DRAIN_MS);
+        ExitProcess(1);
+    }
+    return 0;
+}
+
+static void start_stdin_watch(void) {
+    HANDLE in = GetStdHandle(STD_INPUT_HANDLE), t;
+    if (!in || in == INVALID_HANDLE_VALUE || GetFileType(in) != FILE_TYPE_PIPE) {
+        printf("Engine note: --stop-on-stdin-eof ignored, stdin is not a pipe\n");
+        return;
+    }
+    loop_done = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (!loop_done) return;
+    t = CreateThread(NULL, 64 * 1024, stdin_watch, in, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
+    if (t) CloseHandle(t);
+}
+
 /* ================= command line ================= */
 static void usage(void) {
     printf("TurkishDPI engine %s\n"
@@ -260,7 +378,10 @@ static void usage(void) {
            "  --dns-hybrid            ask both; the first trustworthy answer wins\n"
            "  --dns-block-ip IP       a block-page address answers are checked against\n"
            "  --exclude FILE          never touch these domains (one per line)\n"
-           "  --no-payment-exclude    also touch banks and payment systems (not recommended)\n",
+           "  --no-payment-exclude    also touch banks and payment systems (not recommended)\n"
+           "  --check-args            only check these options and their filter (needs\n"
+           "                          WinDivert.dll, never the driver); exit 0 when valid\n"
+           "  --stop-on-stdin-eof     stop cleanly when stdin (a pipe) reaches end-of-file\n",
            TURKISHDPI_VERSION_A);
 }
 
@@ -273,6 +394,7 @@ int engine_main(int argc, char *argv[]) {
 
     WSAStartup(MAKEWORD(2, 2), &w);
     setvbuf(stdout, NULL, _IONBF, 0);
+    InitializeCriticalSection(&stats_cs);
     if (!slots) {
         printf("Unknown or invalid option: out of memory\n");
         return 2;
@@ -323,9 +445,11 @@ int engine_main(int argc, char *argv[]) {
     engine_args_filter(&args, exclude_enabled(), &fo);
     if (policy_build_filter(filter, sizeof(filter), &fo) < 0) {
         printf("Engine filter does not fit its %u-byte buffer: not started\n", (unsigned)sizeof(filter));
+        if (args.check_only) return 1;
         printf("Error opening filter: %lu\n", (unsigned long)ERROR_BUFFER_OVERFLOW);
         return 1;
     }
+    if (args.check_only) return check_filter(filter, &fo);
     wd = WinDivertOpen(filter, WINDIVERT_LAYER_NETWORK, 0, 0);
     if (wd == INVALID_HANDLE_VALUE) {
         DWORD e = GetLastError();
@@ -338,8 +462,14 @@ int engine_main(int argc, char *argv[]) {
         HANDLE t = CreateThread(NULL, 64 * 1024, stats_reporter, NULL, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
         if (t) CloseHandle(t);
     }
+    if (args.stop_on_eof) start_stdin_watch();
     {
         int rc = run_loop();
+        if (stopping && rc == 0) {
+            if (engine_report_stats) stats_print(1);
+            printf("Engine stopped\n");
+        }
+        if (loop_done) SetEvent(loop_done);
         WinDivertClose(wd);
         return rc;
     }

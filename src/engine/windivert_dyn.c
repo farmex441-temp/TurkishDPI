@@ -36,6 +36,9 @@ typedef BOOL   (*pParse)(const VOID *, UINT, PWINDIVERT_IPHDR *, PWINDIVERT_IPV6
                          PWINDIVERT_TCPHDR *, PWINDIVERT_UDPHDR *, PVOID *, UINT *,
                          PVOID *, UINT *);
 typedef BOOL   (*pCalc)(VOID *, UINT, WINDIVERT_ADDRESS *, UINT64);
+/* filter helpers for --engine --check-args: they need no driver */
+typedef BOOL   (*pCompile)(const char *, WINDIVERT_LAYER, char *, UINT, const char **, UINT *);
+typedef BOOL   (*pEval)(const char *, const VOID *, UINT, const WINDIVERT_ADDRESS *);
 
 static struct {
     INIT_ONCE once;
@@ -43,7 +46,8 @@ static struct {
     DWORD err;   /* why loading failed, reported by WinDivertOpen */
     pOpen open; pRecv recv; pSend send; pShutdown shutdown; pClose close;
     pParse parse; pCalc calc;
-} wd = { INIT_ONCE_STATIC_INIT, FALSE, ERROR_MOD_NOT_FOUND, 0, 0, 0, 0, 0, 0, 0 };
+    pCompile compile; pEval eval;
+} wd = { INIT_ONCE_STATIC_INIT, FALSE, ERROR_MOD_NOT_FOUND, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
 
 /* SHA-256 through bcrypt.dll (System32 only). Used for the WinDivert pins
  * below and for update packages (src/app/system.c). */
@@ -317,6 +321,8 @@ static BOOL CALLBACK wd_load(PINIT_ONCE o, PVOID p, PVOID *c) {
     WD_SYM(close, pClose, "WinDivertClose");
     WD_SYM(parse, pParse, "WinDivertHelperParsePacket");
     WD_SYM(calc, pCalc, "WinDivertHelperCalcChecksums");
+    WD_SYM(compile, pCompile, "WinDivertHelperCompileFilter");
+    WD_SYM(eval, pEval, "WinDivertHelperEvalFilter");
 #undef WD_SYM
     wd.ok = wd.open && wd.recv && wd.send && wd.shutdown && wd.close && wd.parse && wd.calc;
     return TRUE;
@@ -363,4 +369,24 @@ BOOL WinDivertHelperParsePacket(const VOID *pPacket, UINT packetLen,
 
 BOOL WinDivertHelperCalcChecksums(VOID *pPacket, UINT packetLen, WINDIVERT_ADDRESS *pAddr, UINT64 flags) {
     return wd_ready() && wd.calc(pPacket, packetLen, pAddr, flags);
+}
+
+/* Filter helpers (no driver involved). FALSE with the load error when the
+ * DLL could not be loaded or lacks them. */
+BOOL WinDivertHelperCompileFilter(const char *filter, WINDIVERT_LAYER layer, char *object, UINT objLen,
+                                  const char **errorStr, UINT *errorPos) {
+    if (!wd_ready() || !wd.compile) {
+        SetLastError(wd.ok ? ERROR_PROC_NOT_FOUND : wd.err);
+        return FALSE;
+    }
+    return wd.compile(filter, layer, object, objLen, errorStr, errorPos);
+}
+
+BOOL WinDivertHelperEvalFilter(const char *filter, const VOID *pPacket, UINT packetLen,
+                               const WINDIVERT_ADDRESS *pAddr) {
+    if (!wd_ready() || !wd.eval) {
+        SetLastError(wd.ok ? ERROR_PROC_NOT_FOUND : wd.err);
+        return FALSE;
+    }
+    return wd.eval(filter, pPacket, packetLen, pAddr);
 }
