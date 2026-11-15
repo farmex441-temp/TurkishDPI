@@ -472,9 +472,18 @@ static void start_stdin_watch(void) {
         return;
     }
     loop_done = CreateEventW(NULL, TRUE, FALSE, NULL);
-    if (!loop_done) return;
+    if (!loop_done) {
+        printf("Engine note: --stop-on-stdin-eof unavailable (no event: %lu)\n", (unsigned long)GetLastError());
+        return;
+    }
     t = CreateThread(NULL, 64 * 1024, stdin_watch, in, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
-    if (t) CloseHandle(t);
+    if (!t) {
+        printf("Engine note: --stop-on-stdin-eof unavailable (no thread: %lu)\n", (unsigned long)GetLastError());
+        return;
+    }
+    CloseHandle(t);
+    /* before "Filter activated": the app decides at activation */
+    printf("Engine: stdin watch active\n");
 }
 
 /* ================= command line ================= */
@@ -584,12 +593,14 @@ int engine_main(int argc, char *argv[]) {
         return 1;
     }
     if (args.dns4 || args.dns6) flush_dns_cache();
+    /* the watcher (it needs wd) and its confirmation line come before
+     * "Filter activated", so the app has both when activation arrives */
+    if (args.stop_on_eof) start_stdin_watch();
     printf("Filter activated\n");
     if (engine_report_stats) {
         HANDLE t = CreateThread(NULL, 64 * 1024, stats_reporter, NULL, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
         if (t) CloseHandle(t);
     }
-    if (args.stop_on_eof) start_stdin_watch();
     if (dns_hybrid_enabled()) start_hold_releaser();
     {
         int rc = run_loop();
