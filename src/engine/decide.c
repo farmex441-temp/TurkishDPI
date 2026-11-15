@@ -173,27 +173,29 @@ static int decide_udp(decide_ctx *d, desync_out *out, const pkt_view *v, uint32_
 }
 
 /* ---------- TCP, inbound ---------- */
+/* The reset classifier on the IP packet only: bytes after the length the IP
+ * header gives (link padding) are not payload. */
+static int injected_rst(const pkt_view *v) {
+    int n = v->iplen >= v->poff ? v->iplen : v->len;
+    return v->v6 ? tcpdpi_is_injected_rst6(v->pkt, n) : tcpdpi_is_injected_rst4(v->pkt, n);
+}
+
 static int decide_tcp_in(decide_ctx *d, pkt_view *v, uint64_t now) {
     const uint8_t *pay = v->pkt + v->poff;
-    if (d->cfg.drop_rst && (v->flags & F_RST) &&
-        (v->v6 ? tcpdpi_is_injected_rst6(v->pkt, v->len) : tcpdpi_is_injected_rst4(v->pkt, v->len)) &&
-        rawscope_touched(v->src, v->alen, now))
+    if (d->cfg.drop_rst && (v->flags & F_RST) && injected_rst(v) && rawscope_touched(v->src, v->alen, now))
         return DECIDE_DROP;                             /* forged reset */
     if (d->cfg.autottl && (v->flags & F_SYN) && (v->flags & F_ACK)) {   /* SYN-ACK: hop distance */
         int hops = tcpdpi_hops_from_ttl(v->ttl);
         if (hops > 0) tcpdpi_hops_put(hop_key(v->src, v->v6), hops, now);
     }
     if (v->sport == 443 && v->plen > 0 && rawscope_tls_kind(pay, v->plen) != RAWSCOPE_TLS_OTHER) {
-        if (v->v6) {
-            rawscope_decoy_hurt_in(v->src, 16, 443, v->dport, pay, v->plen, now);
-        } else {
-            /* a TLS alert from as far away as the server's own SYN-ACK: a
-             * decoy that reached it (one injected on the way has another
-             * hop count and must not switch decoys off) */
-            int known = tcpdpi_hops_get(rd32(v->src), now), h = tcpdpi_hops_from_ttl(v->ttl);
-            if (known <= 0 || h <= 0 || (h - known <= 1 && known - h <= 1))
-                rawscope_decoy_hurt_in(v->src, 4, 443, v->dport, pay, v->plen, now);
-        }
+        /* a TLS alert from as far away as the server's own SYN-ACK: a decoy
+         * that reached it (one injected on the way has another hop count and
+         * must not switch decoys off) - both families (before 2.1.0 IPv6
+         * took any alert) */
+        int known = tcpdpi_hops_get(hop_key(v->src, v->v6), now), h = tcpdpi_hops_from_ttl(v->ttl);
+        if (known <= 0 || h <= 0 || (h - known <= 1 && known - h <= 1))
+            rawscope_decoy_hurt_in(v->src, v->alen, 443, v->dport, pay, v->plen, now);
     }
     if (!v->v6 && d->cfg.tlsrec) {
         /* the server acknowledges grown bytes: take the growth back off. The
@@ -279,6 +281,10 @@ int decide_packet(decide_ctx *d, desync_out *out, uint8_t *pkt, int len, int v6,
     memset(r, 0, sizeof(*r));
     if (!pkt_view_parse(&v, pkt, len, v6, outbound)) return r->verdict = DECIDE_PASS;
     if (v.proto == 17) return r->verdict = decide_udp(d, out, &v, tick, now_ms, r);
+    /* an IPv4 TCP fragment is never changed: a desync would cut a partial
+     * payload into "complete" segments that still carry MF, and a rewritten
+     * sequence number would get a checksum over part of the segment */
+    if (v.frag) return r->verdict = DECIDE_PASS;
     if (!v.outbound) return r->verdict = decide_tcp_in(d, &v, now_ms);
     return r->verdict = decide_tcp_out(d, out, &v, now_ms, r);
 }

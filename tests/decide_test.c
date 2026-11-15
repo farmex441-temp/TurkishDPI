@@ -1,0 +1,476 @@
+/* MSVC: /Isrc/engine /Isrc/engine/core tests/decide_test.c src/engine/decide.c src/engine/desync.c src/engine/policy.c src/engine/core/tcpdpi.c src/engine/core/proto.c src/engine/core/rawscope.c src/engine/core/udpdpi.c */
+/*
+ * TurkishDPI: the engine's per-packet decision (src/engine/decide.c), with
+ * synthetic IPv4 and IPv6 packets - no WinDivert, no network:
+ *  - what is sent for a first request is exactly desync.c's composition
+ *    (whose own vectors are in desync_test / pieces_test);
+ *  - forged resets, hop distances, payment exclusion, local addresses, QUIC,
+ *    DNS hand-over, Discord voice decoys, the tlsrec translation;
+ *  - IPv4 / IPv6 parity of the reset drop and the decoy-hurt watch, and the
+ *    guards against fragments and padded packets.
+ *
+ *   gcc -O2 -Wall -Isrc/engine -Isrc/engine/core tests/decide_test.c src/engine/decide.c src/engine/desync.c \
+ *       src/engine/policy.c src/engine/core/tcpdpi.c src/engine/core/proto.c src/engine/core/rawscope.c \
+ *       src/engine/core/udpdpi.c -o build/decide_test
+ */
+#include "decide.h"
+#include "core/tcpdpi.h"
+#include "core/rawscope.h"
+#include "core/proto.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static int fails, checks;
+#define CHECK(c) do { checks++; if (!(c)) { printf("FAIL %s:%d %s\n", __FILE__, __LINE__, #c); fails++; } } while (0)
+
+static void wr16(uint8_t *p, unsigned v) { p[0] = (uint8_t)(v >> 8); p[1] = (uint8_t)v; }
+static void wr32(uint8_t *p, uint32_t v) { p[0] = (uint8_t)(v >> 24); p[1] = (uint8_t)(v >> 16); p[2] = (uint8_t)(v >> 8); p[3] = (uint8_t)v; }
+static uint32_t rd32(const uint8_t *p) { return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3]; }
+
+static const uint8_t LOC4[4] = { 192, 168, 1, 10 }, REM4[4] = { 93, 184, 216, 34 }, LAN4[4] = { 192, 168, 1, 1 };
+static const uint8_t LOC6[16] = { 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 5 };
+static const uint8_t REM6[16] = { 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 9 };
+static const uint8_t LAN6[16] = { 0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 };
+
+typedef struct {
+    int v6, out, proto;
+    uint8_t flags;
+    uint16_t sport, dport;
+    int ttl, df, mf;
+    uint16_t ipid;
+    uint32_t flow, seq, ack;
+    const uint8_t *remote;      /* default REM4 / REM6 */
+    int pad;                    /* bytes after the IP packet (link padding) */
+} spec;
+
+static uint8_t pkt[4096];
+
+/* Builds the packet of s with payload pay[0..plen) into pkt; returns its length. */
+static int mk(const spec *s, const uint8_t *pay, int plen) {
+    int l3 = s->v6 ? 40 : 20, l4 = s->proto == 6 ? 20 : 8, len = l3 + l4 + plen;
+    const uint8_t *rem = s->remote ? s->remote : (s->v6 ? REM6 : REM4), *loc = s->v6 ? LOC6 : LOC4;
+    memset(pkt, 0, (size_t)(len + s->pad));
+    if (s->v6) {
+        pkt[0] = 0x60; pkt[1] = (uint8_t)((s->flow >> 16) & 0x0f); pkt[2] = (uint8_t)(s->flow >> 8); pkt[3] = (uint8_t)s->flow;
+        wr16(pkt + 4, (unsigned)(l4 + plen)); pkt[6] = (uint8_t)s->proto; pkt[7] = (uint8_t)s->ttl;
+        memcpy(pkt + 8, s->out ? loc : rem, 16);
+        memcpy(pkt + 24, s->out ? rem : loc, 16);
+    } else {
+        pkt[0] = 0x45; wr16(pkt + 2, (unsigned)len); wr16(pkt + 4, s->ipid);
+        pkt[6] = (uint8_t)((s->df ? 0x40 : 0) | (s->mf ? 0x20 : 0));
+        pkt[8] = (uint8_t)s->ttl; pkt[9] = (uint8_t)s->proto;
+        memcpy(pkt + 12, s->out ? loc : rem, 4);
+        memcpy(pkt + 16, s->out ? rem : loc, 4);
+    }
+    wr16(pkt + l3, s->sport);
+    wr16(pkt + l3 + 2, s->dport);
+    if (s->proto == 6) {
+        wr32(pkt + l3 + 4, s->seq); wr32(pkt + l3 + 8, s->ack);
+        pkt[l3 + 12] = 0x50; pkt[l3 + 13] = s->flags; wr16(pkt + l3 + 14, 64240);
+    } else {
+        wr16(pkt + l3 + 4, (unsigned)(8 + plen));
+    }
+    if (plen) memcpy(pkt + l3 + l4, pay, (size_t)plen);
+    return len + s->pad;
+}
+
+/* A ClientHello of plen bytes naming host. */
+static int hello(uint8_t *b, int plen, const char *host) {
+    int hl = (int)strlen(host), p = 0;
+    b[p++] = 0x16; b[p++] = 3; b[p++] = 1; wr16(b + p, (unsigned)(plen - 5)); p += 2;
+    b[p++] = 1; b[p++] = 0; wr16(b + p, (unsigned)(plen - 9)); p += 2;
+    b[p++] = 3; b[p++] = 3; for (int i = 0; i < 32; i++) b[p++] = (uint8_t)(i * 7);
+    b[p++] = 0;
+    b[p++] = 0; b[p++] = 2; b[p++] = 0x13; b[p++] = 0x01;
+    b[p++] = 1; b[p++] = 0;
+    wr16(b + p, (unsigned)(plen - p - 2)); p += 2;
+    b[p++] = 0; b[p++] = 0; wr16(b + p, (unsigned)(hl + 5)); p += 2; wr16(b + p, (unsigned)(hl + 3)); p += 2;
+    b[p++] = 0; wr16(b + p, (unsigned)hl); p += 2; memcpy(b + p, host, (size_t)hl); p += hl;
+    b[p++] = 0; b[p++] = 0x15; wr16(b + p, (unsigned)(plen - p - 2)); p += 2;
+    while (p < plen) { b[p] = (uint8_t)(p * 31 + 7); p++; }
+    return plen;
+}
+
+static const uint8_t ALERT[7] = { 0x15, 3, 3, 0, 2, 2, 40 };
+
+/* ---------- configurations (the presets' engine options) ---------- */
+static decide_ctx ctx;
+static desync_out out, ref;
+static int name_listed(const char *s, size_t n) { return n == 14 && !memcmp(s, "secure.bank.tr", 14); }
+static int ip_learned(const void *a, int v6) { (void)a; (void)v6; return 0; }
+
+static void setup(int no_decoy, int split, int mode, int split_pos, int autottl, int fake_ttl, int tlsrec) {
+    memset(&ctx, 0, sizeof(ctx));
+    raw_config_defaults(&ctx.cfg, fake_ttl);
+    ctx.cfg.udp_fake = 0;
+    ctx.cfg.autottl = autottl;
+    ctx.cfg.split = split;
+    ctx.cfg.desync_mode = mode;
+    ctx.cfg.tlsrec = tlsrec;
+    ctx.no_decoy = no_decoy;
+    ctx.dcfg.split = split;
+    ctx.dcfg.desync_mode = mode;
+    ctx.dcfg.split_pos = split_pos;
+    ctx.dcfg.tlsrec = tlsrec;
+    ctx.exclude = 1;
+    ctx.name_listed = name_listed;
+    ctx.ip_learned = ip_learned;
+    ctx.dns4 = ctx.dns6 = 1;
+    ctx.dns4_port = ctx.dns6_port = 1253;
+    decide_reset(&ctx);
+}
+static void preset0(void) { setup(1, RAW_SPLIT_DISORDER, RAW_DESYNC_FAKE, 2, 1, 4, 0); }
+
+static int run(int v6, int outbound, int len, uint64_t now, decide_result *r) {
+    return decide_packet(&ctx, &out, pkt, len, v6, outbound, now, (uint32_t)now, r);
+}
+
+static spec out_spec(int v6) {
+    spec s;
+    memset(&s, 0, sizeof(s));
+    s.v6 = v6; s.out = 1; s.proto = 6; s.flags = 0x18; s.sport = 50123; s.dport = 443;
+    s.ttl = 128; s.df = 1; s.ipid = 0x4242; s.flow = 0x12345; s.seq = 0x10000000u; s.ack = 0x20000000u;
+    return s;
+}
+static spec in_spec(int v6, uint8_t flags) {
+    spec s;
+    memset(&s, 0, sizeof(s));
+    s.v6 = v6; s.out = 0; s.proto = 6; s.flags = flags; s.sport = 443; s.dport = 50123;
+    s.ttl = 52; s.df = 1; s.ipid = 0x7a12; s.flow = 0x5a5a5; s.seq = 0x30000000u; s.ack = 0x10000100u;
+    return s;
+}
+
+/* ---------- 1. the first request: desync.c's composition, unchanged ---------- */
+static void test_compose_wiring(void) {
+    static const struct { int no_decoy, split, mode, pos, autottl, ttl, tlsrec; } P[] = {
+        { 1, RAW_SPLIT_DISORDER, RAW_DESYNC_FAKE, 2, 1, 4, 0 },          /* preset 0 / 7 */
+        { 0, RAW_SPLIT_DISORDER, RAW_DESYNC_FAKE, 2, 0, 5, 0 },          /* preset 1 / 8 */
+        { 0, RAW_SPLIT_ON, RAW_DESYNC_FAKEDDISORDER, 2, 1, 5, 0 },       /* preset 2 */
+        { 0, RAW_SPLIT_ON, RAW_DESYNC_FAKE, 2, 0, 5, 0 },                /* preset 3 */
+        { 0, RAW_SPLIT_ON, RAW_DESYNC_FAKE, 0, 1, 4, 1 },                /* preset 4 / 9 */
+        { 0, RAW_SPLIT_ON, RAW_DESYNC_FAKE, 0, 1, 4, 0 },                /* preset 5 */
+        { 0, RAW_SPLIT_ON, RAW_DESYNC_FAKEDDISORDER, 0, 1, 4, 0 },       /* preset 6 */
+    };
+    uint8_t pay[1400];
+    for (size_t k = 0; k < sizeof(P) / sizeof(P[0]); k++)
+        for (int v6 = 0; v6 <= 1; v6++)
+            for (int plen = 100; plen <= 1400; plen += 650) {
+                spec s = out_spec(v6);
+                decide_result r;
+                proto_info pi;
+                int len, rn, ok = 1;
+                uint16_t ipid;
+                setup(P[k].no_decoy, P[k].split, P[k].mode, P[k].pos, P[k].autottl, P[k].ttl, P[k].tlsrec);
+                hello(pay, plen, "discord.com");
+                len = mk(&s, pay, plen);
+                /* the reference: desync.c directly, with what the engine passed */
+                {
+                    static uint8_t copy[4096];
+                    memcpy(copy, pkt, (size_t)len);
+                    proto_inspect(copy + (v6 ? 40 : 20) + 20, (size_t)plen, &pi);
+                    ipid = ctx.ipid;
+                    if (v6) rn = desync_compose6(&ref, &ctx.dcfg, copy, len, 20, &pi, !P[k].no_decoy, P[k].ttl);
+                    else rn = desync_compose4(&ref, &ctx.dcfg, copy, len, 20, 20, &pi, !P[k].no_decoy, P[k].ttl,
+                                              &ipid, NULL, NULL);
+                }
+                CHECK(run(v6, 1, len, 1000, &r) == DECIDE_SEND);
+                CHECK(r.crafted == 1 && r.kind == PROTO_TLS && r.tls_plen == plen && !r.excluded && !r.large);
+                ok = out.n == ref.n && out.replaced == ref.replaced && out.replaced == rn;
+                for (int i = 0; ok && i < out.n; i++)
+                    ok = out.len[i] == ref.len[i] && out.fake[i] == ref.fake[i] &&
+                         !memcmp(out.pkt[i], ref.pkt[i], (size_t)out.len[i]);
+                if (!ok) printf("  differs: preset row %u IPv%d plen %d\n", (unsigned)k, v6 ? 6 : 4, plen);
+                CHECK(ok);
+            }
+    /* preset 0: two real pieces, the one from byte 2 first, no decoy */
+    {
+        spec s = out_spec(0);
+        decide_result r;
+        int len;
+        preset0();
+        hello(pay, 300, "discord.com");
+        len = mk(&s, pay, 300);
+        CHECK(run(0, 1, len, 1000, &r) == DECIDE_SEND && out.n == 2 && out.replaced);
+        CHECK(!out.fake[0] && !out.fake[1]);
+        CHECK(rd32(out.pkt[0] + 24) == s.seq + 2 && out.len[0] == 40 + 298);
+        CHECK(rd32(out.pkt[1] + 24) == s.seq && out.len[1] == 40 + 2);
+        CHECK(rawscope_touched(REM4, 4, 1000));                       /* resets from it may be dropped */
+    }
+}
+
+/* ---------- 2. resets ---------- */
+static void test_resets(void) {
+    for (int v6 = 0; v6 <= 1; v6++) {
+        const uint8_t *rem = v6 ? REM6 : REM4;
+        int alen = v6 ? 16 : 4, len;
+        decide_result r;
+        spec f = in_spec(v6, 0x04);
+        f.ipid = 3; f.df = 0; f.flow = 0;                              /* forged-looking */
+        preset0();
+        len = mk(&f, NULL, 0);
+        CHECK(run(v6, 0, len, 1000, &r) == DECIDE_PASS);               /* not desynced yet: passes */
+        rawscope_touch(rem, alen, 1000);
+        len = mk(&f, NULL, 0);
+        CHECK(run(v6, 0, len, 2000, &r) == DECIDE_DROP);
+        {   /* real resets pass */
+            spec g = in_spec(v6, 0x14);
+            len = mk(&g, NULL, 0);
+            CHECK(run(v6, 0, len, 2000, &r) == DECIDE_PASS);
+        }
+        /* --drop-rst 0: never dropped */
+        ctx.cfg.drop_rst = 0;
+        len = mk(&f, NULL, 0);
+        CHECK(run(v6, 0, len, 2000, &r) == DECIDE_PASS);
+        ctx.cfg.drop_rst = 1;
+        /* a reset with link padding after the IP packet (the IP header's
+         * length says 40 / 60 bytes): the same forged reset */
+        f.pad = 6;
+        len = mk(&f, NULL, 0);
+        CHECK(run(v6, 0, len, 2000, &r) == DECIDE_DROP);
+        f.pad = 0;
+        /* the touch expires */
+        len = mk(&f, NULL, 0);
+        CHECK(run(v6, 0, len, 1000 + RAWSCOPE_TOUCH_TTL_MS + 1, &r) == DECIDE_PASS);
+    }
+}
+
+/* ---------- 3. hop distance, decoy TTL ---------- */
+static void test_hops(void) {
+    uint8_t pay[300];
+    for (int v6 = 0; v6 <= 1; v6++) {
+        decide_result r;
+        spec sa = in_spec(v6, 0x12), s = out_spec(v6);
+        int len;
+        setup(0, RAW_SPLIT_DISORDER, RAW_DESYNC_FAKE, 2, 1, 4, 0);    /* a decoy with the measured TTL */
+        sa.ttl = 50;                                                    /* 14 hops */
+        len = mk(&sa, NULL, 0);
+        CHECK(run(v6, 0, len, 1000, &r) == DECIDE_PASS);
+        hello(pay, 300, "discord.com");
+        len = mk(&s, pay, 300);
+        CHECK(run(v6, 1, len, 1100, &r) == DECIDE_SEND && out.n == 3 && out.fake[0]);
+        CHECK(out.pkt[0][v6 ? 7 : 8] == 14 - 1);                        /* hops - margin */
+    }
+}
+
+/* ---------- 4. exclusion, local destinations, what is not a request ---------- */
+static void test_exclusion_local(void) {
+    uint8_t pay[300];
+    for (int v6 = 0; v6 <= 1; v6++) {
+        decide_result r;
+        spec s = out_spec(v6);
+        int len;
+        preset0();
+        hello(pay, 300, "secure.bank.tr");
+        len = mk(&s, pay, 300);
+        CHECK(run(v6, 1, len, 1000, &r) == DECIDE_PASS && r.excluded && !r.kind && r.tls_plen == 300);
+        CHECK(!rawscope_touched(v6 ? REM6 : REM4, v6 ? 16 : 4, 1000));
+        ctx.exclude = 0;                                                 /* --no-payment-exclude */
+        len = mk(&s, pay, 300);
+        CHECK(run(v6, 1, len, 1000, &r) == DECIDE_SEND && !r.excluded);
+        ctx.exclude = 1;
+        /* a LAN server is never touched */
+        hello(pay, 300, "discord.com");
+        s.remote = v6 ? LAN6 : LAN4;
+        len = mk(&s, pay, 300);
+        CHECK(run(v6, 1, len, 1000, &r) == DECIDE_PASS && !r.kind);
+        s.remote = NULL;
+        /* not a ClientHello (TLS 1.2 ClientKeyExchange), plain data, a SYN */
+        {
+            uint8_t cke[42] = { 0x16, 3, 3, 0, 37, 0x10 };
+            len = mk(&s, cke, 42);
+            CHECK(run(v6, 1, len, 1000, &r) == DECIDE_PASS && !r.kind && !r.tls_plen);
+            s.flags = 0x02;
+            len = mk(&s, NULL, 0);
+            CHECK(run(v6, 1, len, 1000, &r) == DECIDE_PASS);
+            s.flags = 0x19;                                              /* data + FIN */
+            len = mk(&s, pay, 300);
+            CHECK(run(v6, 1, len, 1000, &r) == DECIDE_PASS);
+        }
+    }
+    /* an HTTP request on 80 */
+    {
+        static const char get[] = "GET / HTTP/1.1\r\nHost: discord.com\r\n\r\n";
+        spec s = out_spec(0);
+        decide_result r;
+        int len;
+        s.dport = 80;
+        preset0();
+        len = mk(&s, (const uint8_t *)get, (int)sizeof(get) - 1);
+        CHECK(run(0, 1, len, 1000, &r) == DECIDE_SEND && r.kind == PROTO_HTTP && out.n == 2);
+    }
+}
+
+/* ---------- 5. UDP: QUIC, DNS, voice ---------- */
+static void test_udp(void) {
+    uint8_t q[40] = { 0xc3, 0, 0, 0, 1, 8 }, dnsq[29] = { 0x12, 0x34, 1, 0, 0, 1 };
+    for (int v6 = 0; v6 <= 1; v6++) {
+        decide_result r;
+        spec s;
+        int len;
+        memset(&s, 0, sizeof(s));
+        s.v6 = v6; s.out = 1; s.proto = 17; s.sport = 50000; s.dport = 443; s.ttl = 128;
+        preset0();
+        len = mk(&s, q, 40);
+        CHECK(run(v6, 1, len, 1000, &r) == DECIDE_DROP);
+        s.remote = v6 ? LAN6 : LAN4;
+        len = mk(&s, q, 40);
+        CHECK(run(v6, 1, len, 1000, &r) == DECIDE_PASS);               /* local: never dropped */
+        s.remote = NULL;
+        ctx.cfg.quic_block = 0;
+        len = mk(&s, q, 40);
+        CHECK(run(v6, 1, len, 1000, &r) == DECIDE_PASS);
+        /* DNS */
+        s.dport = 53;
+        len = mk(&s, dnsq, 29);
+        CHECK(run(v6, 1, len, 1000, &r) == DECIDE_DNS_OUT && r.l4 == (v6 ? 40 : 20));
+        s.out = 0; s.sport = 53; s.dport = 50000;
+        len = mk(&s, dnsq, 29);
+        CHECK(run(v6, 0, len, 1000, &r) == DECIDE_DNS_IN);
+        s.sport = 1253;                                                 /* the clean resolver's port */
+        len = mk(&s, dnsq, 29);
+        CHECK(run(v6, 0, len, 1000, &r) == DECIDE_DNS_IN);
+        if (v6) ctx.dns6 = 0; else ctx.dns4 = 0;
+        len = mk(&s, dnsq, 29);
+        CHECK(run(v6, 0, len, 1000, &r) == DECIDE_PASS);
+    }
+    /* Discord voice (IPv4): decoys ahead of the first two datagrams of a flow */
+    {
+        uint8_t disc[74] = { 0, 1, 0, 70 };
+        decide_result r;
+        spec s;
+        int len;
+        memset(&s, 0, sizeof(s));
+        s.proto = 17; s.out = 1; s.sport = 50000; s.dport = 50003; s.ttl = 128;
+        preset0();
+        ctx.cfg.udp_fake = 1;
+        for (int i = 0; i < 3; i++) {
+            len = mk(&s, disc, 74);
+            int v = run(0, 1, len, 1000 + (uint64_t)i, &r);
+            if (i < UDP_FLOW_FIRST_N) CHECK(v == DECIDE_SEND && !r.crafted && out.n == ctx.cfg.fake_repeats && !out.replaced);
+            else CHECK(v == DECIDE_PASS);
+        }
+        CHECK(out.pkt[0][8] == 4);                                      /* --fake-ttl */
+        /* IPv6 voice: no decoy builder for it (core/udpdpi.c is IPv4 only) */
+        s.v6 = 1;
+        len = mk(&s, disc, 74);
+        CHECK(run(1, 1, len, 1000, &r) == DECIDE_PASS);
+    }
+}
+
+/* ---------- 6. tlsrec translation (IPv4) ---------- */
+static void test_tlsrec(void) {
+    uint8_t pay[300];
+    decide_result r;
+    spec s = out_spec(0), a = in_spec(0, 0x10);
+    int len;
+    setup(0, RAW_SPLIT_ON, RAW_DESYNC_FAKE, 0, 1, 4, 1);
+    hello(pay, 300, "discord.com");
+    len = mk(&s, pay, 300);
+    CHECK(run(0, 1, len, 1000, &r) == DECIDE_SEND && out.grew);
+    /* the next segment is shifted by the growth */
+    s.seq += 300;
+    len = mk(&s, pay, 50);
+    CHECK(run(0, 1, len, 1001, &r) == DECIDE_REWRITE && rd32(pkt + 24) == s.seq + TCPDPI_TLSREC_GROWTH);
+    /* the server's ack of the grown stream comes back down */
+    a.ack = s.seq + TCPDPI_TLSREC_GROWTH;
+    len = mk(&a, NULL, 0);
+    CHECK(run(0, 0, len, 1002, &r) == DECIDE_REWRITE && rd32(pkt + 28) == s.seq);
+    /* IPv6: never translated (a later application data segment) */
+    {
+        static const uint8_t data[50] = { 0x17, 3, 3, 0, 45 };
+        spec s6 = out_spec(1);
+        s6.seq = 1;
+        len = mk(&s6, data, 50);
+        CHECK(run(1, 1, len, 1003, &r) == DECIDE_PASS);
+    }
+}
+
+/* ---------- 7. decoy-hurt watch: IPv4 / IPv6 parity ---------- */
+static void test_hurt(void) {
+    uint8_t pay[300];
+    for (int v6 = 0; v6 <= 1; v6++) {
+        const uint8_t *rem = v6 ? REM6 : REM4;
+        int alen = v6 ? 16 : 4;
+        for (int far = 0; far <= 1; far++) {
+            decide_result r;
+            spec sa = in_spec(v6, 0x12), s = out_spec(v6), al = in_spec(v6, 0x18);
+            int len;
+            setup(0, RAW_SPLIT_DISORDER, RAW_DESYNC_FAKE, 2, 1, 4, 0);
+            sa.ttl = 50;                                                 /* the server: 14 hops */
+            len = mk(&sa, NULL, 0);
+            run(v6, 0, len, 1000, &r);
+            hello(pay, 300, "discord.com");
+            len = mk(&s, pay, 300);
+            CHECK(run(v6, 1, len, 1100, &r) == DECIDE_SEND && out.fake[0]);
+            /* an alert from the server's distance switches decoys off for
+             * it; one from 4 hops (injected on the way) must not */
+            al.ttl = far ? 60 : 50;
+            len = mk(&al, ALERT, 7);
+            CHECK(run(v6, 0, len, 1200, &r) == DECIDE_PASS);
+            {
+                int nd = rawscope_nodecoy(rem, alen, 1300);
+                if (nd != !far)
+                    printf("  IPv%d alert from %s: no-decoy %d\n", v6 ? 6 : 4, far ? "4 hops" : "14 hops", nd);
+                CHECK(nd == !far);
+            }
+        }
+    }
+}
+
+/* ---------- 8. malformed and odd packets ---------- */
+static void test_guards(void) {
+    uint8_t pay[300];
+    decide_result r;
+    int len;
+    preset0();
+    hello(pay, 300, "discord.com");
+    /* an IPv4 fragment is never desynced (each piece would carry MF and part
+     * of a payload the receiver reassembles with the other fragments) */
+    {
+        spec s = out_spec(0);
+        s.df = 0; s.mf = 1;
+        len = mk(&s, pay, 300);
+        CHECK(run(0, 1, len, 1000, &r) == DECIDE_PASS && !r.kind);
+    }
+    /* IPv6 with an extension header: not parsed, passed */
+    {
+        spec s = out_spec(1);
+        len = mk(&s, pay, 300);
+        pkt[6] = 0;                                                      /* hop-by-hop */
+        CHECK(run(1, 1, len, 1000, &r) == DECIDE_PASS && !r.kind);
+    }
+    /* truncated headers */
+    {
+        spec s = out_spec(0);
+        len = mk(&s, pay, 300);
+        CHECK(run(0, 1, 27, 1000, &r) == DECIDE_PASS);
+        CHECK(run(0, 1, 30, 1000, &r) == DECIDE_PASS);
+        pkt[32] = 0xf0;                                                  /* TCP header 60 bytes > packet */
+        CHECK(run(0, 1, 60, 1000, &r) == DECIDE_PASS);
+        pkt[32] = 0x10;                                                  /* 4-byte TCP header */
+        CHECK(run(0, 1, len, 1000, &r) == DECIDE_PASS);
+        len = mk(&s, pay, 300);
+        pkt[0] = 0x44;                                                   /* IHL 16 */
+        CHECK(run(0, 1, len, 1000, &r) == DECIDE_PASS);
+    }
+    {
+        spec s = out_spec(1);
+        len = mk(&s, pay, 300);
+        CHECK(run(1, 1, 50, 1000, &r) == DECIDE_PASS);
+    }
+}
+
+int main(void) {
+    test_compose_wiring();
+    test_resets();
+    test_hops();
+    test_exclusion_local();
+    test_udp();
+    test_tlsrec();
+    test_hurt();
+    test_guards();
+    if (fails) { printf("%d of %d checks FAILED\n", fails, checks); return 1; }
+    printf("decide_test: all %d checks passed\n", checks);
+    return 0;
+}
