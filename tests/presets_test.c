@@ -167,8 +167,10 @@ static void test_presets(void) {
                     for (int v6 = 0; v6 <= 1; v6++) {
                         int t4 = !v6;
                         CHECK(diverts(&o, "hello", v6) == 1 && diverts(&o, "tls-on-80", v6) == 1);
-                        CHECK(diverts(&o, "http-beyond-iplen", v6) == (t4 ? T[p].datain : 0));   /* tlsrec: all of IPv4 80 */
-                        CHECK(diverts(&o, "http-get", v6) == 1 && diverts(&o, "http-body", v6) == (t4 ? T[p].datain : 0));
+                        CHECK(diverts(&o, "http-beyond-iplen", v6) == 0);
+                        /* no record split on port 80: its later segments are never read */
+                        CHECK(diverts(&o, "appdata-out-80", v6) == 0 && diverts(&o, "ack-in-80", v6) == 0);
+                        CHECK(diverts(&o, "http-get", v6) == 1 && diverts(&o, "http-body", v6) == 0);
                         CHECK(diverts(&o, "synack-in", v6) == T[p].synack);
                         CHECK(diverts(&o, "tls-alert-in", v6) == T[p].alert);
                         CHECK(diverts(&o, "rst-forged", v6) == T[p].rst);

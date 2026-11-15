@@ -269,12 +269,20 @@ static int decide_tcp_out(decide_ctx *d, desync_out *out, pkt_view *v, uint64_t 
         if (v->v6) {
             desync_compose6(out, &d->dcfg, v->pkt, v->len, v->tcphl, &pi, decoy, ttl);
         } else {
+            /* The TLS record split only on port 443. It grows the stream, so
+             * every later segment and ack of the connection must be
+             * translated, which needs all of its packets diverted; for a
+             * ClientHello sent to port 80 (rare) that is not worth widening
+             * the filter: it gets the preset's other techniques, as when the
+             * split cannot be applied (policy.c diverts only 443 flows). */
+            desync_cfg c = d->dcfg;
             struct grow_ctx g;
+            if (v->dport != 443) c.tlsrec = 0;
             g.sa = rd32(v->src); g.da = rd32(v->dst);
             g.sp = v->sport; g.dp = v->dport;
             g.at = v->seq + (uint32_t)v->plen;
             g.now = now;
-            desync_compose4(out, &d->dcfg, v->pkt, v->len, v->l3, v->tcphl, &pi, decoy, ttl, &d->ipid, grow4, &g);
+            desync_compose4(out, &c, v->pkt, v->len, v->l3, v->tcphl, &pi, decoy, ttl, &d->ipid, grow4, &g);
         }
         r->large = v->len > TCPDPI_WIRE_MAX && pi.kind == PROTO_TLS;
         r->crafted = 1;

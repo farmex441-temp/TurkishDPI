@@ -393,20 +393,50 @@ static void test_tlsrec(void) {
     a.ack = s.seq + TCPDPI_TLSREC_GROWTH;
     len = mk(&a, NULL, 0);
     CHECK(run(0, 0, len, 1002, &r) == DECIDE_REWRITE && rd32(pkt + 28) == s.seq);
-    /* a ClientHello sent to port 80 grows too: that connection's later
-     * segments (and the server's acks) are translated the same way, so the
-     * filter must divert IPv4 port 80 in both directions under tlsrec */
-    {
-        spec s80 = out_spec(0), a80 = in_spec(0, 0x10);
+    /* A ClientHello sent to port 80 under a tlsrec preset (4 and 9 give the
+     * engine the same options): the preset's treatment WITHOUT the record
+     * split - exactly what the same options without --tlsrec send - and no
+     * translation, so the connection's later segments and the server's acks
+     * pass untouched (the filter diverts nothing more of port 80). IPv6:
+     * tlsrec never applies; the same holds. */
+    for (int v6 = 0; v6 <= 1; v6++) {
+        static uint8_t copy[4096];
+        spec s80 = out_spec(v6), a80 = in_spec(v6, 0x10);
+        desync_out *expect = &ref;
+        int hl = v6 ? 60 : 40, ok;
         s80.dport = 80; s80.sport = 50200; a80.sport = 80; a80.dport = 50200;
+        /* the reference: the same options without --tlsrec, fresh state */
+        setup(0, RAW_SPLIT_ON, RAW_DESYNC_FAKE, 0, 1, 4, 0);
         len = mk(&s80, pay, 300);
-        CHECK(run(0, 1, len, 1010, &r) == DECIDE_SEND && out.grew);
+        CHECK(run(v6, 1, len, 1010, &r) == DECIDE_SEND && !out.grew);
+        memcpy(expect, &out, sizeof(out));
+        /* preset 4 / 9 */
+        setup(0, RAW_SPLIT_ON, RAW_DESYNC_FAKE, 0, 1, 4, 1);
+        len = mk(&s80, pay, 300);
+        CHECK(run(v6, 1, len, 1010, &r) == DECIDE_SEND && !out.grew && r.kind == PROTO_TLS);
+        ok = out.n == expect->n && out.replaced == expect->replaced;
+        for (int i = 0; ok && i < out.n; i++)
+            ok = out.len[i] == expect->len[i] && !memcmp(out.pkt[i], expect->pkt[i], (size_t)out.len[i]);
+        CHECK(ok);
+        CHECK(!tcpdpi_xlate_live(1010));                                  /* no translation entry */
         s80.seq += 300; s80.flags = 0x10;
-        len = mk(&s80, NULL, 0);                                         /* a pure ACK */
-        CHECK(run(0, 1, len, 1011, &r) == DECIDE_REWRITE && rd32(pkt + 24) == s80.seq + TCPDPI_TLSREC_GROWTH);
+        len = mk(&s80, NULL, 0);                                          /* a pure ACK */
+        memcpy(copy, pkt, (size_t)len);
+        CHECK(run(v6, 1, len, 1011, &r) == DECIDE_PASS && !memcmp(copy, pkt, (size_t)len));
+        len = mk(&s80, pay, 200);                                         /* later data */
+        pkt[hl] = 0x17;                                                   /* application data, not a hello */
+        memcpy(copy, pkt, (size_t)len);
+        CHECK(run(v6, 1, len, 1012, &r) == DECIDE_PASS && !memcmp(copy, pkt, (size_t)len));
         a80.ack = s80.seq + TCPDPI_TLSREC_GROWTH;
-        len = mk(&a80, NULL, 0);
-        CHECK(run(0, 0, len, 1012, &r) == DECIDE_REWRITE && rd32(pkt + 28) == s80.seq);
+        len = mk(&a80, NULL, 0);                                          /* the server's ack */
+        memcpy(copy, pkt, (size_t)len);
+        CHECK(run(v6, 0, len, 1013, &r) == DECIDE_PASS && !memcmp(copy, pkt, (size_t)len));
+        /* 443 still gets the record split */
+        {
+            spec s443 = out_spec(v6);
+            len = mk(&s443, pay, 300);
+            CHECK(run(v6, 1, len, 1014, &r) == DECIDE_SEND && out.grew == !v6);
+        }
     }
     /* IPv6: never translated (a later application data segment) */
     {

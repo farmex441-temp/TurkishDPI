@@ -184,12 +184,11 @@ static void test_consumers(void) {
         CHECK(has(f, "tcp.Payload[0] == 79 and tcp.Payload[1] == 80") == o.exact);    /* "OP" of OPTIONS */
         CHECK(has(f, "ipv6.FlowLabel == 0") == (o.drop_rst && o.exact));
         CHECK(has(f, "tcp.Rst") == o.drop_rst);
-        /* tlsrec: every IPv4 segment of 443 (and, exact, of 80: a ClientHello
-         * sent there grows as well) */
-        CHECK(has(f, "(ip and tcp.SrcPort == 443)") == (o.tlsrec && !o.exact));
-        CHECK(has(f, "(ip and tcp.DstPort == 443)") == (o.tlsrec && !o.exact));
-        CHECK(has(f, "(ip and (tcp.DstPort == 443 or tcp.DstPort == 80)) or ") == (o.tlsrec && o.exact));
-        CHECK(has(f, "tcp.SrcPort == 80) and (ip") == (o.tlsrec && o.exact));
+        /* tlsrec: every IPv4 segment of 443 only (decide.c splits records
+         * only there; a ClientHello to 80 is cut without the split) */
+        CHECK(has(f, "(ip and tcp.SrcPort == 443)") == o.tlsrec);
+        CHECK(has(f, "(ip and tcp.DstPort == 443)") == o.tlsrec);
+        CHECK(!has(f, "(ip and (tcp.DstPort == 443 or tcp.DstPort == 80))") && !has(f, "tcp.SrcPort == 80) and (ip"));
     }
     /* the longest exact filter fits too, and a short buffer never overflows */
     set_opts(&o, 1023);

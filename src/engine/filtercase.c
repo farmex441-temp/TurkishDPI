@@ -64,7 +64,8 @@ static const desc_t CASES[] = {
     { "http-body",    OUT, TCPF(0x18), 0, 0, 0, 80, 128, 1, 1, 7, PAY_TEXT, "name=value&other=1" },
     /* a ClientHello to port 80: desynced like one to 443 (proto_inspect) */
     { "tls-on-80",    OUT, TCPF(0x18), 0, 0, 0, 80, 128, 1, 0x4249, 0x12345, PAY_HELLO, NULL },
-    /* later segments of such a connection (with tlsrec their numbers move) */
+    /* later segments of such a connection: never read (no record split on
+     * port 80, so nothing to translate) */
     { "appdata-out-80", OUT, TCPF(0x18), 0, 0, 0, 80, 128, 1, 0x424c, 0x12345, PAY_APPDATA, NULL },
     { "ack-in-80",    IN, TCPF(0x10), 0, 0, 80, 0, 52, 1, 0x1115, 0x777, PAY_NONE, NULL },
     /* an HTTP request line after the end the IP header gives: not payload */
@@ -281,8 +282,8 @@ int filtercase_expected(const uint8_t *pkt, int len, const filtercase_info *info
             proto_info pi;
             int rec = plen >= 6 && p[1] == 3;
             if (dport != 443 && dport != 80) return 0;
-            /* sequence translation: a ClientHello to 443 or 80 may grow */
-            if ((dport == 443 || o->exact) && o->tlsrec && !v6) return 1;
+            /* sequence translation (the record split only on 443) */
+            if (dport == 443 && o->tlsrec && !v6) return 1;
             if (!o->exact)                                            /* the 2.0.2 filter */
                 return dport == 80 ? plen > 0 : rec && (p[0] == 22 || (decoy && p[0] == 21));
             proto_inspect(p, (size_t)(plen > 0 ? plen : 0), &pi);
@@ -292,7 +293,7 @@ int filtercase_expected(const uint8_t *pkt, int len, const filtercase_info *info
             return dport == 443 && decoy && rec && p[0] == 21;        /* decoy-hurt watch */
         }
         if (sport != 443 && sport != 80) return 0;
-        if (o->tlsrec && !v6 && (sport == 443 || o->exact)) return 1; /* ack translation */
+        if (o->tlsrec && !v6 && sport == 443) return 1;               /* ack translation */
         if (o->drop_rst && (flags & 0x04) &&
             (!o->exact || (v6 ? tcpdpi_is_injected_rst6(pkt, len) : tcpdpi_is_injected_rst4(pkt, len))))
             return 1;                                                 /* forged resets */

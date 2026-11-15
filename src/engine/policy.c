@@ -69,8 +69,8 @@ int policy_build_filter(char *f, size_t cap, const policy_filter_opts *o) {
      *   SYN-ACK in               the hop table, read only for a decoy's TTL
      *                            (--autottl with TCP decoys or UDP decoys)
      *   TLS alert in             the decoy-hurt watch: only with decoys
-     *   every IPv4 443/80 in/out the tlsrec translation (2.0.2: 443 only,
-     *                            so a ClientHello to 80 that grew lost it) */
+     *   every IPv4 443 in/out    the tlsrec translation (decide.c applies
+     *                            the record split only on 443) */
     int decoy;
     if (!f || !o) return -1;
     decoy = !o->no_decoy;
@@ -81,8 +81,7 @@ int policy_build_filter(char *f, size_t cap, const policy_filter_opts *o) {
     /* exact: a ClientHello to 443 or 80 (proto_inspect desyncs one on either
      * port; the 2.0.2 filter took every port-80 segment with payload) */
     tb_add(&t, "(outbound and !loopback and tcp and (%s%s or %s))",
-           !o->tlsrec ? "" : o->exact ? "(ip and (tcp.DstPort == 443 or tcp.DstPort == 80)) or "
-                                      : "(ip and tcp.DstPort == 443) or ",
+           o->tlsrec ? "(ip and tcp.DstPort == 443) or " : "",
            o->exact ? (decoy ? "(tcp.PayloadLength >= 6 and tcp.Payload[1] == 3 and ((tcp.Payload[0] == 22 and "
                                "tcp.Payload[5] == 1 and (tcp.DstPort == 443 or tcp.DstPort == 80)) or "
                                "(tcp.DstPort == 443 and tcp.Payload[0] == 21)))"
@@ -114,9 +113,7 @@ int policy_build_filter(char *f, size_t cap, const policy_filter_opts *o) {
     /* inbound: forged resets, SYN-ACKs (hop distance), TLS alerts, and the
      * acknowledgements of a connection whose record was split */
     tb_init(&sub, subbuf, sizeof(subbuf));
-    /* exact: the translation also runs for a ClientHello sent to port 80
-     * (the outer clause already limits this to source ports 443 and 80) */
-    if (o->tlsrec) tb_add(&sub, o->exact ? "ip" : "(ip and tcp.SrcPort == 443)");
+    if (o->tlsrec) tb_add(&sub, "(ip and tcp.SrcPort == 443)");
     /* exact: only what tcpdpi_is_injected_rst4/6 can call forged - no
      * payload; IPv4 an IP id in the injector's small window, except id 0
      * with DF (a real Linux reset); IPv6 a zero flow label */
