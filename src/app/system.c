@@ -762,75 +762,195 @@ int sys_autostart_plan(int copy_ok, int existing, unsigned long long existing_ve
     return task == AS_TASK_NONE ? AS_PLAN_NONE : AS_PLAN_DELETE;
 }
 
-/* XML text between <tag> and </tag> (the first one), entities resolved and
- * outer white space / quotes removed; 0 when absent or too long. */
-static int xml_value(const wchar_t *x, const wchar_t *tag, wchar_t *out, size_t cap) {
-    wchar_t open[32], close[32];
-    const wchar_t *a, *b;
-    size_t o = 0;
-    if (!wfmt(open, 32, L"<%ls>", tag) || !wfmt(close, 32, L"</%ls>", tag)) return 0;
-    if (!(a = wcsstr(x, open))) return 0;
-    a += wcslen(open);
-    if (!(b = wcsstr(a, close))) return 0;
-    while (a < b && iswspace(*a)) a++;
-    while (b > a && iswspace(b[-1])) b--;
+/* ---------- what the logon task runs ----------
+ * A strict allow-list over the task XML: anything it does not recognise is
+ * "not ours". A tiny tokenizer over the element tags; every rule is checked
+ * in one place in task_kind_wide. */
+
+typedef struct {
+    const wchar_t *name;     /* element name (not terminated) */
+    size_t nlen;
+    int end, empty, attrs;   /* </x>, <x/>, carries any attribute */
+    size_t lt, after;        /* index of '<', index after '>' */
+} xtag;
+
+static int xml_name_char(wchar_t c) {
+    return (c >= L'a' && c <= L'z') || (c >= L'A' && c <= L'Z') || (c >= L'0' && c <= L'9') ||
+           c == L'_' || c == L':' || c == L'-' || c == L'.';
+}
+
+static int xml_space(wchar_t c) {
+    return c == L' ' || c == L'\t' || c == L'\r' || c == L'\n';
+}
+
+/* The tag starting at x[i] == '<'. 1 parsed, 0 not a plain element tag. A
+ * '<' never occurs inside an attribute value or text in well-formed XML
+ * (comments, CDATA and processing instructions are refused beforehand), so
+ * every '<' starts a tag. */
+static int xml_tag(const wchar_t *x, size_t n, size_t i, xtag *t) {
+    size_t j = i + 1;
+    ZeroMemory(t, sizeof(*t));
+    t->lt = i;
+    if (j < n && x[j] == L'/') { t->end = 1; j++; }
+    t->name = x + j;
+    while (j < n && xml_name_char(x[j])) j++;
+    t->nlen = (size_t)(x + j - t->name);
+    if (!t->nlen) return 0;
+    for (; j < n && x[j] != L'>'; j++) {
+        if (xml_space(x[j])) continue;
+        if (x[j] == L'/' && j + 1 < n && x[j + 1] == L'>' && !t->end) { t->empty = 1; continue; }
+        if (t->end) return 0;   /* nothing but white space in an end tag */
+        t->attrs = 1;
+    }
+    if (j >= n) return 0;
+    t->after = j + 1;
+    return 1;
+}
+
+static int xml_is(const xtag *t, const wchar_t *name) {
+    size_t l = wcslen(name);
+    return t->nlen == l && !wcsncmp(t->name, name, l);   /* case-sensitive, as the schema */
+}
+
+/* Text x[a..b): the five predefined entities resolved (any other entity: 0),
+ * surrounding XML white space removed, then one pair of double quotes. */
+static int xml_text(const wchar_t *x, size_t a, size_t b, wchar_t *out, size_t cap, int unquote) {
+    static const struct { const wchar_t *e; wchar_t c; } ENT[] = {
+        { L"&amp;", L'&' }, { L"&lt;", L'<' }, { L"&gt;", L'>' }, { L"&quot;", L'"' }, { L"&apos;", L'\'' },
+    };
+    size_t o = 0, s = 0;
     while (a < b) {
-        static const struct { const wchar_t *e; wchar_t c; } ENT[] = {
-            { L"&amp;", L'&' }, { L"&lt;", L'<' }, { L"&gt;", L'>' }, { L"&quot;", L'"' }, { L"&apos;", L'\'' },
-        };
-        wchar_t c = *a;
+        wchar_t c = x[a];
         size_t step = 1;
         if (c == L'&') {
             size_t k;
             for (k = 0; k < sizeof(ENT) / sizeof(ENT[0]); k++) {
                 size_t l = wcslen(ENT[k].e);
-                if ((size_t)(b - a) >= l && !wcsncmp(a, ENT[k].e, l)) { c = ENT[k].c; step = l; break; }
+                if (b - a >= l && !wcsncmp(x + a, ENT[k].e, l)) { c = ENT[k].c; step = l; break; }
             }
-            if (k == sizeof(ENT) / sizeof(ENT[0])) return 0;   /* numeric or unknown entity: not ours */
+            if (k == sizeof(ENT) / sizeof(ENT[0])) return 0;   /* numeric or other entity */
         }
         if (o + 1 >= cap) return 0;
         out[o++] = c;
         a += step;
     }
     out[o] = 0;
-    if (o >= 2 && out[0] == L'"' && out[o - 1] == L'"') {   /* a quoted command */
-        memmove(out, out + 1, (o - 2) * sizeof(wchar_t));
-        out[o - 2] = 0;
-    }
+    while (s < o && xml_space(out[s])) s++;
+    while (o > s && xml_space(out[o - 1])) o--;
+    if (unquote && o - s >= 2 && out[s] == L'"' && out[o - 1] == L'"') { s++; o--; }
+    memmove(out, out + s, (o - s) * sizeof(wchar_t));
+    out[o - s] = 0;
     return 1;
 }
 
-static size_t count_of(const wchar_t *x, const wchar_t *s) {
-    size_t n = 0;
-    for (const wchar_t *p = x; (p = wcsstr(p, s)) != NULL; p += wcslen(s)) n++;
-    return n;
-}
+#define XML_MAX_DEPTH 32
 
-/* The decoded task XML (wide): does its one action run installed_exe? */
-static int task_kind_wide(const wchar_t *x, const wchar_t *installed_exe) {
+/*
+ * x[0..n): the decoded task XML. PROTECTED only when ALL of these hold:
+ *  - no NUL before n; no comment, CDATA, DOCTYPE, ENTITY or processing
+ *    instruction other than one leading "<?xml ...?>";
+ *  - every tag parses and the tags nest properly;
+ *  - exactly one Actions element, a child of the root Task element; it has
+ *    exactly one child element: an Exec without attributes; no other Exec,
+ *    ComHandler, SendEmail or ShowMessage element anywhere;
+ *  - the Exec's children: exactly one Command, at most one Arguments, at
+ *    most one WorkingDirectory - each without attributes and holding text
+ *    only. WorkingDirectory does not matter for our exe: its static imports
+ *    are KnownDLLs/System32, WinDivert.dll is loaded from the exe's own
+ *    folder with pinned hashes, and every other dynamic load goes through
+ *    load_system_dll (System32);
+ *  - the Command text (five predefined entities only, white space and one
+ *    pair of quotes trimmed) is installed_exe, compared case-insensitively;
+ *    the Arguments text is empty or exactly "--tray".
+ * Tag names are compared case-sensitively. UNREADABLE when there is no
+ * Actions element or no Command at all; otherwise ELSEWHERE.
+ */
+static int task_kind_wide(const wchar_t *x, size_t n, const wchar_t *installed_exe) {
+    const xtag *stack[XML_MAX_DEPTH];
+    xtag tags[XML_MAX_DEPTH];          /* the open elements' tags */
+    xtag t, cmd_open, args_open;
+    size_t i = 0, depth = 0;
+    int actions = 0, actions_children = 0, execs = 0, commands = 0, arguments = 0, workdirs = 0;
+    int have_cmd = 0, have_args = 0;
     wchar_t cmd[MAX_PATH * 2], args[64];
-    if (!wcsstr(x, L"<Task") || !wcsstr(x, L"<Actions")) return AS_TASK_UNREADABLE;
-    /* exactly one action, and it is an Exec (no COM handler, mail, message) */
-    if (count_of(x, L"<Exec>") != 1 || wcsstr(x, L"<ComHandler") || wcsstr(x, L"<SendEmail") ||
-        wcsstr(x, L"<ShowMessage"))
-        return AS_TASK_ELSEWHERE;
-    if (!xml_value(x, L"Command", cmd, sizeof(cmd) / sizeof(cmd[0]))) return AS_TASK_UNREADABLE;
-    if (_wcsicmp(cmd, installed_exe) != 0) return AS_TASK_ELSEWHERE;
-    if (wcsstr(x, L"<Arguments>")) {
-        if (!xml_value(x, L"Arguments", args, sizeof(args) / sizeof(args[0]))) return AS_TASK_ELSEWHERE;
-        if (args[0] && wcscmp(args, L"--tray") != 0) return AS_TASK_ELSEWHERE;
+    ZeroMemory(&cmd_open, sizeof(cmd_open));
+    ZeroMemory(&args_open, sizeof(args_open));
+    args[0] = 0;
+    if (wcslen(x) != n) return AS_TASK_ELSEWHERE;           /* a NUL inside */
+    if (i < n && x[i] == 0xFEFF) i++;
+    while (i < n && xml_space(x[i])) i++;
+    if (n - i >= 5 && !wcsncmp(x + i, L"<?xml", 5)) {
+        const wchar_t *e = wcsstr(x + i, L"?>");
+        if (!e) return AS_TASK_UNREADABLE;
+        for (size_t k = i + 1; x + k < e; k++)
+            if (x[k] == L'<' || x[k] == L'>') return AS_TASK_ELSEWHERE;   /* a malformed declaration */
+        i = (size_t)(e - x) + 2;
     }
+    for (; i < n; i++) {
+        const xtag *parent;
+        if (x[i] != L'<') continue;
+        if (i + 1 < n && (x[i + 1] == L'!' || x[i + 1] == L'?')) return AS_TASK_ELSEWHERE;
+        if (!xml_tag(x, n, i, &t)) return AS_TASK_ELSEWHERE;
+        i = t.after - 1;
+        parent = depth ? stack[depth - 1] : NULL;
+        if (t.end) {
+            if (!parent || parent->nlen != t.nlen || wcsncmp(parent->name, t.name, t.nlen)) return AS_TASK_ELSEWHERE;
+            /* the text of a Command / Arguments ends here (text only: checked below) */
+            if (xml_is(&t, L"Command") && depth >= 2 && xml_is(stack[depth - 2], L"Exec")) {
+                if (!xml_text(x, cmd_open.after, t.lt, cmd, sizeof(cmd) / sizeof(cmd[0]), 1)) return AS_TASK_ELSEWHERE;
+                have_cmd = 1;
+            } else if (xml_is(&t, L"Arguments") && depth >= 2 && xml_is(stack[depth - 2], L"Exec")) {
+                if (!xml_text(x, args_open.after, t.lt, args, sizeof(args) / sizeof(args[0]), 0)) return AS_TASK_ELSEWHERE;
+                have_args = 1;
+            }
+            depth--;
+            continue;
+        }
+        /* a start tag */
+        if (xml_is(&t, L"Exec")) execs++;
+        if (xml_is(&t, L"ComHandler") || xml_is(&t, L"SendEmail") || xml_is(&t, L"ShowMessage"))
+            return AS_TASK_ELSEWHERE;
+        if (xml_is(&t, L"Actions")) {
+            actions++;
+            if (t.empty || depth != 1 || !xml_is(stack[0], L"Task")) return AS_TASK_ELSEWHERE;
+        }
+        if (parent && xml_is(parent, L"Actions")) {
+            actions_children++;
+            if (!xml_is(&t, L"Exec") || t.attrs || t.empty) return AS_TASK_ELSEWHERE;
+        }
+        if (parent && xml_is(parent, L"Exec")) {
+            if (t.attrs || t.empty) return AS_TASK_ELSEWHERE;
+            if (xml_is(&t, L"Command")) { commands++; cmd_open = t; }
+            else if (xml_is(&t, L"Arguments")) { arguments++; args_open = t; }
+            else if (xml_is(&t, L"WorkingDirectory")) workdirs++;
+            else return AS_TASK_ELSEWHERE;
+        }
+        /* text only inside the Exec's children */
+        if (parent && depth >= 2 && xml_is(stack[depth - 2], L"Exec")) return AS_TASK_ELSEWHERE;
+        if (t.empty) continue;
+        if (depth >= XML_MAX_DEPTH) return AS_TASK_UNREADABLE;
+        tags[depth] = t;
+        stack[depth] = &tags[depth];
+        depth++;
+    }
+    if (depth) return AS_TASK_ELSEWHERE;                     /* unclosed elements */
+    if (!actions || !commands) return AS_TASK_UNREADABLE;
+    if (actions != 1 || actions_children != 1 || execs != 1 || commands != 1 || arguments > 1 || workdirs > 1 ||
+        !have_cmd || (arguments && !have_args))
+        return AS_TASK_ELSEWHERE;
+    if (_wcsicmp(cmd, installed_exe) != 0) return AS_TASK_ELSEWHERE;
+    if (args[0] && wcscmp(args, L"--tray") != 0) return AS_TASK_ELSEWHERE;
     return AS_TASK_PROTECTED;
 }
 
 /*
  * What the logon task runs, from `schtasks /Query /XML` output (raw bytes):
- * AS_TASK_PROTECTED when its single Exec action is installed_exe (full path,
- * case-insensitive, optionally quoted) with no arguments or only "--tray";
- * AS_TASK_ELSEWHERE for anything else; AS_TASK_UNREADABLE when no command can
- * be found. UTF-16 (BOM) or single-byte text: schtasks writes the console
- * code page when redirected, so both the OEM and the ANSI code page are tried
- * - a path that matches in neither counts as elsewhere.
+ * AS_TASK_PROTECTED only by the rules of task_kind_wide (its single action
+ * runs installed_exe with no arguments or "--tray"); AS_TASK_UNREADABLE when
+ * no command can be found; AS_TASK_ELSEWHERE for everything else. UTF-16
+ * (BOM) or single-byte text: schtasks writes the console code page when
+ * redirected, so both the OEM and the ANSI code page are tried - a path that
+ * matches in neither counts as elsewhere.
  */
 int sys_task_command_kind(const char *xml, size_t len, const wchar_t *installed_exe) {
     static wchar_t w[32768];   /* controller thread only */
@@ -842,7 +962,7 @@ int sys_task_command_kind(const char *xml, size_t len, const wchar_t *installed_
         if (n >= sizeof(w) / sizeof(w[0])) return AS_TASK_UNREADABLE;
         memcpy(w, xml + 2, n * 2);
         w[n] = 0;
-        return task_kind_wide(w, installed_exe);
+        return task_kind_wide(w, n, installed_exe);
     }
     if (len >= sizeof(w) / sizeof(w[0])) return AS_TASK_UNREADABLE;
     for (int i = 0; i < 2; i++) {
@@ -850,12 +970,13 @@ int sys_task_command_kind(const char *xml, size_t len, const wchar_t *installed_
         int k;
         if (n <= 0) continue;
         w[n] = 0;
-        k = task_kind_wide(w, installed_exe);
+        k = task_kind_wide(w, (size_t)n, installed_exe);
         if (k == AS_TASK_PROTECTED) return k;
         if (k == AS_TASK_ELSEWHERE) best = k;
     }
     return best;
 }
+
 
 
 /*
