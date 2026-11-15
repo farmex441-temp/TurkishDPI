@@ -6,6 +6,12 @@
  * fake resolvers for the block-page learning (all queries at once, one
  * deadline, workers that outlive the call) and typed host names with Turkish
  * letters, including every input length around the limits.
+ * Cancellation (probe_cancel): HTTPS against a loopback TCP server that
+ * accepts and never answers (TLS never completes) or resets at once, the
+ * DNS probe against a silent fake, the learning with hanging resolvers and
+ * the site facts - each must return PROBE_CANCELLED shortly after the signal,
+ * also when the signal races with every phase and with completion (looped
+ * a thousand times; run it under ASan), with every request context freed.
  *
  * Timing: nothing here depends on a thread finishing within a small window.
  * The fake sleeps are short, the bounds are several times wider than the
@@ -567,10 +573,429 @@ static void test_names(void) {
     test_sweep();
 }
 
+/* ------------------------- cancellation ------------------------- */
+
+/*
+ * A loopback TCP server for the HTTPS probes: mode TCP_HOLD accepts and never
+ * answers (the TLS handshake never completes, like a dead or black-holed
+ * site), TCP_RESET accepts and resets at once (a fast failure, like an
+ * injected RST). It counts the connections it accepted.
+ */
+enum { TCP_HOLD, TCP_RESET };
+
+typedef struct {
+    SOCKET ls;
+    unsigned short port;
+    int mode;
+    volatile LONG accepted, stop;
+    SOCKET held[256];
+    int nheld;
+} tcpsrv_t;
+
+static DWORD WINAPI tcp_server(LPVOID p) {
+    tcpsrv_t *v = (tcpsrv_t *)p;
+    while (!v->stop) {
+        fd_set r;
+        struct timeval tv = { 0, 20000 };
+        SOCKET c;
+        FD_ZERO(&r); FD_SET(v->ls, &r);
+        if (select(0, &r, NULL, NULL, &tv) != 1) continue;
+        c = accept(v->ls, NULL, NULL);
+        if (c == INVALID_SOCKET) continue;
+        InterlockedIncrement(&v->accepted);
+        /* forget held connections the client has closed (EOF or reset) */
+        for (int i = 0; i < v->nheld; i++) {
+            char buf[2048];
+            u_long nb = 1;
+            int n;
+            ioctlsocket(v->held[i], FIONBIO, &nb);
+            n = recv(v->held[i], buf, sizeof(buf), 0);
+            if (n == 0 || (n < 0 && WSAGetLastError() != WSAEWOULDBLOCK)) {
+                closesocket(v->held[i]);
+                v->held[i--] = v->held[--v->nheld];
+            }
+        }
+        if (v->mode == TCP_RESET || v->nheld >= 256) {
+            struct linger lg = { 1, 0 };                /* close with RST */
+            setsockopt(c, SOL_SOCKET, SO_LINGER, (const char *)&lg, sizeof(lg));
+            closesocket(c);
+        } else {
+            v->held[v->nheld++] = c;                    /* never answered */
+        }
+    }
+    for (int i = 0; i < v->nheld; i++) closesocket(v->held[i]);
+    v->nheld = 0;
+    return 0;
+}
+
+static HANDLE tcp_start(tcpsrv_t *v, int mode) {
+    struct sockaddr_in a;
+    int l = (int)sizeof(a);
+    memset(v, 0, sizeof(*v));
+    v->mode = mode;
+    v->ls = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    memset(&a, 0, sizeof(a));
+    a.sin_family = AF_INET;
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    bind(v->ls, (struct sockaddr *)&a, sizeof(a));
+    listen(v->ls, SOMAXCONN);
+    getsockname(v->ls, (struct sockaddr *)&a, &l);
+    v->port = ntohs(a.sin_port);
+    probe_test_https_port(v->port);
+    return CreateThread(NULL, 0, tcp_server, v, 0, NULL);
+}
+
+static void tcp_stop(tcpsrv_t *v, HANDLE th) {
+    InterlockedExchange(&v->stop, 1);
+    WaitForSingleObject(th, 5000);
+    CloseHandle(th);
+    closesocket(v->ls);
+    probe_test_https_port(0);
+}
+
+static LONGLONG qpc(void) { LARGE_INTEGER t; QueryPerformanceCounter(&t); return t.QuadPart; }
+static double qms(LONGLONG a, LONGLONG b) {
+    LARGE_INTEGER f; QueryPerformanceFrequency(&f);
+    return (double)(b - a) * 1000.0 / (double)f.QuadPart;
+}
+
+/* Sets the cancel signal after `delay_us` microseconds (busy wait: Sleep's
+ * 15 ms granularity would never hit the early phases), records when. */
+typedef struct { LONG delay_us; volatile LONGLONG at; } canceller_t;
+
+static DWORD WINAPI canceller(LPVOID p) {
+    canceller_t *c = (canceller_t *)p;
+    LARGE_INTEGER f;
+    LONGLONG end;
+    QueryPerformanceFrequency(&f);
+    end = qpc() + (LONGLONG)c->delay_us * f.QuadPart / 1000000;
+    if (c->delay_us >= 20000) Sleep((DWORD)(c->delay_us / 1000) - 10);
+    while (qpc() < end) YieldProcessor();
+    c->at = qpc();
+    probe_cancel();
+    return 0;
+}
+
+static HANDLE cancel_after(canceller_t *c, LONG delay_us) {
+    c->delay_us = delay_us;
+    c->at = 0;
+    return CreateThread(NULL, 0, canceller, c, 0, NULL);
+}
+
+static void cancel_join(HANDLE th) {
+    WaitForSingleObject(th, INFINITE);
+    CloseHandle(th);
+}
+
+/* All request contexts freed (WinHTTP's HANDLE_CLOSING came for each). */
+static int live_requests_drain(void) {
+    for (int i = 0; i < 300 && probe_test_live_requests() != 0; i++) Sleep(10);
+    return probe_test_live_requests() == 0;
+}
+
+static void test_retry_rule(void) {
+    CHECK(!probe_retry_worth(ERROR_WINHTTP_TIMEOUT, 4000));
+    CHECK(!probe_retry_worth(ERROR_WINHTTP_OPERATION_CANCELLED, 4000));
+    CHECK(probe_retry_worth(ERROR_WINHTTP_CONNECTION_ERROR, PROBE_RETRY_MIN_LEFT_MS));
+    CHECK(!probe_retry_worth(ERROR_WINHTTP_CONNECTION_ERROR, PROBE_RETRY_MIN_LEFT_MS - 1));
+    CHECK(probe_retry_worth(ERROR_WINHTTP_CANNOT_CONNECT, 5000));
+    CHECK(probe_retry_worth(ERROR_WINHTTP_NAME_NOT_RESOLVED, 3000));
+    CHECK(probe_retry_worth(ERROR_WINHTTP_SECURE_FAILURE, 3000));
+    CHECK(!probe_retry_worth(ERROR_WINHTTP_CONNECTION_ERROR, 0));
+}
+
+static void test_https_deadline(void) {
+    tcpsrv_t v;
+    HANDLE th;
+    const wchar_t *h[1] = { L"127.0.0.1" };
+    int ok[1], ms[1], r;
+    LONGLONG t0;
+    double took;
+
+    /* a site that never answers: ONE attempt, ends at the round's deadline */
+    th = tcp_start(&v, TCP_HOLD);
+    t0 = qpc();
+    r = probe_https_many(h, 1, 800, ok, ms);
+    took = qms(t0, qpc());
+    printf("  https, never answers (800 ms round): %d, %.0f ms, %ld connection(s)\n", r, took, (long)v.accepted);
+    CHECK(r == 0 && ok[0] == 0 && ms[0] == -1);
+    CHECK(took >= 700 && took < 2500);               /* the deadline, not twice it */
+    CHECK(v.accepted == 1);                           /* no retry after a time-out */
+    tcp_stop(&v, th);
+
+    /* reset at once: a fast failure is tried a second time within the round */
+    th = tcp_start(&v, TCP_RESET);
+    t0 = qpc();
+    r = probe_https_many(h, 1, 5000, ok, ms);
+    took = qms(t0, qpc());
+    printf("  https, reset at once: %d, %.0f ms, %ld connection(s)\n", r, took, (long)v.accepted);
+    CHECK(r == 0 && took < 4000);
+    CHECK(v.accepted == 2);
+    tcp_stop(&v, th);
+
+    /* nothing listens: refused, retried, both fast */
+    {
+        tcpsrv_t dead;
+        HANDLE dth = tcp_start(&dead, TCP_HOLD);
+        unsigned short port = dead.port;
+        tcp_stop(&dead, dth);                         /* the port is free again: refused */
+        probe_test_https_port(port);
+        t0 = qpc();
+        r = probe_https_many(h, 1, 5000, ok, ms);
+        took = qms(t0, qpc());
+        /* (Windows retries a refused loopback SYN for about 2 s) */
+        printf("  https, refused: %d, %.0f ms\n", r, took);
+        CHECK(r == 0 && took < 6500);                 /* within the round's deadline */
+        probe_test_https_port(0);
+    }
+    CHECK(live_requests_drain());
+}
+
+static void test_https_cancel(void) {
+    tcpsrv_t v;
+    HANDLE th, ct;
+    canceller_t c;
+    const wchar_t *h[3] = { L"127.0.0.1", L"127.0.0.1", L"127.0.0.1" };
+    int ok[3], ms[3], r, bad = 0, nc = 0, nf = 0;
+    double worst = 0;
+    DWORD hc0 = 0, hc1 = 0;
+    LONGLONG t0;
+
+    th = tcp_start(&v, TCP_HOLD);
+    /* the signal already set: nothing is even tried */
+    probe_cancel();
+    t0 = qpc();
+    r = probe_https_many(h, 3, 5000, ok, ms);
+    CHECK(r == PROBE_CANCELLED && qms(t0, qpc()) < 500 && ok[0] == 0 && ms[0] == -1);
+    CHECK(probe_https(h[0], 5000) == PROBE_CANCELLED);
+    Sleep(50);
+    CHECK(v.accepted == 0);
+    probe_cancel_reset();
+    CHECK(!probe_cancelled());
+
+    /* a cancel in the middle of a round on hosts that never answer */
+    ct = cancel_after(&c, 300000);
+    t0 = qpc();
+    r = probe_https_many(h, 3, 5000, ok, ms);
+    {
+        double after = qms(c.at, qpc());
+        cancel_join(ct);
+        printf("  https cancelled after %.0f ms: returned %.1f ms after the signal\n", qms(t0, c.at), after);
+        CHECK(r == PROBE_CANCELLED && after < 1000);
+    }
+    probe_cancel_reset();
+    CHECK(live_requests_drain());
+
+    /* warm-up done: count handles, then race the cancel with every phase
+     * (thread start, handle creation, connect, TLS) many times */
+    GetProcessHandleCount(GetCurrentProcess(), &hc0);
+    for (int i = 0; i < 1000; i++) {
+        ct = cancel_after(&c, (LONG)((i * 7919u) % 15000u));    /* 0..15 ms, spread */
+        r = probe_https_many(h, 1 + i % 3, 5000, ok, ms);
+        {
+            LONGLONG tr = qpc();
+            double after;
+            cancel_join(ct);
+            after = qms(c.at, tr);                    /* negative: it returned before the signal */
+            if (r != PROBE_CANCELLED) bad++;
+            if (after > worst) worst = after;
+        }
+        probe_cancel_reset();
+    }
+    printf("  https cancel race (hold): %d rounds, %d not cancelled, worst %.1f ms after the signal\n",
+           1000, bad, worst);
+    CHECK(bad == 0);
+    CHECK(worst < 1000);
+    tcp_stop(&v, th);
+
+    /* the same against fast failures: cancel races with the completion of
+     * the failure and the retry */
+    th = tcp_start(&v, TCP_RESET);
+    bad = 0;
+    for (int i = 0; i < 1000; i++) {
+        ct = cancel_after(&c, (LONG)((i * 7919u) % 8000u));
+        r = probe_https_many(h, 1 + i % 3, 5000, ok, ms);
+        cancel_join(ct);
+        if (r == PROBE_CANCELLED) nc++;
+        else if (r == 0) nf++;
+        else bad++;
+        probe_cancel_reset();
+    }
+    printf("  https cancel race (reset): %d cancelled, %d failed first, %d wrong\n", nc, nf, bad);
+    CHECK(bad == 0 && nc + nf == 1000);
+    tcp_stop(&v, th);
+
+    CHECK(live_requests_drain());
+    Sleep(200);
+    GetProcessHandleCount(GetCurrentProcess(), &hc1);
+    printf("  handles before the races %lu, after %lu, request contexts alive %ld\n", hc0, hc1,
+           probe_test_live_requests());
+    /* Our own handles per request (its event, the worker thread) are gone:
+     * every context was freed (above). The process count still grows by
+     * about one per round: WinHTTP's own idle connection objects, which it
+     * releases about two minutes later (measured: +300 after 300 rounds,
+     * back below the start 150 s later; the synchronous code before this
+     * change grew by two per round). So only a bound well under that. */
+    CHECK(hc1 <= hc0 + 2 * 2000 + 100);
+}
+
+static void test_dns_cancel(void) {
+    srv_t v;
+    HANDLE th, ct;
+    canceller_t c;
+    unsigned long a[16];
+    int n = 7, ms, bad = 0;
+    double worst = 0;
+    LONGLONG t0;
+
+    th = srv_start(&v, M_SILENT);
+    probe_cancel();
+    t0 = qpc();
+    CHECK(probe_dns_ms("127.0.0.1", v.port, "example.com", 2000, a, &n) == PROBE_CANCELLED && n == 0);
+    CHECK(probe_dns("127.0.0.1", v.port, "example.com", 2000) == PROBE_CANCELLED);
+    CHECK(qms(t0, qpc()) < 200);
+    probe_cancel_reset();
+
+    ct = cancel_after(&c, 200000);
+    ms = probe_dns_ms("127.0.0.1", v.port, "example.com", 3000, a, &n);
+    {
+        double after = qms(c.at, qpc());
+        cancel_join(ct);
+        printf("  dns cancelled: returned %.1f ms after the signal\n", after);
+        CHECK(ms == PROBE_CANCELLED && n == 0 && after < 500);
+    }
+    probe_cancel_reset();
+    for (int i = 0; i < 1000; i++) {
+        ct = cancel_after(&c, (LONG)((i * 7919u) % 3000u));
+        ms = probe_dns_ms("127.0.0.1", v.port, "example.com", 3000, NULL, NULL);
+        {
+            LONGLONG tr = qpc();
+            double after;
+            cancel_join(ct);
+            after = qms(c.at, tr);
+            if (ms != PROBE_CANCELLED) bad++;
+            if (after > worst) worst = after;
+        }
+        probe_cancel_reset();
+    }
+    printf("  dns cancel race: 1000 rounds, %d wrong, worst %.1f ms\n", bad, worst);
+    CHECK(bad == 0 && worst < 500);
+    srv_stop(&v, th);
+
+    /* a normal server: cancel races with the answer (either result, nothing else) */
+    th = srv_start(&v, M_NORMAL);
+    bad = 0;
+    for (int i = 0; i < 1000; i++) {
+        ct = cancel_after(&c, (LONG)((i * 7919u) % 1500u));
+        ms = probe_dns_ms("127.0.0.1", v.port, "example.com", 3000, a, &n);
+        cancel_join(ct);
+        if (!(ms == PROBE_CANCELLED || (ms >= 1 && n == 1))) bad++;
+        probe_cancel_reset();
+    }
+    printf("  dns cancel vs answer: %d wrong\n", bad);
+    CHECK(bad == 0);
+    srv_stop(&v, th);
+}
+
+static volatile LONG g_hang_done;
+
+static int hang_sys(const char *name, unsigned long *ips, int max) {
+    (void)name; (void)max;
+    Sleep(1500);
+    ips[0] = ipn(1, 2, 3, 4);
+    InterlockedIncrement(&g_hang_done);
+    return 1;
+}
+
+static int hang_clean(const probe_clean_t *c, const char *name, unsigned long *ips, int max) {
+    (void)c; (void)name; (void)max;
+    ips[0] = ipn(5, 6, 7, 8);
+    return 1;
+}
+
+static void test_learn_cancel(void) {
+    static const char *const names[5] = { "a.example", "b.example", "c.example", "d.example", "e.example" };
+    probe_resolvers_t r;
+    char out[8][16];
+    HANDLE ct;
+    canceller_t c;
+    int n;
+    LONGLONG t0;
+
+    r.system_a = hang_sys; r.clean_a = hang_clean;
+    probe_cancel();
+    t0 = qpc();
+    n = probe_learn_block_ips_ex(&r, "9.9.9.9", 5353, names, 5, 6000, out, 8);
+    CHECK(n == PROBE_CANCELLED && qms(t0, qpc()) < 200);
+    probe_cancel_reset();
+    InterlockedExchange(&g_hang_done, 0);
+
+    ct = cancel_after(&c, 150000);
+    n = probe_learn_block_ips_ex(&r, "9.9.9.9", 5353, names, 5, 6000, out, 8);
+    {
+        double after = qms(c.at, qpc());
+        cancel_join(ct);
+        printf("  learning cancelled: %d, returned %.1f ms after the signal\n", n, after);
+        CHECK(n == PROBE_CANCELLED && after < 500);
+    }
+    probe_cancel_reset();
+    scribble();
+    Sleep(2500);                                      /* the abandoned workers finish on their own copies */
+    CHECK(g_hang_done == 5);
+}
+
+static void test_facts_cancel(void) {
+    srv_t v;
+    tcpsrv_t t;
+    HANDLE th, tt, ct;
+    canceller_t c;
+    diag_facts_t f;
+    int r, bad = 0;
+    double worst = 0;
+    LONGLONG t0;
+
+    th = srv_start(&v, M_SILENT);                     /* the clean resolver never answers */
+    tt = tcp_start(&t, TCP_HOLD);                     /* HTTPS never completes */
+    /* "localhost" is answered by Windows itself, without a network */
+    t0 = qpc();
+    r = probe_collect_facts(L"localhost", "127.0.0.1", v.port, NULL, 0, 400, &f);
+    printf("  facts, no cancel (400 ms): %d, %.0f ms, https %d, clean %d\n", r, qms(t0, qpc()), f.https_ok, f.clean_n);
+    CHECK(r == 0 && f.https_ok == 0 && f.clean_n == 0);
+
+    probe_cancel();
+    CHECK(probe_collect_facts(L"localhost", "127.0.0.1", v.port, NULL, 0, 4000, &f) == PROBE_CANCELLED);
+    probe_cancel_reset();
+
+    for (int i = 0; i < 150; i++) {
+        ct = cancel_after(&c, (LONG)(((i * 7919u) % 100u) * 1000u));
+        r = probe_collect_facts(L"localhost", "127.0.0.1", v.port, NULL, 0, 4000, &f);
+        {
+            LONGLONG tr = qpc();
+            double after;
+            cancel_join(ct);
+            after = qms(c.at, tr);
+            if (r != PROBE_CANCELLED) bad++;
+            if (after > worst) worst = after;
+        }
+        probe_cancel_reset();
+    }
+    printf("  facts cancel race: 150 rounds, %d wrong, worst %.1f ms after the signal\n", bad, worst);
+    CHECK(bad == 0 && worst < 1000);
+    tcp_stop(&t, tt);
+    srv_stop(&v, th);
+    CHECK(live_requests_drain());
+}
+
 int main(void) {
     WSADATA w;
     if (!sysdll_init()) { printf("sysdll_init failed\n"); return 2; }
     WSAStartup(MAKEWORD(2, 2), &w);
+    test_retry_rule();
+    test_https_deadline();
+    test_https_cancel();
+    test_dns_cancel();
+    test_learn_cancel();
+    test_facts_cancel();
     test_dns();
     test_ids();
     test_learn();

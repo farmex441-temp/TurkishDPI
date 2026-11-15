@@ -20,23 +20,47 @@
 #include "probe.h"
 #include "dnswire.h"
 
-typedef struct {
-    const wchar_t *host;
-    DWORD timeout_ms;
-    volatile LONG ok;
-    LONG ms;
-} https_job_t;
+/* ---------- cancellation ---------- */
 
-/*
- * Phase timestamps (QueryPerformanceCounter) collected by the WinHTTP status
- * callback. What we report as a site's latency is the connection set-up time
- * (TCP + TLS handshake): that is what a DPI tool can add or remove. DNS time
- * and the server's own time to build its page are left out, otherwise a slow
- * web server would look like a slow bypass.
- */
-typedef struct {
-    LONGLONG connecting, sending;
-} phase_t;
+/* The cancel signal: a manual-reset event, created once on first use. */
+static INIT_ONCE g_cancel_once = INIT_ONCE_STATIC_INIT;
+static HANDLE g_cancel_ev;
+
+static BOOL CALLBACK cancel_init(PINIT_ONCE o, PVOID p, PVOID *c) {
+    (void)o; (void)p; (void)c;
+    g_cancel_ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+    return TRUE;
+}
+
+static HANDLE cancel_event(void) {
+    InitOnceExecuteOnce(&g_cancel_once, cancel_init, NULL, NULL);
+    return g_cancel_ev;
+}
+
+void probe_cancel(void) {
+    HANDLE e = cancel_event();
+    if (e) SetEvent(e);
+}
+
+void probe_cancel_reset(void) {
+    HANDLE e = cancel_event();
+    if (e) ResetEvent(e);
+}
+
+int probe_cancelled(void) {
+    HANDLE e = cancel_event();
+    return e && WaitForSingleObject(e, 0) == WAIT_OBJECT_0;
+}
+
+/* Waits for h or the cancel signal, ms at most: WAIT_OBJECT_0 (h),
+ * WAIT_OBJECT_0 + 1 (cancelled) or anything else (time-out, failure). */
+static DWORD wait_or_cancel(HANDLE h, DWORD ms) {
+    HANDLE w[2];
+    w[0] = h;
+    w[1] = cancel_event();
+    if (!w[1]) return WaitForSingleObject(h, ms);
+    return WaitForMultipleObjects(2, w, FALSE, ms);
+}
 
 static LONGLONG qpc_now(void) {
     LARGE_INTEGER t;
@@ -44,116 +68,297 @@ static LONGLONG qpc_now(void) {
     return t.QuadPart;
 }
 
-static void CALLBACK status_cb(HINTERNET h, DWORD_PTR ctx, DWORD status, LPVOID info, DWORD len) {
-    phase_t *p = (phase_t *)ctx;
-    (void)h; (void)info; (void)len;
-    if (!p) return;
-    if (status == WINHTTP_CALLBACK_STATUS_CONNECTING_TO_SERVER && !p->connecting)
-        p->connecting = qpc_now();
-    else if (status == WINHTTP_CALLBACK_STATUS_SENDING_REQUEST && !p->sending)
-        p->sending = qpc_now();
+static LONGLONG qpc_freq(void) {
+    LARGE_INTEGER f;
+    QueryPerformanceFrequency(&f);
+    return f.QuadPart;
 }
 
-/* Returns the connection set-up time in ms (>= 1), or -1 on failure. */
-static int https_once(const wchar_t *host, DWORD timeout_ms) {
-    int ok = 0;
-    LONGLONG t0 = qpc_now();
-    LARGE_INTEGER freq;
-    phase_t ph = { 0, 0 };
-    HINTERNET s = NULL, c = NULL, r = NULL;
+/* ms from now until deadline (0 when passed) */
+static DWORD ms_until(LONGLONG deadline) {
+    LONGLONG now = qpc_now(), f = qpc_freq();
+    if (now >= deadline) return 0;
+    return (DWORD)((deadline - now) * 1000 / f);
+}
 
-    QueryPerformanceFrequency(&freq);
+/* ---------- HTTPS probes ---------- */
+
+/*
+ * One request context per attempt, on the heap. WinHTTP runs in asynchronous
+ * mode: the worker thread that opened the handles is the only one that ever
+ * calls WinHTTP on them and the only one that closes them - it waits for a
+ * completion, the round's deadline or the cancel signal, then closes the
+ * request handle itself, which aborts whatever is still in flight. So no
+ * handle is ever closed twice or used after another thread closed it.
+ *
+ * The context is shared with WinHTTP's callback threads and reference
+ * counted: one reference for the worker, one for WinHTTP, taken only once the
+ * handle carries the context (WINHTTP_OPTION_CONTEXT_VALUE). WinHTTP's
+ * reference is dropped by WINHTTP_CALLBACK_STATUS_HANDLE_CLOSING, the last
+ * callback WinHTTP makes for a handle; nothing after it touches the context.
+ * Whoever drops the last reference frees it (and its event).
+ *
+ * Phase timestamps (QueryPerformanceCounter): what we report as a site's
+ * latency is the connection set-up time (TCP + TLS handshake): that is what a
+ * DPI tool can add or remove. DNS time and the server's own time to build its
+ * page are left out, otherwise a slow web server would look like a slow
+ * bypass.
+ */
+typedef struct {
+    volatile LONG refs;
+    HANDLE ev;                     /* auto-reset: a completion or an error arrived */
+    volatile LONG state;           /* 0 none, 1 request sent, 2 headers there, -1 error */
+    volatile LONG err;             /* WinHTTP error of state -1 */
+    LONGLONG connecting, sending;
+} req_ctx_t;
+
+static volatile LONG g_live_req;   /* contexts allocated and not yet freed (tests) */
+
+long probe_test_live_requests(void) {
+    return (long)g_live_req;
+}
+
+static volatile LONG g_https_port = INTERNET_DEFAULT_HTTPS_PORT;
+
+void probe_test_https_port(unsigned short port) {
+    InterlockedExchange(&g_https_port, port ? port : INTERNET_DEFAULT_HTTPS_PORT);
+}
+
+static req_ctx_t *ctx_new(void) {
+    req_ctx_t *c = (req_ctx_t *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(req_ctx_t));
+    if (!c) return NULL;
+    c->ev = CreateEventW(NULL, FALSE, FALSE, NULL);
+    if (!c->ev) {
+        HeapFree(GetProcessHeap(), 0, c);
+        return NULL;
+    }
+    c->refs = 1;                                   /* the worker's */
+    InterlockedIncrement(&g_live_req);
+    return c;
+}
+
+static void ctx_release(req_ctx_t *c) {
+    if (InterlockedDecrement(&c->refs) == 0) {
+        CloseHandle(c->ev);
+        HeapFree(GetProcessHeap(), 0, c);
+        InterlockedDecrement(&g_live_req);
+    }
+}
+
+static void CALLBACK status_cb(HINTERNET h, DWORD_PTR ctx, DWORD status, LPVOID info, DWORD len) {
+    req_ctx_t *c = (req_ctx_t *)ctx;
+    (void)h; (void)len;
+    if (!c) return;                                /* the session and connection handles */
+    switch (status) {
+    case WINHTTP_CALLBACK_STATUS_CONNECTING_TO_SERVER:
+        if (!c->connecting) c->connecting = qpc_now();
+        break;
+    case WINHTTP_CALLBACK_STATUS_SENDING_REQUEST:
+        if (!c->sending) c->sending = qpc_now();
+        break;
+    case WINHTTP_CALLBACK_STATUS_SENDREQUEST_COMPLETE:
+        InterlockedCompareExchange(&c->state, 1, 0);
+        SetEvent(c->ev);
+        break;
+    case WINHTTP_CALLBACK_STATUS_HEADERS_AVAILABLE:
+        if (c->state >= 0) InterlockedExchange(&c->state, 2);
+        SetEvent(c->ev);
+        break;
+    case WINHTTP_CALLBACK_STATUS_REQUEST_ERROR:
+        InterlockedExchange(&c->err, info ? (LONG)((WINHTTP_ASYNC_RESULT *)info)->dwError : 0);
+        InterlockedExchange(&c->state, -1);
+        SetEvent(c->ev);
+        break;
+    case WINHTTP_CALLBACK_STATUS_HANDLE_CLOSING:
+        ctx_release(c);                            /* WinHTTP's reference: its last callback */
+        break;
+    default:
+        break;
+    }
+}
+
+/* Waits until the context reaches `want` (1 or 2): 1 reached, 0 failed
+ * (*err set: the WinHTTP error, or ERROR_WINHTTP_TIMEOUT at the deadline),
+ * PROBE_CANCELLED. */
+static int wait_state(req_ctx_t *c, LONG want, LONGLONG deadline, unsigned long *err) {
+    for (;;) {
+        LONG st = c->state;
+        DWORD left, r;
+        if (st < 0) { *err = (unsigned long)c->err; return 0; }
+        if (st >= want) return 1;
+        left = ms_until(deadline);
+        if (left == 0) { *err = ERROR_WINHTTP_TIMEOUT; return 0; }
+        r = wait_or_cancel(c->ev, left);
+        if (r == WAIT_OBJECT_0 + 1) return PROBE_CANCELLED;
+        if (r != WAIT_OBJECT_0 && r != WAIT_TIMEOUT) { *err = ERROR_WINHTTP_TIMEOUT; return 0; }
+    }
+}
+
+/* One attempt, until `deadline` (QPC). Returns the connection set-up time in
+ * ms (>= 1), -1 on failure (*err: WinHTTP error), or PROBE_CANCELLED. */
+static int https_once(const wchar_t *host, LONGLONG deadline, unsigned long *err) {
+    int ok = 0, res = -1;
+    LONGLONG t0 = qpc_now();
+    HINTERNET s = NULL, c = NULL, r = NULL;
+    req_ctx_t *ctx;
+    DWORD left = ms_until(deadline);
+
+    *err = ERROR_WINHTTP_TIMEOUT;
+    if (left == 0) return -1;
+    if (probe_cancelled()) return PROBE_CANCELLED;
+    ctx = ctx_new();
+    if (!ctx) { *err = ERROR_NOT_ENOUGH_MEMORY; return -1; }
     /* A plain browser-like agent: the probed sites need not learn that
      * TurkishDPI is in use (the ISP cannot see it anyway, it is inside TLS). */
     s = WinHttpOpen(L"Mozilla/5.0 (Windows NT 10.0; Win64; x64)",
                     WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_NO_PROXY_NAME,
-                    WINHTTP_NO_PROXY_BYPASS, 0);
-    if (!s) goto out;
+                    WINHTTP_NO_PROXY_BYPASS, WINHTTP_FLAG_ASYNC);
+    if (!s) { *err = GetLastError(); goto out; }
     sysdll_winhttp_tls(s);
-    WinHttpSetTimeouts(s, (int)timeout_ms, (int)timeout_ms, (int)timeout_ms, (int)timeout_ms);
-    WinHttpSetStatusCallback(s, status_cb,
-                             WINHTTP_CALLBACK_FLAG_CONNECT_TO_SERVER | WINHTTP_CALLBACK_FLAG_SEND_REQUEST,
-                             0);
-    c = WinHttpConnect(s, host, INTERNET_DEFAULT_HTTPS_PORT, 0);
-    if (!c) goto out;
+    WinHttpSetTimeouts(s, (int)left, (int)left, (int)left, (int)left);
+    /* set before the request handle exists: it inherits the callback */
+    if (WinHttpSetStatusCallback(s, status_cb,
+                                 WINHTTP_CALLBACK_FLAG_CONNECT_TO_SERVER | WINHTTP_CALLBACK_FLAG_SEND_REQUEST |
+                                 WINHTTP_CALLBACK_FLAG_ALL_COMPLETIONS | WINHTTP_CALLBACK_FLAG_HANDLES,
+                                 0) == WINHTTP_INVALID_STATUS_CALLBACK) {
+        *err = GetLastError();
+        goto out;
+    }
+    c = WinHttpConnect(s, host, (INTERNET_PORT)g_https_port, 0);
+    if (!c) { *err = GetLastError(); goto out; }
     r = WinHttpOpenRequest(c, L"HEAD", L"/", NULL, WINHTTP_NO_REFERER,
                            WINHTTP_DEFAULT_ACCEPT_TYPES,
                            WINHTTP_FLAG_SECURE | WINHTTP_FLAG_REFRESH);
-    if (!r) goto out;
+    if (!r) { *err = GetLastError(); goto out; }
+    {
+        DWORD_PTR cv = (DWORD_PTR)ctx;
+        /* From here on WinHTTP holds a reference: it calls back with ctx
+         * until HANDLE_CLOSING. Without the context nothing would ever
+         * report completion: give up (r is closed below, no callback can
+         * name ctx). */
+        InterlockedIncrement(&ctx->refs);
+        if (!WinHttpSetOption(r, WINHTTP_OPTION_CONTEXT_VALUE, &cv, sizeof(cv))) {
+            *err = GetLastError();
+            InterlockedDecrement(&ctx->refs);      /* never handed out: still ours alone */
+            goto out;
+        }
+    }
     {
         /* Fresh handshake every time, and the first answer counts: a redirect
          * already proves the site is reachable, following it only adds time. */
         DWORD opt = WINHTTP_DISABLE_KEEP_ALIVE | WINHTTP_DISABLE_REDIRECTS;
         WinHttpSetOption(r, WINHTTP_OPTION_DISABLE_FEATURE, &opt, sizeof(opt));
     }
-    if (!WinHttpSendRequest(r, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
-                            WINHTTP_NO_REQUEST_DATA, 0, 0, (DWORD_PTR)&ph))
+    if (!WinHttpSendRequest(r, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0,
+                            (DWORD_PTR)ctx)) {
+        *err = GetLastError();
         goto out;
-    if (!WinHttpReceiveResponse(r, NULL))
-        goto out;
+    }
+    res = wait_state(ctx, 1, deadline, err);
+    if (res != 1) goto out;
+    if (!WinHttpReceiveResponse(r, NULL)) { *err = GetLastError(); res = -1; goto out; }
+    res = wait_state(ctx, 2, deadline, err);
+    if (res != 1) goto out;
     {
         DWORD status = 0, len = sizeof(status);
         if (WinHttpQueryHeaders(r, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
                                 WINHTTP_HEADER_NAME_BY_INDEX, &status, &len,
                                 WINHTTP_NO_HEADER_INDEX))
             ok = status >= 100 && status < 600;
+        else
+            *err = GetLastError();
     }
 out:
+    /* this thread's handles, closed by this thread only, children first;
+     * closing r aborts anything still pending on it */
     if (r) WinHttpCloseHandle(r);
     if (c) WinHttpCloseHandle(c);
-    if (s) {
-        WinHttpSetStatusCallback(s, NULL, 0, 0);
-        WinHttpCloseHandle(s);
+    if (s) WinHttpCloseHandle(s);
+    if (res == PROBE_CANCELLED) {
+        ctx_release(ctx);
+        return PROBE_CANCELLED;
     }
-    if (!ok) return -1;
-    {
-        LONGLONG a = ph.connecting ? ph.connecting : t0;
-        LONGLONG b = ph.sending ? ph.sending : qpc_now();
-        int ms = (int)((b - a) * 1000 / freq.QuadPart);
+    if (ok) {
+        /* read before our reference goes: the timestamps were written before
+         * the completions this thread waited for */
+        LONGLONG a = ctx->connecting ? ctx->connecting : t0;
+        LONGLONG b = ctx->sending ? ctx->sending : qpc_now();
+        int ms = (int)((b - a) * 1000 / qpc_freq());
+        ctx_release(ctx);
         return ms < 1 ? 1 : ms;
     }
+    ctx_release(ctx);
+    return -1;
 }
+
+int probe_retry_worth(unsigned long err, DWORD left_ms) {
+    if (err == ERROR_WINHTTP_TIMEOUT || err == ERROR_WINHTTP_OPERATION_CANCELLED) return 0;
+    return left_ms >= PROBE_RETRY_MIN_LEFT_MS;
+}
+
+typedef struct {
+    const wchar_t *host;
+    LONGLONG deadline;             /* the round's, shared by every host */
+    int ok, ms, cancelled;
+} https_job_t;
 
 static DWORD WINAPI https_thread(LPVOID p) {
     https_job_t *j = (https_job_t *)p;
-    /* One retry: a single lost SYN must not condemn a working strategy. */
-    int ms = https_once(j->host, j->timeout_ms);
-    if (ms < 0) ms = https_once(j->host, j->timeout_ms);
-    j->ms = ms;
-    if (ms >= 0)
-        InterlockedExchange(&j->ok, 1);
+    unsigned long err = 0;
+    int ms = https_once(j->host, j->deadline, &err);
+    /* A second attempt only after a fast failure (an injected reset, a
+     * refused connection, a name or TLS error that may be passing). Not after
+     * a time-out: TCP itself already resends a lost SYN or segment within the
+     * round (1-3 s retransmission timers in a 5 s round), so a second full
+     * round mostly doubled the wait on a dead site (10 instead of 5 s). */
+    if (ms == -1 && probe_retry_worth(err, ms_until(j->deadline)))
+        ms = https_once(j->host, j->deadline, &err);
+    j->cancelled = ms == PROBE_CANCELLED;
+    j->ms = ms >= 0 ? ms : -1;
+    j->ok = ms >= 0;
     return 0;
 }
 
 int probe_https_many(const wchar_t **hosts, int count, DWORD timeout_ms, int *results, int *lat_ms) {
     HANDLE th[PROBE_MAX_HOSTS];
     https_job_t jobs[PROBE_MAX_HOSTS];
-    int i, n = count > PROBE_MAX_HOSTS ? PROBE_MAX_HOSTS : count, okc = 0;
+    int i, n = count > PROBE_MAX_HOSTS ? PROBE_MAX_HOSTS : count, okc = 0, cancelled = 0;
+    LONGLONG deadline = qpc_now() + (LONGLONG)timeout_ms * qpc_freq() / 1000;
 
+    if (n < 0) n = 0;
     for (i = 0; i < n; i++) {
         jobs[i].host = hosts[i];
-        jobs[i].timeout_ms = timeout_ms;
+        jobs[i].deadline = deadline;
         jobs[i].ok = 0;
         jobs[i].ms = -1;
+        jobs[i].cancelled = 0;
         th[i] = CreateThread(NULL, 64 * 1024, https_thread, &jobs[i],
                              STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
         if (!th[i]) https_thread(&jobs[i]);
     }
+    /* Every worker ends by itself at the deadline or on the cancel signal
+     * (and then within milliseconds): waiting for all of them is bounded,
+     * and the jobs on this stack outlive their threads. */
     for (i = 0; i < n; i++) {
         if (th[i]) {
             WaitForSingleObject(th[i], INFINITE);
             CloseHandle(th[i]);
         }
-        if (results) results[i] = (int)jobs[i].ok;
-        if (lat_ms) lat_ms[i] = (int)jobs[i].ms;
+        if (jobs[i].cancelled) cancelled = 1;
         if (jobs[i].ok) okc++;
+    }
+    if (cancelled || probe_cancelled()) okc = PROBE_CANCELLED;
+    for (i = 0; i < n; i++) {
+        if (results) results[i] = okc == PROBE_CANCELLED ? 0 : jobs[i].ok;
+        if (lat_ms) lat_ms[i] = okc == PROBE_CANCELLED ? -1 : jobs[i].ms;
     }
     return okc;
 }
 
 int probe_https(const wchar_t *host, DWORD timeout_ms) {
     const wchar_t *h[1] = { host };
-    return probe_https_many(h, 1, timeout_ms, NULL, NULL) == 1;
+    int r = probe_https_many(h, 1, timeout_ms, NULL, NULL);
+    return r == PROBE_CANCELLED ? PROBE_CANCELLED : r == 1;
 }
 
 /* RtlGenRandom (advapi32!SystemFunction036), resolved by hand: its header
@@ -216,19 +421,23 @@ static unsigned short new_dns_id(int have_other, unsigned short other) {
  * question, malformed) is ignored until the attempt's time is up; an answer
  * that is the real reply but not usable (NXDOMAIN, forged address, no A
  * record) ends the attempt.
+ * The socket is non-blocking with an event (WSAEventSelect, FD_READ); each
+ * wait is on that event and the cancel signal together.
  */
 int probe_dns_ms(const char *server_v4, unsigned short port, const char *name, DWORD timeout_ms,
                  unsigned long *addrs, int *naddrs) {
     SOCKET s;
+    WSAEVENT ev;
     struct sockaddr_in sa;
     unsigned char q[512], a[1500];
     unsigned short ids[DNS_MAX_TRIES];
     LONGLONG sent[DNS_MAX_TRIES];
-    int ms = -1, tries = 0;
+    int ms = -1, tries = 0, cancelled = 0;
     LARGE_INTEGER f;
 
     if (naddrs) *naddrs = 0;
     if (dnsw_build_query(q, sizeof(q), name, 0) == 0) return -1;
+    if (probe_cancelled()) return PROBE_CANCELLED;
 
     s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
     if (s == INVALID_SOCKET) return -1;
@@ -240,8 +449,18 @@ int probe_dns_ms(const char *server_v4, unsigned short port, const char *name, D
         closesocket(s);
         return -1;
     }
+    ev = WSACreateEvent();
+    if (ev == WSA_INVALID_EVENT) {
+        closesocket(s);
+        return -1;
+    }
+    if (WSAEventSelect(s, ev, FD_READ) != 0) {
+        closesocket(s);
+        WSACloseEvent(ev);
+        return -1;
+    }
     QueryPerformanceFrequency(&f);
-    for (int attempt = 0; attempt < DNS_MAX_TRIES && ms < 0; attempt++) {
+    for (int attempt = 0; attempt < DNS_MAX_TRIES && ms < 0 && !cancelled; attempt++) {
         int qlen, over = 0;
         LONGLONG deadline;
 
@@ -252,17 +471,26 @@ int probe_dns_ms(const char *server_v4, unsigned short port, const char *name, D
         tries = attempt + 1;
         deadline = sent[attempt] + (LONGLONG)timeout_ms * f.QuadPart / 1000;
         while (!over && ms < 0) {
-            LONGLONG now = qpc_now(), got;
-            DWORD left;
+            LONGLONG now, got;
+            DWORD left, w;
             int alen, k;
-            if (now >= deadline) break;
-            left = (DWORD)((deadline - now) * 1000 / f.QuadPart) + 1;
-            setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (const char *)&left, sizeof(left));
+            if (qpc_now() >= deadline) break;       /* also under a stream of junk */
+            /* reset first: a datagram that arrives after this recv posts
+             * FD_READ again, so the wait below never misses it */
+            WSAResetEvent(ev);
             alen = recv(s, (char *)a, sizeof(a), 0);
             got = qpc_now();
             if (alen < 0) {
-                if (WSAGetLastError() == WSAEMSGSIZE) continue;   /* bigger than any answer we use: junk */
-                break;                              /* time is up, or ICMP unreachable */
+                int e = WSAGetLastError();
+                if (e == WSAEMSGSIZE) continue;     /* bigger than any answer we use: junk */
+                if (e != WSAEWOULDBLOCK) break;     /* ICMP unreachable */
+                now = qpc_now();
+                if (now >= deadline) break;         /* time is up */
+                left = (DWORD)((deadline - now) * 1000 / f.QuadPart) + 1;
+                w = wait_or_cancel(ev, left);
+                if (w == WAIT_OBJECT_0 + 1) { cancelled = 1; break; }
+                if (w != WAIT_OBJECT_0 && w != WAIT_TIMEOUT) break;
+                continue;
             }
             if (alen < 12) continue;
             for (k = 0; k < tries; k++)
@@ -296,11 +524,17 @@ int probe_dns_ms(const char *server_v4, unsigned short port, const char *name, D
         }
     }
     closesocket(s);
+    WSACloseEvent(ev);
+    if (cancelled && ms < 0) {
+        if (naddrs) *naddrs = 0;
+        return PROBE_CANCELLED;
+    }
     return ms;
 }
 
 int probe_dns(const char *server_v4, unsigned short port, const char *name, DWORD timeout_ms) {
-    return probe_dns_ms(server_v4, port, name, timeout_ms, NULL, NULL) >= 0;
+    int ms = probe_dns_ms(server_v4, port, name, timeout_ms, NULL, NULL);
+    return ms == PROBE_CANCELLED ? PROBE_CANCELLED : ms >= 0;
 }
 
 /*
@@ -402,10 +636,12 @@ int probe_learn_block_ips_ex(const probe_resolvers_t *res, const char *clean_v4,
     int nisp[LEARN_CANARIES], nclean[LEARN_CANARIES];
     LONGLONG t_end;
     LARGE_INTEGER f;
+    int cancelled = 0;
 
     if (ncanary > LEARN_CANARIES) ncanary = LEARN_CANARIES;
     if (!res || !clean_v4 || strlen(clean_v4) >= sizeof(((probe_clean_t *)0)->v4)) return 0;
     if (ncanary < 1 || max < 1) return 0;
+    if (probe_cancelled()) return PROBE_CANCELLED;
     QueryPerformanceFrequency(&f);
     t_end = qpc_now() + (LONGLONG)deadline_ms * f.QuadPart / 1000;
 
@@ -426,12 +662,19 @@ int probe_learn_block_ips_ex(const probe_resolvers_t *res, const char *clean_v4,
     }
     for (int i = 0; i < ncanary; i++) {
         if (!th[i]) continue;
-        {
+        if (!cancelled) {
             LONGLONG now = qpc_now();
             DWORD left = now >= t_end ? 0 : (DWORD)((t_end - now) * 1000 / f.QuadPart);
-            WaitForSingleObject(th[i], left);       /* one deadline for all of them */
+            /* one deadline for all of them; the cancel signal ends the wait
+             * for every worker at once (they are abandoned like late ones) */
+            if (wait_or_cancel(th[i], left) == WAIT_OBJECT_0 + 1) cancelled = 1;
         }
         CloseHandle(th[i]);
+    }
+    if (cancelled || probe_cancelled()) {
+        for (int i = 0; i < ncanary; i++)
+            if (job[i]) learn_release(job[i]);
+        return PROBE_CANCELLED;
     }
     for (int i = 0; i < ncanary; i++) {
         nisp[i] = 0;
@@ -537,40 +780,58 @@ int probe_normalize_host(const wchar_t *typed, wchar_t *out, size_t cap) {
 
 /* ---------- facts for diagnosing one site (classified in diag.c) ---------- */
 
+
 /* TCP connection set-up to ip:port (ip in network byte order). ms, or -1;
- * -2 if no socket could be created (cannot tell). */
-int probe_tcp_connect_ms(unsigned long ip, unsigned short port, DWORD timeout_ms) {
-    SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+ * -2 if no socket could be created (cannot tell); PROBE_CANCELLED when
+ * `cancellable` and the cancel signal came first. Non-blocking connect with
+ * an event (FD_CONNECT) waited for together with the cancel signal. */
+static int tcp_connect(unsigned long ip, unsigned short port, DWORD timeout_ms, int cancellable) {
+    SOCKET s;
+    WSAEVENT ev;
     struct sockaddr_in sa;
-    u_long nb = 1;
-    fd_set w, e;
-    struct timeval tv;
     LARGE_INTEGER f, t0, t1;
     int ms = -1;
+    if (cancellable && probe_cancelled()) return PROBE_CANCELLED;
+    s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     if (s == INVALID_SOCKET) return -2;
+    ev = WSACreateEvent();
+    if (ev == WSA_INVALID_EVENT) { closesocket(s); return -2; }
+    if (WSAEventSelect(s, ev, FD_CONNECT) != 0) {   /* also makes the socket non-blocking */
+        closesocket(s);
+        WSACloseEvent(ev);
+        return -2;
+    }
     memset(&sa, 0, sizeof(sa));
     sa.sin_family = AF_INET;
     sa.sin_port = htons(port);
     sa.sin_addr.s_addr = ip;
-    ioctlsocket(s, FIONBIO, &nb);
     QueryPerformanceFrequency(&f);
     QueryPerformanceCounter(&t0);
-    connect(s, (struct sockaddr *)&sa, sizeof(sa));
-    FD_ZERO(&w); FD_SET(s, &w);
-    FD_ZERO(&e); FD_SET(s, &e);
-    tv.tv_sec = (long)(timeout_ms / 1000);
-    tv.tv_usec = (long)((timeout_ms % 1000) * 1000);
-    if (select(0, NULL, &w, &e, &tv) == 1 && FD_ISSET(s, &w)) {
-        int err = 0, l = sizeof(err);
-        getsockopt(s, SOL_SOCKET, SO_ERROR, (char *)&err, &l);
-        if (err == 0) {
-            QueryPerformanceCounter(&t1);
-            ms = (int)((t1.QuadPart - t0.QuadPart) * 1000 / f.QuadPart);
-            if (ms < 1) ms = 1;
+    if (connect(s, (struct sockaddr *)&sa, sizeof(sa)) == 0) {
+        QueryPerformanceCounter(&t1);        /* connected at once (rare, non-blocking) */
+        ms = (int)((t1.QuadPart - t0.QuadPart) * 1000 / f.QuadPart);
+        if (ms < 1) ms = 1;
+    } else if (WSAGetLastError() == WSAEWOULDBLOCK) {
+        DWORD w = cancellable ? wait_or_cancel(ev, timeout_ms) : WaitForSingleObject(ev, timeout_ms);
+        if (w == WAIT_OBJECT_0 + 1 && cancellable) {
+            ms = PROBE_CANCELLED;
+        } else if (w == WAIT_OBJECT_0) {
+            WSANETWORKEVENTS ne;
+            if (WSAEnumNetworkEvents(s, ev, &ne) == 0 && (ne.lNetworkEvents & FD_CONNECT) &&
+                ne.iErrorCode[FD_CONNECT_BIT] == 0) {
+                QueryPerformanceCounter(&t1);
+                ms = (int)((t1.QuadPart - t0.QuadPart) * 1000 / f.QuadPart);
+                if (ms < 1) ms = 1;
+            }
         }
     }
     closesocket(s);
+    WSACloseEvent(ev);
     return ms;
+}
+
+int probe_tcp_connect_ms(unsigned long ip, unsigned short port, DWORD timeout_ms) {
+    return tcp_connect(ip, port, timeout_ms, 0);
 }
 
 static int in_list(unsigned long ip, const char (*list)[16], int n) {
@@ -581,39 +842,96 @@ static int in_list(unsigned long ip, const char (*list)[16], int n) {
     return 0;
 }
 
+/*
+ * system_dns_a on its own thread, so the wait can end on the cancel signal
+ * (DnsQuery itself cannot be interrupted). The job is on the heap and
+ * reference counted like the learning's: a worker abandoned by a cancelled
+ * caller finishes on its own copy and frees it.
+ */
+typedef struct {
+    volatile LONG refs;
+    char name[256];
+    DWORD flags;
+    unsigned long ips[16];
+    int n;
+} sysdns_job_t;
+
+static void sysdns_release(sysdns_job_t *j) {
+    if (InterlockedDecrement(&j->refs) == 0) HeapFree(GetProcessHeap(), 0, j);
+}
+
+static DWORD WINAPI sysdns_worker(LPVOID p) {
+    sysdns_job_t *j = (sysdns_job_t *)p;
+    j->n = system_dns_a(j->name, j->flags, j->ips, 16);
+    sysdns_release(j);
+    return 0;
+}
+
+/* system_dns_a, or PROBE_CANCELLED (max <= 16) */
+static int system_dns_a_c(const char *name, DWORD flags, unsigned long *ips, int max) {
+    sysdns_job_t *j;
+    HANDLE th;
+    int n;
+    if (probe_cancelled()) return PROBE_CANCELLED;
+    if (strlen(name) >= sizeof(j->name)) return -1;
+    j = (sysdns_job_t *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(sysdns_job_t));
+    if (!j) return system_dns_a(name, flags, ips, max);
+    strcpy(j->name, name);
+    j->flags = flags;
+    j->refs = 2;
+    th = CreateThread(NULL, 64 * 1024, sysdns_worker, j, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
+    if (!th) {
+        sysdns_worker(j);                    /* no thread: ask here */
+    } else {
+        DWORD w = wait_or_cancel(th, INFINITE);
+        CloseHandle(th);
+        if (w != WAIT_OBJECT_0) {            /* cancelled (or the wait failed): abandon it */
+            sysdns_release(j);
+            return PROBE_CANCELLED;
+        }
+    }
+    n = j->n;
+    if (n > max) n = max;
+    for (int i = 0; i < n; i++) ips[i] = j->ips[i];
+    sysdns_release(j);
+    return n;
+}
+
 typedef struct { const wchar_t *host; DWORD timeout_ms; int ok; } https_bg_t;
 
 static DWORD WINAPI https_bg(LPVOID p) {
     https_bg_t *j = (https_bg_t *)p;
     const wchar_t *hs[1] = { j->host };
-    j->ok = probe_https_many(hs, 1, j->timeout_ms, NULL, NULL) == 1;
+    j->ok = probe_https_many(hs, 1, j->timeout_ms, NULL, NULL);   /* 1, 0 or PROBE_CANCELLED */
     return 0;
 }
 
-void probe_collect_facts(const wchar_t *host, const char *clean_v4, unsigned short clean_port,
-                         const char (*block_ips)[16], int nblock, DWORD timeout_ms,
-                         diag_facts_t *out) {
+int probe_collect_facts(const wchar_t *host, const char *clean_v4, unsigned short clean_port,
+                        const char (*block_ips)[16], int nblock, DWORD timeout_ms,
+                        diag_facts_t *out) {
     char name[256];
     unsigned long sys_ip[16], clean_ip[16], try_ip[2];
-    int ntry = 0, n;
+    int ntry = 0, n, cancelled = 0;
     https_bg_t job = { host, timeout_ms, 0 };
     HANDLE th;
     wchar_t ascii_host[DNSW_MAX_NAME + 2];
 
     memset(out, 0, sizeof(*out));
+    if (probe_cancelled()) return PROBE_CANCELLED;
     /* A name with non-ASCII characters (IDN) must be in its punycode form
      * before it goes to DNS and WinHTTP; the caller should have done that
      * (probe_normalize_host), this is the safety net. */
     for (const wchar_t *c = host; *c; c++)
         if (*c >= 0x80) {
-            if (!probe_normalize_host(host, ascii_host, DNSW_MAX_NAME + 2)) return;
+            if (!probe_normalize_host(host, ascii_host, DNSW_MAX_NAME + 2)) return 0;
             job.host = ascii_host;
             break;
         }
-    if (WideCharToMultiByte(CP_ACP, 0, job.host, -1, name, sizeof(name), NULL, NULL) <= 0) return;
+    if (WideCharToMultiByte(CP_ACP, 0, job.host, -1, name, sizeof(name), NULL, NULL) <= 0) return 0;
 
     /* The full HTTPS request takes longest: it runs while the facts below
-     * are collected instead of after them. */
+     * are collected instead of after them. It ends by itself on the cancel
+     * signal too, so the wait for it at the end is short either way. */
     th = CreateThread(NULL, 64 * 1024, https_bg, &job, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
 
     /* The network's own resolver. Over TCP first: the engine diverts only UDP
@@ -621,24 +939,29 @@ void probe_collect_facts(const wchar_t *host, const char *clean_v4, unsigned sho
      * while protection runs (in hybrid mode the engine drops forged UDP
      * answers before the system sees them). Resolvers that refuse TCP fall
      * back to the normal query. */
-    n = system_dns_a(name, SYSDNS_TCP_ONLY, sys_ip, 16);
-    if (n < 0) n = system_dns_a(name, 0, sys_ip, 16);
+    n = system_dns_a_c(name, SYSDNS_TCP_ONLY, sys_ip, 16);
+    if (n != PROBE_CANCELLED && n < 0) n = system_dns_a_c(name, 0, sys_ip, 16);
+    if (n == PROBE_CANCELLED) cancelled = 1;
     out->sys_n = n > 0 ? n : 0;
     for (int i = 0; i < out->sys_n; i++)
         if (dnsw_bogus_ipv4((const unsigned char *)&sys_ip[i]) || in_list(sys_ip[i], block_ips, nblock))
             out->sys_bogus++;
     /* the clean resolver */
-    probe_dns_ms(clean_v4, clean_port, name, timeout_ms, clean_ip, &out->clean_n);
+    if (!cancelled &&
+        probe_dns_ms(clean_v4, clean_port, name, timeout_ms, clean_ip, &out->clean_n) == PROBE_CANCELLED)
+        cancelled = 1;
 
     /* TCP to the real addresses: the clean resolver's, else the network's
      * non-forged ones. Two are enough to tell "this address is dead". */
-    for (int i = 0; i < out->clean_n && ntry < 2; i++) try_ip[ntry++] = clean_ip[i];
-    for (int i = 0; i < out->sys_n && ntry < 2; i++)
+    for (int i = 0; !cancelled && i < out->clean_n && ntry < 2; i++) try_ip[ntry++] = clean_ip[i];
+    for (int i = 0; !cancelled && i < out->sys_n && ntry < 2; i++)
         if (!dnsw_bogus_ipv4((const unsigned char *)&sys_ip[i]) && !in_list(sys_ip[i], block_ips, nblock))
             try_ip[ntry++] = sys_ip[i];
-    for (int i = 0; i < ntry; i++) {
+    for (int i = 0; !cancelled && i < ntry; i++) {
+        int ms = tcp_connect(try_ip[i], 443, timeout_ms, 1);
+        if (ms == PROBE_CANCELLED) { cancelled = 1; break; }
         out->tcp_tried++;
-        if (probe_tcp_connect_ms(try_ip[i], 443, timeout_ms) >= 0) { out->tcp_ok = 1; break; }
+        if (ms >= 0) { out->tcp_ok = 1; break; }
     }
     if (th) {
         WaitForSingleObject(th, INFINITE);
@@ -646,5 +969,7 @@ void probe_collect_facts(const wchar_t *host, const char *clean_v4, unsigned sho
     } else {
         https_bg(&job);
     }
-    out->https_ok = job.ok;
+    if (job.ok == PROBE_CANCELLED) cancelled = 1;
+    out->https_ok = job.ok == 1;
+    return cancelled ? PROBE_CANCELLED : 0;
 }
