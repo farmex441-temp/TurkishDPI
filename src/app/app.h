@@ -55,6 +55,10 @@ typedef struct {
     int proxy_broken;           /* system proxy points at nothing      */
     wchar_t update_tag[32];     /* newer release available             */
     int update_state;           /* 0 offered, 1 installing, 2 failed   */
+    /* Number of commands the controller has finished handling (one bump per
+     * popped command, whatever its outcome, after it ran). The UI uses it to
+     * tell "answered" from "not answered yet" for clicks it shows at once. */
+    unsigned cmd_done;
 } ui_state_t;
 
 /* app.c */
@@ -83,6 +87,7 @@ int  ui_init(HINSTANCE inst);
 void ui_show(void);
 void ui_toggle(void);
 void ui_refresh(void);
+void ui_set_unattended(int on);   /* no message box if the window cannot be created (--selftest) */
 HWND ui_hwnd(void);
 void ui_tray_menu(HWND owner);
 extern int g_payment_domains;
