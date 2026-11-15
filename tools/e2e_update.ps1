@@ -32,7 +32,17 @@
     * the release package for byte comparison: -Release <folder of the extracted zip>, or
       -Fetch to download the latest release zip (checked against SHA256SUMS.txt) into the
       run folder. Use the same architecture as -Build.
-    * build\uia_probe.exe (built with a MinGW gcc on PATH when missing; or -Probe)
+    * a PREBUILT uia_probe.exe (build\uia_probe.exe or -Probe); nothing is compiled here
+
+  Safety of the backup: the run folder (-Work, default %ProgramData%\TurkishDPI-e2e) is created
+  by the script with a protected DACL (SYSTEM + Administrators, owner Administrators, no
+  inheritance); an existing folder with another owner/ACL or a link is refused. Backups
+  (Program Files files, ini, task XML), the copies of the builds and of the probe and a
+  manifest with their SHA-256 live there; every backup file is hash-checked before it is
+  copied back (to a temporary name, verified, then renamed). The run folder is kept when the
+  restore reported a problem or the run was interrupted; finish later with -RestoreFrom <folder>.
+  Only TurkishDPI processes running the Program Files exe or an exe inside the run folder are
+  ever stopped; --ui-preview windows and other checkouts are never touched.
 
   What it changes (restored in a finally block)
     * the same as tools\e2e.ps1: stops the running app, runs copies from a run folder
@@ -51,6 +61,7 @@
 .PARAMETER Arch         x64 (default) or x86: only used with -Fetch to pick the zip
 .PARAMETER Installed    also run update-installed
 .PARAMETER OldPackage   folder with an OLDER published release package (exe + texts) for -Installed
+.PARAMETER RestoreFrom  finish a restore from a kept run folder
 .PARAMETER Probe, Work, Out, Only, Skip, DryRun, KeepWork   as in tools\e2e.ps1
 
 .EXAMPLE
@@ -70,6 +81,7 @@ param(
     [string]$Out = '',
     [string[]]$Only = @(),
     [string[]]$Skip = @(),
+    [string]$RestoreFrom = '',
     [switch]$DryRun,
     [switch]$KeepWork
 )
@@ -77,44 +89,44 @@ $ErrorActionPreference = 'Continue'
 $Repo = Split-Path -Parent $PSScriptRoot
 . (Join-Path $PSScriptRoot 'e2e_common.ps1')
 $Only = Split-List $Only; $Skip = Split-List $Skip
+$AllSteps = @('update-relabelled', 'update-failure', 'update-installed')
+Assert-StepNames $Only $AllSteps '-Only'
+Assert-StepNames $Skip $AllSteps '-Skip'
 
 $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
-if (-not $Work) { $Work = Join-Path $env:TEMP 'TurkishDPI-e2e' }
-if (-not $DryRun) { New-Item -ItemType Directory -Force $Work | Out-Null }
-if (Test-Path $Work) { $Work = Get-LongPath $Work }
-if (-not $Out) { $Out = Join-Path $Work "e2e-update-$stamp.txt" }
-$Json = [IO.Path]::ChangeExtension($Out, '.json')
+if (-not $Work) { $Work = Join-Path $env:ProgramData 'TurkishDPI-e2e' }
 $run = Join-Path $Work "run-upd-$stamp"
+if ($RestoreFrom) { exit (Invoke-RestoreFromFolder $RestoreFrom $Work ([bool]$DryRun)) }
+try {
+    if (-not $Out) { $Out = Join-Path $Work "e2e-update-$stamp.txt" } else { $Out = Resolve-OutFile $Out }
+} catch { Write-Host "ERROR: $($_.Exception.Message)"; exit 2 }
+$Json = [IO.Path]::ChangeExtension($Out, '.json')
 $TextFiles = @('BENIOKU.txt', 'LICENSE', 'NOTICE', 'THIRD_PARTY_LICENSES.txt', 'WinDivert-LICENSE.txt')
 
 # ---------- prerequisites ----------
 $problems = @()
 if (-not $Build) { $problems += '-Build is required (folder with the relabelled build)' }
-elseif (-not (Test-Path (Join-Path $Build 'TurkishDPI.exe'))) { $problems += "no TurkishDPI.exe in $Build" }
+elseif (-not (Test-Path -LiteralPath (Join-Path $Build 'TurkishDPI.exe'))) { $problems += "no TurkishDPI.exe in $Build" }
 else {
-    foreach ($f in 'WinDivert.dll', 'WinDivert64.sys') { if (-not (Test-Path (Join-Path $Build $f))) { $problems += "$f missing in $Build (copy it from the release zip)" } }
+    foreach ($f in 'WinDivert.dll', 'WinDivert64.sys') { if (-not (Test-Path -LiteralPath (Join-Path $Build $f))) { $problems += "$f missing in $Build (copy it from the release zip)" } }
 }
 if (-not $Release -and -not $Fetch) { $problems += 'give -Release <folder> or -Fetch' }
-elseif ($Release -and -not (Test-Path (Join-Path $Release 'TurkishDPI.exe'))) { $problems += "no TurkishDPI.exe in $Release" }
-if ($Installed -and (-not $OldPackage -or -not (Test-Path (Join-Path $OldPackage 'TurkishDPI.exe')))) { $problems += '-Installed needs -OldPackage <folder with an older release>' }
-$probePath = Find-Probe $Probe $Repo
-if (-not $probePath -and -not $DryRun) { $probePath = Build-Probe $Repo '' }
-if (-not $probePath) { $problems += 'uia_probe.exe not found (build it: see tools\README.md, or pass -Probe)' }
-if (-not (Test-Path $DataDir)) { $problems += "$DataDir does not exist: start the installed app once" }
-$script:Probe = $probePath
+elseif ($Release -and -not (Test-Path -LiteralPath (Join-Path $Release 'TurkishDPI.exe'))) { $problems += "no TurkishDPI.exe in $Release" }
+if ($Installed -and (-not $OldPackage -or -not (Test-Path -LiteralPath (Join-Path $OldPackage 'TurkishDPI.exe')))) { $problems += '-Installed needs -OldPackage <folder with an older release>' }
+$probeSrc = Find-Probe $Probe $Repo
+if (-not $probeSrc) { $problems += 'a prebuilt uia_probe.exe is required (nothing is built by this script): see tools\README.md, or pass -Probe' }
+if (-not (Test-Path -LiteralPath $DataDir)) { $problems += "$DataDir does not exist: start the installed app once" }
 
 if ($DryRun) {
     Write-Host '== e2e_update dry run (nothing is stopped, started or downloaded)'
     Assert-Elevated $true
     Write-Host "build (relabelled): $Build  version $(if ($Build) { Get-FileVer (Join-Path $Build 'TurkishDPI.exe') })"
     Write-Host "release package: $(if ($Fetch) { '(will be fetched: latest release, ' + $Arch + ')' } elseif ($Release) { $Release + '  version ' + (Get-FileVer (Join-Path $Release 'TurkishDPI.exe')) } else { '(missing)' })"
-    Write-Host "probe: $probePath"
-    Write-Host "work: $Work (run folder $run)"
-    Write-Host "installed copy: $PfExe version $(Get-FileVer $PfExe)"
-    Write-Host "logon task: $(Get-TaskDesc)"
-    Write-Host ("app running: " + ((Get-AppProcs | ForEach-Object { "$($_.ProcessId) $($_.ExecutablePath)" }) -join '; '))
+    Write-Host "probe: $probeSrc"
+    Write-Host "work: $Work (protected run folder $run)"
+    Write-DryState
     Write-Host 'planned steps:'
-    foreach ($s in 'update-relabelled', 'update-failure', 'update-installed') {
+    foreach ($s in $AllSteps) {
         $sel = Test-Selected $s $Only $Skip
         if ($s -eq 'update-installed' -and -not $Installed) { $sel = $false }
         Write-Host ("   {0,-18} {1}" -f $s, $(if ($sel) { 'will run' } else { 'not selected' }))
@@ -127,14 +139,39 @@ if ($DryRun) {
 
 Assert-Elevated $false
 if ($problems.Count -gt 0) { $problems | ForEach-Object { Write-Host "ERROR: $_" }; exit 2 }
-New-Item -ItemType Directory -Force $run | Out-Null
-$script:OutFile = $Out
-Set-Content -Path $Out -Value "== TurkishDPI e2e update $(Get-Date -Format s)" -Encoding UTF8
+if ((Get-ForeignApps).Count -gt 0) {
+    Write-Host 'ERROR: another TurkishDPI app instance runs that this script does not own (it would hold the single-instance mutex):'
+    Get-ForeignApps | ForEach-Object { Write-Host "   $($_.ProcessId) $($_.ExecutablePath)" }
+    exit 2
+}
 
-$before = Save-State (Join-Path $run 'backup')
+# ---------- protected run folder, copies, snapshot: nothing is stopped before all of it is verified ----------
+try {
+    Get-ProtectedDir $Work
+    $Work = Get-LongPath $Work
+    $run = Join-Path $Work "run-upd-$stamp"
+    New-ProtectedDir $run
+    $script:RunRoot = $run
+    $script:Probe = Copy-Probe $probeSrc $run
+    $buildDir = Join-Path $run 'build'; $buildSha = Copy-Package $Build $buildDir
+    $relDir = $null
+    if ($Release) { $relDir = Join-Path $run 'release'; [void](Copy-Package $Release $relDir) }
+    $oldDir = $null
+    if ($Installed) { $oldDir = Join-Path $run 'old'; [void](Copy-Package $OldPackage $oldDir) }
+    $before = Save-State $run
+} catch { Write-Host "ERROR: $($_.Exception.Message)"; exit 2 }
+if ($before.Errors.Count -gt 0) {
+    $before.Errors | ForEach-Object { Write-Host "ERROR: snapshot incomplete: $_" }
+    Write-Host 'nothing was stopped or changed'
+    Remove-RunFolder $run $Work
+    exit 2
+}
+$script:OutFile = $Out
+Set-Content -LiteralPath $Out -Value "== TurkishDPI e2e update $(Get-Date -Format s)" -Encoding UTF8
+Out-Line "protected run folder: $run ; probe copy sha256 $(Get-FileSha $script:Probe) ; relabelled build copy sha256 $buildSha"
 Show-State $before 'state before the test'
 
-# one update attempt of the exe at $ExePath (older build): returns after the new version runs or the wait ran out
+# one update attempt of the exe at $ExePath (older build); returns after the new version runs or the wait ran out
 function Invoke-UpdateOnce([string]$ExePath, [string]$RelDir) {
     $relExe = Join-Path $RelDir 'TurkishDPI.exe'
     $relHash = Get-FileSha $relExe
@@ -147,51 +184,57 @@ function Invoke-UpdateOnce([string]$ExePath, [string]$RelDir) {
     $taskBefore = Get-TaskDesc
     [void](Stop-AllApp)
     $r = Start-AppAndWait $ExePath @() 20 60
-    Chk $r.Window 'window appeared'
+    Chk (-not $r.Exited) 'the test build keeps running (it did not just raise another instance)'
+    Chk $r.Window 'window of the test build appeared'
     Chk $r.Decision 'first decision (protection active before the update)'
     $old = $r.Proc
     Chk (Wait-Log $r.Mark 'update available' 90) 'log "update available" within 90 s (GitHub reachable?)'
     Start-Sleep -Seconds 2
     $clicked = $false
     for ($i = 0; $i -lt 20 -and -not $clicked; $i++) {
-        [void](Invoke-Probe invoke (Tr 'Durum'))
-        if ((Invoke-Probe invoke 'Yeni s') -eq 0) { $clicked = $true } else { Start-Sleep -Seconds 2 }
+        [void](Press (Tr 'Durum'))
+        if ((Press 'Yeni s') -eq 0) { $clicked = $true } else { Start-Sleep -Seconds 2 }
     }
     Chk $clicked 'update banner pressed ("Yeni surum hazir")'
     if (-not $clicked) { return }
-    $upd = Get-LogMark
-    $new = $null
+    $script:newProc = $null
     $okSwap = Wait-Until {
-        $script:newProc = @(Get-AppProcs | Where-Object { $_.CommandLine -notmatch '--engine' -and $_.ProcessId -ne $old.Id -and $_.ExecutablePath -ieq $ExePath })[0]
+        $script:newProc = @(Get-OurApps | Where-Object { $_.ProcessId -ne $old.Id -and $_.ExecutablePath -ieq $ExePath })[0]
         ($old.HasExited -and $script:newProc)
     } 90 500
     $new = $script:newProc
     Chk $okSwap 'the old process exited and a new one runs from the same path (within 90 s)'
     Ev "old pid $($old.Id) exited: $($old.HasExited) ; new pid: $(if ($new) { $new.ProcessId })"
+    if ($new) { $script:ExpectPid = [int]$new.ProcessId }
     Chk ((Get-FileSha $ExePath) -eq $relHash) 'exe is byte-identical to the published release exe'
     Chk ((Get-FileVer $ExePath) -eq $relVer) "exe file version is $relVer"
     Chk (Wait-Log $r.Mark 'update: installing' 5) 'log "update: installing"'
     Chk (Wait-Log $r.Mark 'update: .* is in place, restarting' 5) 'log "update: ... is in place, restarting"'
     Chk (Wait-Log $r.Mark 'update: new version started' 10) 'log "update: new version started"'
-    Chk (Wait-Log $r.Mark "TurkishDPI $([regex]::Escape($relVer)) starting" 30) "the new version logs ""TurkishDPI $relVer starting"""
-    # protection active again
-    $dec = Wait-Log $upd 'decision: preset \d+ \(\d+/\d+\)' 60
-    Chk $dec 'decision line after the restart (new version rescans)'
+    $startPat = "TurkishDPI $([regex]::Escape($relVer)) starting"
+    Chk (Wait-Log $r.Mark $startPat 30) "the new version logs ""TurkishDPI $relVer starting"""
+    # protection active again: a decision logged AFTER the new version's own "starting" line (not the old process's)
+    $dec = Wait-Until {
+        $l = [string[]]@(Get-LogSince $r.Mark)
+        $i = [array]::FindIndex($l, [Predicate[string]]{ param($x) $x -match $startPat })
+        ($i -ge 0) -and (@($l[($i + 1)..($l.Length - 1)] | Where-Object { $_ -match 'decision: preset \d+ \(\d+/\d+\)' }).Count -gt 0)
+    } 60 500
+    Chk $dec 'decision line after the new version''s "starting" line (new version rescans)'
     Chk ((@(Get-AppProcs | Where-Object { $_.CommandLine -match '--engine' })).Count -ge 1) 'engine child process runs after the update'
     # texts
     foreach ($t in $TextFiles) {
         $rt = Join-Path $RelDir $t
-        if (-not (Test-Path $rt)) { continue }
+        if (-not (Test-Path -LiteralPath $rt)) { continue }
         Chk ((Get-FileSha (Join-Path $dir $t)) -eq (Get-FileSha $rt)) "$t is identical to the release"
     }
     $b = $null
     try { $b = [IO.File]::ReadAllBytes((Join-Path $dir 'BENIOKU.txt')) } catch { }
     if ($b) { Chk ($b.Length -ge 3 -and $b[0] -eq 0xEF -and $b[1] -eq 0xBB -and $b[2] -eq 0xBF) 'BENIOKU.txt starts with the UTF-8 BOM' }
     # leftovers are removed by the new version about 20 s after its start
-    Ev ('files right after: ' + ((Get-ChildItem $dir | ForEach-Object { $_.Name }) -join ', '))
-    $clean = Wait-Until { @(Get-ChildItem $dir -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '\.\d+\.old$|\.upd-new$' }).Count -eq 0 } 45 1000
+    Ev ('files right after: ' + ((Get-ChildItem -LiteralPath $dir | ForEach-Object { $_.Name }) -join ', '))
+    $clean = Wait-Until { @(Get-ChildItem -LiteralPath $dir -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '\.\d+\.old$|\.upd-new$' }).Count -eq 0 } 45 1000
     Chk $clean 'no "<name>.<tick>.old" / ".upd-new" file left after 45 s'
-    Ev ('files after: ' + ((Get-ChildItem $dir | ForEach-Object { $_.Name }) -join ', '))
+    Ev ('files after: ' + ((Get-ChildItem -LiteralPath $dir | ForEach-Object { $_.Name }) -join ', '))
     # task and installed copy
     Chk ((Get-TaskDesc) -eq $taskBefore) "logon task unchanged ($taskBefore)"
     $pfAfterVer = Get-FileVer $PfExe
@@ -200,31 +243,40 @@ function Invoke-UpdateOnce([string]$ExePath, [string]$RelDir) {
     Chk (Close-AppByUi) 'the new version exits through its window'
 }
 
-$restoreProblems = @()
+$finished = $false
 try {
-    [void](Stop-AllApp)
-    $relDir = $Release
+    Invoke-Step 'prepare' {
+        Chk (Stop-AllApp) 'the installed app and its engine are stopped'
+        Save-Ini $before
+        Chk ($before.Errors.Count -eq 0) 'ini copied again after the app stopped'
+        Save-Manifest $before
+        Ev "manifest written in the protected run folder: $run"
+    } $Only $Skip $false $true
+
     if ($Fetch) {
-        Out-Line "downloading the latest release ($Arch) into the run folder ..."
-        $rel = Get-LatestRelease (Join-Path $run 'release')
-        $relDir = Join-Path $rel.Dir $Arch
-        Out-Line "release $($rel.Tag): $relDir version $(Get-FileVer (Join-Path $relDir 'TurkishDPI.exe'))"
+        Invoke-Step 'fetch-release' {
+            $rel = Get-LatestRelease (Join-Path $run 'fetched')
+            $script:relDir = Join-Path $rel.Dir $Arch
+            $script:KnownExes += (Join-Path $script:relDir 'TurkishDPI.exe')
+            Ev "release $($rel.Tag): $($script:relDir) version $(Get-FileVer (Join-Path $script:relDir 'TurkishDPI.exe')) sha256 $(Get-FileSha (Join-Path $script:relDir 'TurkishDPI.exe'))"
+        } $Only $Skip $false $true
     }
 
     Invoke-Step 'update-relabelled' {
         $dir = Join-Path $run 'upd'
-        Copy-Package $Build $dir
-        Invoke-UpdateOnce (Join-Path $dir 'TurkishDPI.exe') $relDir
+        [void](Copy-Package $buildDir $dir)
+        Invoke-UpdateOnce (Join-Path $dir 'TurkishDPI.exe') $script:relDir
     } $Only $Skip $false
 
     Invoke-Step 'update-failure' {
         $dir = Join-Path $run 'upd_fail'
-        Copy-Package $Build $dir
+        [void](Copy-Package $buildDir $dir)
         $exe = Join-Path $dir 'TurkishDPI.exe'
         $origHash = Get-FileSha $exe
         [void](Stop-AllApp)
         $r = Start-AppAndWait $exe @() 20 60
-        Chk $r.Window 'window appeared'
+        Chk (-not $r.Exited) 'the test build keeps running'
+        Chk $r.Window 'window of the test build appeared'
         Chk (Wait-Log $r.Mark 'update available' 90) 'log "update available"'
         Start-Sleep -Seconds 2
         # held open for reading, deletes and renames refused (no FILE_SHARE_DELETE)
@@ -233,8 +285,8 @@ try {
             $m = Get-LogMark
             $clicked = $false
             for ($i = 0; $i -lt 20 -and -not $clicked; $i++) {
-                [void](Invoke-Probe invoke (Tr 'Durum'))
-                if ((Invoke-Probe invoke 'Yeni s') -eq 0) { $clicked = $true } else { Start-Sleep -Seconds 2 }
+                [void](Press (Tr 'Durum'))
+                if ((Press 'Yeni s') -eq 0) { $clicked = $true } else { Start-Sleep -Seconds 2 }
             }
             Chk $clicked 'update banner pressed'
             Chk (Wait-Log $m 'update: failed \(' 90) 'log "update: failed (...)"'
@@ -246,35 +298,24 @@ try {
             Chk ((Select-LogSince $m 'update: new version started|is in place, restarting').Count -eq 0) 'no restart was attempted'
         } finally { $hold.Dispose() }
         Chk ((Get-FileSha $exe) -eq $origHash) 'exe unchanged (same SHA-256)'
-        Ev ('files: ' + ((Get-ChildItem $dir | ForEach-Object { $_.Name }) -join ', '))
-        Chk (@(Get-ChildItem $dir | Where-Object { $_.Name -match '\.\d+\.old$' }).Count -eq 0) 'no moved-aside ".old" file'
+        Ev ('files: ' + ((Get-ChildItem -LiteralPath $dir | ForEach-Object { $_.Name }) -join ', '))
+        Chk (@(Get-ChildItem -LiteralPath $dir | Where-Object { $_.Name -match '\.\d+\.old$' }).Count -eq 0) 'no moved-aside ".old" file'
         Chk (Close-AppByUi) 'the app still exits through its window'
     } $Only $Skip $false
 
     if ($Installed) {
         Invoke-Step 'update-installed' {
             [void](Stop-AllApp)
-            Copy-Item -LiteralPath (Join-Path $OldPackage 'TurkishDPI.exe') -Destination $PfExe -Force
-            foreach ($t in $TextFiles) { $src = Join-Path $OldPackage $t; if (Test-Path $src) { Copy-Item -LiteralPath $src -Destination (Join-Path $PfDir $t) -Force } }
-            Ev "installed copy replaced by the old package: version $(Get-FileVer $PfExe) (restored from the backup at the end)"
-            Invoke-UpdateOnce $PfExe $relDir
+            Copy-Item -LiteralPath (Join-Path $oldDir 'TurkishDPI.exe') -Destination $PfExe -Force
+            foreach ($t in $TextFiles) { $src = Join-Path $oldDir $t; if (Test-Path -LiteralPath $src) { Copy-Item -LiteralPath $src -Destination (Join-Path $PfDir $t) -Force } }
+            Ev "installed copy replaced by the old package: version $(Get-FileVer $PfExe) (restored from the verified backup at the end)"
+            Invoke-UpdateOnce $PfExe $script:relDir
         } $Only $Skip $false
     }
+    $finished = $true
 }
 finally {
-    Out-Line ''
-    Out-Line '== restore'
-    $restoreProblems = @(Restore-State $before)
-    $after = Save-State (Join-Path $run 'backup-after')
-    Show-State $after 'state after the restore'
-    $rr = New-Object PSObject -Property @{ Name = 'restore'; Status = $(if ($restoreProblems.Count -eq 0) { 'PASS' } else { 'FAIL' }); Evidence = (New-Object System.Collections.ArrayList); Failed = $false; Seconds = 0; Error = '' }
-    if ($restoreProblems.Count -eq 0) { [void]$rr.Evidence.Add('ok: Program Files copy, logon task, ini and the running app are as before') }
-    foreach ($pr in $restoreProblems) { [void]$rr.Evidence.Add("FAIL: $pr"); Out-Line "   PROBLEM: $pr" }
-    [void]$script:Results.Add($rr)
-    $fails = Write-Summary 'e2e_update' $Json @{ machineBefore = @{ pfVersion = $before.PfVersion; task = $before.TaskDesc } }
-    if (-not $KeepWork) { Remove-RunFolder $run $Work }
+    $script:ExitCode = Complete-Run $before 'e2e_update' $Json $Work $finished ([bool]$KeepWork) @{ machineBefore = @{ pfVersion = $before.PfVersion; task = $before.TaskDesc } }
     Out-Line "result file: $Out"
-    $script:FinalFails = $fails
 }
-if ($script:FinalFails -gt 0) { exit 1 }
-exit 0
+exit $script:ExitCode

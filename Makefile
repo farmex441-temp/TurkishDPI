@@ -13,17 +13,29 @@ OUT       ?= build/$(ARCH)
 # make VERSION=X.Y.Z relabels the build (all five version macros of
 # src/app/version.h, so the exe's file version follows): for the update test
 # (tools/e2e_update.ps1). Without VERSION nothing changes. Releases never use it.
-VERSION   ?=
-VER_STAMP := $(OUT)/obj/version.stamp
+# Only a command-line VERSION counts (an environment variable of that generic name
+# is ignored) and it must be three numbers, each 0 or without leading zeros
+# (2.010.0 would be octal in C) and at most 65535 (a PE version field).
+ifeq ($(origin VERSION),command line)
 ifneq ($(VERSION),)
-ifeq ($(filter 3,$(words $(subst ., ,$(VERSION)))),)
-$(error VERSION must look like X.Y.Z)
+VER_PARTS  := $(subst ., ,$(VERSION))
+VER_NONNUM := $(subst 0,,$(subst 1,,$(subst 2,,$(subst 3,,$(subst 4,,$(subst 5,,$(subst 6,,$(subst 7,,$(subst 8,,$(subst 9,,$(subst .,,$(VERSION))))))))))))
+VER_BAD    := $(strip $(VER_NONNUM) $(filter-out 3,$(words $(VER_PARTS))) $(filter .%,$(VERSION)) $(filter %.,$(VERSION)) $(findstring ..,$(VERSION)) \
+              $(foreach p,$(VER_PARTS),$(if $(filter-out 0,$(p)),$(filter 0%,$(p)))))
+# digits only from here on, so the shell test below cannot be fed anything else
+VER_BIG    := $(if $(VER_BAD),,$(foreach p,$(VER_PARTS),$(if $(filter ok,$(shell test $(p) -le 65535 2>/dev/null && echo ok)),,big)))
+ifneq ($(strip $(VER_BAD) $(VER_BIG)),)
+$(error VERSION must be X.Y.Z: three numbers 0..65535 without leading zeros (got '$(VERSION)'))
 endif
-VER_DEFS := -DTURKISHDPI_VER_MAJOR=$(word 1,$(subst ., ,$(VERSION))) \
-            -DTURKISHDPI_VER_MINOR=$(word 2,$(subst ., ,$(VERSION))) \
-            -DTURKISHDPI_VER_PATCH=$(word 3,$(subst ., ,$(VERSION))) \
+VER_DEFS := -DTURKISHDPI_VER_MAJOR=$(word 1,$(VER_PARTS)) \
+            -DTURKISHDPI_VER_MINOR=$(word 2,$(VER_PARTS)) \
+            -DTURKISHDPI_VER_PATCH=$(word 3,$(VER_PARTS)) \
             -DTURKISHDPI_VERSION_TOKEN=$(VERSION)
 endif
+else
+VERSION :=
+endif
+VER_STAMP := $(OUT)/obj/version.stamp
 
 CFLAGS  := -std=gnu11 -O2 -pipe -Wall -Wextra -Wno-unused-parameter \
            -Wno-sign-compare -Wno-missing-field-initializers \

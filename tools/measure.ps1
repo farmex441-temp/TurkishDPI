@@ -30,6 +30,14 @@
   place). Any other exe is copied with its folder (WinDivert files must sit next to it)
   into a run folder.
 
+  Safety of the backup: the run folder (-Work, default %ProgramData%\TurkishDPI-e2e) is created
+  by the script with a protected DACL (SYSTEM + Administrators, owner Administrators, no
+  inheritance); backups (Program Files files, ini, task XML) and the copies of the measured exe
+  and of the probe live there with their SHA-256; every backup file is hash-checked before it is
+  copied back. The run folder is kept when the restore reported a problem or the run was
+  interrupted; finish later with -RestoreFrom <folder>. Only TurkishDPI processes running the
+  Program Files exe or an exe inside the run folder are ever stopped.
+
   What it changes: stops the running app, starts/stops the measured exe many times,
   backs up and restores exactly like tools\e2e.ps1 (Program Files copy, logon task,
   ini - the learned stats of the measured network are put back, too - and restarts the
@@ -44,7 +52,8 @@
 .PARAMETER Urls         URLs for the packets part
 .PARAMETER Label        name in the table (default: the exe's file version)
 .PARAMETER CompareWith  JSON of an earlier run
-.PARAMETER Probe, Work, Out, Only, Skip, DryRun, KeepWork   as in tools\e2e.ps1
+.PARAMETER RestoreFrom  finish a restore from a kept run folder
+.PARAMETER Probe, Work, Out, Only, Skip, DryRun, KeepWork   as in tools\e2e.ps1 (the probe must be prebuilt)
 
 .EXAMPLE
   .\tools\measure.ps1 -DryRun
@@ -63,6 +72,7 @@ param(
     [string]$Out = '',
     [string[]]$Only = @(),
     [string[]]$Skip = @(),
+    [string]$RestoreFrom = '',
     [switch]$DryRun,
     [switch]$KeepWork
 )
@@ -71,35 +81,34 @@ $Repo = Split-Path -Parent $PSScriptRoot
 . (Join-Path $PSScriptRoot 'e2e_common.ps1')
 $Only = Split-List $Only; $Skip = Split-List $Skip; $Urls = Split-List $Urls
 
-$stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
-if (-not $Work) { $Work = Join-Path $env:TEMP 'TurkishDPI-e2e' }
-if (-not $DryRun) { New-Item -ItemType Directory -Force $Work | Out-Null }
-if (Test-Path $Work) { $Work = Get-LongPath $Work }
-if (-not $Out) { $Out = Join-Path $Work "measure-$stamp.txt" }
-$Json = $Out + '.json'
-$run = Join-Path $Work "run-measure-$stamp"
 $Parts = @('startup', 'pause', 'exit', 'packets', 'selftest')
+Assert-StepNames $Only $Parts '-Only'
+Assert-StepNames $Skip $Parts '-Skip'
+$stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
+if (-not $Work) { $Work = Join-Path $env:ProgramData 'TurkishDPI-e2e' }
+$run = Join-Path $Work "run-measure-$stamp"
+if ($RestoreFrom) { exit (Invoke-RestoreFromFolder $RestoreFrom $Work ([bool]$DryRun)) }
+try {
+    if (-not $Out) { $Out = Join-Path $Work "measure-$stamp.txt" } else { $Out = Resolve-OutFile $Out }
+} catch { Write-Host "ERROR: $($_.Exception.Message)"; exit 2 }
+$Json = $Out + '.json'
 
 $problems = @()
 if (-not $Exe) { $Exe = $PfExe }
-if (-not (Test-Path $Exe)) { $problems += "exe not found: $Exe" } else { $Exe = (Resolve-Path $Exe).Path }
-$probePath = Find-Probe $Probe $Repo
-if (-not $probePath -and -not $DryRun) { $probePath = Build-Probe $Repo '' }
-if (-not $probePath) { $problems += 'uia_probe.exe not found (build it: see tools\README.md, or pass -Probe)' }
-if (-not (Test-Path $DataDir)) { $problems += "$DataDir does not exist: start the installed app once" }
+if (-not (Test-Path -LiteralPath $Exe)) { $problems += "exe not found: $Exe" } else { $Exe = (Resolve-Path -LiteralPath $Exe).Path }
+$probeSrc = Find-Probe $Probe $Repo
+if (-not $probeSrc) { $problems += 'a prebuilt uia_probe.exe is required (nothing is built by this script): see tools\README.md, or pass -Probe' }
+if (-not (Test-Path -LiteralPath $DataDir)) { $problems += "$DataDir does not exist: start the installed app once" }
 if ($Runs -lt 1) { $problems += '-Runs must be at least 1' }
-$script:Probe = $probePath
 
 if ($DryRun) {
     Write-Host '== measure dry run (nothing is stopped or started)'
     Assert-Elevated $true
-    Write-Host "exe: $Exe version $(if (Test-Path $Exe) { Get-FileVer $Exe })"
-    Write-Host "probe: $probePath ; runs $Runs, warm-up $Warmup"
-    Write-Host "preset-0 arguments found in the log: $(if (Get-Preset0Args) { 'yes' } else { 'no (a plain fallback is used)' })"
-    Write-Host "installed copy: $PfExe version $(Get-FileVer $PfExe) ; logon task: $(Get-TaskDesc)"
-    Write-Host ("app running: " + ((Get-AppProcs | ForEach-Object { "$($_.ProcessId) $($_.ExecutablePath)" }) -join '; '))
+    Write-Host "exe: $Exe version $(if (Test-Path -LiteralPath $Exe) { Get-FileVer $Exe })"
+    Write-Host "probe: $probeSrc ; runs $Runs, warm-up $Warmup"
+    Write-DryState
     foreach ($p in $Parts) { Write-Host ("   {0,-9} {1}" -f $p, $(if (Test-Selected $p $Only $Skip) { 'will run' } else { 'not selected' })) }
-    Write-Host "output: $Out and $Json"
+    Write-Host "output: $Out and $Json (protected run folder $run)"
     if ($problems.Count -gt 0) { Write-Host 'PREREQUISITE PROBLEMS:'; $problems | ForEach-Object { Write-Host "   $_" }; exit 2 }
     Write-Host 'prerequisites: OK'
     exit 0
@@ -107,19 +116,35 @@ if ($DryRun) {
 
 Assert-Elevated $false
 if ($problems.Count -gt 0) { $problems | ForEach-Object { Write-Host "ERROR: $_" }; exit 2 }
-New-Item -ItemType Directory -Force $run | Out-Null
+if ((Get-ForeignApps).Count -gt 0) {
+    Write-Host 'ERROR: another TurkishDPI app instance runs that this script does not own (it would hold the single-instance mutex):'
+    Get-ForeignApps | ForEach-Object { Write-Host "   $($_.ProcessId) $($_.ExecutablePath)" }
+    exit 2
+}
+try {
+    Get-ProtectedDir $Work
+    $Work = Get-LongPath $Work
+    $run = Join-Path $Work "run-measure-$stamp"
+    New-ProtectedDir $run
+    $script:RunRoot = $run
+    $script:Probe = Copy-Probe $probeSrc $run
+    # measured exe: the installed copy runs in place, anything else from a copy of its folder inside the run folder
+    $mExe = $Exe
+    if ($Exe -ine $PfExe) { $d = Join-Path $run 'pkg'; [void](Copy-Package (Split-Path $Exe) $d); $mExe = Join-Path $d (Split-Path $Exe -Leaf) }
+    $before = Save-State $run
+} catch { Write-Host "ERROR: $($_.Exception.Message)"; exit 2 }
+if ($before.Errors.Count -gt 0) {
+    $before.Errors | ForEach-Object { Write-Host "ERROR: snapshot incomplete: $_" }
+    Write-Host 'nothing was stopped or changed'
+    Remove-RunFolder $run $Work
+    exit 2
+}
 $script:OutFile = $Out
-Set-Content -Path $Out -Value "== TurkishDPI measure $(Get-Date -Format s)" -Encoding UTF8
-
-# measured exe: the installed copy runs in place, anything else from a copy of its folder
-$mExe = $Exe
-if ($Exe -ine $PfExe) { $d = Join-Path $run 'pkg'; Copy-Package (Split-Path $Exe) $d; $mExe = Join-Path $d (Split-Path $Exe -Leaf) }
+Set-Content -LiteralPath $Out -Value "== TurkishDPI measure $(Get-Date -Format s)" -Encoding UTF8
 $ver = Get-FileVer $mExe
 if (-not $Label) { $Label = $ver }
 $sha = Get-FileSha $mExe
-Out-Line "measuring: $Exe (version $ver, sha256 $sha), label '$Label', runs $Runs"
-
-$before = Save-State (Join-Path $run 'backup')
+Out-Line "measuring: $Exe (version $ver, sha256 $sha), label '$Label', runs $Runs ; protected run folder $run ; probe copy sha256 $(Get-FileSha $script:Probe)"
 Show-State $before 'state before the measurement'
 
 function Get-Median($values) {
@@ -136,9 +161,15 @@ function Summarize($values) {
 }
 
 $M = [ordered]@{}
-$restoreProblems = @()
+$finished = $false
 try {
-    [void](Stop-AllApp)
+    Invoke-Step 'prepare' {
+        Chk (Stop-AllApp) 'the installed app and its engine are stopped'
+        Save-Ini $before
+        Chk ($before.Errors.Count -eq 0) 'ini copied again after the app stopped'
+        Save-Manifest $before
+        Ev "manifest written in the protected run folder: $run"
+    } $Only $Skip $false $true
 
     # ---------- startup ----------
     Invoke-Step 'startup' {
@@ -170,6 +201,7 @@ try {
         [void](Stop-AllApp)
         $m = Get-LogMark
         $p = Start-Process -FilePath $mExe -PassThru -WorkingDirectory (Split-Path $mExe)
+        $script:ExpectPid = $p.Id
         [void](Wait-Window 20)
         $inScan = Wait-Log $m 'scan: reason=|starting engine' 20 20
         return @{ Mark = $m; Proc = $p; InScan = $inScan }
@@ -179,7 +211,7 @@ try {
         for ($i = 1; $i -le $Runs; $i++) {
             $s = Start-AndWaitScan
             $sw = [Diagnostics.Stopwatch]::StartNew()
-            $rc = Invoke-Probe invoke (Tr 'Duraklat')
+            $rc = Press (Tr 'Duraklat')
             $ok = Wait-Log $s.Mark '\[app\] paused$' 30 20
             $ms = $sw.ElapsedMilliseconds
             Start-Sleep -Milliseconds 300
@@ -201,9 +233,9 @@ try {
         $rows = @(); $hiddenRows = @()
         for ($i = 1; $i -le $Runs; $i++) {
             $s = Start-AndWaitScan
-            [void](Invoke-Probe invoke (Tr 'Ayarlar')); Start-Sleep -Milliseconds 400
+            [void](Press (Tr 'Ayarlar')); Start-Sleep -Milliseconds 400
             $sw = [Diagnostics.Stopwatch]::StartNew()
-            $rc = Invoke-Probe invoke (Tr '\u00c7\u0131k')
+            $rc = Press (Tr '\u00c7\u0131k')
             $hid = Wait-Log $s.Mark 'exit: window hidden, stopping' 30 20
             $hms = $sw.ElapsedMilliseconds
             $gone = Wait-Until { (Get-AppProcs).Count -eq 0 } 40 25
@@ -271,53 +303,45 @@ try {
         $M['selftest_latency_without_ms'] = Summarize $wo
         Chk ($avg.Count -gt 0) "at least one selftest passed ($($avg.Count) of $n)"
     } $Only $Skip $false
+    $finished = $true
 }
 finally {
-    Out-Line ''
-    Out-Line '== restore'
-    $restoreProblems = @(Restore-State $before)
-    $rr = New-Object PSObject -Property @{ Name = 'restore'; Status = $(if ($restoreProblems.Count -eq 0) { 'PASS' } else { 'FAIL' }); Evidence = (New-Object System.Collections.ArrayList); Failed = $false; Seconds = 0; Error = '' }
-    if ($restoreProblems.Count -eq 0) { [void]$rr.Evidence.Add('ok: machine state restored') }
-    foreach ($pr in $restoreProblems) { [void]$rr.Evidence.Add("FAIL: $pr"); Out-Line "   PROBLEM: $pr" }
-    [void]$script:Results.Add($rr)
-
-    # ---------- the table ----------
-    $rowsDef = @(
-        @('startup_log_s',               'start -> decision, log timestamps (s)', 'startup_log_s'),
-        @('startup_wall_ms',             'start -> decision, wall (ms)',          'startup_wall_ms'),
-        @('pause_ms',                    'Duraklat during scan (ms)',             'pause_ms'),
-        @('exit_hidden_ms',              'Cikis: window hidden (ms)',             'exit_hidden_ms'),
-        @('exit_gone_ms',                'Cikis: process gone (ms)',              'exit_gone_ms'),
-        @('packets_per_connection',      'diverted packets / connection',         'packets_per_connection'),
-        @('packets_per_connection_no_dns', 'same, without DNS packets',           'packets_per_connection_no_dns'),
-        @('https_per_connection',        'ClientHellos / connection',             'https_per_connection'),
-        @('selftest_avg_ms',             'selftest: blocked sites avg (ms)',      'selftest_avg_ms'),
-        @('selftest_latency_diff_ms',    'selftest: engine latency diff (ms)',    'selftest_latency_diff_ms')
-    )
-    $other = $null
-    if ($CompareWith -and (Test-Path $CompareWith)) { try { $other = Get-Content $CompareWith -Raw | ConvertFrom-Json } catch { Out-Line "could not read $CompareWith" } }
-    Out-Line ''
-    Out-Line ("== measurements: {0} (version {1})" -f $Label, $ver)
-    $hdr = '{0,-42} {1,4} {2,9} {3,9} {4,9}' -f 'metric', 'n', 'median', 'min', 'max'
-    if ($other) { $hdr += ('  | {0,9} {1,9}' -f 'older', 'delta') }
-    Out-Line $hdr
-    foreach ($r in $rowsDef) {
-        if (-not $M.Contains($r[0])) { continue }
-        $s = $M[$r[0]]
-        $line = '{0,-42} {1,4} {2,9} {3,9} {4,9}' -f $r[1], $s.n, $s.median, $s.min, $s.max
-        if ($other) {
-            $o = $other.metrics.($r[0])
-            if ($o -and $o.median -ne $null -and $s.median -ne $null) { $line += ('  | {0,9} {1,9}' -f $o.median, (Round1 ($s.median - $o.median))) }
+    try {
+        # ---------- the table ----------
+        $rowsDef = @(
+            @('startup_log_s',               'start -> decision, log timestamps (s)', 'startup_log_s'),
+            @('startup_wall_ms',             'start -> decision, wall (ms)',          'startup_wall_ms'),
+            @('pause_ms',                    'Duraklat during scan (ms)',             'pause_ms'),
+            @('exit_hidden_ms',              'Cikis: window hidden (ms)',             'exit_hidden_ms'),
+            @('exit_gone_ms',                'Cikis: process gone (ms)',              'exit_gone_ms'),
+            @('packets_per_connection',      'diverted packets / connection',         'packets_per_connection'),
+            @('packets_per_connection_no_dns', 'same, without DNS packets',           'packets_per_connection_no_dns'),
+            @('https_per_connection',        'ClientHellos / connection',             'https_per_connection'),
+            @('selftest_avg_ms',             'selftest: blocked sites avg (ms)',      'selftest_avg_ms'),
+            @('selftest_latency_diff_ms',    'selftest: engine latency diff (ms)',    'selftest_latency_diff_ms')
+        )
+        $other = $null
+        if ($CompareWith -and (Test-Path -LiteralPath $CompareWith)) { try { $other = Get-Content -LiteralPath $CompareWith -Raw | ConvertFrom-Json } catch { Out-Line "could not read $CompareWith" } }
+        Out-Line ''
+        Out-Line ("== measurements: {0} (version {1})" -f $Label, $ver)
+        $hdr = '{0,-42} {1,4} {2,9} {3,9} {4,9}' -f 'metric', 'n', 'median', 'min', 'max'
+        if ($other) { $hdr += ('  | {0,9} {1,9}' -f 'older', 'delta') }
+        Out-Line $hdr
+        foreach ($r in $rowsDef) {
+            if (-not $M.Contains($r[0])) { continue }
+            $s = $M[$r[0]]
+            $line = '{0,-42} {1,4} {2,9} {3,9} {4,9}' -f $r[1], $s.n, $s.median, $s.min, $s.max
+            if ($other) {
+                $o = $other.metrics.($r[0])
+                if ($o -and $o.median -ne $null -and $s.median -ne $null) { $line += ('  | {0,9} {1,9}' -f $o.median, (Round1 ($s.median - $o.median))) }
+            }
+            Out-Line $line
         }
-        Out-Line $line
-    }
-    $fails = Write-Summary 'measure' $null $null
-    $obj = @{ label = $Label; version = $ver; sha256 = $sha; exe = $Exe; date = (Get-Date -Format s); runs = $Runs; warmup = $Warmup
-              os = [Environment]::OSVersion.VersionString; metrics = $M; urls = @($Urls) }
-    try { $obj | ConvertTo-Json -Depth 8 | Set-Content -Path $Json -Encoding UTF8 } catch { Out-Line "could not write $Json" }
-    if (-not $KeepWork) { Remove-RunFolder $run $Work }
+        $obj = @{ label = $Label; version = $ver; sha256 = $sha; exe = $Exe; date = (Get-Date -Format s); runs = $Runs; warmup = $Warmup
+                  os = [Environment]::OSVersion.VersionString; metrics = $M; urls = @($Urls) }
+        $obj | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $Json -Encoding UTF8
+    } catch { Out-Line "could not print or write the table: $($_.Exception.Message)" }
+    $script:ExitCode = Complete-Run $before 'measure' $null $Work $finished ([bool]$KeepWork) $null
     Out-Line "text: $Out ; json: $Json"
-    $script:FinalFails = $fails
 }
-if ($script:FinalFails -gt 0) { exit 1 }
-exit 0
+exit $script:ExitCode

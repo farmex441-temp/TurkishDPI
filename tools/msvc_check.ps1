@@ -10,10 +10,9 @@
 
   The test list is NOT duplicated here: it is parsed from the TESTS table of
   .github\scripts\build-tests.sh (lines name|sources|flags|libs, with $CORE
-  expanded). A test .c file whose first line is a comment
-      /* MSVC: <cl arguments relative to the repo root> */
-  is run with exactly those arguments when it is not in the table (the table wins
-  otherwise, so the list cannot drift).
+  expanded). The old "/* MSVC: ... */" first-line comments of the test sources are
+  not read any more: every test is in the table. Every cl / test run has a time limit
+  (compile 300 s, test 120 s); a hung test is killed and reported as a failure.
 
   Prerequisites: Visual Studio (or Build Tools) with the C++ x64 tools; it is
   found with vswhere (Installer folder under Program Files (x86)), no path is
@@ -90,16 +89,24 @@ $common = @('/nologo', '/W3', '/std:c17', '/experimental:c11atomics', '/utf-8', 
 
 $script:fail = 0
 # runs a native command in $Repo, shows only the lines that matter, counts failures
-function Invoke-Step($what, $exe, $argList) {
-    Push-Location $Repo
-    try {
-        $old = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
-        $r = & $exe @argList 2>&1
-        $code = $LASTEXITCODE
-        $ErrorActionPreference = $old
-    } finally { Pop-Location }
+function Join-Arg([string[]]$a) { return (($a | ForEach-Object { if ($_ -match '\s') { '"' + $_ + '"' } else { $_ } }) -join ' ') }
+# runs a native command in $Repo with a time limit (a hung test is killed and counts as a failure),
+# shows only the lines that matter, counts failures
+function Invoke-Step($what, $exe, $argList, [int]$TimeoutSec = 120) {
+    $so = Join-Path $OutDir 'step.out'; $se = Join-Path $OutDir 'step.err'
+    Remove-Item -LiteralPath $so, $se -ErrorAction SilentlyContinue
+    $sp = @{ FilePath = $exe; WorkingDirectory = $Repo; NoNewWindow = $true; PassThru = $true; RedirectStandardOutput = $so; RedirectStandardError = $se }
+    if ($argList -and $argList.Count -gt 0) { $sp.ArgumentList = (Join-Arg $argList) }
+    $p = Start-Process @sp
+    $null = $p.Handle
+    $code = 0
+    if (-not $p.WaitForExit($TimeoutSec * 1000)) { try { $p.Kill() } catch { }; $code = -9999 } else { $code = $p.ExitCode }
+    $r = @()
+    foreach ($f in $so, $se) { if (Test-Path -LiteralPath $f) { $r += Get-Content -LiteralPath $f } }
     $r | ForEach-Object { "$_" } | Where-Object { $_ -match 'error|warning|FAIL|failures|passed|PASSED|AddressSanitizer|SUMMARY' } | ForEach-Object { "    $_" }
-    if ($code -ne 0) { "  !! $what FAILED (exit $code)"; $script:fail++ } else { "  ok $what" }
+    if ($code -eq -9999) { "  !! $what TIMED OUT after $TimeoutSec s"; $script:fail++ }
+    elseif ($code -ne 0) { "  !! $what FAILED (exit $code)"; $script:fail++ }
+    else { "  ok $what" }
 }
 function Fix-Flag($f) {
     if ($f -match '^-I(.+)$') { return '/I' + $Matches[1] }
@@ -117,7 +124,7 @@ if ($Only -ne 'tests') {
         $src += Get-ChildItem (Join-Path $Repo "$d\*.c") | ForEach-Object { $_.FullName.Substring($Repo.Length + 1) }
     }
     $a = @('/c') + $common + @('/DWINDIVERTEXPORT=extern', '/Ithird_party\WinDivert\include', '/Isrc\engine', '/Isrc\app', "/Fo$objDir/") + $src
-    Invoke-Step 'compile' 'cl.exe' $a
+    Invoke-Step 'compile' 'cl.exe' $a 300
 }
 
 # ---------- 2. unit tests under ASan ----------
@@ -145,19 +152,6 @@ if ($Only -ne 'compile') {
         if ($l -ne '-') { foreach ($x in ($l -split '\s+' | Where-Object { $_ })) { if ($x -match '^-l(.+)$') { $libs += $Matches[1] + '.lib' } } }
         $tests[$p[0]] = @{ Args = ($flags + ($p[1].Trim() -split '\s+' | Where-Object { $_ })); Libs = $libs }
     }
-    # a test that is NOT in the table but has a first-line "/* MSVC: ... */" comment is run too
-    Get-ChildItem (Join-Path $Repo 'tests\*.c') | ForEach-Object {
-        $first = Get-Content $_.FullName -TotalCount 1
-        if (-not $tests.Contains($_.BaseName) -and $first -match '^/\* MSVC: (.+) \*/') {
-            $o = @()
-            foreach ($t in ($Matches[1] -split '\s+' | Where-Object { $_ })) {
-                if ($t -eq '/link') { break }
-                $o += $t
-            }
-            $tests[$_.BaseName] = @{ Args = $o; Libs = @('ws2_32.lib') }
-            "   note: $($_.BaseName) uses the MSVC comment in its first line"
-        }
-    }
     foreach ($n in $tests.Keys) {
         if ($Test -and $n -ne $Test) { continue }
         $exe = Join-Path $OutDir "$n.exe"
@@ -165,7 +159,7 @@ if ($Only -ne 'compile') {
         $od = Join-Path $OutDir "obj_$n"
         New-Item -ItemType Directory -Force $od | Out-Null
         $a = $common + @('/fsanitize=address', '/Zi', '/MD', "/Fo$od/", "/Fd$OutDir\$n.pdb", "/Fe$exe") + $tests[$n].Args + @('/link') + $tests[$n].Libs
-        Invoke-Step "build $n" 'cl.exe' $a
+        Invoke-Step "build $n" 'cl.exe' $a 300
         if (Test-Path $exe) { Invoke-Step "run $n" $exe @() }
     }
     if ($Test -and -not $tests.Contains($Test)) { Write-Output "ERROR: no test named $Test"; exit 2 }

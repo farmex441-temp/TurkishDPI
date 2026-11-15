@@ -33,8 +33,19 @@
     * -Dist: a folder with x64\ and/or x86\ package folders, each holding TurkishDPI.exe,
       WinDivert.dll and WinDivert64.sys (x86 also WinDivert32.sys): an extracted release
       zip, or a local build plus those files (see tools\README.md)
-    * build\uia_probe.exe (built here with a MinGW gcc on PATH when missing; or -Probe)
+    * a PREBUILT uia_probe.exe (build\uia_probe.exe or -Probe); nothing is compiled by this
+      script. It is copied into the protected run folder and started from there.
     * the app's data folder (%ProgramData%\TurkishDPI) exists: start the app once
+
+  Safety of the backup: the run folder (-Work, default %ProgramData%\TurkishDPI-e2e) is created
+  by the script with a protected DACL (SYSTEM + Administrators, owner Administrators, no
+  inheritance); an existing folder with another owner/ACL or a link is refused. The backups
+  (Program Files files, ini, task XML), the candidate and probe copies and a manifest with
+  their SHA-256 live there; every backup file is hash-checked before it is copied back
+  (to a temporary name, verified, then renamed). The run folder is kept whenever the restore
+  reported a problem or the run was interrupted; finish it later with -RestoreFrom <folder>.
+  Only TurkishDPI processes that run the Program Files exe or an exe inside the run folder
+  are ever stopped; --ui-preview windows and other checkouts are never touched.
 
   What it changes on the machine (all restored in a finally block)
     * stops the running TurkishDPI (app first, then its engine) and runs the candidate
@@ -43,8 +54,9 @@
       and re-register the logon task (autostart_migrate): files, task (exported XML) and
       the data-folder ini are backed up first and put back, the app that was running is
       started again the way it was (logon task or command line)
-    * the settings-paused step writes PaymentProtection=0 into the ini before the app starts
-      (turning protection OFF opens a confirmation box); the ini is restored from the backup
+    * the settings-paused step writes PaymentProtection=0 into the ini before it starts its own
+      app (turning protection OFF opens a confirmation box) and puts the value back when the
+      step ends; the whole ini is restored from the backup at the end
     * never touches antivirus settings; deletes only the run folder it created
 
   A step failing never stops the others. Exit codes: 0 all good, 1 a step failed or the
@@ -59,7 +71,8 @@
 .PARAMETER Skip     skip these steps
 .PARAMETER Urls     URLs the engine step opens (default 3 blocked + 2 open sites)
 .PARAMETER DryRun   check prerequisites and print the plan; stops and starts nothing
-.PARAMETER KeepWork keep the run folder
+.PARAMETER KeepWork keep the run folder (admin-only; it holds a copy of the ini)
+.PARAMETER RestoreFrom  finish a restore from a kept run folder (same code path as the automatic one)
 
 .EXAMPLE
   .\tools\e2e.ps1 -Dist C:\path\to\extracted-release -DryRun
@@ -74,6 +87,7 @@ param(
     [string[]]$Only = @(),
     [string[]]$Skip = @(),
     [string[]]$Urls = @('https://discord.com/', 'https://www.roblox.com/', 'https://www.wattpad.com/', 'https://www.wikipedia.org/', 'https://github.com/'),
+    [string]$RestoreFrom = '',
     [switch]$DryRun,
     [switch]$KeepWork
 )
@@ -84,45 +98,44 @@ $Only = Split-List $Only; $Skip = Split-List $Skip; $Arch = Split-List $Arch; $U
 
 $AllSteps = @('selftest-x64', 'selftest-x86', 'engine', 'app-start', 'ui-pages', 'second-start', 'second-tray',
               'pause-resume', 'settings-paused', 'autostart', 'exit', 'no-driver')
+Assert-StepNames $Only $AllSteps '-Only'
+Assert-StepNames $Skip $AllSteps '-Skip'
+foreach ($a in $Arch) { if ($a -notin 'x64', 'x86') { Write-Host "ERROR: -Arch must be x64 and/or x86, not '$a'"; exit 2 } }
 
 $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
-if (-not $Work) { $Work = Join-Path $env:TEMP 'TurkishDPI-e2e' }
-if (-not $DryRun) { New-Item -ItemType Directory -Force $Work | Out-Null }
-if (Test-Path $Work) { $Work = Get-LongPath $Work }
-if (-not $Out) { $Out = Join-Path $Work "e2e-$stamp.txt" }
-$Json = [IO.Path]::ChangeExtension($Out, '.json')
+if (-not $Work) { $Work = Join-Path $env:ProgramData 'TurkishDPI-e2e' }
 $run = Join-Path $Work "run-$stamp"
+if ($RestoreFrom) { exit (Invoke-RestoreFromFolder $RestoreFrom $Work ([bool]$DryRun)) }
+try {
+    if (-not $Out) { $Out = Join-Path $Work "e2e-$stamp.txt" } else { $Out = Resolve-OutFile $Out }
+} catch { Write-Host "ERROR: $($_.Exception.Message)"; exit 2 }
+$Json = [IO.Path]::ChangeExtension($Out, '.json')
 
 # ---------- prerequisites ----------
-function Fail-Prereq([string]$m) { Write-Host "ERROR: $m"; exit 2 }
 $problems = @()
 if (-not $Dist) { $Dist = Join-Path $Repo 'build\dist' }
 $archDir = @{}
 foreach ($a in $Arch) {
     $d = Join-Path $Dist $a
-    if (-not (Test-Path (Join-Path $d 'TurkishDPI.exe'))) { $problems += "no TurkishDPI.exe in $d"; continue }
-    foreach ($f in 'WinDivert.dll', 'WinDivert64.sys') { if (-not (Test-Path (Join-Path $d $f))) { $problems += "$f missing in $d" } }
+    if (-not (Test-Path -LiteralPath (Join-Path $d 'TurkishDPI.exe'))) { $problems += "no TurkishDPI.exe in $d"; continue }
+    foreach ($f in 'WinDivert.dll', 'WinDivert64.sys') { if (-not (Test-Path -LiteralPath (Join-Path $d $f))) { $problems += "$f missing in $d" } }
     $archDir[$a] = $d
 }
-$probePath = Find-Probe $Probe $Repo
-if (-not $probePath -and -not $DryRun) { $probePath = Build-Probe $Repo '' }
-if (-not $probePath) { $problems += 'uia_probe.exe not found (build it: see tools\README.md, or pass -Probe)' }
-if (-not (Test-Path $DataDir)) { $problems += "$DataDir does not exist: start the installed app once" }
+$probeSrc = Find-Probe $Probe $Repo
+if (-not $probeSrc) { $problems += 'a prebuilt uia_probe.exe is required (nothing is built by this script): see tools\README.md, or pass -Probe' }
+if (-not (Test-Path -LiteralPath $DataDir)) { $problems += "$DataDir does not exist: start the installed app once" }
 $mainArch = @($Arch | Where-Object { $archDir.ContainsKey($_) })[0]
-$script:Probe = $probePath
 
 if ($DryRun) {
     Write-Host '== e2e dry run (nothing is stopped or started)'
     Assert-Elevated $true
     Write-Host "repo: $Repo"
     Write-Host "dist: $Dist ; architectures found: $((@($archDir.Keys) | Sort-Object) -join ', ')"
-    Write-Host "probe: $probePath"
-    Write-Host "work: $Work (run folder $run)"
+    Write-Host "probe: $probeSrc"
+    Write-Host "work: $Work (protected run folder $run)"
     Write-Host "result: $Out and $Json"
-    Write-Host "installed copy: $PfExe version $(Get-FileVer $PfExe) sha256 $(Get-FileSha $PfExe)"
-    Write-Host "logon task: $(Get-TaskDesc)"
-    Write-Host ("app running: " + ((Get-AppProcs | ForEach-Object { "$($_.ProcessId) $($_.ExecutablePath)" }) -join '; '))
-    Write-Host "PaymentProtection in the ini: $(Get-IniInt 'PaymentProtection')"
+    Write-Host "installed copy sha256: $(Get-FileSha $PfExe)"
+    Write-DryState
     Write-Host 'planned steps:'
     foreach ($s in $AllSteps) {
         $sel = Test-Selected $s $Only $Skip
@@ -137,33 +150,60 @@ if ($DryRun) {
 
 Assert-Elevated $false
 if ($problems.Count -gt 0) { $problems | ForEach-Object { Write-Host "ERROR: $_" }; exit 2 }
-if (-not $mainArch) { Fail-Prereq 'no architecture available' }
-New-Item -ItemType Directory -Force $run | Out-Null
+if (-not $mainArch) { Write-Host 'ERROR: no architecture available'; exit 2 }
+if ((Get-ForeignApps).Count -gt 0) {
+    Write-Host 'ERROR: another TurkishDPI app instance runs that this script does not own (it would hold the single-instance mutex):'
+    Get-ForeignApps | ForEach-Object { Write-Host "   $($_.ProcessId) $($_.ExecutablePath)" }
+    exit 2
+}
+
+# ---------- protected run folder, copies, snapshot: nothing is stopped before all of it is verified ----------
+try {
+    Get-ProtectedDir $Work
+    $Work = Get-LongPath $Work
+    $run = Join-Path $Work "run-$stamp"
+    New-ProtectedDir $run
+    $script:RunRoot = $run
+    $script:Probe = Copy-Probe $probeSrc $run
+    $pkg = @{}; $pkgSha = @{}
+    foreach ($a in $archDir.Keys) { $pkg[$a] = Join-Path $run $a; $pkgSha[$a] = Copy-Package $archDir[$a] $pkg[$a] }
+    $before = Save-State $run
+} catch { Write-Host "ERROR: $($_.Exception.Message)"; exit 2 }
+if ($before.Errors.Count -gt 0) {
+    $before.Errors | ForEach-Object { Write-Host "ERROR: snapshot incomplete: $_" }
+    Write-Host 'nothing was stopped or changed'
+    Remove-RunFolder $run $Work
+    exit 2
+}
 $script:OutFile = $Out
-Set-Content -Path $Out -Value "== TurkishDPI e2e $(Get-Date -Format s)" -Encoding UTF8
-Out-Line "dist: $Dist ; architectures: $((@($archDir.Keys) | Sort-Object) -join ', ') ; app steps use $mainArch"
-foreach ($a in $archDir.Keys) { Out-Line ("candidate {0}: version {1} sha256 {2}" -f $a, (Get-FileVer (Join-Path $archDir[$a] 'TurkishDPI.exe')), (Get-FileSha (Join-Path $archDir[$a] 'TurkishDPI.exe'))) }
-
-# the candidates run from copies, so the dist folder is never modified
-$pkg = @{}
-foreach ($a in $archDir.Keys) { $pkg[$a] = Join-Path $run $a; Copy-Package $archDir[$a] $pkg[$a] }
+Set-Content -LiteralPath $Out -Value "== TurkishDPI e2e $(Get-Date -Format s)" -Encoding UTF8
+Out-Line "dist: $Dist ; architectures: $((@($archDir.Keys) | Sort-Object) -join ', ') ; app steps use $mainArch ; protected run folder: $run"
+Out-Line ("probe copy: {0} sha256 {1}" -f $script:Probe, (Get-FileSha $script:Probe))
+foreach ($a in $archDir.Keys) { Out-Line ("candidate {0}: version {1} sha256 {2} (copy in the run folder)" -f $a, (Get-FileVer (Join-Path $pkg[$a] 'TurkishDPI.exe')), $pkgSha[$a]) }
 $appExe = Join-Path $pkg[$mainArch] 'TurkishDPI.exe'
-
-$before = Save-State (Join-Path $run 'backup')
 Show-State $before 'state before the test'
 
 function Ensure-App {
-    if (@(Get-AppProcs | Where-Object { $_.CommandLine -notmatch '--engine' }).Count -gt 0) { return }
-    # settings-paused needs protection OFF at start (switching it off would open a confirmation box)
-    if ((Test-Selected 'settings-paused' $Only $Skip) -and (Get-IniInt 'PaymentProtection') -ne 0) { Set-IniValue 'PaymentProtection' '0'; Ev 'ini: PaymentProtection=0 written for the settings-paused step (restored at the end)' }
+    $mine = @(Get-OurApps | Where-Object { $_.ExecutablePath -ieq $appExe })
+    if ($mine.Count -gt 0) { $script:ExpectPid = [int]$mine[0].ProcessId; return }
+    [void](Stop-AllApp)
     $r = Start-AppAndWait $appExe @() 20 60
+    if ($r.Exited) { throw 'the candidate exited at once: another instance holds the single-instance mutex' }
+    if (-not $r.Window) { throw 'no window of the candidate appeared' }
     if (-not $r.Decision) { throw 'the app did not reach a decision within 60 s' }
 }
-function Page([string]$name) { [void](Invoke-Probe invoke (Tr $name)); Start-Sleep -Milliseconds 700 }
+function Page([string]$name) { [void](Press (Tr $name)); Start-Sleep -Milliseconds 700 }
 
-$restoreProblems = @()
+$finished = $false
 try {
-    [void](Stop-AllApp)
+    # ---------- preparation (always runs): stop the installed app, take the ini copy again without a torn write ----------
+    Invoke-Step 'prepare' {
+        Chk (Stop-AllApp) 'the installed app and its engine are stopped'
+        Save-Ini $before
+        Chk ($before.Errors.Count -eq 0) 'ini copied again after the app stopped'
+        Save-Manifest $before
+        Ev "manifest written in the protected run folder: $run"
+    } $Only $Skip $false $true
 
     # ---------- selftest ----------
     foreach ($a in 'x64', 'x86') {
@@ -189,7 +229,7 @@ try {
         try {
             Ev ('arguments: ' + $e.Args)
             Chk $e.Ready 'engine printed a start line within 15 s'
-            Chk ((Get-Content $eo -ErrorAction SilentlyContinue | Where-Object { $_ -match 'Filter activated' }).Count -gt 0) '"Filter activated"'
+            Chk ((Get-Content -LiteralPath $eo -ErrorAction SilentlyContinue | Where-Object { $_ -match 'Filter activated' }).Count -gt 0) '"Filter activated"'
             Chk (-not $e.Proc.HasExited) 'engine process is alive'
             $okc = 0
             foreach ($u in $Urls) {
@@ -210,14 +250,14 @@ try {
     # ---------- app scenarios ----------
     Invoke-Step 'app-start' {
         [void](Stop-AllApp)
-        if ((Test-Selected 'settings-paused' $Only $Skip) -and (Get-IniInt 'PaymentProtection') -ne 0) { Set-IniValue 'PaymentProtection' '0'; Ev 'ini: PaymentProtection=0 written for the settings-paused step (restored at the end)' }
         $r = Start-AppAndWait $appExe @() 20 60
-        Chk $r.Window 'window appeared within 20 s'
+        Chk (-not $r.Exited) 'the candidate keeps running (it did not just raise another instance)'
+        Chk $r.Window 'window of the candidate appeared within 20 s'
         Chk $r.Decision 'first decision within 60 s'
         Get-LogSince $r.Mark | Where-Object { $_ -match 'starting$|starting engine|decision|scan:' } | Select-Object -First 5 | ForEach-Object { Ev "log: $_" }
         $d = @(Select-LogSince $r.Mark 'decision: preset (\d+) \((\d+)/(\d+)\)')
         if ($d.Count -gt 0 -and $d[0] -match 'decision: preset (\d+) \((\d+)/(\d+)\)') { Chk ($Matches[2] -eq $Matches[3]) "decision opens every target ($($Matches[2])/$($Matches[3]))" }
-        Chk ((@(Get-AppProcs | Where-Object { $_.CommandLine -match '--engine' })).Count -ge 1) 'engine child process is running'
+        Chk ((@(Get-AppProcs | Where-Object { $_.CommandLine -match '--engine' })).Count -ge 1) 'engine child process (of the candidate) is running'
         Ev ('status: ' + (((Get-UiDump) -split "`n" | Where-Object { $_ -match 'Text name' } | Select-Object -First 1)))
     } $Only $Skip $false
 
@@ -242,35 +282,34 @@ try {
 
     Invoke-Step 'second-start' {
         Ensure-App
-        $startMarks = Get-LogMark
-        [void](Invoke-Probe invoke (Tr 'Kapat')); Start-Sleep -Seconds 1
-        Chk (-not (Test-WindowVisible)) 'window hidden after "Kapat" (tray)'
+        $m = Get-LogMark
+        Chk (Hide-AppWindow) 'window closed (WM_CLOSE: hides to the tray)'
+        Chk (Wait-Until { -not (Test-WindowVisible) } 5 250) 'window hidden'
         $p = Start-Process -FilePath $appExe -PassThru; $null = $p.Handle
         Chk ($p.WaitForExit(15000)) 'second instance exits by itself within 15 s'
         if ($p.HasExited) { Chk ($p.ExitCode -eq 0) "second instance exit code 0 (was $($p.ExitCode))" }
-        Chk (Wait-Until { Test-WindowVisible } 5 250) 'window visible again (raised from the tray)'
+        Chk (Wait-Until { Test-WindowVisible } 5 250) 'window of the first instance visible again (raised from the tray)'
         Ev ('foreground is the window: ' + ([E2E.U]::GetForegroundWindow() -eq (Get-AppWindow)) + ' (informational: Windows may refuse focus stealing)')
-        [void](Invoke-Probe invoke (Tr 'Simge')); Start-Sleep -Seconds 1
-        Chk (Test-WindowMinimized) 'window minimized'
+        Chk (Minimize-AppWindow) 'window minimized (SW_MINIMIZE)'
+        Chk (Wait-Until { Test-WindowMinimized } 5 250) 'window is minimized'
         $p3 = Start-Process -FilePath $appExe -PassThru; $null = $p3.Handle
         [void]$p3.WaitForExit(15000)
         Chk (Wait-Until { (Test-WindowVisible) -and -not (Test-WindowMinimized) } 5 250) 'window restored from minimized by the third start'
-        Chk ((Select-LogSince $startMarks ' starting$').Count -eq 0) 'no new " starting" log line (no second app instance)'
+        Chk ((Select-LogSince $m ' starting$').Count -eq 0) 'no new " starting" log line (no second app instance)'
     } $Only $Skip $false
 
     Invoke-Step 'second-tray' {
         Ensure-App
         $m = Get-LogMark
-        [void](Invoke-Probe invoke (Tr 'Kapat')); Start-Sleep -Seconds 1
-        Chk (-not (Test-WindowVisible)) 'window hidden (tray) before the --tray start'
+        [void](Hide-AppWindow)
+        Chk (Wait-Until { -not (Test-WindowVisible) } 5 250) 'window hidden (tray) before the --tray start'
         $p = Start-Process -FilePath $appExe -ArgumentList '--tray' -PassThru; $null = $p.Handle
         Chk ($p.WaitForExit(15000)) '--tray second instance exits by itself'
         if ($p.HasExited) { Chk ($p.ExitCode -eq 0) "exit code 0 (was $($p.ExitCode))" }
         Start-Sleep -Seconds 1
         Chk (-not (Test-WindowVisible)) 'window stays hidden (silent)'
         Chk ((Select-LogSince $m ' starting$').Count -eq 0) 'no new " starting" log line'
-        # bring the window back for the next steps
-        $p2 = Start-Process -FilePath $appExe -PassThru; [void]$p2.WaitForExit(15000)
+        $p2 = Start-Process -FilePath $appExe -PassThru; [void]$p2.WaitForExit(15000)   # bring the window back for the next steps
         [void](Wait-Until { Test-WindowVisible } 5 250)
     } $Only $Skip $false
 
@@ -278,70 +317,98 @@ try {
         Ensure-App
         Page 'Durum'
         $m = Get-LogMark
-        $rc = Invoke-Probe invoke (Tr 'Duraklat')
+        $rc = Press (Tr 'Duraklat')
         Chk ($rc -eq 0) "pause button pressed (probe rc $rc)"
         Chk (Wait-Log $m '\[app\] paused' 10) 'log "paused"'
         Start-Sleep -Seconds 1
         Chk (((Get-UiDump) -match (Tr 'Duraklat\u0131ld\u0131'))) 'status text says paused'
-        $rc2 = Invoke-Probe invoke (Tr 'Duraklat')
+        $rc2 = Press (Tr 'Duraklat')
         Ev "second press of the pause button: probe rc $rc2 (4 = no such button any more)"
         Start-Sleep -Seconds 2
         Chk ((Select-LogSince $m '\[app\] paused$').Count -eq 1) 'exactly one "paused" line'
         $m2 = Get-LogMark
-        $rc3 = Invoke-Probe invoke (Tr 'Devam')
+        $rc3 = Press (Tr 'Devam')
         Chk ($rc3 -eq 0) "resume button pressed (probe rc $rc3)"
         Chk (Wait-Log $m2 '\[app\] resumed' 10) 'log "resumed"'
         Chk (Wait-Log $m2 'decision: preset \d+ \(\d+/\d+\) reason=resume' 60) 'decision with reason=resume'
         Get-LogSince $m | Where-Object { $_ -match 'pause|resum|scan:|decision' } | ForEach-Object { Ev "log: $_" }
     } $Only $Skip $false
 
+    # PaymentProtection=0 is written ONLY here (turning protection OFF opens a confirmation box) and put back at the end of the step
     Invoke-Step 'settings-paused' {
-        Ensure-App
-        if ((Get-IniInt 'PaymentProtection') -ne 0) { Skip-Step 'payment protection is on in the ini (the app was started before this step); switching it off needs a confirmation box' }
-        Page 'Durum'
-        $m = Get-LogMark
-        [void](Invoke-Probe invoke (Tr 'Duraklat'))
-        Chk (Wait-Log $m '\[app\] paused' 10) 'paused'
-        Page 'Ayarlar'
-        $m2 = Get-LogMark
-        $rc = Invoke-Probe invoke (Tr '\u00d6deme korumas')
-        Chk ($rc -eq 0) "payment protection toggle pressed (probe rc $rc)"
-        Chk (Wait-Log $m2 'payment protection on' 10) 'log "payment protection on"'
-        Chk (Wait-Log $m2 'settings changed while paused: applied on resume' 10) 'log "settings changed while paused: applied on resume"'
-        Start-Sleep -Seconds 4
-        Chk ((Select-LogSince $m2 'starting engine|scan:').Count -eq 0) 'no engine start and no scan while paused'
-        Page 'Durum'
-        Chk (((Get-UiDump) -match 'Devam et')) 'window still shows the resume button (paused)'
-        Chk ((Get-IniInt 'PaymentProtection') -eq 1) 'ini now has PaymentProtection=1'
-        $m3 = Get-LogMark
-        [void](Invoke-Probe invoke (Tr 'Devam'))
-        Chk (Wait-Log $m3 'decision: preset \d+ \(\d+/\d+\) reason=resume' 60) 'resume reaches a decision'
-        $line = @(Select-LogSince $m3 'starting engine: preset')
-        if ($line.Count -gt 0) { Chk ($line[0] -notmatch '--no-payment-exclude') 'the engine started after resume has payment protection (no --no-payment-exclude)'; Ev "log: $($line[0])" }
-        else { Chk $false 'an engine start after resume was logged' }
+        $orig = Get-IniInt 'PaymentProtection'
+        [void](Stop-AllApp)
+        Set-IniValue 'PaymentProtection' '0'
+        Ev "ini: PaymentProtection=0 for this step only (it was $orig; put back when the step ends)"
+        try {
+            $r = Start-AppAndWait $appExe @() 20 60
+            Chk $r.Decision 'the app (protection off) reached a decision'
+            Page 'Durum'
+            $m = Get-LogMark
+            [void](Press (Tr 'Duraklat'))
+            Chk (Wait-Log $m '\[app\] paused' 10) 'paused'
+            Page 'Ayarlar'
+            $m2 = Get-LogMark
+            $rc = Press (Tr '\u00d6deme korumas')
+            Chk ($rc -eq 0) "payment protection toggle pressed (probe rc $rc)"
+            Chk (Wait-Log $m2 'payment protection on' 10) 'log "payment protection on"'
+            Chk (Wait-Log $m2 'settings changed while paused: applied on resume' 10) 'log "settings changed while paused: applied on resume"'
+            Start-Sleep -Seconds 4
+            Chk ((Select-LogSince $m2 'starting engine|scan:').Count -eq 0) 'no engine start and no scan while paused'
+            Page 'Durum'
+            Chk (((Get-UiDump) -match 'Devam et')) 'window still shows the resume button (paused)'
+            Chk ((Get-IniInt 'PaymentProtection') -eq 1) 'ini now has PaymentProtection=1'
+            $m3 = Get-LogMark
+            [void](Press (Tr 'Devam'))
+            Chk (Wait-Log $m3 'decision: preset \d+ \(\d+/\d+\) reason=resume' 60) 'resume reaches a decision'
+            $line = @(Select-LogSince $m3 'starting engine: preset')
+            if ($line.Count -gt 0) { Chk ($line[0] -notmatch '--no-payment-exclude') 'the engine started after resume has payment protection (no --no-payment-exclude)'; Ev "log: $($line[0])" }
+            else { Chk $false 'an engine start after resume was logged' }
+        } finally {
+            [void](Stop-AllApp)
+            $back = $(if ($orig -ge 0) { $orig } else { 1 })
+            Set-IniValue 'PaymentProtection' "$back"
+            Ev "ini: PaymentProtection put back to $back"
+        }
     } $Only $Skip $false
 
     Invoke-Step 'autostart' {
         Ensure-App
         $had = [bool](Get-LogonTask)
+        $candSha = Get-FileSha $appExe
+        $candVer = Get-FileVer $appExe
+        $pfVerBefore = Get-FileVer $PfExe
         Ev "logon task before: $(Get-TaskDesc)"
         $m = Get-LogMark
-        Page 'Ayarlar'
-        $rc = Invoke-Probe invoke 'Windows a'
-        Chk ($rc -eq 0) "autostart toggle pressed (probe rc $rc)"
-        Chk (Wait-Until { [bool](Get-LogonTask) -ne $had } 20 500) 'logon task state flipped within 20 s'
-        Start-Sleep -Seconds 2
-        if (Get-LogonTask) {
-            $exe = ((Get-LogonTask).Actions | Select-Object -First 1).Execute
-            Chk ($exe.Trim('"') -ieq $PfExe) "task runs the Program Files copy ($exe)"
-            Chk (Test-Path $PfExe) 'Program Files copy exists'
+        $user = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+        # whichever toggle creates the task, its fields are checked (what the app writes: see autostart_set)
+        $checkTask = {
+            $x = [xml](Get-TaskXmlText)
+            $t = $x.Task
+            Chk ($t.Principals.Principal.UserId -ieq $user) "task principal is $user (was $($t.Principals.Principal.UserId))"
+            Chk ($t.Principals.Principal.RunLevel -eq 'HighestAvailable') 'RunLevel HighestAvailable'
+            Chk ($t.Principals.Principal.LogonType -eq 'InteractiveToken') 'LogonType InteractiveToken'
+            Chk (($t.Triggers.LogonTrigger.UserId -ieq $user) -and $t.Triggers.LogonTrigger.Enabled -eq 'true') 'logon trigger for the user, enabled'
+            Chk ($t.Settings.DisallowStartIfOnBatteries -eq 'false' -and $t.Settings.StopIfGoingOnBatteries -eq 'false') 'no battery restrictions'
+            Chk ($t.Settings.ExecutionTimeLimit -eq 'PT0S') 'ExecutionTimeLimit PT0S (no 72 h limit)'
+            $cmd = ([string]$t.Actions.Exec.Command).Trim('"')
+            Chk ($cmd -ieq $PfExe) "task command is the Program Files copy ($cmd)"
+            Chk (([string]$t.Actions.Exec.Arguments).Trim() -eq '--tray') 'task arguments are --tray'
+            Chk (Test-Path -LiteralPath $PfExe) 'Program Files copy exists'
+            if ($pfVerBefore -and $candVer -and ([version]$candVer) -ge ([version]$pfVerBefore)) { Chk ((Get-FileSha $PfExe) -eq $candSha) 'Program Files exe equals the candidate build' }
+            else { Ev 'Program Files exe vs candidate: not compared (the candidate is older than the installed copy, which is never downgraded)' }
+            Chk (-not (Test-Path -LiteralPath (Join-Path $DataDir 'autostart.xml'))) 'no task XML left in the data folder'
             Ev ('Program Files folder ACL: ' + ((& "$env:SystemRoot\System32\icacls.exe" $PfDir 2>&1 | Where-Object { $_ }) -join ' | '))
-            Chk (-not (Test-Path (Join-Path $DataDir 'autostart.xml'))) 'no task XML left in the data folder'
         }
-        $rc = Invoke-Probe invoke 'Windows a'
-        Chk ($rc -eq 0) "autostart toggled back (probe rc $rc)"
-        Chk (Wait-Until { [bool](Get-LogonTask) -eq $had } 20 500) 'logon task state back to the start within 20 s'
-        Start-Sleep -Seconds 2
+        Page 'Ayarlar'
+        for ($n = 1; $n -le 2; $n++) {
+            $want = $(if ($n -eq 1) { -not $had } else { $had })
+            $rc = Press 'Windows a'
+            Chk ($rc -eq 0) "autostart toggle pressed ($n of 2, probe rc $rc)"
+            Chk (Wait-Until { [bool](Get-LogonTask) -eq $want } 20 500) "logon task state $(if ($want) { 'present' } else { 'absent' }) within 20 s"
+            Start-Sleep -Seconds 2
+            if (Get-LogonTask) { & $checkTask }
+        }
         Ev "logon task after: $(Get-TaskDesc)"
         Get-LogSince $m | Where-Object { $_ -match 'autostart' } | ForEach-Object { Ev "log: $_" }
         Chk ((Select-LogSince $m 'autostart: .*(could not|failed|exit code)').Count -eq 0) 'no autostart error in the log'
@@ -350,55 +417,44 @@ try {
 
     Invoke-Step 'exit' {
         Ensure-App
+        if (-not (Test-WindowVisible)) { $p2 = Start-Process -FilePath $appExe -PassThru; [void]$p2.WaitForExit(15000); [void](Wait-Until { Test-WindowVisible } 5 250) }
         $m = Get-LogMark
-        Chk (Close-AppByUi) 'app and engine are gone within 25 s of "Cikis"'
+        Chk (Close-AppByUi) 'app and engine are gone within 25 s of the exit button'
         $l = [string[]]@(Get-LogSince $m)
         $i1 = [array]::FindIndex($l, [Predicate[string]]{ param($x) $x -match 'exit: window hidden, stopping' })
         $i2 = [array]::FindIndex($l, [Predicate[string]]{ param($x) $x -match '\[app\] exit$' })
         Chk ($i1 -ge 0) 'log "exit: window hidden, stopping"'
         Chk ($i2 -gt $i1 -and $i1 -ge 0) 'log "exit" follows it'
-        Chk ((Get-AppProcs).Count -eq 0) 'no TurkishDPI process left (engine included)'
+        Chk ((Get-AppProcs).Count -eq 0) 'none of our TurkishDPI processes is left (engine included)'
         $l | Where-Object { $_ -match 'exit' } | ForEach-Object { Ev "log: $_" }
     } $Only $Skip $false
 
     Invoke-Step 'no-driver' {
         [void](Stop-AllApp)
         $nd = Join-Path $run 'nodrv'
-        Copy-Package $pkg[$mainArch] $nd -NoDriver
-        Chk (-not (Test-Path (Join-Path $nd 'WinDivert64.sys'))) 'test copy has no WinDivert64.sys'
-        $statsBefore = (Select-String -Path $IniFile -Pattern '^e\d+=' -ErrorAction SilentlyContinue | ForEach-Object { $_.Line }) -join ';'
+        [void](Copy-Package $pkg[$mainArch] $nd -NoDriver)
+        Chk (-not (Test-Path -LiteralPath (Join-Path $nd 'WinDivert64.sys'))) 'test copy has no WinDivert64.sys'
+        $statsBefore = (Select-String -LiteralPath $IniFile -Pattern '^e\d+=' -ErrorAction SilentlyContinue | ForEach-Object { $_.Line }) -join ';'
         $taskBefore = Get-TaskDesc
-        $m = Get-LogMark
-        $p = Start-Process -FilePath (Join-Path $nd 'TurkishDPI.exe') -PassThru -WorkingDirectory $nd
-        [void](Wait-Window 20)
-        Chk (Wait-Log $m 'driver error|engine did not start' 40) 'the engine failed to start (log)'
+        $r = Start-AppAndWait (Join-Path $nd 'TurkishDPI.exe') @() 20 40
+        Chk (-not $r.Exited) 'the copy keeps running'
+        Chk $r.Decision 'the engine failed to start (log "driver error")'
         Start-Sleep -Seconds 3
-        $l = Get-LogSince $m
+        $l = Get-LogSince $r.Mark
         $l | Where-Object { $_ -match 'starting engine|engine did not|driver error|decision' } | ForEach-Object { Ev "log: $_" }
         Chk (@($l | Where-Object { $_ -match 'starting engine' }).Count -eq 1) 'exactly one engine start'
         Chk (@($l | Where-Object { $_ -match 'driver error 2: stopping, no preset is tried or recorded' }).Count -eq 1) 'log "driver error 2: stopping, no preset is tried or recorded"'
         Chk (@($l | Where-Object { $_ -match 'decision: preset' }).Count -eq 0) 'no decision (no preset worked)'
         Chk (((Get-UiDump) -match 'WinDivert64\.sys')) 'window text names WinDivert64.sys'
-        $statsAfter = (Select-String -Path $IniFile -Pattern '^e\d+=' -ErrorAction SilentlyContinue | ForEach-Object { $_.Line }) -join ';'
+        $statsAfter = (Select-String -LiteralPath $IniFile -Pattern '^e\d+=' -ErrorAction SilentlyContinue | ForEach-Object { $_.Line }) -join ';'
         Chk ($statsBefore -eq $statsAfter) 'learned stats in the ini unchanged'
         Ev "logon task before: $taskBefore ; after: $(Get-TaskDesc) (known issue: a copy without the driver file removes the task; it is restored at the end)"
         Chk (Close-AppByUi) 'app exits by itself'
     } $Only $Skip $false
+    $finished = $true
 }
 finally {
-    Out-Line ''
-    Out-Line '== restore'
-    $restoreProblems = @(Restore-State $before)
-    $after = Save-State (Join-Path $run 'backup-after')
-    Show-State $after 'state after the restore'
-    $rr = New-Object PSObject -Property @{ Name = 'restore'; Status = $(if ($restoreProblems.Count -eq 0) { 'PASS' } else { 'FAIL' }); Evidence = (New-Object System.Collections.ArrayList); Failed = $false; Seconds = 0; Error = '' }
-    if ($restoreProblems.Count -eq 0) { [void]$rr.Evidence.Add('ok: Program Files copy, logon task, ini and the running app are as before') }
-    foreach ($pr in $restoreProblems) { [void]$rr.Evidence.Add("FAIL: $pr"); Out-Line "   PROBLEM: $pr" }
-    [void]$script:Results.Add($rr)
-    $fails = Write-Summary 'e2e' $Json @{ machineBefore = @{ pfVersion = $before.PfVersion; task = $before.TaskDesc } }
-    if (-not $KeepWork) { Remove-RunFolder $run $Work }
+    $script:ExitCode = Complete-Run $before 'e2e' $Json $Work $finished ([bool]$KeepWork) @{ machineBefore = @{ pfVersion = $before.PfVersion; task = $before.TaskDesc } }
     Out-Line "result file: $Out"
-    $script:FinalFails = $fails
 }
-if ($script:FinalFails -gt 0) { exit 1 }
-exit 0
+exit $script:ExitCode

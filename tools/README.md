@@ -18,23 +18,41 @@ prerequisites, usage, what it changes and how it restores it).
 
 ## Safety of the elevated scripts
 
-* They refuse to run when not elevated and never elevate themselves.
-* `-DryRun` prints prerequisites, the current machine state (read only) and the
-  planned steps; nothing is stopped or started.
-* Before the first change they record the Program Files copy (files + hashes,
-  copied to the backup folder), the logon task (exported XML), the ini of the
-  data folder and the running app; in a `finally` block they stop the app (app
-  first, then its engine), put everything back and start the app that was
-  running again (logon task or its command line). A failed restore makes the
-  exit code 1.
+* They refuse to run when not elevated and never elevate themselves; they also refuse
+  when a TurkishDPI app that is not theirs is running (it would hold the single-instance
+  mutex and the candidate would not start).
+* `-DryRun` prints prerequisites, the machine state (read only; marked incomplete when
+  not elevated) and the planned steps; nothing is stopped or started.
+* Everything they keep (backups of the Program Files files, the logon task XML and the
+  data-folder ini, copies of the candidate builds and of the probe, a manifest with all
+  SHA-256 values) lives in a run folder under `-Work` (default
+  `%ProgramData%\TurkishDPI-e2e`) that the script creates with a protected DACL
+  (SYSTEM + Administrators, owner Administrators, no inheritance). An existing folder
+  with another owner/ACL, or a link, is refused. Candidates and the probe are started
+  only from there. Nothing is compiled by the scripts: the probe must be prebuilt.
+* The snapshot is verified (hashes, parsable task XML) BEFORE anything is stopped; if
+  anything is missing they exit 2 having changed nothing.
+* Only TurkishDPI processes whose exe is the Program Files exe or sits inside the run
+  folder are stopped (app first, then its engine); `--ui-preview` windows and other
+  checkouts are never touched. UI steps first check that the window belongs to the
+  process the script started.
+* In a `finally` block everything is put back: every backup file is hash-checked
+  before it is copied to a temporary name next to the destination, verified and
+  renamed; the logon task is re-created with `schtasks /Create /XML` (what the app
+  itself uses) and compared by normalised XML; the app that was running is started
+  again and checked by path. If anything goes wrong or the run is interrupted the run
+  folder is KEPT (it is admin-only, it holds a copy of the ini) and its path printed;
+  finish with `<script> -RestoreFrom <folder>`. A failed restore makes exit code 1.
 * The data-folder ini is only backed up and restored. The one deliberate edit
-  (`PaymentProtection=0` before the app starts, for the `settings-paused` step
-  of `e2e.ps1`) is announced in the step's evidence and undone by the restore.
-* Antivirus settings are never touched. Only the run folder the script created
-  under `-Work` (default `%TEMP%\TurkishDPI-e2e`) is deleted.
-* Known: a candidate that lacks the driver file, or one newer than the installed
-  copy, makes the app change the logon task / Program Files copy by itself
-  (`autostart_migrate`); the restore puts both back.
+  (`PaymentProtection=0`, inside the `settings-paused` step of `e2e.ps1` only) is put
+  back when that step ends.
+* Antivirus settings are never touched. Only the run folder the script created is deleted.
+* Exit codes: 0 all good, 1 a step failed or the restore did not match, 2 prerequisites
+  / unknown step names / nothing was executed / the preparation failed.
+* Known: a candidate that lacks the driver file, or one newer than the installed copy,
+  makes the app change the logon task / Program Files copy by itself
+  (`autostart_migrate`); the restore puts both back. If `Program Files\TurkishDPI` did
+  not exist before, the restore reports what the run left there and does not delete it.
 
 ## Preparing the inputs
 
@@ -44,8 +62,9 @@ make ARCH=x86_64 OUT=build/x64
 make ARCH=x86_64 OUT=build/v64 VERSION=1.9.9      # relabelled for e2e_update.ps1
 # WinDivert.dll + WinDivert64.sys must sit next to the exe (copy from a release zip)
 
-# UI Automation probe (needs a MinGW gcc; the scripts build it when missing)
-x86_64-w64-mingw32-gcc -O1 tests/uia_probe.c -lole32 -loleaut32 -luuid -o build/uia_probe.exe
+# UI Automation probe: build it yourself (the elevated scripts never compile anything)
+x86_64-w64-mingw32-gcc -O1 -municode tests/uia_probe.c -lole32 -loleaut32 -luuid -o build/uia_probe.exe
+# (the scripts use `uia_probe invoke <prefix> button`, which skips static texts: rebuild an old probe)
 ```
 
 `-Dist` of `e2e.ps1` is a folder with `x64\` and/or `x86\` package folders
@@ -54,7 +73,7 @@ extracted release zips, so the published exes can be checked.
 `e2e_update.ps1 -Release` is one such package folder; `-Fetch` downloads and
 verifies the latest release (SHA256SUMS.txt) itself.
 
-`make VERSION=X.Y.Z` passes the three numbers and the token `X.Y.Z` to the
+`make VERSION=X.Y.Z` (command line only; three numbers 0..65535 without leading zeros) passes the three numbers and the token `X.Y.Z` to the
 compiler and to windres; `src/app/version.h` builds the two string macros from
 the token, so the exe's file version and the log line follow. The CI tag guard
 still reads the unchanged `#define` lines of `version.h`.
