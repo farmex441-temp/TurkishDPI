@@ -32,6 +32,7 @@
 #include "version.h"
 #include "system.h"
 #include "engine.h"
+#include "startplan.h"
 
 /* ---------- shared state ---------- */
 CRITICAL_SECTION g_lock;
@@ -114,7 +115,8 @@ static state_kind_t g_notified_kind = ST_STARTING;
  * and shown next to the profile name, so a re-tune is never unexplained. */
 typedef enum {
     WHY_STARTUP, WHY_USER_RESCAN, WHY_USER_AUTO, WHY_USER_PROFILE, WHY_RESUME_PAUSE,
-    WHY_SETTINGS, WHY_NETWORK, WHY_WAKE, WHY_WATCHDOG, WHY_CRASH, WHY_ONLINE, WHY_SITE_TEST
+    WHY_SETTINGS, WHY_NETWORK, WHY_WAKE, WHY_WATCHDOG, WHY_CRASH, WHY_ONLINE, WHY_SITE_TEST,
+    WHY_KNOWN_NET
 } why_t;
 
 static const struct { const char *code; const wchar_t *text; } WHY[] = {
@@ -130,6 +132,7 @@ static const struct { const char *code; const wchar_t *text; } WHY[] = {
     { "engine_crash",  L"motor kapanınca yeniden başlatıldı" },
     { "online",        L"internet gelince seçildi" },
     { "site_test",     L"site testi için seçildi" },
+    { "known_network", L"bilinen ağda hızlı seçildi" },   /* fast_start */
 };
 static const char *g_reason_code = "startup";
 static const wchar_t *g_reason_text = L"açılışta seçildi";
@@ -140,6 +143,28 @@ static void set_reason(why_t w) {
     g_reason_why = w;
     g_reason_code = WHY[w].code;
     g_reason_text = WHY[w].text;
+}
+
+/* ---------- start timing ("start: <phase> t=<ms>") ---------- */
+/* Milliseconds since this process was created, for the few "start:" lines
+ * that let a real start be measured from the log. 0 if unknown. */
+static unsigned long ms_since_start(void) {
+    FILETIME c, e, k, u, now;
+    ULARGE_INTEGER a, b;
+    if (!GetProcessTimes(GetCurrentProcess(), &c, &e, &k, &u)) return 0;
+    GetSystemTimeAsFileTime(&now);
+    a.LowPart = c.dwLowDateTime;
+    a.HighPart = c.dwHighDateTime;
+    b.LowPart = now.dwLowDateTime;
+    b.HighPart = now.dwHighDateTime;
+    return b.QuadPart > a.QuadPart ? (unsigned long)((b.QuadPart - a.QuadPart) / 10000u) : 0;
+}
+
+/* Only during the process start (until the deferred work is done). */
+static int g_start_timing = 1;
+
+static void start_mark(const char *phase) {
+    if (g_start_timing) log_line("start: %s t=%lums", phase, ms_since_start());
 }
 
 /* ---------- probing ---------- */
@@ -479,6 +504,33 @@ static LONG cmd_pop(LONG *arg) {
     return c;
 }
 
+/* ---------- fast start state (see fast_start) ---------- */
+/* Work a fast start puts off until protection is on; done by the controller
+ * loop between commands (deferred_run). */
+#define DEF_AUTOSTART 1   /* logon task query + migration (schtasks, file copy) */
+#define DEF_DNS       2   /* re-measure the clean DNS servers                  */
+static int g_deferred = 0;
+static int g_fast_preset = -1;          /* preset the fast path started, until a scan/manual start */
+static why_t g_fast_trigger = WHY_STARTUP;
+static void manual_start(int p);
+
+/* The fast path's verification round, handed to the full scan it falls back
+ * to: the scan's first trial is the same preset on the same engine process,
+ * so it is not probed twice (and recorded once, by the scan, as always). */
+static struct {
+    int valid, preset, score, ms;
+    DWORD pid;
+    char args[sizeof(g_running_args)];
+} g_carry;
+
+static DWORD engine_pid(void) {
+    DWORD pid;
+    EnterCriticalSection(&g_lock);
+    pid = g_engine.hProcess ? g_engine.dwProcessId : 0;
+    LeaveCriticalSection(&g_lock);
+    return pid;
+}
+
 /*
  * Smart scan:
  *  1. no internet -> wait (never blame the presets for a dead link)
@@ -491,7 +543,11 @@ static void auto_scan(void) {
     int order[PRESET_COUNT], best = -1, best_score = -1, best_ms = 0;
     int winner = -1, winner_ms = 0, extra = 0;
     int known_before[PRESET_COUNT], learned_before;
+    int carry_valid = g_carry.valid;
 
+    g_carry.valid = 0;               /* only for this scan's first trial */
+    g_fast_preset = -1;              /* a scan decides from here on ...       */
+    g_deferred &= ~DEF_DNS;          /* ... and measures the DNS itself       */
     InterlockedExchange(&g_scan_aborted, 0);
     log_line("scan: reason=%s", g_reason_code);
     /* A confirmed watchdog failure or the user's "rescan" must not end with
@@ -499,6 +555,14 @@ static void auto_scan(void) {
      * if the same preset wins again. */
     if (g_reason_why == WHY_WATCHDOG || g_reason_why == WHY_USER_RESCAN)
         g_running_args[0] = 0;
+    /* Manual mode: the user's fixed preset holds until they change it. A
+     * rescan, a watchdog failure or a finished interrupted scan re-check that
+     * preset (restarted, see above) instead of choosing another one. */
+    if (!g_auto) {
+        log_line("scan: manual mode, preset %d is re-checked, not replaced", g_preset);
+        manual_start(g_preset);
+        return;
+    }
     set_state(ST_SCANNING, L"Bağlantı kontrol ediliyor…", L"");
     /* The running engine (if any) stays on while the connection and the DNS
      * servers are measured: protection is only interrupted when a different
@@ -549,7 +613,15 @@ static void auto_scan(void) {
             smart_record(p, 0, 0);
             continue;
         }
-        score = targets_score(&ms);
+        if (carry_valid && p == g_carry.preset && engine_pid() == g_carry.pid &&
+            !strcmp(g_running_args, g_carry.args)) {
+            score = g_carry.score;   /* same preset, same engine process, same arguments */
+            ms = g_carry.ms;
+            log_line("preset %d: result of the fast start's check used", p);
+        } else {
+            score = targets_score(&ms);
+        }
+        carry_valid = 0;
         smart_record(p, score >= g_ntargets, ms);
         log_line("preset %d score %d/%d avg %d ms", p, score, g_ntargets, ms);
         if (winner >= 0) extra++;
@@ -658,6 +730,8 @@ static int watchdog_check(void) {
 
 static void manual_start(int p) {
     int ms, score;
+    g_fast_preset = -1;              /* the user's choice: no deferred DNS switch */
+    g_deferred &= ~DEF_DNS;
     InterlockedExchange(&g_scan_aborted, 0);
     if (g_dns_hybrid) load_block_ips();
     set_state(ST_SCANNING, L"Başlatılıyor…", PRESETS[p].name);
@@ -744,6 +818,16 @@ static site_end_t site_test_run(const wchar_t *raw, int prev) {
                       : L"✗ %ls: IP engeli ya da sunucu kapalı – DPI ile aşılamaz", host);
             return SITE_UNTOUCHED;
         }
+        /* Manual mode: the user's fixed preset is not replaced by a search
+         * (that would also save another preset as theirs). Say what blocks
+         * the site and where a solution would be searched. */
+        if (!g_auto) {
+            log_line("site test: manual mode, no preset search (preset %d kept)", g_preset);
+            site_result(d == DIAG_DNS_POISON
+                        ? L"✗ %ls: DNS engeli – seçili profil açamıyor; çözümü otomatik mod arar"
+                        : L"✗ %ls: SNI/TLS engeli – seçili profil açamıyor; çözümü otomatik mod arar", host);
+            return SITE_UNTOUCHED;
+        }
         switch (d) {
         case DIAG_DNS_POISON:
             site_result(L"%ls: DNS engeli – çözüm aranıyor…", host);
@@ -785,13 +869,30 @@ static site_end_t site_test_run(const wchar_t *raw, int prev) {
     return SITE_NOT_FOUND;
 }
 
+/* Site check while paused: protection stays off (pause means nothing is
+ * started until "Devam et"), so only a plain check without the engine runs,
+ * and the result line says so. No diagnosis, no preset search. */
+static void site_test_paused(const wchar_t *raw) {
+    wchar_t host[128];
+    const wchar_t *h[1];
+    normalize_host(raw, host, 128);
+    if (!host[0] || !wcschr(host, L'.')) { site_result(L"Geçersiz adres: %ls", raw); return; }
+    h[0] = host;
+    log_line("site test while paused: checked without the engine");
+    site_result(L"%ls test ediliyor (koruma duraklatıldı)…", host);
+    probe_flush_dns_cache();
+    if (probe_https_many(h, 1, 6000, NULL, NULL) == 1)
+        site_result(L"✓ %ls açılıyor (koruma duraklatıldı, TurkishDPI olmadan denendi)", host);
+    else
+        site_result(L"✗ %ls açılmadı – koruma duraklatıldı; Devam et'e basıp yeniden deneyin", host);
+}
+
 /*
  * Finishes a scan that a command interrupted (auto_scan gives way to every
  * queued command); called by every command or site-test ending that does
- * not replace the scan itself. One rule everywhere, also in manual mode
- * (g_auto == 0), where a scan only exists because the user pressed
- * "Yeniden tara": an interrupted scan is finished as a scan, which is what
- * the user asked for. If yet another command is queued, nothing is started
+ * not replace the scan itself. One rule everywhere; in manual mode
+ * (g_auto == 0) auto_scan re-checks the user's fixed preset instead of
+ * choosing another one. If yet another command is queued, nothing is started
  * (a scan begun now would give way at once and only cost a DNS measurement):
  * the "interrupted" flag stays set and that command replaces or finishes it.
  */
@@ -889,6 +990,172 @@ static void restart_running(int interrupted) {
     if (interrupted) finish_interrupted_scan();
 }
 
+/* ---------- fast start on a known network ---------- */
+/*
+ * One probe round for the fast start: the targets and the control sites
+ * together (no extra round), through the engine just started. Shows the
+ * targets in the window like targets_score. Returns the targets that opened.
+ */
+static int fast_round(int *avg_ms, int *ctl_ok, int *ctl_n) {
+    const wchar_t *hosts[PROBE_MAX_HOSTS];
+    int ok[PROBE_MAX_HOSTS], ms[PROBE_MAX_HOSTS], n = 0, score = 0, sum = 0, cnt = 0;
+    for (int i = 0; i < g_ntargets && n < PROBE_MAX_HOSTS; i++) hosts[n++] = g_targets[i];
+    *ctl_ok = *ctl_n = 0;
+    for (int i = 0; i < g_ncontrol && n < PROBE_MAX_HOSTS; i++) { hosts[n++] = g_control[i]; (*ctl_n)++; }
+    probe_flush_dns_cache();
+    probe_https_many(hosts, n, 5000, ok, ms);
+    for (int i = 0; i < g_ntargets; i++) {
+        score += ok[i] != 0;
+        if (ok[i] && ms[i] > 0) { sum += ms[i]; cnt++; }
+    }
+    for (int i = 0; i < *ctl_n; i++) *ctl_ok += ok[g_ntargets + i] != 0;
+    *avg_ms = cnt ? sum / cnt : -1;
+    set_targets_ui(ok, ms);
+    return score;
+}
+
+/*
+ * Fast start (startup, internet back, resume, network change after a failed
+ * check): on a network whose learning has settled, start the learned preset
+ * with this network's DNS at once and verify it with ONE probe round. The
+ * slow parts (DNS measurement, logon task) come afterwards (deferred_run).
+ * Learning: a verified fast start counts like a passing health check (every
+ * 6th, health_record); a failed round is not recorded here - the full scan it
+ * falls back to takes the round over as its first trial and records it once,
+ * as it always did; a round where the control sites failed too records
+ * nothing (no internet -> the scan finds the link down and waits).
+ * Returns 0 when the fast path does not apply (the caller runs the full
+ * scan), 1 when it handled the start, whatever the outcome.
+ */
+static int fast_start(why_t trigger) {
+    startplan_in_t in;
+    startplan_t plan;
+    int score, ms, cok, cn;
+    DWORD t0 = GetTickCount();
+    verify_t v;
+
+    in.auto_mode = g_auto;
+    in.selftest = g_selftest;
+    in.best = smart_best();
+    in.learned = smart_learned_count();
+    in.preset_count = PRESET_COUNT;
+    in.stored_dns = smart_get_dns(-1);
+    in.dns_count = DNS_SERVER_COUNT;
+    in.hybrid = g_dns_hybrid;
+    in.block_stale = g_dns_hybrid ? block_ips_stale() : 0;
+    in.network_change = trigger == WHY_NETWORK || trigger == WHY_WAKE;
+    in.running_preset = g_running_preset;
+    in.running_dns = g_dns;
+    startplan_decide(&in, &plan);
+    if (!plan.fast) {
+        log_line("fast start: not used (%s), full scan", plan.why);
+        start_mark("full scan");
+        return 0;
+    }
+    g_carry.valid = 0;
+    InterlockedExchange(&g_scan_aborted, 0);
+    log_line("fast start: trigger=%s preset %d dns %d%s", WHY[trigger].code, plan.preset, plan.dns,
+             plan.relearn ? ", block-page addresses due" : "");
+    start_mark("fast path");
+    g_dns = plan.dns;
+    set_state(ST_SCANNING, L"Başlatılıyor…", PRESETS[plan.preset].name);
+    system_checks();   /* cheap; the rival-tool notice keeps its quiet-start rule */
+    if (plan.relearn) {
+        /* needs the engine off: at a start it is off anyway, after a failed
+         * check on a new network it protects nothing */
+        learn_block_ips_if_stale();
+        start_mark("block-page addresses learned");
+    } else if (g_dns_hybrid) {
+        load_block_ips();
+    }
+    if (g_quitting) return 1;
+    if (!engine_start(plan.preset, g_dns)) {
+        if (engine_fatal()) return 1;    /* driver error: no preset is tried or recorded */
+        log_line("fast start: engine did not start, full scan");
+        set_reason(trigger);
+        auto_scan();
+        return 1;
+    }
+    start_mark("engine up");
+    score = fast_round(&ms, &cok, &cn);
+    v = startplan_verdict(score, g_ntargets, cok, cn);
+    log_line("fast start: preset %d %d/%d avg %d ms, control %d/%d, %lu ms", plan.preset, score,
+             g_ntargets, ms, cok, cn, GetTickCount() - t0);
+    if (v == VERIFY_OK) {
+        start_mark("verified");
+        health_record(1);                /* counts like a passing check: every 6th */
+        set_reason(WHY_KNOWN_NET);
+        announce(plan.preset, score);
+        g_fast_preset = plan.preset;
+        g_fast_trigger = trigger;
+        if (g_dns_hybrid) g_deferred |= DEF_DNS;
+        else log_line("fast start: DNS not re-measured (hybrid DNS off: needs the engine stopped)");
+        return 1;
+    }
+    start_mark("not verified");
+    if (v == VERIFY_LINK_SUSPECT) {
+        /* the scan checks the link without the engine first: nothing recorded */
+        log_line("fast start: control sites failed too, full scan checks the link");
+        engine_stop();
+    } else {
+        g_carry.valid = 1;
+        g_carry.preset = plan.preset;
+        g_carry.score = score;
+        g_carry.ms = ms;
+        g_carry.pid = engine_pid();
+        memcpy(g_carry.args, g_running_args, sizeof(g_carry.args));
+        log_line("fast start: preset %d did not open every target, full scan", plan.preset);
+    }
+    set_reason(trigger);
+    auto_scan();
+    return 1;
+}
+
+/* Starts protection the automatic way: fast if possible, else the full scan. */
+static void auto_start(why_t trigger) {
+    if (!fast_start(trigger)) auto_scan();
+}
+
+/*
+ * The work a start puts off until protection is on, one step at a time
+ * between commands: a queued command or exit comes first (the step is done
+ * on a later pass of the controller loop).
+ */
+static void deferred_run(void) {
+    if (g_deferred & DEF_AUTOSTART) {
+        if (cmd_pending()) return;
+        g_deferred &= ~DEF_AUTOSTART;
+        autostart_query();
+        if (!g_quitting) autostart_migrate();
+        start_mark("autostart checked");
+    }
+    if (g_deferred & DEF_DNS) {
+        if (cmd_pending()) return;
+        g_deferred &= ~DEF_DNS;
+        /* only while the fast start's own choice runs (a scan, a manual
+         * start or a pause since then cleared the step or stopped it) */
+        if (!g_paused && g_fast_preset >= 0 && g_running_preset == g_fast_preset) {
+            int old = g_dns, p = g_running_preset, ms;
+            pick_dns();   /* engine on: hybrid DNS lets the probes through; >20% rule inside */
+            if (startplan_dns_restart(old, g_dns, g_running_preset, g_fast_preset) && !g_quitting) {
+                log_line("fast start: DNS %d clearly faster than %d, restarting preset %d", g_dns, old, p);
+                if (engine_start(p, g_dns) && targets_score(&ms) >= g_ntargets) {
+                    set_reason(WHY_KNOWN_NET);
+                    announce(p, g_ntargets);
+                } else if (!engine_fatal() && !g_quitting) {
+                    set_reason(g_fast_trigger);
+                    auto_scan();
+                }
+            }
+        }
+        start_mark("dns re-measured");
+    }
+    if (!g_deferred && g_start_timing) {
+        start_mark("deferred work done");
+        g_start_timing = 0;
+    }
+}
+
 /* ---------- controller thread ---------- */
 static DWORD WINAPI controller(LPVOID unused) {
     OVERLAPPED ov;
@@ -902,9 +1169,15 @@ static DWORD WINAPI controller(LPVOID unused) {
     NotifyAddrChange(&notify_h, &ov);
 
     smart_network_changed();
-    if (!g_selftest) { autostart_query(); autostart_migrate(); }
+    start_mark("controller up");
+    /* The logon task query/migration (schtasks, Program Files copy) does not
+     * protect anything: it runs once protection is on (deferred_run). */
+    if (!g_selftest) g_deferred |= DEF_AUTOSTART;
     set_reason(WHY_STARTUP);
-    if (g_auto) auto_scan(); else manual_start(g_preset);
+    if (g_selftest) auto_scan();           /* the self-test keeps testing the full scan */
+    else if (g_auto) auto_start(WHY_STARTUP);
+    else manual_start(g_preset);
+    start_mark("decided");
     if (g_selftest) selftest_finish();
 
     for (;;) {
@@ -914,6 +1187,10 @@ static DWORD WINAPI controller(LPVOID unused) {
         int netchg = 0;
 
         if (g_quitting) return 0;
+        if (g_deferred && !cmd_pending()) {
+            deferred_run();
+            if (g_quitting) return 0;
+        }
         w[nw++] = g_cmd_event;
         w[nw++] = g_net_event;
         w[nw++] = g_resume_event;
@@ -977,7 +1254,7 @@ static DWORD WINAPI controller(LPVOID unused) {
                               g_paused = 0;
                               log_line("resumed");
                               set_reason(WHY_RESUME_PAUSE);
-                              if (g_auto) auto_scan(); else manual_start(g_preset);
+                              if (g_auto) auto_start(WHY_RESUME_PAUSE); else manual_start(g_preset);
                               break;
             /* commands that do not replace a scan finish it (see
              * finish_interrupted_scan for the rule, also in manual mode) */
@@ -993,8 +1270,12 @@ static DWORD WINAPI controller(LPVOID unused) {
                 EnterCriticalSection(&g_lock);
                 wcscpy(h, g_site_req);
                 LeaveCriticalSection(&g_lock);
-                set_reason(WHY_SITE_TEST);
-                if (!g_paused) site_test(h);
+                if (g_paused) {
+                    site_test_paused(h);   /* nothing is started while paused */
+                } else {
+                    set_reason(WHY_SITE_TEST);
+                    site_test(h);
+                }
                 break;
             }
             default: break;
@@ -1031,12 +1312,15 @@ static DWORD WINAPI controller(LPVOID unused) {
                 set_state(ST_OFFLINE, L"İnternet bağlantısı yok", L"Bağlantı gelince otomatik başlayacak");
                 continue;
             }
-            /* still fine: stay quiet (no balloon for every address change) */
-            if (!health_ok(1)) { if (g_auto) auto_scan(); else manual_start(g_preset); }
+            /* still fine: stay quiet (no balloon for every address change);
+             * a known network gets its learned preset before a full scan */
+            if (!health_ok(1)) { if (g_auto) auto_start(wake ? WHY_WAKE : WHY_NETWORK); else manual_start(g_preset); }
             continue;
         }
         if (eng && r == WAIT_OBJECT_0 + 3) {
-            int p = g_running_preset >= 0 ? g_running_preset : g_preset;
+            /* manual mode: always the user's preset (the crashed one may have
+             * been a candidate of a scan or site test) */
+            int p = g_auto && g_running_preset >= 0 ? g_running_preset : g_preset;
             DWORD now = GetTickCount();
             log_line("engine exited unexpectedly");
             set_reason(WHY_CRASH);
@@ -1056,7 +1340,7 @@ static DWORD WINAPI controller(LPVOID unused) {
             /* offline: only the cheap control check every 30 s */
             if (control_ok()) {
                 set_reason(WHY_ONLINE);
-                if (g_auto) auto_scan(); else manual_start(g_preset);
+                if (g_auto) auto_start(WHY_ONLINE); else manual_start(g_preset);
             }
             continue;
         }
@@ -1113,11 +1397,32 @@ void set_payment_protect(int on) {
 }
 
 /* ---------- conflicting tools ---------- */
-static void check_conflicts(void) {
-    static const wchar_t *names[] = { L"GoodbyeDPI", L"zapret", L"winws1", L"winws2" };
+static const wchar_t *CONFLICT_SERVICES[] = { L"GoodbyeDPI", L"zapret", L"winws1", L"winws2" };
+#define CONFLICT_COUNT (sizeof(CONFLICT_SERVICES) / sizeof(CONFLICT_SERVICES[0]))
+
+/* 1 if one of the conflicting services is running (no questions asked). */
+static int conflict_running(void) {
     SC_HANDLE scm = OpenSCManagerW(NULL, NULL, SC_MANAGER_CONNECT);
-    if (!scm) return;
-    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+    int found = 0;
+    if (!scm) return 0;
+    for (size_t i = 0; i < CONFLICT_COUNT && !found; i++) {
+        SC_HANDLE s = OpenServiceW(scm, CONFLICT_SERVICES[i], SERVICE_QUERY_STATUS);
+        SERVICE_STATUS st;
+        if (!s) continue;
+        found = QueryServiceStatus(s, &st) && st.dwCurrentState != SERVICE_STOPPED;
+        CloseServiceHandle(s);
+    }
+    CloseServiceHandle(scm);
+    return found;
+}
+
+/* Asks about every running conflicting service; returns how many were removed. */
+static int check_conflicts(void) {
+    const wchar_t **names = CONFLICT_SERVICES;
+    int removed = 0;
+    SC_HANDLE scm = OpenSCManagerW(NULL, NULL, SC_MANAGER_CONNECT);
+    if (!scm) return 0;
+    for (size_t i = 0; i < CONFLICT_COUNT; i++) {
         SC_HANDLE s = OpenServiceW(scm, names[i], SERVICE_QUERY_STATUS | SERVICE_STOP | DELETE);
         SERVICE_STATUS st;
         wchar_t msg[512];
@@ -1134,11 +1439,38 @@ static void check_conflicts(void) {
                     Sleep(200);
                 DeleteService(s);
                 log_line("removed conflicting service #%d", (int)i);
+                removed++;
             }
         }
         CloseServiceHandle(s);
     }
     CloseServiceHandle(scm);
+    return removed;
+}
+
+/*
+ * Quiet start (--tray, at logon): the question must not hold up the tray
+ * icon and protection, so it is asked from its own thread while the app
+ * starts. If the user removes the service, the choice is made again without
+ * it (CMD_RESCAN; in manual mode that re-checks the user's preset).
+ */
+static DWORD WINAPI conflict_thread(LPVOID unused) {
+    (void)unused;
+    if (check_conflicts() > 0 && !g_quitting && !g_paused) {
+        log_line("conflicting service removed after a quiet start: re-checking");
+        post_cmd(CMD_RESCAN, 0);
+    }
+    return 0;
+}
+
+static void check_conflicts_at_start(int quiet) {
+    HANDLE t;
+    if (!quiet) { check_conflicts(); return; }   /* the user is there: ask first, as before */
+    if (!conflict_running()) return;
+    log_line("conflicting service running: asking without holding up the quiet start");
+    t = CreateThread(NULL, 64 * 1024, conflict_thread, NULL, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
+    if (t) CloseHandle(t);
+    else check_conflicts();
 }
 
 void app_exit(void) {
@@ -1332,7 +1664,7 @@ static int app_main(int quiet) {
     g_quit_event = CreateEventW(NULL, TRUE, FALSE, NULL);
     g_engine_active = CreateEventW(NULL, TRUE, FALSE, NULL);
 
-    if (!g_selftest) check_conflicts();
+    if (!g_selftest) check_conflicts_at_start(quiet);
     if (!ui_init(GetModuleHandleW(NULL))) return 1;
     if (!quiet) ui_show();
 

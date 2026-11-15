@@ -1,0 +1,54 @@
+/*
+ * TurkishDPI - start decisions of the controller (fast start on a known
+ * network), kept pure so they can be unit tested (tests/startplan_test.c).
+ * No Win32 here: the controller (app.c) gathers the inputs and acts.
+ *
+ * Copyright 2026 TurkishDPI contributors. Apache License 2.0.
+ */
+#ifndef TURKISHDPI_STARTPLAN_H
+#define TURKISHDPI_STARTPLAN_H
+
+/* What the controller knows when it is about to (re)start protection. */
+typedef struct {
+    int auto_mode;        /* automatic preset choice on (manual mode: never fast) */
+    int selftest;         /* --selftest always runs the full scan                 */
+    int best;             /* smart_best(): best preset with a success, -1 none    */
+    int learned;          /* smart_learned_count(): presets with history here     */
+    int preset_count;
+    int stored_dns;       /* smart_get_dns(-1): this network's DNS choice, -1 none */
+    int dns_count;
+    int hybrid;           /* hybrid DNS on: the engine needs block-page addresses */
+    int block_stale;      /* block-page addresses due for re-learning (hybrid only) */
+    int network_change;   /* triggered by a network change after a failed check   */
+    int running_preset;   /* what runs now (-1 none); only used with network_change */
+    int running_dns;
+} startplan_in_t;
+
+typedef struct {
+    int fast;             /* 1: start `preset` with `dns` at once, verify with one round */
+    int preset, dns;
+    int relearn;          /* learn the block-page addresses first (engine off anyway) */
+    const char *why;      /* short log code: why fast, or why the full scan */
+} startplan_t;
+
+void startplan_decide(const startplan_in_t *in, startplan_t *out);
+
+/* Verdict of the one verification round (targets and control sites probed
+ * together, through the freshly started engine). */
+typedef enum {
+    VERIFY_OK,            /* every target opened: keep it                         */
+    VERIFY_PRESET_FAILED, /* the link works, the preset did not: full scan        */
+    VERIFY_LINK_SUSPECT   /* control sites failed too: link down or engine broke
+                             everything - stop the engine, let the scan tell     */
+} verify_t;
+
+verify_t startplan_verdict(int score, int ntargets, int ctl_ok, int ctl_probed);
+
+/* Deferred DNS measurement after a fast start: 1 when the engine must be
+ * restarted with the new server (pick_dns already applied its 20% rule).
+ * Only the preset the fast path started is restarted, and only when the
+ * choice actually changed: a measurement that confirms the running server
+ * never touches the engine. */
+int startplan_dns_restart(int old_dns, int new_dns, int running_preset, int fast_preset);
+
+#endif
