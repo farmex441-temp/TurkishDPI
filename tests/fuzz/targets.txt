@@ -17,3 +17,4 @@ fuzz_diag|tests/fuzz/fuzz_diag.c src/app/diag.c|-Isrc/app|linux|64|25|
 fuzz_dns|tests/fuzz/fuzz_dns.c src/engine/dns.c|-Isrc/engine|windows|2048|100|dns.dict
 fuzz_exclude|tests/fuzz/fuzz_exclude.c src/engine/exclude.c|-Isrc/engine|windows|8192|100|dns.dict
 fuzz_exclude_list|tests/fuzz/fuzz_exclude.c src/engine/exclude.c|-DEXCLUDE_LOADER -Isrc/engine|windows|4096|60|
+fuzz_xlate|tests/fuzz/fuzz_xlate.c src/engine/core/tcpdpi.c|-Isrc/engine -Isrc/engine/core|linux|400|60|

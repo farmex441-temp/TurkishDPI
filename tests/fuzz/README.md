@@ -1,6 +1,6 @@
 # Fuzzing the parsers
 
-Nine targets (eight harnesses) for the code that handles bytes an attacker (an ISP, a network
+Ten targets (nine harnesses) for the code that handles bytes an attacker (an ISP, a network
 neighbour, a server, a broken download) controls. Each one is a
 `LLVMFuzzerTestOneInput(data, size)` that feeds the bytes to the function and
 asserts the function's documented invariants (`FUZZ_CHECK`, which aborts), not
@@ -17,11 +17,12 @@ only "does not crash".
 | `fuzz_dns` | `engine/dns.c` | hybrid race: an exact model of the verdicts (clean first answer = REWRITE, asked resolver's = PASS unless forged, others DROP / PASS_OTHER ...) |
 | `fuzz_exclude` | `engine/exclude.c` | no file I/O: names via `exclude_add`, host matching, learning addresses from DNS answers (a well-formed answer for a listed name must teach its addresses, which expire after 2 h) |
 | `fuzz_exclude_list` | `engine/exclude.c` | the same source with `-DEXCLUDE_LOADER`: only the list-file loader, which has no in-memory entry point (a temp file per execution, hence a target of its own: file I/O is two orders of magnitude slower) |
+| `fuzz_xlate` | `core/tcpdpi.c` | the tlsrec translation of one TCP header (sequence / acknowledgement number, SACK edges) with hostile option bytes: only those fields and the checksum change, to the documented mappings; option kinds and layout survive; a right checksum stays right (= a full recomputation) |
 
 `targets.txt` is the one list (sources, flags, where it is fuzzed, `-max_len`,
 time share, optional dictionary from `dict/`). `dns.c` and `exclude.c` include `<windows.h>`/`<winsock2.h>`, so
 they are fuzzed on Windows with the real headers (MSVC), without a shim and
-without touching the sources; the other six build with clang on Ubuntu. Every
+without touching the sources; the other seven build with clang on Ubuntu. Every
 target also builds with the replay driver on both.
 
 ## Running
@@ -79,7 +80,7 @@ and names the failing file when an invariant aborts.
 
 ## CI
 
-`.github/workflows/fuzz.yml`: `fuzz-linux` (6 targets, <= 60 s each) and
+`.github/workflows/fuzz.yml`: `fuzz-linux` (7 targets, <= 60 s each) and
 `fuzz-windows` (3 targets, 60 s each, the loader 36 s), and a seed replay with plain gcc + ASan/UBSan (`run-replay.sh`, proves the harnesses and `replay.c` build without libFuzzer) on every push to `main` and every pull
 request; a crash or failed invariant fails the job and uploads the reproducer
 (artifact `fuzz-*-reproducers`).
