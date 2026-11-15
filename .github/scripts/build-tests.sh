@@ -57,6 +57,8 @@ pieces_test|tests/pieces_test.c src/engine/core/tcpdpi.c src/engine/core/proto.c
 policy_test|tests/policy_test.c src/engine/policy.c src/engine/core/udpdpi.c|-Isrc/engine -Isrc/engine/core|-
 desync_test|tests/desync_test.c src/engine/desync.c src/engine/core/tcpdpi.c src/engine/core/proto.c|-Isrc/engine -Isrc/engine/core|-
 startplan_test|tests/startplan_test.c src/app/startplan.c|-Isrc/app|-
+dnswire_test|tests/dnswire_test.c src/app/dnswire.c|-Isrc/app|-
+probe_loop_test|tests/probe_loop_test.c src/app/probe.c src/app/dnswire.c src/app/sysdll.c src/app/diag.c|-Isrc/app -Isrc/engine
 "
 
 mkdir -p "$OUT"
