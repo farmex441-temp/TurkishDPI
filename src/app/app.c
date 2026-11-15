@@ -549,8 +549,16 @@ static DWORD g_controller_id;
  * nothing restarts the engine or writes files while we tear down. */
 /* Returns 1 when the controller thread is known to have ended (or never ran). */
 int stop_controller(DWORD wait_ms) {
+    /* Invariant: once g_quitting is set, the cancel signal can never be
+     * cleared again. Two independent guards: both are set under g_lock, the
+     * lock cancel_reset_if_idle holds while it checks g_quitting and resets
+     * (so a reset sees g_quitting, or runs entirely before the signal is
+     * set); and the signal is latched (probe_cancel_latch), so no reset from
+     * anywhere can clear it afterwards (stress-tested in probe_loop_test). */
+    EnterCriticalSection(&g_lock);
     InterlockedExchange(&g_quitting, 1);
-    probe_cancel();        /* after g_quitting: cancel_reset_if_idle never undoes it */
+    probe_cancel_latch();
+    LeaveCriticalSection(&g_lock);
     if (g_quit_event) SetEvent(g_quit_event);
     SetEvent(g_cmd_event);
     if (!g_controller) return 1;
@@ -633,7 +641,8 @@ static void set_activity(const char *a) {
  * scan always did when a command was waiting) or we are quitting. Under
  * g_lock together with the queue check, and post_cmd sets the signal under
  * g_lock after queueing: a command can never be queued with the signal
- * cleared after it.
+ * cleared after it. stop_controller sets g_quitting and the (latched) signal
+ * under g_lock too: once quitting, the signal stays set.
  */
 static void cancel_reset_if_idle(void) {
     EnterCriticalSection(&g_lock);
@@ -658,15 +667,49 @@ static LONG g_cur_cmd;
  * finishing a scan the command interrupted - so a toggle does not stay
  * "pending" through a scan it did not ask for. Reports each ticket once.
  */
-static void cmd_report_done(void) {
-    unsigned t = g_cur_ticket;
-    if (!t) return;
-    g_cur_ticket = 0;
+/*
+ * A site test interrupted by a command is repeated after that command
+ * (site_retry_*). Until it really ends its ticket is held, and so are the
+ * tickets finished meanwhile: cmd_done only ever moves forward and covers
+ * every ticket up to its value (app.h), so it cannot pass the held one.
+ * When the test ends, cmd_done jumps to the highest of them.
+ */
+static wchar_t g_site_retry[256];       /* the typed text of the test to repeat */
+static wchar_t g_site_retry_show[128];  /* how the result line names it */
+static int g_site_retry_on;             /* a test waits to be repeated */
+static unsigned g_site_held;            /* its ticket (0: none held) */
+static unsigned g_report_after;         /* highest ticket finished meanwhile */
+static int g_site_again;                /* the running test is a repetition */
+
+static void ticket_write(unsigned t, const char *name) {
     EnterCriticalSection(&g_lock);
     g_ui.cmd_done = t;
     LeaveCriticalSection(&g_lock);
     ui_refresh();
-    log_line("cmd: %s ticket %u done", cmd_name(g_cur_cmd), t);
+    log_line("cmd: %s ticket %u done", name, t);
+}
+
+static void cmd_report_done(void) {
+    unsigned t = g_cur_ticket;
+    if (!t) return;
+    g_cur_ticket = 0;
+    if (g_site_held) {
+        g_report_after = t;
+        log_line("cmd: %s ticket %u finished, reported with the site test's ticket %u", cmd_name(g_cur_cmd), t,
+                 g_site_held);
+        return;
+    }
+    ticket_write(t, cmd_name(g_cur_cmd));
+}
+
+/* The held site test has ended (done, or not repeated): report it and every
+ * ticket finished meanwhile. */
+static void site_release(void) {
+    unsigned t = g_report_after ? g_report_after : g_site_held;
+    if (!g_site_held) return;
+    log_line("cmd: testsite ticket %u ended", g_site_held);
+    g_site_held = g_report_after = 0;
+    ticket_write(t, "testsite (with the tickets after it)");
 }
 
 static LONG cmd_pop(LONG *arg) {
@@ -1107,7 +1150,7 @@ static site_end_t site_test_run(const wchar_t *raw, int prev) {
     if (!probe_normalize_host(raw, host, 128)) { site_result(L"Geçersiz adres: %ls", raw); return SITE_UNTOUCHED; }
     show = site_display(raw, host);
     h[0] = host;
-    site_result(L"%ls test ediliyor…", show);
+    site_result(g_site_again ? L"%ls yeniden test ediliyor…" : L"%ls test ediliyor…", show);
     probe_flush_dns_cache();
     r = probe_https_many(h, 1, 6000, NULL, NULL);
     if (r == CANCELLED) goto interrupted;
@@ -1205,25 +1248,28 @@ interrupted:
 /* Site check while paused: protection stays off (pause means nothing is
  * started until "Devam et"), so only a plain check without the engine runs,
  * and the result line says so. No diagnosis, no preset search. */
-static void site_test_paused(const wchar_t *raw) {
+static int site_test_paused(const wchar_t *raw) {   /* 1: interrupted */
     wchar_t host[128];
     const wchar_t *h[1], *show;
     int r;
-    if (!probe_normalize_host(raw, host, 128)) { site_result(L"Geçersiz adres: %ls", raw); return; }
+    if (!probe_normalize_host(raw, host, 128)) { site_result(L"Geçersiz adres: %ls", raw); return 0; }
     show = site_display(raw, host);
     h[0] = host;
     log_line("site test while paused: checked without the engine");
-    site_result(L"%ls test ediliyor (koruma duraklatıldı)…", show);
+    site_result(g_site_again ? L"%ls yeniden test ediliyor (koruma duraklatıldı)…"
+                             : L"%ls test ediliyor (koruma duraklatıldı)…", show);
     probe_flush_dns_cache();
     r = probe_https_many(h, 1, 6000, NULL, NULL);
     if (r == CANCELLED) {
         log_line("site test while paused: interrupted by a command");
         site_result(L"%ls testi yarıda kesildi", show);
+        return 1;
     } else if (r == 1) {
         site_result(L"✓ %ls açılıyor (koruma duraklatıldı, TurkishDPI olmadan denendi)", show);
     } else {
         site_result(L"✗ %ls açılmadı – koruma duraklatıldı; Devam et'e basıp yeniden deneyin", show);
     }
+    return 0;
 }
 
 static void fast_start(why_t trigger);
@@ -1241,7 +1287,15 @@ static void fast_start(why_t trigger);
  * The command that called this is reported done first (cmd_report_done):
  * the scan is the controller's own work.
  */
+static void finish_interrupted_scan_ex(int report_first);
+
 static void finish_interrupted_scan(void) {
+    finish_interrupted_scan_ex(1);
+}
+
+/* report_first 0: the command's own work follows (CMD_UPDATE finishes the
+ * interrupted start BEFORE its download) and reports it itself. */
+static void finish_interrupted_scan_ex(int report_first) {
     LONG kind = g_scan_aborted ? g_scan_aborted : g_abort_kind_saved;
     if (g_paused || g_quitting) return;
     if (kind == 0) kind = SCAN_ABORT_FULL;
@@ -1250,7 +1304,7 @@ static void finish_interrupted_scan(void) {
         log_line("scan: interrupted scan left to the next queued command");
         return;
     }
-    cmd_report_done();
+    if (report_first) cmd_report_done();
     set_activity("scan");
     if (kind == SCAN_ABORT_FAST && g_auto) {
         log_line("scan: finishing the interrupted fast start");
@@ -1262,8 +1316,10 @@ static void finish_interrupted_scan(void) {
 }
 
 /* Runs a site test and leaves one consistent state for every way it ends:
- * never "scanning" with the engine on a candidate preset. */
-static void site_test(const wchar_t *raw) {
+ * never "scanning" with the engine on a candidate preset. Returns how it
+ * ended (SITE_INTERRUPTED: a command or exit came). */
+static site_end_t site_test(const wchar_t *raw) {
+    site_end_t end;
     int prev = g_running_preset;
     state_kind_t kind;
     wchar_t status[128], detail[160];
@@ -1274,7 +1330,7 @@ static void site_test(const wchar_t *raw) {
     memcpy(detail, g_ui.detail, sizeof(detail));
     LeaveCriticalSection(&g_lock);
 
-    switch (site_test_run(raw, prev)) {
+    switch ((end = site_test_run(raw, prev))) {
     case SITE_UNTOUCHED:
         if (g_scan_aborted) finish_interrupted_scan();
         break;
@@ -1323,6 +1379,7 @@ static void site_test(const wchar_t *raw) {
         InterlockedExchange(&g_scan_aborted, 0);
         break;
     }
+    return end;
 }
 
 /* A setting the engine's command line depends on changed (CMD_PAYMENT):
@@ -1692,6 +1749,76 @@ static int held_while_conflict(LONG cmd, LONG arg) {
     }
 }
 
+/* ---------- repeating an interrupted site test ---------- */
+/* Runs one site test (paused: the check without the engine). 1 when a
+ * command interrupted it (not on exit). */
+static int site_run(const wchar_t *h) {
+    int interrupted;
+    if (g_paused) {
+        interrupted = site_test_paused(h);   /* nothing is started while paused */
+    } else {
+        set_reason(WHY_SITE_TEST);
+        interrupted = site_test(h) == SITE_INTERRUPTED;
+    }
+    return interrupted && !g_quitting;
+}
+
+/* The test of the entry being handled (or a repetition) gave way to a
+ * command: keep it for after that command, its ticket held. */
+static void site_retry_hold(const wchar_t *h) {
+    wchar_t host[128];
+    if (!probe_normalize_host(h, host, 128)) return;
+    wcsncpy(g_site_retry, h, 255);
+    g_site_retry[255] = 0;
+    wcsncpy(g_site_retry_show, site_display(h, host), 127);
+    g_site_retry_show[127] = 0;
+    g_site_retry_on = 1;
+    if (g_cur_ticket && !g_site_held) {    /* the entry's own ticket waits for the real end */
+        g_site_held = g_cur_ticket;
+        g_cur_ticket = 0;
+    }
+    log_line("site test: interrupted, repeated after the command");
+    site_result(L"%ls testi bir komut için durdu – ardından yeniden denenecek", g_site_retry_show);
+}
+
+/*
+ * Commands after which an interrupted site test is NOT repeated: pause (the
+ * user stopped everything), another site test (it replaces this one), and
+ * rescan / automatic mode / profile choice (they change what the test would
+ * run against and start their own search). Exit never repeats it. Repeated
+ * after: payment and autostart toggles, update (when it fails), resume.
+ */
+static int site_retry_dropped_by(LONG cmd) {
+    return cmd == CMD_PAUSE || cmd == CMD_TESTSITE || cmd == CMD_RESCAN || cmd == CMD_AUTO ||
+           cmd == CMD_SELECT;
+}
+
+static void site_retry_drop(LONG cmd) {
+    g_site_retry_on = 0;
+    log_line("site test: not repeated (%s)", cmd_name(cmd));
+    site_result(L"%ls testi yarıda kesildi", g_site_retry_show);
+    site_release();
+}
+
+/* After the interrupting command (and anything it finished): run the test
+ * again from its start, unless yet another command is waiting - then the
+ * next one decides. */
+static void site_retry_after_command(void) {
+    wchar_t h[256];
+    int again;
+    if (cmd_pending()) return;
+    wcscpy(h, g_site_retry);
+    g_site_retry_on = 0;
+    cancel_reset_if_idle();
+    set_activity("site test");
+    log_line("site test: repeated after the command");
+    g_site_again = 1;
+    again = site_run(h);
+    g_site_again = 0;
+    if (again) site_retry_hold(h);
+    else site_release();
+}
+
 /* ---------- controller thread ---------- */
 /* What a command's handling is called in the "served after" line of the
  * command that interrupts it. */
@@ -1846,8 +1973,14 @@ static DWORD WINAPI controller(LPVOID unused) {
              * stays on whatever preset was being tried. CMD_TESTSITE keeps
              * the flag: site_test finishes the scan itself. */
             int interrupted = g_scan_aborted != 0;
+            int site_waiting = g_site_retry_on;
             cancel_reset_if_idle();
+            control_forget();       /* a click starts from a fresh look at the link */
             set_activity(cmd_activity(cmd));
+            if (site_waiting && site_retry_dropped_by(cmd)) {
+                site_retry_drop(cmd);
+                site_waiting = 0;
+            }
             if (cmd != CMD_TESTSITE) {
                 g_abort_kind_saved = g_scan_aborted;
                 InterlockedExchange(&g_scan_aborted, 0);
@@ -1873,6 +2006,10 @@ static DWORD WINAPI controller(LPVOID unused) {
                                   g_auto = 0; g_paused = 0; g_preset = (int)arg;
                                   set_reason(WHY_USER_PROFILE);
                                   config_save(); manual_start((int)arg);
+                              } else {
+                                  /* refused like any other refused command */
+                                  log_line("select: preset %ld out of range, ignored", arg);
+                                  if (interrupted) finish_interrupted_scan();
                               }
                               break;
             case CMD_PAUSE:   if (g_paused) { log_line("pause: already paused, ignored"); break; }
@@ -1909,26 +2046,27 @@ static DWORD WINAPI controller(LPVOID unused) {
                               autostart_set((int)arg);
                               if (interrupted) finish_interrupted_scan();
                               break;
-            case CMD_UPDATE:  update_install();
+            case CMD_UPDATE:  /* The download can take minutes and cannot be
+                               * interrupted: an interrupted start (engine on a
+                               * candidate, or stopped for block-page learning)
+                               * is finished first - the update is not urgent. */
+                              if (interrupted) finish_interrupted_scan_ex(0);
+                              set_activity("update");
+                              update_install();
                               if (g_quitting) return 0;
-                              if (interrupted) finish_interrupted_scan();
                               break;
             case CMD_TESTSITE: {
                 wchar_t h[256];
                 EnterCriticalSection(&g_lock);
                 wcscpy(h, g_site_req);
                 LeaveCriticalSection(&g_lock);
-                if (g_paused) {
-                    site_test_paused(h);   /* nothing is started while paused */
-                } else {
-                    set_reason(WHY_SITE_TEST);
-                    site_test(h);
-                }
+                if (site_run(h)) site_retry_hold(h);
                 break;
             }
             default: break;
             }
             cmd_report_done();             /* whatever the outcome, effects written */
+            if (site_waiting && g_site_retry_on && !g_quitting) site_retry_after_command();
             if (cmd_pending()) SetEvent(g_cmd_event);   /* more queued: come back at once */
             continue;
         }

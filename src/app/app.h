@@ -64,7 +64,11 @@ typedef struct {
      * itself (a scan it finishes after the command is the controller's own).
      * Commands are handled in queue order, so a ticket t is finished once
      * cmd_done has reached t (compare as (int)(cmd_done - t) >= 0). 0 until
-     * the first command is done. */
+     * the first command is done. A site test that a later command
+     * interrupted is repeated after that command (unless it was pause,
+     * another site test, rescan, auto or select); until the test really
+     * ends, cmd_done stays below its ticket, so the commands finished
+     * meanwhile are reported together with it. */
     unsigned cmd_done;
 } ui_state_t;
 
