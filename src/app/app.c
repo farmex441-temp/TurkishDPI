@@ -27,14 +27,11 @@
 #include <wchar.h>
 #include "sysdll.h"
 #include "app.h"
+#include "app_int.h"
 #include "presets.h"
 #include "version.h"
 #include "system.h"
 #include "engine.h"
-
-static DWORD run_hidden(const wchar_t *exe, const wchar_t *args);
-static void autostart_query(void);
-static void autostart_migrate(void);
 
 /* ---------- shared state ---------- */
 CRITICAL_SECTION g_lock;
@@ -43,100 +40,31 @@ int g_auto = 1, g_preset = 0, g_paused = 0, g_payment_protect = 1;
 int g_payment_shown = 1;
 wchar_t g_log[MAX_PATH], g_ini[MAX_PATH];
 
-static wchar_t g_dir[MAX_PATH], g_exe[MAX_PATH];
+wchar_t g_dir[MAX_PATH], g_exe[MAX_PATH];
 /* The running exe's file, opened at start without delete sharing: it cannot
  * be renamed and swapped for another file while we run, and it is what gets
  * copied into Program Files for the logon task (sys_install_copy). */
-static HANDLE g_self_exe = INVALID_HANDLE_VALUE;
-static HANDLE g_mutex;                /* single-instance mutex (owned by the UI thread) */
-/* One-click update: the new exe, opened without write/delete sharing until
- * it has been started (sys_update_install). */
-static HANDLE g_update_lock = INVALID_HANDLE_VALUE;
-static HANDLE g_job, g_cmd_event, g_net_event, g_resume_event, g_quit_event;
-static CRITICAL_SECTION g_log_lock;   /* file I/O never blocks the UI's g_lock */
+HANDLE g_self_exe = INVALID_HANDLE_VALUE;
+HANDLE g_mutex;                /* single-instance mutex (owned by the UI thread) */
+HANDLE g_job, g_cmd_event, g_net_event, g_resume_event, g_quit_event;
 /* Small command queue: clicks are never lost or merged (UI -> controller). */
 #define CMD_QUEUE 16
 static struct { LONG cmd, arg; } g_cmdq[CMD_QUEUE];
 static int g_cmdq_head, g_cmdq_count;
-static volatile LONG g_quitting = 0;  /* uninstall/exit in progress: start nothing */
+volatile LONG g_quitting = 0;  /* uninstall/exit in progress: start nothing */
 static volatile LONG g_scan_aborted = 0;
 static int g_last_score = -1;         /* score that put us in ST_PARTIAL */
 static long g_last_fatal = 0;         /* last driver error that was announced */
-static HANDLE g_reader;               /* engine stdout reader thread */
 static wchar_t g_site_req[256];
-static int g_dns = 0, g_running_preset = -1, g_quiet_start = 0;
-static int g_watchdog_min = 10;
-static int g_dns_hybrid = 1;          /* DnsHybrid in the ini */
-static char g_block_ips[8][16];       /* block-page answers learned on this network */
-static int g_n_block_ips = 0;
-static int g_selftest = 0;        /* --selftest: scan, verify, log, exit */
+int g_dns = 0, g_running_preset = -1, g_quiet_start = 0;
+int g_watchdog_min = 10;
+int g_dns_hybrid = 1;          /* DnsHybrid in the ini */
+char g_block_ips[8][16];       /* block-page answers learned on this network */
+int g_n_block_ips = 0;
 static wchar_t g_rival_notified[48];
 
-static PROCESS_INFORMATION g_engine;
-static char g_running_args[1024];     /* arguments of the running engine */
-static HANDLE g_engine_active;
-static volatile LONG g_engine_err = 0;
-
-static wchar_t g_targets_buf[512] = L"discord.com,www.roblox.com,www.wattpad.com";
-static wchar_t g_control_buf[256] = L"www.google.com,www.microsoft.com";
-static const wchar_t *g_targets[PROBE_MAX_HOSTS], *g_control[PROBE_MAX_HOSTS];
-static int g_ntargets, g_ncontrol;
-
-/* ---------- logging ---------- */
-#define LOG_MAX_BYTES (1024 * 1024)
-
-static void log_write(const char *data, DWORD len) {
-    HANDLE f;
-    DWORD w;
-    LARGE_INTEGER size;
-    int rotate = 0;
-    EnterCriticalSection(&g_log_lock);
-    f = CreateFileW(g_log, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
-                    OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
-    if (f != INVALID_HANDLE_VALUE) {
-        WriteFile(f, data, len, &w, NULL);
-        /* rotated while running too: an instance that stays up for months
-         * must not grow the log without bound */
-        rotate = GetFileSizeEx(f, &size) && size.QuadPart > LOG_MAX_BYTES;
-        CloseHandle(f);
-    }
-    if (rotate) {
-        wchar_t old[MAX_PATH];
-        _snwprintf(old, MAX_PATH - 1, L"%ls.old", g_log);
-        old[MAX_PATH - 1] = 0;
-        MoveFileExW(g_log, old, MOVEFILE_REPLACE_EXISTING);
-    }
-    LeaveCriticalSection(&g_log_lock);
-}
-
-static void log_line(const char *fmt, ...) {
-    char buf[1024];
-    SYSTEMTIME t;
-    va_list ap;
-    int n;
-    GetLocalTime(&t);
-    n = snprintf(buf, sizeof(buf), "%04d-%02d-%02d %02d:%02d:%02d [app] ",
-                 t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond);
-    va_start(ap, fmt);
-    n += vsnprintf(buf + n, sizeof(buf) - (size_t)n - 3, fmt, ap);
-    va_end(ap);
-    if (n > (int)sizeof(buf) - 3) n = (int)sizeof(buf) - 3;
-    buf[n++] = '\r'; buf[n++] = '\n';
-    log_write(buf, (DWORD)n);
-}
-
-static void log_rotate(void) {
-    WIN32_FILE_ATTRIBUTE_DATA a;
-    if (GetFileAttributesExW(g_log, GetFileExInfoStandard, &a) &&
-        (a.nFileSizeHigh || a.nFileSizeLow > 1024 * 1024)) {
-        wchar_t old[MAX_PATH];
-        swprintf(old, MAX_PATH, L"%ls.old", g_log);
-        MoveFileExW(g_log, old, MOVEFILE_REPLACE_EXISTING);
-    }
-}
-
 /* ---------- state updates (worker thread -> UI) ---------- */
-static void set_state(state_kind_t k, const wchar_t *status, const wchar_t *detail) {
+void set_state(state_kind_t k, const wchar_t *status, const wchar_t *detail) {
     EnterCriticalSection(&g_lock);
     g_ui.kind = k;
     if (status) { wcsncpy(g_ui.status, status, 127); g_ui.status[127] = 0; }
@@ -147,7 +75,7 @@ static void set_state(state_kind_t k, const wchar_t *status, const wchar_t *deta
     ui_refresh();
 }
 
-static void set_targets_ui(const int *ok, const int *ms) {
+void set_targets_ui(const int *ok, const int *ms) {
     int sum = 0, cnt = 0;
     EnterCriticalSection(&g_lock);
     g_ui.ntargets = g_ntargets;
@@ -163,7 +91,7 @@ static void set_targets_ui(const int *ok, const int *ms) {
     ui_refresh();
 }
 
-static int notify(const wchar_t *title, const wchar_t *text) {
+int notify(const wchar_t *title, const wchar_t *text) {
     NOTIFYICONDATAW n;
     if (g_quiet_start) return 0;
     ZeroMemory(&n, sizeof(n));
@@ -214,339 +142,13 @@ static void set_reason(why_t w) {
     g_reason_text = WHY[w].text;
 }
 
-/* ---------- config ---------- */
-static int ini_int(const wchar_t *key, int def) {
-    return (int)GetPrivateProfileIntW(L"TurkishDPI", key, def, g_ini);
-}
-
-static void ini_set_int(const wchar_t *key, int v) {
-    wchar_t b[16];
-    swprintf(b, 16, L"%d", v);
-    WritePrivateProfileStringW(L"TurkishDPI", key, b, g_ini);
-}
-
-static int split_hosts(wchar_t *buf, const wchar_t **out) {
-    /* Portable tokenizer: wcstok's signature differs between msvcrt and ucrt. */
-    int n = 0;
-    wchar_t *p = buf;
-    while (*p && n < PROBE_MAX_HOSTS) {
-        while (*p == L',' || *p == L' ' || *p == L';') *p++ = 0;
-        if (!*p) break;
-        out[n++] = p;
-        while (*p && *p != L',' && *p != L' ' && *p != L';') p++;
-    }
-    return n;
-}
-
-static void targets_reload(void) {
-    GetPrivateProfileStringW(L"TurkishDPI", L"Targets", g_targets_buf, g_targets_buf,
-                             sizeof(g_targets_buf) / sizeof(wchar_t), g_ini);
-    g_ntargets = split_hosts(g_targets_buf, g_targets);
-    if (g_ntargets == 0) {   /* an empty list would make every preset "work" */
-        wcscpy(g_targets_buf, L"discord.com,www.roblox.com,www.wattpad.com");
-        g_ntargets = split_hosts(g_targets_buf, g_targets);
-    }
-    set_targets_ui(NULL, NULL);
-}
-
-static void config_load(void) {
-    g_auto = ini_int(L"Auto", 1) != 0;
-    g_preset = ini_int(L"Preset", 0);
-    if (g_preset < 0 || g_preset >= PRESET_COUNT) g_preset = 0;
-    g_dns = ini_int(L"Dns", 0);
-    if (g_dns < 0 || g_dns >= DNS_SERVER_COUNT) g_dns = 0;
-    g_payment_protect = ini_int(L"PaymentProtection", 1) != 0;
-    g_payment_shown = g_payment_protect;   /* before the UI and the controller exist */
-    g_dns_hybrid = ini_int(L"DnsHybrid", 1) != 0;
-    g_watchdog_min = ini_int(L"WatchdogMinutes", 10);
-    if (g_watchdog_min < 1) g_watchdog_min = 1;
-    if (g_watchdog_min > 240) g_watchdog_min = 240;   /* minutes * 60000 must fit a DWORD */
-    GetPrivateProfileStringW(L"TurkishDPI", L"Control", g_control_buf, g_control_buf,
-                             sizeof(g_control_buf) / sizeof(wchar_t), g_ini);
-    g_ncontrol = split_hosts(g_control_buf, g_control);
-    if (g_ncontrol == 0) {   /* no control site = "offline" forever */
-        wcscpy(g_control_buf, L"www.google.com,www.microsoft.com");
-        g_ncontrol = split_hosts(g_control_buf, g_control);
-    }
-    g_ui.hybrid = g_dns_hybrid;
-    targets_reload();
-}
-
-static void config_save(void) {
-    ini_set_int(L"Auto", g_auto);
-    ini_set_int(L"Preset", g_preset);
-    ini_set_int(L"Dns", g_dns);
-    ini_set_int(L"PaymentProtection", g_payment_protect);
-    ini_set_int(L"DnsHybrid", g_dns_hybrid);
-    ini_set_int(L"WatchdogMinutes", g_watchdog_min);
-}
-
-static int targets_add(const wchar_t *host) {
-    wchar_t buf[512];
-    for (int i = 0; i < g_ntargets; i++)
-        if (!_wcsicmp(g_targets[i], host)) return 1;
-    if (g_ntargets >= PROBE_MAX_HOSTS) return 0;
-    buf[0] = 0;
-    {
-        size_t used = 0, need;
-        for (int i = 0; i < g_ntargets; i++) {
-            need = wcslen(g_targets[i]) + 1;
-            if (used + need >= 512) return 0;
-            memcpy(buf + used, g_targets[i], (need - 1) * sizeof(wchar_t));
-            buf[used + need - 1] = L',';
-            used += need;
-        }
-        need = wcslen(host);
-        if (used + need >= 512) return 0;   /* would not fit: do not save it truncated */
-        memcpy(buf + used, host, need * sizeof(wchar_t));
-        buf[used + need] = 0;
-    }
-    WritePrivateProfileStringW(L"TurkishDPI", L"Targets", buf, g_ini);
-    wcscpy(g_targets_buf, buf);
-    g_ntargets = split_hosts(g_targets_buf, g_targets);
-    log_line("learned new target site");
-    set_targets_ui(NULL, NULL);
-    return 1;
-}
-
-/* ---------- engine process control ---------- */
-static void build_args(int preset, int dns, char *out, size_t cap) {
-    const char *src = PRESETS[preset].args;
-    const char *tag = strstr(src, "{DNS}");
-    char dnsargs[512];
-    const dns_server_t *d = &DNS_SERVERS[dns];
-    size_t n;
-
-    snprintf(dnsargs, sizeof(dnsargs),
-             "--dns-addr %s --dns-port %u --dnsv6-addr %s --dnsv6-port %u%s",
-             d->v4, d->port, d->v6, d->port, g_dns_hybrid ? " --dns-hybrid" : "");
-    for (int i = 0; g_dns_hybrid && i < g_n_block_ips; i++) {
-        size_t l = strlen(dnsargs);
-        snprintf(dnsargs + l, sizeof(dnsargs) - l, " --dns-block-ip %s", g_block_ips[i]);
-    }
-    if (tag)
-        snprintf(out, cap, "%.*s%s%s", (int)(tag - src), src, dnsargs, tag + 5);
-    else
-        snprintf(out, cap, "%s", src);
-    n = strlen(out);
-    if (!g_payment_protect && n + 24 < cap)
-        strcat(out, " --no-payment-exclude");
-}
-
-static DWORD WINAPI engine_reader(LPVOID p) {
-    HANDLE pipe = (HANDLE)p;
-    char buf[2048], line[514];
-    size_t ll = 0;
-    DWORD n;
-    while (ReadFile(pipe, buf, sizeof(buf), &n, NULL) && n) {
-        for (DWORD i = 0; i < n; i++) {
-            int eol = buf[i] == '\n';
-            if (!eol && buf[i] != '\r' && ll < sizeof(line) - 1) {
-                line[ll++] = buf[i];
-                if (ll < sizeof(line) - 1) continue;
-                eol = 1;   /* over-long line: flush it, nothing is dropped */
-            }
-            if (eol) {
-                line[ll] = 0;
-                if (strncmp(line, "STATS ", 6) != 0) {   /* counters stay out of the log */
-                    line[ll] = '\r';
-                    line[ll + 1 < sizeof(line) ? ll + 1 : ll] = '\n';
-                    log_write(line, (DWORD)(ll + 2 <= sizeof(line) ? ll + 2 : ll + 1));
-                    line[ll] = 0;
-                }
-                if (!strncmp(line, "STATS ", 6)) {
-                    unsigned long a = 0, b = 0, c = 0, d = 0, e = 0;
-                    if (sscanf(line + 6, "packets=%lu https=%lu http=%lu excluded=%lu dns=%lu",
-                               &a, &b, &c, &d, &e) == 5) {
-                        EnterCriticalSection(&g_lock);
-                        g_ui.st_packets = a; g_ui.st_https = b; g_ui.st_http = c;
-                        g_ui.st_excluded = d; g_ui.st_dns = e;
-                        LeaveCriticalSection(&g_lock);
-                        ui_refresh();
-                    }
-                    ll = 0;
-                    continue;
-                }
-                if (strstr(line, "Filter activated"))
-                    SetEvent(g_engine_active);
-                else if (!strncmp(line, "Error opening filter: ", 22))
-                    InterlockedExchange(&g_engine_err, atol(line + 22));
-                ll = 0;
-            }
-        }
-    }
-    CloseHandle(pipe);
-    return 0;
-}
-
-static void engine_stop(void) {
-    PROCESS_INFORMATION pi;
-    HANDLE reader;
-    EnterCriticalSection(&g_lock);
-    pi = g_engine;
-    ZeroMemory(&g_engine, sizeof(g_engine));
-    reader = g_reader;
-    g_reader = NULL;
-    g_running_preset = -1;
-    g_running_args[0] = 0;
-    LeaveCriticalSection(&g_lock);
-    /* slow part outside the lock, so painting never waits on it */
-    if (pi.hProcess) {
-        TerminateProcess(pi.hProcess, 0);
-        WaitForSingleObject(pi.hProcess, 3000);
-        CloseHandle(pi.hProcess);
-        CloseHandle(pi.hThread);
-    }
-    if (reader) {
-        WaitForSingleObject(reader, 2000);   /* pipe closes with the process */
-        CloseHandle(reader);
-    }
-}
-
-static int engine_alive(void) {
-    return g_engine.hProcess && WaitForSingleObject(g_engine.hProcess, 0) == WAIT_TIMEOUT;
-}
-
-/* Returns 1 when the filter is active, 0 on failure (g_engine_err may be set). */
-static int engine_start(int preset, int dns) {
-    char args[1024];
-    wchar_t cmd[2048], wargs[1024];
-    SECURITY_ATTRIBUTES sa = { sizeof(sa), NULL, TRUE };
-    HANDLE rd = NULL, wr = NULL, waits[2], t;
-    STARTUPINFOW si;
-    PROCESS_INFORMATION pi;
-    DWORD r;
-
-    EnterCriticalSection(&g_lock);
-    g_ui.driver_err = 0;   /* an old driver error must not label a new failure */
-    LeaveCriticalSection(&g_lock);
-    /* nor make engine_fatal() stop on a failure before the engine ran */
-    InterlockedExchange(&g_engine_err, 0);
-    build_args(preset, dns, args, sizeof(args));
-    /* Already running with exactly these arguments: keep it. Restarting
-     * would only drop the user's connections for nothing (a watchdog or
-     * rescan that ends on the same preset). */
-    if (g_running_preset >= 0 && engine_alive() && !strcmp(args, g_running_args)) {
-        g_running_preset = preset;
-        return 1;
-    }
-    engine_stop();
-    if (g_quitting) return 0;
-    MultiByteToWideChar(CP_ACP, 0, args, -1, wargs, 1024);
-    swprintf(cmd, 2048, L"\"%ls\" --engine %ls", g_exe, wargs);
-    log_line("starting engine: preset %d: %s", preset, args);
-
-    if (!CreatePipe(&rd, &wr, &sa, 0)) return 0;
-    SetHandleInformation(rd, HANDLE_FLAG_INHERIT, 0);
-
-    ZeroMemory(&si, sizeof(si));
-    si.cb = sizeof(si);
-    si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
-    si.wShowWindow = SW_HIDE;
-    si.hStdOutput = wr;
-    si.hStdError = wr;
-
-    ResetEvent(g_engine_active);
-    InterlockedExchange(&g_engine_err, 0);
-    EnterCriticalSection(&g_lock);
-    g_ui.st_packets = g_ui.st_https = g_ui.st_http = g_ui.st_excluded = g_ui.st_dns = 0;
-    LeaveCriticalSection(&g_lock);
-    if (!CreateProcessW(g_exe, cmd, NULL, NULL, TRUE,
-                        CREATE_NO_WINDOW | CREATE_SUSPENDED | ABOVE_NORMAL_PRIORITY_CLASS,
-                        NULL, g_dir, &si, &pi)) {
-        log_line("CreateProcess failed: %lu", GetLastError());
-        CloseHandle(rd); CloseHandle(wr);
-        return 0;
-    }
-    CloseHandle(wr);
-    AssignProcessToJobObject(g_job, pi.hProcess);   /* dies with us */
-    t = CreateThread(NULL, 64 * 1024, engine_reader, rd, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
-    if (!t) CloseHandle(rd);
-    /* publish before it runs, so a concurrent engine_stop() always sees it */
-    EnterCriticalSection(&g_lock);
-    g_engine = pi;
-    g_reader = t;
-    LeaveCriticalSection(&g_lock);
-    if (g_quitting) { engine_stop(); return 0; }
-    ResumeThread(pi.hThread);
-
-    waits[0] = g_engine_active;
-    waits[1] = pi.hProcess;
-    r = WaitForMultipleObjects(2, waits, FALSE, 10000);
-    if (r == WAIT_OBJECT_0) {
-        g_running_preset = preset;
-        memcpy(g_running_args, args, sizeof(g_running_args));
-        EnterCriticalSection(&g_lock);
-        g_ui.started_tick = GetTickCount();
-        LeaveCriticalSection(&g_lock);
-        Sleep(300);  /* let the DNS cache flush and filters settle */
-        return 1;
-    }
-    /* The engine printed its error and exited: let the reader finish the
-     * pipe before g_engine_err is read, otherwise the reason is lost. */
-    if (r == WAIT_OBJECT_0 + 1 && t)
-        WaitForSingleObject(t, 2000);
-    log_line("engine did not start (wait=%lu, err=%ld)", r, g_engine_err);
-    engine_stop();
-    return 0;
-}
-
-/* The driver WinDivert loads on this system (as in sys_install_copy and
- * windivert_dyn.c): a 32-bit build on 64-bit Windows needs the 64-bit one. */
-static const wchar_t *needed_driver(void) {
-#ifdef _WIN64
-    return L"WinDivert64.sys";
-#else
-    typedef BOOL (WINAPI *wow_fn)(HANDLE, PBOOL);
-    BOOL wow = FALSE;
-    wow_fn f = (wow_fn)(void *)GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "IsWow64Process");
-    if (f) f(GetCurrentProcess(), &wow);
-    return wow ? L"WinDivert64.sys" : L"WinDivert32.sys";
-#endif
-}
-
-/* Text for a driver error; never NULL. Controller thread only (static buffer). */
-static const wchar_t *windivert_error_text(long e) {
-    static wchar_t buf[160];
-    switch (e) {
-    /* each text fits g_ui.detail (159 chars) and four lines of the window */
-    case 2:
-        _snwprintf(buf, 159, L"%ls bulunamadı. Zip'teki tüm dosyaları exe ile aynı klasöre "
-                             L"çıkarın; dosya varsa antivirüs karantinasına bakın.", needed_driver());
-        buf[159] = 0;
-        return buf;
-    case 126:  return L"WinDivert.dll bulunamadı. Zip'teki tüm dosyaları exe ile aynı klasöre "
-                      L"çıkarın; dosya varsa antivirüs karantinasına bakın.";
-    case 1920: return L"WinDivert dosyalarına erişilemiyor: antivirüs engellemiş ya da başka bir "
-                      L"program kullanıyor olabilir.";
-    case 5:    return L"Yönetici izni gerekiyor. Programı yönetici olarak çalıştırın.";
-    case 577:  return L"Sürücü imzası doğrulanamadı. Windows güncellemelerini yükleyin.";
-    case 654:  return L"Başka sürümde bir WinDivert sürücüsü yüklü (eski GoodbyeDPI/zapret?). "
-                      L"Onları kapatıp bilgisayarı yeniden başlatın.";
-    case 1275: return L"Sürücü bir güvenlik yazılımı tarafından engellendi (ör. Kaspersky).";
-    case 1753: return L"Base Filtering Engine (BFE) hizmeti kapalı. Hizmetler'den açın.";
-    case 193:  return L"WinDivert.dll bu Windows'a uymuyor (x64/x86 zip'i karışmış olabilir). "
-                      L"Doğru zip'i indirin.";
-    case 1006: return L"WinDivert dosyaları beklenenler değil (değiştirilmiş ya da başka sürüm), "
-                      L"güvenlik için yüklenmedi. Resmi zip'i yeniden indirin.";
-    case 50:   return L"ARM işlemcili Windows desteklenmiyor: WinDivert sürücüsünün ARM64 sürümü yok. "
-                      L"x64 veya x86 işlemcili bir bilgisayar gerekir.";
-    default:
-        /* the log has nothing more than the code: say what to try */
-        _snwprintf(buf, 159, L"WinDivert sürücüsü açılamadı (hata %ld). Başka bir WinDivert aracı "
-                             L"(GoodbyeDPI, zapret) çalışıyorsa kapatıp yeniden deneyin.", e);
-        buf[159] = 0;
-        return buf;
-    }
-}
-
 /* ---------- probing ---------- */
 static int control_ok(void) {
     return probe_https_many(g_control, g_ncontrol, 5000, NULL, NULL) > 0;
 }
 
 /* Probes all target sites, updates the UI, returns how many opened. */
-static int targets_score(int *avg_ms) {
+int targets_score(int *avg_ms) {
     int ok[PROBE_MAX_HOSTS], ms[PROBE_MAX_HOSTS], score, sum = 0, cnt = 0;
     probe_flush_dns_cache();
     score = probe_https_many(g_targets, g_ntargets, 5000, ok, ms);
@@ -795,7 +397,7 @@ static DWORD g_controller_id;
 /* Stops the controller thread (it checks g_quitting between steps) so that
  * nothing restarts the engine or writes files while we tear down. */
 /* Returns 1 when the controller thread is known to have ended (or never ran). */
-static int stop_controller(DWORD wait_ms) {
+int stop_controller(DWORD wait_ms) {
     InterlockedExchange(&g_quitting, 1);
     if (g_quit_event) SetEvent(g_quit_event);
     SetEvent(g_cmd_event);
@@ -812,7 +414,7 @@ static int stop_controller(DWORD wait_ms) {
  * there is no toggle), and only once the controller has ended, so nothing
  * else touches g_payment_protect or the ini.
  */
-static void apply_pending_payment(int controller_stopped) {
+void apply_pending_payment(int controller_stopped) {
     HWND w = ui_hwnd();
     if (!controller_stopped || !w || GetWindowThreadProcessId(w, NULL) != GetCurrentThreadId()) return;
     if ((g_payment_shown != 0) == (g_payment_protect != 0)) return;
@@ -824,7 +426,7 @@ static void apply_pending_payment(int controller_stopped) {
 /* Exit / uninstall: the window and the tray icon go away first, so the
  * slow part (joining the controller, stopping the engine, schtasks, file
  * deletion - seconds on the UI thread) does not look like a hung window. */
-static void ui_hide_for_exit(void) {
+void ui_hide_for_exit(void) {
     NOTIFYICONDATAW n;
     HWND w = ui_hwnd();
     ZeroMemory(&n, sizeof(n));
@@ -854,74 +456,6 @@ void app_uninstall(void) {
                       L"Son olarak TurkishDPI.exe dosyasını silebilirsiniz.", L"TurkishDPI",
                 MB_ICONINFORMATION | MB_SETFOREGROUND | MB_TOPMOST);
     ExitProcess(0);
-}
-
-static DWORD WINAPI update_thread(LPVOID u) {
-    (void)u;
-    /* Waits on an event instead of sleeping: the thread ends at once on exit,
-     * and nothing here looks like a long "sleep to outwait a sandbox". */
-    if (WaitForSingleObject(g_quit_event, 20000) == WAIT_OBJECT_0) return 0;
-    /* the previous exe of a one-click update (gone from memory by now) */
-    sys_update_cleanup(g_exe);
-    if (!ini_int(L"CheckUpdates", 1)) return 0;
-    for (;;) {
-        wchar_t tag[32];
-        if (sys_check_update(tag, 32)) {
-            EnterCriticalSection(&g_lock);
-            wcscpy(g_ui.update_tag, tag);
-            LeaveCriticalSection(&g_lock);
-            ui_refresh();
-            log_line("update available");
-            return 0;
-        }
-        for (int h = 0; h < 24; h++)   /* once a day, checked hourly */
-            if (WaitForSingleObject(g_quit_event, 3600u * 1000u) == WAIT_OBJECT_0) return 0;
-    }
-}
-
-/* --selftest: verifies the running preset, payment pass-through and logs a verdict. */
-static void selftest_finish(void) {
-    static const wchar_t *pay[] = { L"www.paypal.com", L"www.garantibbva.com.tr", L"www.iyzico.com" };
-    int pok[3], score, ms = -1;
-    unsigned long ex0, ex1;
-    Sleep(1500);
-    score = g_ntargets ? targets_score(&ms) : 0;
-    EnterCriticalSection(&g_lock);
-    ex0 = g_ui.st_excluded;
-    LeaveCriticalSection(&g_lock);
-    probe_flush_dns_cache();
-    probe_https_many(pay, 3, 8000, pok, NULL);
-    Sleep(3500);   /* let the engine report its counters */
-    EnterCriticalSection(&g_lock);
-    ex1 = g_ui.st_excluded;
-    LeaveCriticalSection(&g_lock);
-    log_line("SELFTEST state=%d preset=%d targets=%d/%d avg_ms=%d engine_alive=%d",
-             (int)g_ui.kind, g_running_preset, score, g_ntargets, ms, engine_alive());
-    log_line("SELFTEST payment paypal=%d garanti=%d iyzico=%d excluded_before=%lu excluded_after=%lu",
-             pok[0], pok[1], pok[2], ex0, ex1);
-    log_line("SELFTEST stats packets=%lu https=%lu http=%lu dns=%lu",
-             g_ui.st_packets, g_ui.st_https, g_ui.st_http, g_ui.st_dns);
-    /* Latency the engine adds: the same unblocked sites, with and without it
-     * (best of three rounds each, connection set-up time only). */
-    {
-        int on = -1, off = -1, round_ms[PROBE_MAX_HOSTS], okv[PROBE_MAX_HOSTS];
-        for (int pass = 0; pass < 2; pass++) {
-            int *best = pass ? &off : &on;
-            if (pass) { engine_stop(); Sleep(500); }
-            for (int k = 0; k < 3; k++) {
-                int sum = 0, n = 0;
-                probe_https_many(g_control, g_ncontrol, 5000, okv, round_ms);
-                for (int i = 0; i < g_ncontrol; i++)
-                    if (okv[i]) { sum += round_ms[i]; n++; }
-                if (n && (*best < 0 || sum / n < *best)) *best = sum / n;
-            }
-        }
-        log_line("SELFTEST latency (control sites, TCP+TLS): with engine %d ms, without %d ms, "
-                 "difference %d ms", on, off, (on >= 0 && off >= 0) ? on - off : 0);
-    }
-    log_line("SELFTEST %s", (g_ui.kind == ST_ACTIVE || g_ui.kind == ST_STANDBY) &&
-                            pok[0] + pok[1] + pok[2] == 3 && ex1 > ex0 ? "PASS" : "CHECK");
-    app_exit();
 }
 
 static int cmd_pending(void) {
@@ -1334,42 +868,6 @@ static void site_test(const wchar_t *raw) {
     }
 }
 
-/* CMD_UPDATE (controller thread): download, verify and put the new release
- * in place; the UI thread then restarts into it (app_update_done). */
-static void update_install(void) {
-    wchar_t tag[32];
-    void *lock = INVALID_HANDLE_VALUE;
-    const char *why = "";
-    int r;
-    EnterCriticalSection(&g_lock);
-    wcscpy(tag, g_ui.update_tag);
-    if (tag[0]) g_ui.update_state = 1;
-    LeaveCriticalSection(&g_lock);
-    if (!tag[0]) return;
-    ui_refresh();
-    log_line("update: installing %ls", tag);
-    r = sys_update_install(tag, (void **)&g_self_exe, g_exe, &lock, &why);
-    if (r == 1) {
-        log_line("update: %ls is in place, restarting", tag);
-        g_update_lock = (HANDLE)lock;
-        InterlockedExchange(&g_quitting, 1);   /* start nothing more: the UI restarts us */
-        PostMessageW(ui_hwnd(), WM_UPDATE_DONE, 1, 0);
-        return;
-    }
-    log_line("update: failed (%s)", why);
-    if (r == -2) {
-        InterlockedExchange(&g_quitting, 1);
-        PostMessageW(ui_hwnd(), WM_UPDATE_DONE, 2, 0);
-        return;
-    }
-    EnterCriticalSection(&g_lock);
-    g_ui.update_state = 2;
-    LeaveCriticalSection(&g_lock);
-    ui_refresh();
-    /* the release changes WinDivert: that takes the zip from the page */
-    if (r == -1) app_open_url(TURKISHDPI_RELEASES_URL);
-}
-
 /* A setting the engine's command line depends on changed (CMD_PAYMENT):
  * restart what runs, no full rescan. While paused nothing
  * runs and nothing is started: the new setting applies at resume. */
@@ -1614,216 +1112,6 @@ void set_payment_protect(int on) {
     ui_refresh();
 }
 
-/* ---------- autostart via Task Scheduler (elevated, no UAC prompt) ---------- */
-/* Runs "<System32>\\<exe> <args>" hidden; the program is always taken from
- * System32 (an elevated process must not pick up a planted copy). */
-static DWORD run_hidden(const wchar_t *exe, const wchar_t *args) {
-    STARTUPINFOW si;
-    PROCESS_INFORMATION pi;
-    wchar_t buf[2048], path[MAX_PATH];
-    UINT n = GetSystemDirectoryW(path, MAX_PATH);
-    DWORD code = 1;
-    if (n == 0 || n + wcslen(exe) + 2 >= MAX_PATH) return 1;
-    wcscat(path, L"\\");
-    wcscat(path, exe);
-    _snwprintf(buf, 2047, L"\"%ls\" %ls", path, args);
-    buf[2047] = 0;
-    ZeroMemory(&si, sizeof(si));
-    si.cb = sizeof(si);
-    si.dwFlags = STARTF_USESHOWWINDOW;
-    si.wShowWindow = SW_HIDE;
-    if (CreateProcessW(path, buf, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
-        WaitForSingleObject(pi.hProcess, 15000);
-        GetExitCodeProcess(pi.hProcess, &code);
-        CloseHandle(pi.hProcess);
-        CloseHandle(pi.hThread);
-    }
-    return code;
-}
-
-/* Known from the controller thread (schtasks can take seconds): the UI only
- * reads the cached value. -1 = not known yet. */
-static volatile LONG g_autostart_cache = -1;
-
-int autostart_enabled(void) {
-    return g_autostart_cache == 1;
-}
-
-static void autostart_query(void) {
-    LONG v = run_hidden(L"schtasks.exe", L"/Query /TN \"TurkishDPI\"") == 0;
-    InterlockedExchange(&g_autostart_cache, v);
-    EnterCriticalSection(&g_lock);
-    g_ui.autostart = (int)v;
-    LeaveCriticalSection(&g_lock);
-    ui_refresh();
-}
-
-static void xml_escape(const wchar_t *in, wchar_t *out, size_t cap) {
-    size_t o = 0;
-    for (; *in && o + 7 < cap; in++) {
-        const wchar_t *r = NULL;
-        if (*in == L'&') r = L"&amp;";
-        else if (*in == L'<') r = L"&lt;";
-        else if (*in == L'>') r = L"&gt;";
-        else if (*in == L'"') r = L"&quot;";
-        if (r) { wcscpy(out + o, r); o += wcslen(r); }
-        else out[o++] = *in;
-    }
-    out[o] = 0;
-}
-
-/*
- * Logon task defined in XML: schtasks' command-line form inherits the
- * defaults "only on AC power", "stop on battery" and "stop after 3 days",
- * which silently turn protection off on laptops.
- */
-static int autostart_register(int on, int quiet) {
-    int ok = 0;
-    if (on) {
-        wchar_t xml_path[MAX_PATH], exe[MAX_PATH * 2], user[256] = L"", args[MAX_PATH + 64];
-        wchar_t xml[4096], installed[MAX_PATH];
-        DWORD ulen = 256;
-        HANDLE f;
-        DWORD w;
-        /* The task runs elevated without a UAC prompt, so it must never point
-         * at a folder ordinary programs can write to (see sys_install_copy). */
-        if (!sys_install_copy(g_self_exe, g_exe, installed, MAX_PATH)) {
-            log_line("autostart: could not install into Program Files (%lu)", GetLastError());
-            /* Never keep a task that may still point at an unprotected copy
-             * (e.g. one made by v1.1.0 in the extraction folder): no
-             * autostart is safer than an elevated start from a writable folder. */
-            if (g_autostart_cache == 1) {
-                run_hidden(L"schtasks.exe", L"/Delete /F /TN \"TurkishDPI\"");
-                log_line("autostart: existing logon task removed (could not be made safe)");
-            }
-            notify(L"Windows ile başlat kapatıldı",
-                   L"TurkishDPI, Program Files\\TurkishDPI klasörüne kopyalanamadı. Güvenlik nedeniyle "
-                   L"başlangıç görevi başka bir klasörden çalıştırılmaz. Ayarlar'dan tekrar açabilirsiniz.");
-            (void)quiet;
-            autostart_query();
-            return 0;
-        }
-        xml_escape(installed, exe, MAX_PATH * 2);
-        (void)user; (void)ulen;
-        {
-            /* the account of the token's own SID (not USERDOMAIN/USERNAME
-             * from the environment, which the user's programs can change) */
-            wchar_t esc[600] = L"";
-            HANDLE tok;
-            if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &tok)) {
-                BYTE tbuf[256];
-                DWORD tl = 0;
-                LPWSTR sid = NULL;
-                (void)sid;
-                if (GetTokenInformation(tok, TokenUser, tbuf, sizeof(tbuf), &tl)) {
-                    /* DOMAIN\user resolved from the token SID (Task Scheduler
-                     * rejects a bare SID string in this XML form) */
-                    wchar_t acct[256], dom[256], uq[520];
-                    DWORD al = 256, dl = 256;
-                    SID_NAME_USE use;
-                    if (LookupAccountSidW(NULL, ((TOKEN_USER *)tbuf)->User.Sid, acct, &al, dom, &dl, &use)) {
-                        _snwprintf(uq, 519, L"%ls\\%ls", dom, acct);
-                        uq[519] = 0;
-                        xml_escape(uq, esc, 600);
-                    }
-                }
-                CloseHandle(tok);
-            }
-            if (!esc[0]) {
-                log_line("autostart: could not read the user SID");
-                return 0;
-            }
-            _snwprintf(xml, 4095,
-                L"<?xml version=\"1.0\" encoding=\"UTF-16\"?>\r\n"
-                L"<Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">\r\n"
-                L"  <RegistrationInfo><Description>TurkishDPI</Description></RegistrationInfo>\r\n"
-                L"  <Triggers><LogonTrigger><Enabled>true</Enabled><UserId>%ls</UserId>"
-                L"<Delay>PT10S</Delay></LogonTrigger></Triggers>\r\n"
-                L"  <Principals><Principal id=\"Author\"><UserId>%ls</UserId>"
-                L"<LogonType>InteractiveToken</LogonType><RunLevel>HighestAvailable</RunLevel>"
-                L"</Principal></Principals>\r\n"
-                L"  <Settings><MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>"
-                L"<DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>"
-                L"<StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>"
-                L"<AllowHardTerminate>true</AllowHardTerminate><StartWhenAvailable>true</StartWhenAvailable>"
-                L"<RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>"
-                L"<IdleSettings><StopOnIdleEnd>false</StopOnIdleEnd><RestartOnIdle>false</RestartOnIdle></IdleSettings>"
-                L"<AllowStartOnDemand>true</AllowStartOnDemand><Enabled>true</Enabled><Hidden>false</Hidden>"
-                L"<RunOnlyIfIdle>false</RunOnlyIfIdle><WakeToRun>false</WakeToRun>"
-                L"<ExecutionTimeLimit>PT0S</ExecutionTimeLimit><Priority>7</Priority></Settings>\r\n"
-                L"  <Actions Context=\"Author\"><Exec><Command>%ls</Command><Arguments>--tray</Arguments>"
-                L"</Exec></Actions>\r\n"
-                L"</Task>\r\n", esc, esc, exe);
-            xml[4095] = 0;
-        }
-        /* written to the admin-only data folder, removed right after use */
-        swprintf(xml_path, MAX_PATH, L"%ls\\autostart.xml", g_dir);
-        /* Written and closed before schtasks runs: schtasks opens the file
-         * without FILE_SHARE_WRITE, so any handle of ours with write access
-         * makes it fail with a sharing violation (exit code 1). Nobody else
-         * can touch the file in between: g_dir is admin-only (protected DACL,
-         * Administrators owner, verified by sys_secure_dir at start). */
-        f = CreateFileW(xml_path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
-                        FILE_ATTRIBUTE_NORMAL, NULL);
-        if (f == INVALID_HANDLE_VALUE) {
-            log_line("autostart: could not write the task XML (%lu)", GetLastError());
-        } else {
-            static const WCHAR bom = 0xFEFF;
-            DWORD code;
-            BOOL wr = WriteFile(f, &bom, sizeof(bom), &w, NULL) &&
-                      WriteFile(f, xml, (DWORD)(wcslen(xml) * sizeof(wchar_t)), &w, NULL);
-            CloseHandle(f);
-            if (wr) {
-                _snwprintf(args, MAX_PATH + 63, L"/Create /F /TN \"TurkishDPI\" /XML \"%ls\"", xml_path);
-                args[MAX_PATH + 63] = 0;
-                code = run_hidden(L"schtasks.exe", args);
-                ok = code == 0;
-                if (!ok) log_line("autostart: schtasks /Create exit code %lu", code);
-            } else {
-                log_line("autostart: could not write the task XML (%lu)", GetLastError());
-            }
-            DeleteFileW(xml_path);
-        }
-    } else {
-        ok = run_hidden(L"schtasks.exe", L"/Delete /F /TN \"TurkishDPI\"") == 0;
-    }
-    if (!ok) {
-        log_line("autostart: schtasks failed (on=%d)", on);
-        if (on && g_autostart_cache == 1) {
-            /* the old task (possibly pointing at a user-writable copy) must
-             * not survive a failed re-registration */
-            run_hidden(L"schtasks.exe", L"/Delete /F /TN \"TurkishDPI\"");
-            log_line("autostart: existing logon task removed (re-registration failed)");
-            notify(L"Windows ile başlat kapatıldı",
-                   L"Başlangıç görevi güvenli kopyaya taşınamadı ve kaldırıldı. Ayarlar'dan tekrar açabilirsiniz.");
-        } else if (!quiet) {
-            /* a balloon, not a message box: this runs on the controller thread */
-            notify(L"TurkishDPI", L"Başlangıç görevi ayarlanamadı.");
-        }
-    } else if (on) {
-        log_line("autostart: logon task runs the Program Files copy");
-    }
-    autostart_query();
-    return ok;
-}
-
-void autostart_set(int on) {
-    autostart_register(on, 0);
-}
-
-/* Started from somewhere else while the logon task exists (a newer zip, or a
- * task made by v1.1.0 that still points at the extraction folder): refresh
- * the protected copy and point the task at it. The user just approved this
- * exe through UAC, so it is trusted as much as running it is. */
-static void autostart_migrate(void) {
-    /* An existing task may point anywhere (e.g. a v1.1.0 task at the
-     * extraction folder): re-register it every start. Cheap when nothing
-     * changed - files with identical contents are not copied again. */
-    if (g_autostart_cache != 1) return;
-    log_line("autostart: re-registering the logon task for the protected copy");
-    autostart_register(1, 1);
-}
-
 /* ---------- conflicting tools ---------- */
 static void check_conflicts(void) {
     static const wchar_t *names[] = { L"GoodbyeDPI", L"zapret", L"winws1", L"winws2" };
@@ -1851,69 +1139,6 @@ static void check_conflicts(void) {
         CloseServiceHandle(s);
     }
     CloseServiceHandle(scm);
-}
-
-/*
- * UI thread, after update_install: how 1 = the new exe is in place, start it;
- * 2 = the update broke off after the running exe was moved aside.
- * Everything is stopped first and the single-instance mutex released, so the
- * new version (whatever it does at start) finds no running instance.
- */
-void app_update_done(int how) {
-    STARTUPINFOW si;
-    PROCESS_INFORMATION pi;
-    wchar_t cmd[MAX_PATH + 32], image[MAX_PATH * 2];
-    DWORD il = MAX_PATH * 2;
-    /* read before hiding: it decides --tray for the new process */
-    int hidden = !IsWindowVisible(ui_hwnd()), started = 0;
-    /* window and tray icon away first: the controller is stopping, so its
-     * buttons would only post commands nobody runs */
-    ui_hide_for_exit();
-    apply_pending_payment(stop_controller(5000));
-    engine_stop();
-    if (how != 1 || g_update_lock == INVALID_HANDLE_VALUE) {
-        /* The running exe was moved aside: the file now at its name may not
-         * be the verified one, so do not tell the user to open it again. */
-        log_line("update: stopped, opening the releases page for a manual download");
-        MessageBoxW(NULL, L"Güncelleme tamamlanamadı. TurkishDPI kapatılıyor.\n\n"
-                          L"Son sürümü GitHub'daki sürümler sayfasından indirin. "
-                          L"Tamam'a basınca sayfa açılır.",
-                    L"TurkishDPI", MB_ICONERROR | MB_SETFOREGROUND | MB_TOPMOST);
-        app_open_url(TURKISHDPI_RELEASES_URL);
-        ExitProcess(1);
-    }
-    if (g_mutex) { ReleaseMutex(g_mutex); CloseHandle(g_mutex); g_mutex = NULL; }
-    _snwprintf(cmd, MAX_PATH + 31, L"\"%ls\"%ls", g_exe, hidden ? L" --tray" : L"");
-    cmd[MAX_PATH + 31] = 0;
-    ZeroMemory(&si, sizeof(si));
-    si.cb = sizeof(si);
-    /* started suspended and resumed only if the process runs exactly the
-     * file we wrote and still hold locked */
-    if (CreateProcessW(g_exe, cmd, NULL, NULL, FALSE, CREATE_SUSPENDED, NULL, NULL, &si, &pi)) {
-        /* same file? compared by volume and file ID, not by name (the start
-         * path may use 8.3 names) */
-        BY_HANDLE_FILE_INFORMATION a, b;
-        HANDLE img = INVALID_HANDLE_VALUE;
-        if (QueryFullProcessImageNameW(pi.hProcess, 0, image, &il))
-            img = CreateFileW(image, FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                              NULL, OPEN_EXISTING, 0, NULL);
-        if (img != INVALID_HANDLE_VALUE && GetFileInformationByHandle(img, &a) &&
-            GetFileInformationByHandle(g_update_lock, &b) && a.dwVolumeSerialNumber == b.dwVolumeSerialNumber &&
-            a.nFileIndexHigh == b.nFileIndexHigh && a.nFileIndexLow == b.nFileIndexLow &&
-            ResumeThread(pi.hThread) != (DWORD)-1) {
-            started = 1;
-        } else {
-            TerminateProcess(pi.hProcess, 1);
-        }
-        if (img != INVALID_HANDLE_VALUE) CloseHandle(img);
-        CloseHandle(pi.hThread);
-        CloseHandle(pi.hProcess);
-    }
-    log_line(started ? "update: new version started" : "update: new version could not be started");
-    if (!started)
-        MessageBoxW(NULL, L"Yeni sürüm kuruldu ama başlatılamadı. TurkishDPI.exe'yi yeniden açın.",
-                    L"TurkishDPI", MB_ICONWARNING | MB_SETFOREGROUND | MB_TOPMOST);
-    ExitProcess(0);
 }
 
 void app_exit(void) {
