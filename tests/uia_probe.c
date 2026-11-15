@@ -5,12 +5,24 @@
  *
  *   uia_probe dump                  list every element on the visible page
  *   uia_probe invoke <name-prefix> [button]
- *                                   press / toggle the first visible match; with the
- *                                   optional word "button" only elements that can be
- *                                   invoked or toggled count (a status text that starts
- *                                   with the same words is skipped)
+ *                                   press / toggle / select the first visible match;
+ *                                   with the optional word "button" only elements that
+ *                                   can be invoked, toggled or selected count (a status
+ *                                   text that starts with the same words is skipped)
  *   uia_probe focus                 name of the element with keyboard focus
  *   uia_probe tray                  where the shell shows our notification icon
+ *   uia_probe listen <ms>           prints the focus, property (name, toggle state,
+ *                                   selection, enabled) and notification events of the
+ *                                   window for <ms> milliseconds
+ *
+ * Options (before the command, all optional; without them the behaviour is the
+ * old one):
+ *   --class <name>   drive only a top-level window of this class. Without it the
+ *                    real app (TurkishDPI_main) is tried first, then the
+ *                    --ui-preview window. Use "--class TurkishDPI_preview" to be
+ *                    sure a running real app is never touched.
+ *   --verbose        dump/focus also print the automation id, enabled state,
+ *                    keyboard focus, selection, value and live setting
  *
  * Build: x86_64-w64-mingw32-gcc -O1 -municode tests/uia_probe.c -lole32 -loleaut32 -luuid -o build/uia_probe.exe
  */
@@ -24,6 +36,8 @@
 #include <wchar.h>
 
 static IUIAutomation *g_uia;
+static const wchar_t *g_class;     /* --class */
+static int g_verbose;              /* --verbose */
 
 static void out(const wchar_t *s) {
     char b[2048];
@@ -35,6 +49,7 @@ static const wchar_t *type_name(CONTROLTYPEID t) {
     switch (t) {
     case UIA_ButtonControlTypeId: return L"Button";
     case UIA_CheckBoxControlTypeId: return L"CheckBox";
+    case UIA_RadioButtonControlTypeId: return L"RadioButton";
     case UIA_EditControlTypeId: return L"Edit";
     case UIA_HyperlinkControlTypeId: return L"Hyperlink";
     case UIA_TextControlTypeId: return L"Text";
@@ -46,17 +61,64 @@ static const wchar_t *type_name(CONTROLTYPEID t) {
     case UIA_ImageControlTypeId: return L"Image";
     case UIA_ProgressBarControlTypeId: return L"ProgressBar";
     case UIA_StatusBarControlTypeId: return L"StatusBar";
+    case UIA_TitleBarControlTypeId: return L"TitleBar";
+    case UIA_MenuBarControlTypeId: return L"MenuBar";
     default: return L"Other";
     }
 }
 
+static HWND target_window(void) {
+    if (g_class) return FindWindowW(g_class, NULL);
+    {
+        HWND h = FindWindowW(L"TurkishDPI_main", NULL);
+        if (!h) h = FindWindowW(L"TurkishDPI_preview", NULL);   /* --ui-preview, no admin needed */
+        return h;
+    }
+}
+
 static IUIAutomationElement *main_window(void) {
-    HWND h = FindWindowW(L"TurkishDPI_main", NULL);
-    if (!h) h = FindWindowW(L"TurkishDPI_preview", NULL);   /* --ui-preview, no admin needed */
+    HWND h = target_window();
     IUIAutomationElement *e = NULL;
     if (!h) return NULL;
     IUIAutomation_ElementFromHandle(g_uia, h, &e);
     return e;
+}
+
+static void describe_verbose(IUIAutomationElement *e) {
+    BSTR aid = NULL;
+    BOOL en = TRUE, has = FALSE;
+    int live = 0;
+    IUnknown *p = NULL;
+    wchar_t b[64];
+    VARIANT v;
+    IUIAutomationElement_get_CurrentAutomationId(e, &aid);
+    IUIAutomationElement_get_CurrentIsEnabled(e, &en);
+    IUIAutomationElement_get_CurrentHasKeyboardFocus(e, &has);
+    if (aid && aid[0]) { out(L" id="); out(aid); }
+    out(en ? L"" : L" DISABLED");
+    if (has) out(L" HASFOCUS");
+    VariantInit(&v);
+    if (SUCCEEDED(IUIAutomationElement_GetCurrentPropertyValue(e, UIA_LiveSettingPropertyId, &v)) && v.vt == VT_I4)
+        live = v.lVal;
+    VariantClear(&v);
+    if (live) { _snwprintf(b, 63, L" live=%d", live); b[63] = 0; out(b); }
+    if (SUCCEEDED(IUIAutomationElement_GetCurrentPattern(e, UIA_SelectionItemPatternId, &p)) && p) {
+        BOOL sel = FALSE;
+        IUIAutomationSelectionItemPattern_get_CurrentIsSelected((IUIAutomationSelectionItemPattern *)p, &sel);
+        out(sel ? L" [selected]" : L" [selectable]");
+        IUnknown_Release(p);
+        p = NULL;
+    }
+    if (SUCCEEDED(IUIAutomationElement_GetCurrentPattern(e, UIA_ValuePatternId, &p)) && p) {
+        BSTR val = NULL;
+        IUIAutomationValuePattern_get_CurrentValue((IUIAutomationValuePattern *)p, &val);
+        out(L" [value='"); out(val ? val : L""); out(L"']");
+        SysFreeString(val);
+        IUnknown_Release(p);
+        p = NULL;
+    }
+
+    SysFreeString(aid);
 }
 
 static void describe(IUIAutomationElement *e, int depth) {
@@ -86,6 +148,7 @@ static void describe(IUIAutomationElement *e, int depth) {
         out(s == ToggleState_On ? L" [toggle: on]" : s == ToggleState_Off ? L" [toggle: off]" : L" [toggle: ?]");
         IUnknown_Release(p);
     }
+    if (g_verbose) describe_verbose(e);
     out(L"\n");
     SysFreeString(name);
     SysFreeString(help);
@@ -106,14 +169,18 @@ static void walk(IUIAutomationTreeWalker *w, IUIAutomationElement *e, int depth)
     }
 }
 
-static int g_need_action;   /* invoke ... button: only invokable / toggleable matches */
+static int g_need_action;   /* invoke ... button: only invokable / toggleable / selectable matches */
 
 static int has_action(IUIAutomationElement *e) {
-    IUnknown *p = NULL;
-    int r = 0;
-    if (SUCCEEDED(IUIAutomationElement_GetCurrentPattern(e, UIA_InvokePatternId, &p)) && p) { r = 1; IUnknown_Release(p); p = NULL; }
-    if (!r && SUCCEEDED(IUIAutomationElement_GetCurrentPattern(e, UIA_TogglePatternId, &p)) && p) { r = 1; IUnknown_Release(p); }
-    return r;
+    static const PATTERNID ids[] = { UIA_InvokePatternId, UIA_TogglePatternId, UIA_SelectionItemPatternId };
+    for (int i = 0; i < 3; i++) {
+        IUnknown *p = NULL;
+        if (SUCCEEDED(IUIAutomationElement_GetCurrentPattern(e, ids[i], &p)) && p) {
+            IUnknown_Release(p);
+            return 1;
+        }
+    }
+    return 0;
 }
 
 static IUIAutomationElement *find_prefix(IUIAutomationTreeWalker *w, IUIAutomationElement *e, const wchar_t *pre) {
@@ -140,10 +207,112 @@ static IUIAutomationElement *find_prefix(IUIAutomationTreeWalker *w, IUIAutomati
     return hit;
 }
 
+/* ---------- listen: event handlers (static COM objects, never freed) ---------- */
+static CRITICAL_SECTION g_out_lock;
+
+static void ev_line(const wchar_t *what, IUIAutomationElement *sender, const wchar_t *extra) {
+    BSTR name = NULL;
+    CONTROLTYPEID t = 0;
+    wchar_t b[1400];
+    if (sender) {
+        IUIAutomationElement_get_CurrentName(sender, &name);
+        IUIAutomationElement_get_CurrentControlType(sender, &t);
+    }
+    _snwprintf(b, 1399, L"%lu %ls %ls '%ls'%ls%ls\n", (unsigned long)GetTickCount() % 100000UL, what,
+               type_name(t), name ? name : L"", extra && extra[0] ? L" " : L"", extra ? extra : L"");
+    b[1399] = 0;
+    EnterCriticalSection(&g_out_lock);
+    out(b);
+    fflush(stdout);
+    LeaveCriticalSection(&g_out_lock);
+    SysFreeString(name);
+}
+
+static HRESULT STDMETHODCALLTYPE h_qi(IUnknown *This, REFIID riid, void **ppv) {
+    (void)riid;
+    *ppv = This;   /* each object implements IUnknown + exactly the one handler it is registered as */
+    return S_OK;
+}
+static ULONG STDMETHODCALLTYPE h_addref(IUnknown *This) { (void)This; return 2; }
+static ULONG STDMETHODCALLTYPE h_release(IUnknown *This) { (void)This; return 1; }
+
+static HRESULT STDMETHODCALLTYPE h_focus(IUIAutomationFocusChangedEventHandler *This, IUIAutomationElement *sender) {
+    (void)This;
+    ev_line(L"FOCUS", sender, NULL);
+    return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE h_prop(IUIAutomationPropertyChangedEventHandler *This, IUIAutomationElement *sender,
+                                        PROPERTYID id, VARIANT v) {
+    wchar_t b[700];
+    (void)This;
+    if (v.vt == VT_BSTR) _snwprintf(b, 699, L"prop %d = '%ls'", (int)id, v.bstrVal ? v.bstrVal : L"");
+    else if (v.vt == VT_I4) _snwprintf(b, 699, L"prop %d = %ld", (int)id, (long)v.lVal);
+    else if (v.vt == VT_BOOL) _snwprintf(b, 699, L"prop %d = %ls", (int)id, v.boolVal ? L"true" : L"false");
+    else _snwprintf(b, 699, L"prop %d (vt %d)", (int)id, (int)v.vt);
+    b[699] = 0;
+    ev_line(L"PROPERTY", sender, b);
+    return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE h_note(IUIAutomationNotificationEventHandler *This, IUIAutomationElement *sender,
+                                        enum NotificationKind k, enum NotificationProcessing p, BSTR text, BSTR act) {
+    wchar_t b[1000];
+    (void)This;
+    _snwprintf(b, 999, L"kind=%d processing=%d text='%ls' activity='%ls'", (int)k, (int)p, text ? text : L"",
+               act ? act : L"");
+    b[999] = 0;
+    ev_line(L"NOTIFICATION", sender, b);
+    return S_OK;
+}
+
+static IUIAutomationFocusChangedEventHandlerVtbl v_focus = {
+    (void *)h_qi, (void *)h_addref, (void *)h_release, h_focus };
+static IUIAutomationPropertyChangedEventHandlerVtbl v_prop = {
+    (void *)h_qi, (void *)h_addref, (void *)h_release, h_prop };
+static IUIAutomationNotificationEventHandlerVtbl v_note = {
+    (void *)h_qi, (void *)h_addref, (void *)h_release, h_note };
+static IUIAutomationFocusChangedEventHandler o_focus = { &v_focus };
+static IUIAutomationPropertyChangedEventHandler o_prop = { &v_prop };
+static IUIAutomationNotificationEventHandler o_note = { &v_note };
+
+static int listen_events(IUIAutomationElement *win, DWORD ms) {
+    PROPERTYID props[] = { UIA_NamePropertyId, UIA_ToggleToggleStatePropertyId, UIA_SelectionItemIsSelectedPropertyId,
+                           UIA_IsEnabledPropertyId };
+    IUIAutomation5 *u5 = NULL;
+    InitializeCriticalSection(&g_out_lock);
+    IUIAutomation_AddFocusChangedEventHandler(g_uia, NULL, &o_focus);
+    IUIAutomation_AddPropertyChangedEventHandlerNativeArray(g_uia, win, TreeScope_Subtree, NULL, &o_prop, props, 4);
+    if (SUCCEEDED(IUIAutomation_QueryInterface(g_uia, &IID_IUIAutomation5, (void **)&u5)) && u5)
+        IUIAutomation5_AddNotificationEventHandler(u5, win, TreeScope_Subtree, NULL, &o_note);
+    else
+        puts("(no IUIAutomation5: notification events not available on this system)");
+    puts("listening");
+    fflush(stdout);
+    Sleep(ms);
+    IUIAutomation_RemoveAllEventHandlers(g_uia);
+    if (u5) IUIAutomation5_Release(u5);
+    puts("done");
+    return 0;
+}
+
 int wmain(int argc, wchar_t **argv) {
     IUIAutomationElement *win;
     IUIAutomationTreeWalker *w = NULL;
     int rc = 0;
+    /* options first; the command and its arguments follow */
+    while (argc >= 2 && argv[1][0] == L'-' && argv[1][1] == L'-') {
+        if (!wcscmp(argv[1], L"--class") && argc >= 3) {
+            g_class = argv[2];
+            argv += 2; argc -= 2;
+        } else if (!wcscmp(argv[1], L"--verbose")) {
+            g_verbose = 1;
+            argv += 1; argc -= 1;
+        } else {
+            puts("unknown option");
+            return 2;
+        }
+    }
     CoInitializeEx(NULL, COINIT_MULTITHREADED);
     if (FAILED(CoCreateInstance(&CLSID_CUIAutomation, NULL, CLSCTX_INPROC_SERVER, &IID_IUIAutomation, (void **)&g_uia))) {
         puts("no UI Automation");
@@ -155,7 +324,7 @@ int wmain(int argc, wchar_t **argv) {
         HRESULT hr;
         ZeroMemory(&id, sizeof(id));
         id.cbSize = sizeof(id);
-        id.hWnd = FindWindowW(L"TurkishDPI_main", NULL);
+        id.hWnd = FindWindowW(g_class ? g_class : L"TurkishDPI_main", NULL);
         id.uID = 1;
         if (!id.hWnd) { puts("window not found"); return 3; }
         hr = Shell_NotifyIconGetRect(&id, &r);
@@ -181,8 +350,10 @@ int wmain(int argc, wchar_t **argv) {
             rc = FAILED(IUIAutomationTogglePattern_Toggle((IUIAutomationTogglePattern *)p)) ? 5 : 0;
         } else if (SUCCEEDED(IUIAutomationElement_GetCurrentPattern(e, UIA_InvokePatternId, &p)) && p) {
             rc = FAILED(IUIAutomationInvokePattern_Invoke((IUIAutomationInvokePattern *)p)) ? 5 : 0;
+        } else if (SUCCEEDED(IUIAutomationElement_GetCurrentPattern(e, UIA_SelectionItemPatternId, &p)) && p) {
+            rc = FAILED(IUIAutomationSelectionItemPattern_Select((IUIAutomationSelectionItemPattern *)p)) ? 5 : 0;
         } else {
-            out(L"no invoke/toggle pattern\n");
+            out(L"no invoke/toggle/select pattern\n");
             rc = 6;
         }
         if (p) IUnknown_Release(p);
@@ -191,6 +362,8 @@ int wmain(int argc, wchar_t **argv) {
         IUIAutomationElement *f = NULL;
         IUIAutomation_GetFocusedElement(g_uia, &f);
         if (f) { describe(f, 0); IUIAutomationElement_Release(f); }
+    } else if (argc >= 3 && !wcscmp(argv[1], L"listen")) {
+        rc = listen_events(win, (DWORD)_wtoi(argv[2]));
     } else {
         walk(w, win, 0);
     }
