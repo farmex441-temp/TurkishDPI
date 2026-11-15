@@ -1,125 +1,140 @@
 /* MSVC: /Isrc/app tests/startplan_test.c src/app/startplan.c */
 /*
- * Tests the controller's start decisions in src/app/startplan.c (pure logic):
- * when a start may take the fast path on a known network, how the one
- * verification round is judged, and when a deferred DNS measurement restarts
- * the engine.
+ * Tests the controller's start decisions in src/app/startplan.c (pure logic)
+ * exhaustively: every combination of the inputs over their interesting
+ * values (including the boundaries of every range) is checked against an
+ * expected table written independently here, as the specification reads:
+ *
+ *   The full scan is used, for the FIRST reason that applies, in this order:
+ *     manual_mode        automatic mode is off
+ *     selftest           --selftest
+ *     no_learned_preset  no preset with a success (best outside 0..count-1)
+ *     still_learning     fewer than 2 presets with history
+ *     no_dns_choice      no stored DNS choice (outside 0..dns_count-1)
+ *     same_as_running    a network change, and best + stored DNS are exactly
+ *                        what runs, and no block-page re-learning is due
+ *   otherwise fast with best + stored DNS; "relearn" = hybrid and stale,
+ *   reported only when the decision got past the DNS check.
+ *
+ * Plus the verification verdict and the deferred DNS restart, both over
+ * full value ranges.
  */
 #include <stdio.h>
 #include <string.h>
 #include "startplan.h"
 
-static int fails;
+static int fails, checks;
 
-/* A settled known network: auto mode, preset 3 proven, 4 presets with
- * history, DNS 2 stored, hybrid DNS on, block-page addresses fresh. */
-static startplan_in_t known(void) {
-    startplan_in_t in;
-    memset(&in, 0, sizeof(in));
-    in.auto_mode = 1;
-    in.best = 3;
-    in.learned = 4;
-    in.preset_count = 10;
-    in.stored_dns = 2;
-    in.dns_count = 5;
-    in.hybrid = 1;
-    in.running_preset = -1;
-    in.running_dns = 0;
-    return in;
-}
+#define PRESETS 10
+#define DNSES 6
 
-static void expect_plan(const char *name, startplan_in_t in, int fast, int preset, int dns, int relearn,
-                        const char *why) {
-    startplan_t p;
-    startplan_decide(&in, &p);
-    if (p.fast != fast || p.preset != preset || p.dns != dns || p.relearn != relearn || strcmp(p.why, why)) {
-        printf("FAIL %s: fast=%d preset=%d dns=%d relearn=%d why=%s (want %d %d %d %d %s)\n", name, p.fast,
-               p.preset, p.dns, p.relearn, p.why, fast, preset, dns, relearn, why);
-        fails++;
-    }
-}
+static void check_decide(const startplan_in_t *in) {
+    startplan_t got;
+    const char *why;
+    int fast = 0, relearn = 0;
+    int best_ok = in->best >= 0 && in->best <= PRESETS - 1;
+    int dns_ok = in->stored_dns >= 0 && in->stored_dns <= DNSES - 1;
+    int due = in->hybrid != 0 && in->block_stale != 0;
+    int same = in->network_change && in->running_preset == in->best &&
+               in->running_dns == in->stored_dns;
 
-static void expect_verdict(int score, int n, int cok, int cn, verify_t want) {
-    verify_t got = startplan_verdict(score, n, cok, cn);
-    if (got != want) {
-        printf("FAIL verdict score=%d/%d control=%d/%d -> %d (want %d)\n", score, n, cok, cn, got, want);
-        fails++;
-    }
-}
+    if (!in->auto_mode)        why = "manual_mode";
+    else if (in->selftest)     why = "selftest";
+    else if (!best_ok)         why = "no_learned_preset";
+    else if (in->learned <= 1) why = "still_learning";
+    else if (!dns_ok)          why = "no_dns_choice";
+    else if (same && !due)     { why = "same_as_running"; relearn = 0; }
+    else                       { why = "known_network"; fast = 1; relearn = due; }
 
-static void expect_restart(int old_dns, int new_dns, int running, int fast, int want) {
-    if (startplan_dns_restart(old_dns, new_dns, running, fast) != want) {
-        printf("FAIL dns_restart old=%d new=%d running=%d fast=%d (want %d)\n", old_dns, new_dns, running,
-               fast, want);
+    checks++;
+    startplan_decide(in, &got);
+    if (got.fast != fast || strcmp(got.why, why) != 0 ||
+        (fast && (got.preset != in->best || got.dns != in->stored_dns || got.relearn != relearn)) ||
+        (!fast && (got.preset != -1 || got.dns != -1)) ||
+        (!strcmp(why, "same_as_running") && got.relearn != 0)) {
+        if (fails < 20)
+            printf("FAIL auto=%d st=%d best=%d learned=%d dns=%d hyb=%d stale=%d net=%d run=%d/%d -> "
+                   "fast=%d %d/%d relearn=%d %s (want fast=%d relearn=%d %s)\n",
+                   in->auto_mode, in->selftest, in->best, in->learned, in->stored_dns, in->hybrid,
+                   in->block_stale, in->network_change, in->running_preset, in->running_dns, got.fast,
+                   got.preset, got.dns, got.relearn, got.why, fast, relearn, why);
         fails++;
     }
 }
 
 int main(void) {
+    static const int bests[] = { -2, -1, 0, 1, PRESETS - 1, PRESETS, PRESETS + 1 };
+    static const int learneds[] = { -1, 0, 1, 2, 3, PRESETS };
+    static const int dnses[] = { -2, -1, 0, 1, DNSES - 1, DNSES, DNSES + 1 };
+    static const int runs[] = { -1, 0, 1, PRESETS - 1 };
+    static const int run_dnses[] = { 0, 1, DNSES - 1 };
     startplan_in_t in;
 
-    /* --- decide --- */
-    expect_plan("known network", known(), 1, 3, 2, 0, "known_network");
+    /* --- decide: every combination --- */
+    memset(&in, 0, sizeof(in));
+    in.preset_count = PRESETS;
+    in.dns_count = DNSES;
+    for (in.auto_mode = 0; in.auto_mode <= 1; in.auto_mode++)
+    for (in.selftest = 0; in.selftest <= 1; in.selftest++)
+    for (size_t b = 0; b < sizeof(bests) / sizeof(bests[0]); b++)
+    for (size_t l = 0; l < sizeof(learneds) / sizeof(learneds[0]); l++)
+    for (size_t d = 0; d < sizeof(dnses) / sizeof(dnses[0]); d++)
+    for (in.hybrid = 0; in.hybrid <= 1; in.hybrid++)
+    for (in.block_stale = 0; in.block_stale <= 1; in.block_stale++)
+    for (in.network_change = 0; in.network_change <= 1; in.network_change++)
+    for (size_t r = 0; r < sizeof(runs) / sizeof(runs[0]); r++)
+    for (size_t rd = 0; rd < sizeof(run_dnses) / sizeof(run_dnses[0]); rd++) {
+        in.best = bests[b];
+        in.learned = learneds[l];
+        in.stored_dns = dnses[d];
+        in.running_preset = runs[r];
+        in.running_dns = run_dnses[rd];
+        check_decide(&in);
+    }
 
-    in = known(); in.auto_mode = 0;
-    expect_plan("manual mode", in, 0, -1, -1, 0, "manual_mode");
-    in = known(); in.selftest = 1;
-    expect_plan("selftest", in, 0, -1, -1, 0, "selftest");
-    in = known(); in.best = -1;
-    expect_plan("nothing proven", in, 0, -1, -1, 0, "no_learned_preset");
-    in = known(); in.best = 10;
-    expect_plan("best out of range", in, 0, -1, -1, 0, "no_learned_preset");
-    in = known(); in.learned = 1;   /* auto_scan would still explore here */
-    expect_plan("one preset learned", in, 0, -1, -1, 0, "still_learning");
-    in = known(); in.stored_dns = -1;
-    expect_plan("no dns choice", in, 0, -1, -1, 0, "no_dns_choice");
-    in = known(); in.stored_dns = 5;   /* a value from an edited ini */
-    expect_plan("dns out of range", in, 0, -1, -1, 0, "no_dns_choice");
-    in = known(); in.stored_dns = 0;   /* 0 is a real choice */
-    expect_plan("dns 0", in, 1, 3, 0, 0, "known_network");
+    /* a few named cases, readable when something breaks */
+    memset(&in, 0, sizeof(in));
+    in.auto_mode = 1; in.best = 3; in.learned = 2; in.preset_count = PRESETS;
+    in.stored_dns = 2; in.dns_count = DNSES; in.hybrid = 1; in.running_preset = -1;
+    {
+        startplan_t p;
+        startplan_decide(&in, &p);
+        if (!p.fast || p.preset != 3 || p.dns != 2 || p.relearn) { printf("FAIL learned == 2 is enough\n"); fails++; }
+        in.learned = 1;
+        startplan_decide(&in, &p);
+        if (p.fast || strcmp(p.why, "still_learning")) { printf("FAIL learned == 1 explores\n"); fails++; }
+        checks += 2;
+    }
 
-    /* block-page addresses due: learned first (the engine is off or failing) */
-    in = known(); in.block_stale = 1;
-    expect_plan("block ips stale", in, 1, 3, 2, 1, "known_network");
-    /* without hybrid DNS the engine does not use them: never relearned */
-    in = known(); in.block_stale = 1; in.hybrid = 0;
-    expect_plan("stale, hybrid off", in, 1, 3, 2, 0, "known_network");
+    /* --- verdict: every combination over small ranges --- */
+    for (int n = -1; n <= 4; n++)
+    for (int s = -1; s <= 5; s++)
+    for (int cn = 0; cn <= 3; cn++)
+    for (int co = 0; co <= cn; co++) {
+        verify_t want = (n > 0 && s >= n) ? VERIFY_OK
+                      : (cn > 0 && co == 0) ? VERIFY_LINK_SUSPECT : VERIFY_PRESET_FAILED;
+        verify_t got = startplan_verdict(s, n, co, cn);
+        checks++;
+        if (got != want) {
+            printf("FAIL verdict score=%d/%d control=%d/%d -> %d (want %d)\n", s, n, co, cn, got, want);
+            fails++;
+        }
+    }
 
-    /* network change: the engine that just failed is not started again */
-    in = known(); in.network_change = 1; in.running_preset = 3; in.running_dns = 2;
-    expect_plan("network: same as running", in, 0, -1, -1, 0, "same_as_running");
-    in = known(); in.network_change = 1; in.running_preset = 1; in.running_dns = 2;
-    expect_plan("network: other preset", in, 1, 3, 2, 0, "known_network");
-    in = known(); in.network_change = 1; in.running_preset = 3; in.running_dns = 4;
-    expect_plan("network: other dns", in, 1, 3, 2, 0, "known_network");
-    in = known(); in.network_change = 1; in.running_preset = 3; in.running_dns = 2; in.block_stale = 1;
-    expect_plan("network: same, but new block ips", in, 1, 3, 2, 1, "known_network");
-    in = known(); in.network_change = 1; in.running_preset = -1;
-    expect_plan("network: nothing ran", in, 1, 3, 2, 0, "known_network");
-    /* the same preset at a start (not a network change) is just the plan */
-    in = known(); in.running_preset = 3; in.running_dns = 2;
-    expect_plan("resume: same as before", in, 1, 3, 2, 0, "known_network");
+    /* --- deferred DNS restart: every combination --- */
+    for (int o = -1; o < DNSES; o++)
+    for (int nw = -1; nw < DNSES; nw++)
+    for (int run = -1; run < 3; run++)
+    for (int fp = -1; fp < 3; fp++) {
+        int want = run >= 0 && fp == run && nw >= 0 && nw != o;
+        checks++;
+        if (startplan_dns_restart(o, nw, run, fp) != want) {
+            printf("FAIL dns_restart old=%d new=%d running=%d fast=%d (want %d)\n", o, nw, run, fp, want);
+            fails++;
+        }
+    }
 
-    /* --- verdict --- */
-    expect_verdict(3, 3, 2, 2, VERIFY_OK);
-    expect_verdict(3, 3, 0, 2, VERIFY_OK);             /* targets open: controls do not matter */
-    expect_verdict(4, 3, 0, 0, VERIFY_OK);
-    expect_verdict(2, 3, 2, 2, VERIFY_PRESET_FAILED);   /* partial is not good enough here */
-    expect_verdict(0, 3, 1, 2, VERIFY_PRESET_FAILED);
-    expect_verdict(0, 3, 0, 2, VERIFY_LINK_SUSPECT);    /* nothing at all: link or engine */
-    expect_verdict(2, 3, 0, 2, VERIFY_LINK_SUSPECT);
-    expect_verdict(0, 3, 0, 0, VERIFY_PRESET_FAILED);   /* no control fitted: the scan checks */
-    expect_verdict(0, 0, 0, 2, VERIFY_LINK_SUSPECT);    /* no targets never counts as success */
-    expect_verdict(0, 0, 2, 2, VERIFY_PRESET_FAILED);
-
-    /* --- deferred DNS restart --- */
-    expect_restart(2, 2, 3, 3, 0);    /* confirmed: the engine is kept */
-    expect_restart(2, 4, 3, 3, 1);    /* clearly faster one: restart the fast preset */
-    expect_restart(2, 4, 1, 3, 0);    /* something else runs now (site test, crash) */
-    expect_restart(2, 4, -1, 3, 0);   /* paused / stopped */
-    expect_restart(2, 4, -1, -1, 0);
-    expect_restart(2, -1, 3, 3, 0);
-
-    printf(fails ? "%d failures\n" : "all passed\n", fails);
+    if (fails) printf("%d failures in %d checks\n", fails, checks);
+    else printf("all passed (%d checks)\n", checks);
     return fails != 0;
 }
