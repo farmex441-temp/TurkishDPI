@@ -24,7 +24,8 @@ typedef enum {
  * quick clicks can no longer pause and then start a full rescan. */
 enum { CMD_NONE, CMD_RESCAN, CMD_SELECT, CMD_AUTO, CMD_PAUSE, CMD_RESUME,
        CMD_TESTSITE, CMD_AUTOSTART, CMD_UPDATE,
-       CMD_PAYMENT /* arg: 1 on, 0 off */ };
+       CMD_PAYMENT /* arg: 1 on, 0 off */,
+       CMD_CONFLICT_DONE /* internal: quiet start's conflicting-service question answered */ };
 
 typedef struct {
     state_kind_t kind;

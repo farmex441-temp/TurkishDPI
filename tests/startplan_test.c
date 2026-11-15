@@ -1,0 +1,140 @@
+/* MSVC: /Isrc/app tests/startplan_test.c src/app/startplan.c */
+/*
+ * Tests the controller's start decisions in src/app/startplan.c (pure logic)
+ * exhaustively: every combination of the inputs over their interesting
+ * values (including the boundaries of every range) is checked against an
+ * expected table written independently here, as the specification reads:
+ *
+ *   The full scan is used, for the FIRST reason that applies, in this order:
+ *     manual_mode        automatic mode is off
+ *     selftest           --selftest
+ *     no_learned_preset  no preset with a success (best outside 0..count-1)
+ *     still_learning     fewer than 2 presets with history
+ *     no_dns_choice      no stored DNS choice (outside 0..dns_count-1)
+ *     same_as_running    a network change, and best + stored DNS are exactly
+ *                        what runs, and no block-page re-learning is due
+ *   otherwise fast with best + stored DNS; "relearn" = hybrid and stale,
+ *   reported only when the decision got past the DNS check.
+ *
+ * Plus the verification verdict and the deferred DNS restart, both over
+ * full value ranges.
+ */
+#include <stdio.h>
+#include <string.h>
+#include "startplan.h"
+
+static int fails, checks;
+
+#define PRESETS 10
+#define DNSES 6
+
+static void check_decide(const startplan_in_t *in) {
+    startplan_t got;
+    const char *why;
+    int fast = 0, relearn = 0;
+    int best_ok = in->best >= 0 && in->best <= PRESETS - 1;
+    int dns_ok = in->stored_dns >= 0 && in->stored_dns <= DNSES - 1;
+    int due = in->hybrid != 0 && in->block_stale != 0;
+    int same = in->network_change && in->running_preset == in->best &&
+               in->running_dns == in->stored_dns;
+
+    if (!in->auto_mode)        why = "manual_mode";
+    else if (in->selftest)     why = "selftest";
+    else if (!best_ok)         why = "no_learned_preset";
+    else if (in->learned <= 1) why = "still_learning";
+    else if (!dns_ok)          why = "no_dns_choice";
+    else if (same && !due)     { why = "same_as_running"; relearn = 0; }
+    else                       { why = "known_network"; fast = 1; relearn = due; }
+
+    checks++;
+    startplan_decide(in, &got);
+    if (got.fast != fast || strcmp(got.why, why) != 0 ||
+        (fast && (got.preset != in->best || got.dns != in->stored_dns || got.relearn != relearn)) ||
+        (!fast && (got.preset != -1 || got.dns != -1)) ||
+        (!strcmp(why, "same_as_running") && got.relearn != 0)) {
+        if (fails < 20)
+            printf("FAIL auto=%d st=%d best=%d learned=%d dns=%d hyb=%d stale=%d net=%d run=%d/%d -> "
+                   "fast=%d %d/%d relearn=%d %s (want fast=%d relearn=%d %s)\n",
+                   in->auto_mode, in->selftest, in->best, in->learned, in->stored_dns, in->hybrid,
+                   in->block_stale, in->network_change, in->running_preset, in->running_dns, got.fast,
+                   got.preset, got.dns, got.relearn, got.why, fast, relearn, why);
+        fails++;
+    }
+}
+
+int main(void) {
+    static const int bests[] = { -2, -1, 0, 1, PRESETS - 1, PRESETS, PRESETS + 1 };
+    static const int learneds[] = { -1, 0, 1, 2, 3, PRESETS };
+    static const int dnses[] = { -2, -1, 0, 1, DNSES - 1, DNSES, DNSES + 1 };
+    static const int runs[] = { -1, 0, 1, PRESETS - 1 };
+    static const int run_dnses[] = { 0, 1, DNSES - 1 };
+    startplan_in_t in;
+
+    /* --- decide: every combination --- */
+    memset(&in, 0, sizeof(in));
+    in.preset_count = PRESETS;
+    in.dns_count = DNSES;
+    for (in.auto_mode = 0; in.auto_mode <= 1; in.auto_mode++)
+    for (in.selftest = 0; in.selftest <= 1; in.selftest++)
+    for (size_t b = 0; b < sizeof(bests) / sizeof(bests[0]); b++)
+    for (size_t l = 0; l < sizeof(learneds) / sizeof(learneds[0]); l++)
+    for (size_t d = 0; d < sizeof(dnses) / sizeof(dnses[0]); d++)
+    for (in.hybrid = 0; in.hybrid <= 1; in.hybrid++)
+    for (in.block_stale = 0; in.block_stale <= 1; in.block_stale++)
+    for (in.network_change = 0; in.network_change <= 1; in.network_change++)
+    for (size_t r = 0; r < sizeof(runs) / sizeof(runs[0]); r++)
+    for (size_t rd = 0; rd < sizeof(run_dnses) / sizeof(run_dnses[0]); rd++) {
+        in.best = bests[b];
+        in.learned = learneds[l];
+        in.stored_dns = dnses[d];
+        in.running_preset = runs[r];
+        in.running_dns = run_dnses[rd];
+        check_decide(&in);
+    }
+
+    /* a few named cases, readable when something breaks */
+    memset(&in, 0, sizeof(in));
+    in.auto_mode = 1; in.best = 3; in.learned = 2; in.preset_count = PRESETS;
+    in.stored_dns = 2; in.dns_count = DNSES; in.hybrid = 1; in.running_preset = -1;
+    {
+        startplan_t p;
+        startplan_decide(&in, &p);
+        if (!p.fast || p.preset != 3 || p.dns != 2 || p.relearn) { printf("FAIL learned == 2 is enough\n"); fails++; }
+        in.learned = 1;
+        startplan_decide(&in, &p);
+        if (p.fast || strcmp(p.why, "still_learning")) { printf("FAIL learned == 1 explores\n"); fails++; }
+        checks += 2;
+    }
+
+    /* --- verdict: every combination over small ranges --- */
+    for (int n = -1; n <= 4; n++)
+    for (int s = -1; s <= 5; s++)
+    for (int cn = 0; cn <= 3; cn++)
+    for (int co = 0; co <= cn; co++) {
+        verify_t want = (n > 0 && s >= n) ? VERIFY_OK
+                      : (cn > 0 && co == 0) ? VERIFY_LINK_SUSPECT : VERIFY_PRESET_FAILED;
+        verify_t got = startplan_verdict(s, n, co, cn);
+        checks++;
+        if (got != want) {
+            printf("FAIL verdict score=%d/%d control=%d/%d -> %d (want %d)\n", s, n, co, cn, got, want);
+            fails++;
+        }
+    }
+
+    /* --- deferred DNS restart: every combination --- */
+    for (int o = -1; o < DNSES; o++)
+    for (int nw = -1; nw < DNSES; nw++)
+    for (int run = -1; run < 3; run++)
+    for (int fp = -1; fp < 3; fp++) {
+        int want = run >= 0 && fp == run && nw >= 0 && nw != o;
+        checks++;
+        if (startplan_dns_restart(o, nw, run, fp) != want) {
+            printf("FAIL dns_restart old=%d new=%d running=%d fast=%d (want %d)\n", o, nw, run, fp, want);
+            fails++;
+        }
+    }
+
+    if (fails) printf("%d failures in %d checks\n", fails, checks);
+    else printf("all passed (%d checks)\n", checks);
+    return fails != 0;
+}
