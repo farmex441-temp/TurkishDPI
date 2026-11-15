@@ -345,7 +345,12 @@ void tcpdpi_refresh_csum4(uint8_t *pkt, int len, int ihl);
  * never seen, until TCPDPI_XLATE_TTL_MS of silence. The table is sized for many
  * concurrent long-lived connections (a Discord gateway socket lasts hours);
  * when it is nonetheless full of live entries, _begin returns 0 and the caller
- * does not split that connection's record rather than ever corrupt another. */
+ * does not split that connection's record rather than ever corrupt another.
+ * TurkishDPI: entries are found through a hash index on the four-tuple (one
+ * or a few probes per packet whatever the number of connections; formerly a
+ * linear scan). A new entry frees every entry whose connection is over and is
+ * refused when TCPDPI_XLATE_CAP live entries remain (or, never seen in
+ * practice, when no index slot is free near its hash). */
 #define TCPDPI_XLATE_CAP     4096
 #define TCPDPI_XLATE_TTL_MS  (6 * 3600 * 1000) /* a long-lived socket, untouched */
 
