@@ -20,7 +20,7 @@ ART="$OUT/artifacts"
 ONLY="${ONLY:-}"
 mkdir -p "$OUT" "$ART"
 
-python3 tests/fuzz/make_corpus.py "$OUT/corpus"
+python3 tests/fuzz/make_corpus.py "$OUT/corpus" || { echo "::error::the seed corpus could not be generated"; exit 1; }
 "$CC" --version | sed -n 1p
 
 fail=0

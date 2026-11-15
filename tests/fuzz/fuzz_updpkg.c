@@ -20,8 +20,9 @@
  *  - inflate: success only when the stream ends exactly at the announced
  *    size - so the same stream never also succeeds for a size one smaller or
  *    larger;
- *  - PE: a file version implies a PE machine, and no image is ever read past
- *    its end (checked by ASan);
+ *  - PE: a file version or machine implies an MZ header, a shorter copy of an
+ *    image never gives another version, and no image is ever read past its
+ *    end (checked by ASan);
  *  - CRC-32 equals a bitwise reference.
  */
 #include <stdlib.h>
@@ -127,7 +128,9 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     } else if (mode == 4) {
         unsigned m = upd_pe_machine(p, n);
         uint64_t v = upd_pe_file_version(p, n);
-        if (v != 0) FUZZ_CHECK(m != 0 && n >= 0x40 && p[0] == 'M' && p[1] == 'Z');
+        /* (Machine may be 0 in a PE that otherwise parses: only the MZ header is implied) */
+        if (v != 0) FUZZ_CHECK(n >= 0x40 && p[0] == 'M' && p[1] == 'Z');
+        if (m != 0) FUZZ_CHECK(n >= 0x40 && p[0] == 'M' && p[1] == 'Z');
         for (size_t cut = n; cut > 0 && cut + 64 > n; cut--) {          /* shorter images are refused or equal, never read past */
             unsigned char *t = (unsigned char *)malloc(cut);
             FUZZ_CHECK(t != NULL);
