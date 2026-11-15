@@ -295,15 +295,12 @@ static void test_hold(void) {
         hq_init(&q, "192.168.1.10", "198.51.100.9", (unsigned short)port++, 0x1510);
         EXPECT(hq_ask(&q, ts), "s: tracked");
         EXPECT(hq_clean(&q, 3, NULL, ts + 10) == DNS_IN_REWRITE, "s: silent resolver: delivered at once");
-        /* it answers something again (even forged): holding resumes */
-        q.id = 0x1511;
-        EXPECT(hq_ask(&q, ts + 100), "s: tracked");
-        EXPECT(hq_sys(&q, 3, NULL, ts + 120) == DNS_IN_DROP, "s: it answers (forged NXDOMAIN)");
+        /* it answers that question after all (late, even forged): holding resumes */
+        EXPECT(hq_sys(&q, 3, NULL, ts + 120) == DNS_IN_DROP, "s: its late answer loses");
         q.id = 0x1512;
         EXPECT(hq_ask(&q, ts + 200), "s: tracked");
-        EXPECT(hq_clean(&q, 3, NULL, ts + 210) == DNS_IN_HOLD, "s: holding again once it answered");
+        EXPECT(hq_clean(&q, 3, NULL, ts + 210) == DNS_IN_HOLD, "s: holding again once it answered an NXDOMAIN name");
         EXPECT(drain() == 1, "s: drained");
-        /* forced releases (forged answer, shutdown) are not misses */
     }
 
     /* --- retransmissions, replacement, several questions --- */
@@ -320,14 +317,14 @@ static void test_hold(void) {
     EXPECT(hq_clean(&q, 3, NULL, t + 230) == DNS_IN_DROP, "r: clean answer to the retransmission is a duplicate");
     EXPECT(hq_sys(&q, 0, "203.0.113.10", t + 300) == DNS_IN_PASS, "r: the system answer still wins");
     EXPECT(drain() == 0, "r: nothing delivered from the hold");
-    /* a clean positive answer (to a retransmission) replaces a held negative */
+    /* a clean positive answer (to a retransmission) replaces a held NXDOMAIN */
     hq_init(&q, "192.168.1.10", "203.0.113.53", (unsigned short)port++, 0x1601);
     EXPECT(hq_ask(&q, t), "r2: tracked");
-    EXPECT(hq_clean(&q, 2, NULL, t + 30) == DNS_IN_HOLD, "r2: clean SERVFAIL held");
+    EXPECT(hq_clean(&q, 3, NULL, t + 30) == DNS_IN_HOLD, "r2: clean NXDOMAIN held");
     EXPECT(hq_answer_from(&q, g_clean, g_cport, 0, "162.159.137.232", t + 60, &ci) == DNS_IN_REWRITE,
-           "r2: a clean positive replaces the held SERVFAIL");
+           "r2: a clean positive replaces the held NXDOMAIN");
     EXPECT(ci.dstip[0] == q.res[0] && ci.dstport == q.rport && ci.srcport == q.lport, "r2: rewrite targets the asked resolver");
-    EXPECT(drain() == 0, "r2: the held SERVFAIL is never delivered");
+    EXPECT(drain() == 0, "r2: the held NXDOMAIN is never delivered");
     EXPECT(hq_sys(&q, 0, "203.0.113.10", t + 90) == DNS_IN_DROP, "r2: the system answer is now late");
     /* the same socket and id asking another resolver: the held answer is due now */
     hq_init(&q, "192.168.1.10", "203.0.113.53", (unsigned short)port++, 0x1602);
@@ -347,8 +344,8 @@ static void test_hold(void) {
         hq_init(&b, "192.168.1.10", "203.0.113.53", (unsigned short)port++, 0x1701);
         t = T + 60000;
         EXPECT(hq_ask(&a, t) && hq_ask(&b, t + 1), "m: two tracked");
-        EXPECT(hq_clean(&a, 3, NULL, t + 20) == DNS_IN_HOLD && hq_clean(&b, 0, NULL, t + 21) == DNS_IN_HOLD,
-               "m: NXDOMAIN and NODATA both held");
+        EXPECT(hq_clean(&a, 3, NULL, t + 20) == DNS_IN_HOLD && hq_clean(&b, 3, NULL, t + 21) == DNS_IN_HOLD,
+               "m: both NXDOMAINs held");
         EXPECT(hq_sys(&b, 0, "203.0.113.20", t + 50) == DNS_IN_PASS, "m: b's answer wins");
         EXPECT(take(UINT64_MAX, &id) && id == 0x1700, "m: only a's hold is left");
         EXPECT(!take(UINT64_MAX, NULL), "m: and it came out once");
@@ -364,25 +361,25 @@ static void test_hold(void) {
         EXPECT(take(UINT64_MAX, &id) && id == 0x1711, "o: the earlier one first");
         EXPECT(take(UINT64_MAX, &id) && id == 0x1710, "o: then the later one");
     }
-    /* a clean NODATA (AAAA of an IPv4-only name) and the system's NODATA:
-     * the system's empty answer is trusted as before and wins */
+    /* a clean NODATA (AAAA of an IPv4-only name) is never held: delivered at
+     * once, the system's NODATA is a late duplicate (as on the base) */
     hq_init(&q, "fd00::10", "2001:db8::53", (unsigned short)port++, 0x1720);
     t = T + 62000;
     EXPECT(hq_ask(&q, t), "n: v6 tracked");
-    EXPECT(hq_clean(&q, 0, NULL, t + 10) == DNS_IN_HOLD, "n: clean NODATA (AAAA) held");
-    EXPECT(hq_sys(&q, 0, NULL, t + 30) == DNS_IN_PASS, "n: the system's NODATA wins");
-    EXPECT(drain() == 0, "n: nothing delivered from the hold");
+    EXPECT(hq_clean(&q, 0, NULL, t + 10) == DNS_IN_REWRITE, "n: clean NODATA (AAAA) delivered at once");
+    EXPECT(hq_sys(&q, 0, NULL, t + 30) == DNS_IN_DROP, "n: the system's NODATA is late");
+    EXPECT(drain() == 0, "n: nothing held");
     /* IPv6: a VPN-only AAAA name */
     q.id = 0x1721;
     EXPECT(hq_ask(&q, t + 100), "n2: tracked");
     EXPECT(hq_clean(&q, 3, NULL, t + 110) == DNS_IN_HOLD, "n2: v6 clean NXDOMAIN held");
     EXPECT(hq_sys(&q, 0, "2001:db8::10", t + 200) == DNS_IN_PASS, "n2: the AAAA answer wins");
-    /* the clean resolver down: a SERVFAIL from it no longer beats the system answer */
+    /* a clean SERVFAIL is never held (as on the base: it wins when first) */
     hq_init(&q, "192.168.1.10", "195.175.39.39", (unsigned short)port++, 0x1730);
     EXPECT(hq_ask(&q, t), "f: tracked");
-    EXPECT(hq_clean(&q, 2, NULL, t + 5) == DNS_IN_HOLD, "f: clean SERVFAIL held");
-    EXPECT(hq_sys(&q, 0, "203.0.113.30", t + 15) == DNS_IN_PASS, "f: the system answer gets through");
-    EXPECT(drain() == 0, "f: the SERVFAIL is never delivered");
+    EXPECT(hq_clean(&q, 2, NULL, t + 5) == DNS_IN_REWRITE, "f: clean SERVFAIL delivered at once");
+    EXPECT(hq_sys(&q, 0, "203.0.113.30", t + 15) == DNS_IN_DROP, "f: the system answer is late");
+    EXPECT(drain() == 0, "f: nothing held");
 
     /* --- limits --- */
     /* the program asked the clean resolver itself: nothing to wait for */
@@ -469,6 +466,246 @@ static void test_hold(void) {
     T += 200000;
 }
 
+/* An answer of exactly dlen DNS bytes (NXDOMAIN, padded with zeros). */
+static int hq_padded(unsigned char *m, const hq *q, int rcode, unsigned dlen) {
+    int n = hq_msg(m, q, rcode, NULL);
+    if ((unsigned)n < dlen) memset(m + n, 0, dlen - (unsigned)n);
+    return (int)dlen;
+}
+
+/* Questions of one type (qtype in the question) for hq. */
+static int hq_ask_type(const hq *q, int qtype, uint64_t now) {
+    unsigned char m[64] = { 0, 0, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0,
+                            8, 'i', 'n', 't', 'r', 'a', 'n', 'e', 't', 4, 'c', 'o', 'r', 'p', 0, 0, 1, 0, 1 };
+    m[0] = (unsigned char)(q->id >> 8);
+    m[1] = (unsigned char)q->id;
+    m[28] = (unsigned char)qtype;
+    return dns_handle_outgoing(q->local, q->lport, q->res, q->rport, (char *)m, 31, (uint8_t)q->v6, now);
+}
+
+static void hold_fresh(void) {
+    dns_reset_for_test();
+    dns_set_clean(g_clean[0], g_cport, g_clean6, g_cport);
+    dns_set_hold(1);
+}
+
+/* The follow-up rules: NXDOMAIN only, misses, Karn, EWMA, size cap. */
+static void test_hold_rules(void) {
+    hq q;
+    unsigned short id = 0;
+    uint64_t t = T + 300000;
+    unsigned port = 30000;
+
+    /* 1. only NXDOMAIN is held: NODATA, SERVFAIL, REFUSED, FORMERR, NOTIMP
+     *    are delivered at once for A, AAAA and HTTPS (65) questions */
+    hold_fresh();
+    {
+        static const int rc[] = { 0, 1, 2, 4, 5 }, qt[] = { 1, 28, 65 };
+        for (unsigned i = 0; i < sizeof(rc) / sizeof(rc[0]); i++)
+            for (unsigned k = 0; k < sizeof(qt) / sizeof(qt[0]); k++) {
+                char msg[64];
+                hq_init(&q, "192.168.1.10", "203.0.113.53", (unsigned short)port++, (unsigned short)(0x2000 + i * 8 + k));
+                EXPECT(hq_ask_type(&q, qt[k], t), "never: tracked");
+                snprintf(msg, sizeof(msg), "never: rcode %d, type %d delivered at once", rc[i], qt[k]);
+                EXPECT(hq_clean(&q, rc[i], NULL, t + 5) == DNS_IN_REWRITE, msg);
+            }
+        EXPECT(dns_hold_next_due() == UINT64_MAX, "never: nothing held");
+        /* and NXDOMAIN for each of the three types is */
+        for (unsigned k = 0; k < sizeof(qt) / sizeof(qt[0]); k++) {
+            hq_init(&q, "192.168.1.10", "203.0.113.53", (unsigned short)port++, (unsigned short)(0x2100 + k));
+            EXPECT(hq_ask_type(&q, qt[k], t), "nx: tracked");
+            EXPECT(hq_clean(&q, 3, NULL, t + 5) == DNS_IN_HOLD, "nx: NXDOMAIN held whatever the type");
+        }
+        EXPECT(drain() == 3, "nx: drained");
+    }
+
+    /* 2. the reviewer's case: a router answers A in 20 ms and drops HTTPS
+     *    (65) / AAAA questions; the clean resolver answers NODATA in 40 ms:
+     *    50 of 50 delivered at once, nothing held */
+    hold_fresh();
+    t += 10000;
+    for (int i = 0; i < 50; i++) {
+        hq a, h;
+        uint64_t ti = t + (uint64_t)i * 100;
+        hq_init(&a, "192.168.1.10", "192.168.1.1", (unsigned short)port++, (unsigned short)(0x2200 + i));
+        hq_init(&h, "192.168.1.10", "192.168.1.1", (unsigned short)port++, (unsigned short)(0x2300 + i));
+        EXPECT(hq_ask_type(&a, 1, ti) && hq_ask_type(&h, i % 2 ? 65 : 28, ti), "drop: tracked");
+        EXPECT(hq_sys(&a, 0, "192.168.1.30", ti + 20) == DNS_IN_PASS, "drop: A from the router");
+        EXPECT(hq_clean(&h, 0, NULL, ti + 40) == DNS_IN_REWRITE, "drop: clean NODATA for HTTPS/AAAA at once");
+        EXPECT(!take(ti + 99, NULL), "drop: nothing ever due");
+    }
+    EXPECT(dns_hold_next_due() == UINT64_MAX, "drop: nothing held");
+
+    /* 3. the same adapted to NXDOMAIN: a forwarder that answers the names it
+     *    knows (A in 20 ms) and drops the ones it does not; the clean resolver
+     *    says NXDOMAIN in 40 ms. Three windows, then never again - its
+     *    answers to other names do not make it worth waiting for */
+    hold_fresh();
+    t += 20000;
+    {
+        int held = 0, at_once = 0;
+        for (int i = 0; i < 50; i++) {
+            hq a, x;
+            uint64_t ti = t + (uint64_t)i * 1000;
+            int v;
+            hq_init(&a, "192.168.1.10", "203.0.113.53", (unsigned short)port++, (unsigned short)(0x2400 + i));
+            hq_init(&x, "192.168.1.10", "203.0.113.53", (unsigned short)port++, (unsigned short)(0x2500 + i));
+            EXPECT(hq_ask(&a, ti) && hq_ask(&x, ti), "fwd: tracked");
+            EXPECT(hq_sys(&a, 0, "203.0.113.10", ti + 20) == DNS_IN_PASS, "fwd: a known name answered");
+            v = hq_clean(&x, 3, NULL, ti + 40);
+            if (v == DNS_IN_HOLD) {
+                held++;
+                EXPECT(!take(ti + 40 + DNS_HOLD_MIN_MS - 1, NULL), "fwd: not early");
+                EXPECT(take(ti + 40 + DNS_HOLD_MIN_MS, &id) && id == 0x2500 + i, "fwd: released at the window (srtt 20 -> 250)");
+            } else {
+                EXPECT(v == DNS_IN_REWRITE, "fwd: otherwise delivered at once");
+                at_once++;
+            }
+        }
+        EXPECT(held == DNS_HOLD_SILENT && at_once == 50 - DNS_HOLD_SILENT, "fwd: exactly three windows, then none");
+        /* it answers an NXDOMAIN name once (a VPN name after all): back */
+        hq_init(&q, "192.168.1.10", "203.0.113.53", (unsigned short)port++, 0x2600);
+        EXPECT(hq_ask(&q, t + 60000), "fwd: tracked");
+        EXPECT(hq_clean(&q, 3, NULL, t + 60040) == DNS_IN_REWRITE, "fwd: still silent: at once");
+        EXPECT(hq_sys(&q, 0, "203.0.113.11", t + 60100) == DNS_IN_DROP, "fwd: its answer to that name comes late");
+        q.id = 0x2601;
+        EXPECT(hq_ask(&q, t + 61000), "fwd: tracked");
+        EXPECT(hq_clean(&q, 3, NULL, t + 61040) == DNS_IN_HOLD, "fwd: waited for again");
+        EXPECT(hq_sys(&q, 0, "203.0.113.12", t + 61100) == DNS_IN_PASS, "fwd: and it wins");
+        /* an answer that came BEFORE the clean NXDOMAIN counts as well */
+        for (int i = 0; i < DNS_HOLD_SILENT; i++) {
+            hq_init(&q, "192.168.1.10", "203.0.113.53", (unsigned short)port++, (unsigned short)(0x2610 + i));
+            EXPECT(hq_ask(&q, t + 62000 + 1000 * (uint64_t)i), "fwd2: tracked");
+            EXPECT(hq_clean(&q, 3, NULL, t + 62010 + 1000 * (uint64_t)i) == DNS_IN_HOLD, "fwd2: held");
+            EXPECT(take(UINT64_MAX - 1, NULL), "fwd2: ran out");
+        }
+        hq_init(&q, "192.168.1.10", "203.0.113.53", (unsigned short)port++, 0x2620);
+        EXPECT(hq_ask(&q, t + 70000), "fwd2: tracked");
+        EXPECT(hq_sys(&q, 3, NULL, t + 70005) == DNS_IN_DROP, "fwd2: the resolver's NXDOMAIN first");
+        EXPECT(hq_clean(&q, 3, NULL, t + 70040) == DNS_IN_REWRITE, "fwd2: clean NXDOMAIN at once (asked already answered)");
+        q.id = 0x2621;
+        EXPECT(hq_ask(&q, t + 71000), "fwd2: tracked");
+        EXPECT(hq_clean(&q, 3, NULL, t + 71040) == DNS_IN_HOLD, "fwd2: it answers unknown names: waited for again");
+        EXPECT(drain() == 1, "fwd2: drained");
+    }
+
+    /* 4. forced releases are not misses (M8): two misses, then a replaced
+     *    question, a forged answer and a shutdown release, then one more
+     *    miss makes three */
+    hold_fresh();
+    t += 100000;
+    {
+        uint32_t other[4] = { 0 };
+        inet_pton(AF_INET, "198.51.100.77", other);
+        for (int i = 0; i < 2; i++) {
+            hq_init(&q, "192.168.1.10", "198.51.100.70", (unsigned short)port++, (unsigned short)(0x2700 + i));
+            EXPECT(hq_ask(&q, t), "m8: tracked");
+            EXPECT(hq_clean(&q, 3, NULL, t + 10) == DNS_IN_HOLD, "m8: held");
+            EXPECT(take(t + 10 + DNS_HOLD_DEF_MS, NULL), "m8: a miss");
+            t += 1000;
+        }
+        for (int i = 0; i < 4; i++) {
+            hq_init(&q, "192.168.1.10", "198.51.100.70", (unsigned short)port++, (unsigned short)(0x2710 + i));
+            EXPECT(hq_ask(&q, t), "m8: tracked");
+            EXPECT(hq_clean(&q, 3, NULL, t + 10) == DNS_IN_HOLD, "m8: still held after forced releases");
+            EXPECT(hq_ask_to(&q, other, q.rport, t + 20), "m8: the question replaced");
+            EXPECT(take(t + 20, NULL), "m8: forced release");
+            t += 1000;
+        }
+        hq_init(&q, "192.168.1.10", "198.51.100.70", (unsigned short)port++, 0x2720);
+        EXPECT(hq_ask(&q, t), "m8: tracked");
+        EXPECT(hq_clean(&q, 3, NULL, t + 10) == DNS_IN_HOLD, "m8: held");
+        EXPECT(take(UINT64_MAX, NULL), "m8: shutdown release");
+        t += 1000;
+        hq_init(&q, "192.168.1.10", "198.51.100.70", (unsigned short)port++, 0x2721);
+        EXPECT(hq_ask(&q, t), "m8: tracked");
+        EXPECT(hq_clean(&q, 3, NULL, t + 10) == DNS_IN_HOLD, "m8: two misses only: held");
+        EXPECT(take(t + 10 + DNS_HOLD_DEF_MS, NULL), "m8: the third miss");
+        t += 1000;
+        hq_init(&q, "192.168.1.10", "198.51.100.70", (unsigned short)port++, 0x2722);
+        EXPECT(hq_ask(&q, t), "m8: tracked");
+        EXPECT(hq_clean(&q, 3, NULL, t + 10) == DNS_IN_REWRITE, "m8: three misses: silent");
+    }
+
+    /* 5. a detached hold does not end the new question's race (M19) */
+    hold_fresh();
+    t += 100000;
+    {
+        uint32_t other[4] = { 0 };
+        hq n2;
+        inet_pton(AF_INET, "203.0.113.54", other);
+        hq_init(&q, "192.168.1.10", "203.0.113.53", (unsigned short)port++, 0x2800);
+        EXPECT(hq_ask(&q, t), "m19: tracked");
+        EXPECT(hq_clean(&q, 3, NULL, t + 10) == DNS_IN_HOLD, "m19: held");
+        EXPECT(hq_ask_to(&q, other, q.rport, t + 20), "m19: same socket and id to another resolver");
+        EXPECT(take(t + 20, &id) && id == 0x2800, "m19: the old answer released");
+        n2 = q;
+        memcpy(n2.res, other, sizeof(other));
+        EXPECT(hq_sys(&n2, 0, "203.0.113.20", t + 40) == DNS_IN_PASS, "m19: the new question's race is still open");
+    }
+
+    /* 6. EWMA (M10) and Karn: answers after 100, 200, 400 ms give windows of
+     *    500 (no sample), 400, 475, 679 ms; an answer to a retransmitted
+     *    question gives no sample */
+    hold_fresh();
+    t += 100000;
+    {
+        static const unsigned ans[] = { 100, 200, 400 };
+        static const unsigned win[] = { 500, 400, 475, 679 };
+        for (int i = 0; i < 4; i++) {
+            char msg[64];
+            hq_init(&q, "192.168.1.10", "198.51.100.80", (unsigned short)port++, (unsigned short)(0x2900 + i));
+            EXPECT(hq_ask(&q, t), "ewma: tracked");
+            EXPECT(hq_clean(&q, 3, NULL, t + 1) == DNS_IN_HOLD, "ewma: held");
+            snprintf(msg, sizeof(msg), "ewma: window %u ms", win[i]);
+            EXPECT(dns_hold_next_due() == t + 1 + win[i], msg);
+            if (i < 3) EXPECT(hq_sys(&q, 0, "203.0.113.40", t + ans[i]) == DNS_IN_PASS, "ewma: answered");
+            else EXPECT(drain() == 1, "ewma: drained");
+            t += 2000;
+        }
+        /* retransmitted after 1 s, answered 50 ms later: no sample */
+        hq_init(&q, "192.168.1.10", "198.51.100.80", (unsigned short)port++, 0x2910);
+        EXPECT(hq_ask(&q, t), "karn: tracked");
+        EXPECT(hq_ask(&q, t + 1000), "karn: retransmitted");
+        EXPECT(hq_sys(&q, 0, "203.0.113.40", t + 1050) == DNS_IN_PASS, "karn: answered");
+        t += 2000;
+        hq_init(&q, "192.168.1.10", "198.51.100.80", (unsigned short)port++, 0x2911);
+        EXPECT(hq_ask(&q, t), "karn: tracked");
+        EXPECT(hq_clean(&q, 3, NULL, t + 1) == DNS_IN_HOLD, "karn: held");
+        EXPECT(dns_hold_next_due() == t + 1 + 679, "karn: the window did not change");
+        EXPECT(drain() == 1, "karn: drained");
+    }
+
+    /* 7. the size cap (M15): DNS payload + 68 <= DNS_HOLD_PKT */
+    hold_fresh();
+    t += 100000;
+    {
+        static unsigned char m[DNS_HOLD_PKT];
+        conntrack_info_t ci;
+        unsigned fit = DNS_HOLD_PKT - 68;
+        hq_init(&q, "192.168.1.10", "203.0.113.53", (unsigned short)port++, 0x2a00);
+        EXPECT(hq_ask(&q, t), "cap: tracked");
+        EXPECT(dns_handle_incoming_hybrid(q.local, q.lport, g_clean, g_cport, (char *)m,
+                                          (unsigned)hq_padded(m, &q, 3, fit + 1), &ci, 0, t + 5) == DNS_IN_REWRITE,
+               "cap: one byte too large: delivered at once");
+        q.id = 0x2a01;
+        EXPECT(hq_ask(&q, t), "cap: tracked");
+        EXPECT(dns_handle_incoming_hybrid(q.local, q.lport, g_clean, g_cport, (char *)m,
+                                          (unsigned)hq_padded(m, &q, 3, fit), &ci, 0, t + 5) == DNS_IN_HOLD,
+               "cap: exactly fitting: held");
+        EXPECT(dns_hold_put(m, fit + 48, &q.lport, sizeof(q.lport)) == 1, "cap: stored");
+        {
+            unsigned len = 0, mlen = 0;
+            uint16_t meta = 0;
+            EXPECT(dns_hold_take_due(UINT64_MAX, held_pkt, sizeof(held_pkt), &len, &meta, sizeof(meta), &mlen) &&
+                   len == fit + 48, "cap: comes back whole");
+        }
+    }
+    hold_fresh();
+    dns_set_hold(0);
+    T = t + 100000;
+}
+
 /* --dns-block-ip: a full list says so instead of dropping silently */
 static void test_block_list(void) {
     char ip[32];
@@ -480,7 +717,7 @@ static void test_block_list(void) {
         if (r == 1) added++;
     }
     EXPECT(r == -1, "a full IPv4 list reports -1");
-    EXPECT(added == DNS_BLOCK_MAX - 2, "room for 32 IPv4 addresses (built-in + 10.1.2.3 + 30)");
+    EXPECT(added == DNS_BLOCK_MAX - 1, "room for 32 IPv4 addresses (built-in + 31; the list was reset with the test state)");
     EXPECT(dns_add_block_ip("198.18.0.1") == 1, "an address already listed is still reported as listed");
     EXPECT(dns_add_block_ip("2001:db8::1") == 1, "IPv6 has its own list");
     {
@@ -826,6 +1063,7 @@ int main(void) {
                "public v6 resolver's private A answer dropped (as before)");
     }
     test_hold();
+    test_hold_rules();
     test_block_list();
     printf(fails ? "%d failures\n" : "all passed\n", fails);
     return fails != 0;

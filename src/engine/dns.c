@@ -26,6 +26,8 @@
 typedef struct {
     uint8_t  used, is_ipv6, answered;
     uint8_t  asked_seen;            /* the asked resolver answered this question (anything) */
+    uint8_t  nx_seen;               /* the clean resolver said NXDOMAIN to it */
+    uint8_t  retx;                  /* the program sent it again: no answer-time sample (Karn) */
     uint8_t  hold;                  /* held clean answer: slot + 1, 0 none */
     uint16_t txid;
     uint32_t local_ip[4];
@@ -79,6 +81,16 @@ void dns_set_hybrid(int on) {
 }
 
 int dns_hybrid_enabled(void) { return hybrid; }
+
+void dns_reset_for_test(void) {
+    memset(table, 0, sizeof(table));
+    memset(holds, 0, sizeof(holds));
+    memset(resolvers, 0, sizeof(resolvers));
+    reserved = -1;
+    n_block_v4 = n_block_v6 = 0;
+    builtins_added = 0;
+    if (hybrid) dns_set_hybrid(1);
+}
 
 void dns_set_clean(uint32_t v4, uint16_t v4port, const uint32_t v6[4], uint16_t v6port) {
     clean_v4 = v4;
@@ -261,9 +273,8 @@ static int from_clean(const uint32_t ip[4], uint16_t port, int v6) {
 }
 
 /* ---------- held answers ---------- */
-static int is_negative(const char *data, unsigned int len) {
-    const unsigned char *m = (const unsigned char *)data;
-    return len < 12 || (m[3] & 0x0F) != 0 || rd16(m + 6) == 0;
+static int is_nxdomain(const char *data, unsigned int len) {
+    return len >= 12 && (((const unsigned char *)data)[3] & 0x0F) == 3;
 }
 
 static dns_resolver *resolver_find(const uint32_t ip[4], uint16_t port, int v6) {
@@ -435,13 +446,16 @@ int dns_handle_outgoing(const uint32_t srcip[4], uint16_t srcport,
     dns_entry *e;
     if (!dns_is_dns_packet(data, len, 1)) return 0;
     e = insert(srcip, srcport, (uint16_t)rd16(m), is_ipv6, now);
-    if (e->used && e->hold) {
-        if (now - e->at <= DNS_TTL_MS && e->is_ipv6 == is_ipv6 && e->txid == rd16(m) &&
-            e->local_port == srcport && addr_eq(e->local_ip, srcip, is_ipv6) &&
-            e->server_port == dstport && addr_eq(e->server_ip, dstip, is_ipv6))
-            return 1;                  /* a retransmission: the race and its hold go on */
-        hold_due_now(e, now, 1);       /* replaced: the held answer is due now */
+    if (e->used && !e->answered && now - e->at <= DNS_TTL_MS && e->is_ipv6 == is_ipv6 &&
+        e->txid == rd16(m) && e->local_port == srcport && addr_eq(e->local_ip, srcip, is_ipv6) &&
+        e->server_port == dstport && addr_eq(e->server_ip, dstip, is_ipv6)) {
+        /* a retransmission of an open question: the race (and a hold) goes on;
+         * its answer time no longer says how fast the resolver is */
+        e->retx = 1;
+        e->at = now;
+        return 1;
     }
+    if (e->used && e->hold) hold_due_now(e, now, 1);   /* replaced: the held answer is due now */
     memset(e, 0, sizeof(*e));
     e->used = 1;
     e->is_ipv6 = is_ipv6;
@@ -485,21 +499,27 @@ int dns_handle_incoming_hybrid(const uint32_t local_ip[4], uint16_t local_port,
     e = find(local_ip, local_port, (uint16_t)rd16((const unsigned char *)data), is_ipv6, now);
     if (!e) return DNS_IN_NOT_OURS;
     if (from_clean(remote_ip, remote_port, is_ipv6)) {
-        /* The clean resolver's first positive answer reaches the program at
-         * once, also a private address (a LAN name like plex.direct). A
-         * negative one (NXDOMAIN, NODATA, SERVFAIL...) waits for the asked
-         * resolver for a bounded time while that one has not answered (a VPN
-         * or split-DNS name only it knows); once the asked resolver answered
+        /* The clean resolver's first answer reaches the program at once (also
+         * NODATA, SERVFAIL or a private address like plex.direct's), except
+         * NXDOMAIN: "the name does not exist" waits for the asked resolver
+         * for a bounded time while that one has not answered (a VPN or
+         * split-DNS name only it knows); once the asked resolver answered
          * with something forged - a censored or really nonexistent name - it
          * is delivered at once, so such a name still fails fast. The caller
          * decides about trust (payment learning skips forged-looking ones). */
+        int nx = is_nxdomain(data, len);
         if (e->answered) return DNS_IN_DROP;
         if (e->hold) {
-            if (is_negative(data, len)) return DNS_IN_DROP;   /* the held one stands */
-            hold_discard(e);                                  /* a positive one replaces it */
-        } else if (is_negative(data, len) && hold_reserve(e, len, now)) {
-            fill(ci, e);
-            return DNS_IN_HOLD;
+            if (nx) return DNS_IN_DROP;                       /* the held one stands */
+            hold_discard(e);                                  /* any other answer replaces it */
+        } else if (nx) {
+            e->nx_seen = 1;
+            if (e->asked_seen)                                /* it answered a name the clean one does not know */
+                resolver_get(e->server_ip, e->server_port, e->is_ipv6, now)->misses = 0;
+            if (hold_reserve(e, len, now)) {
+                fill(ci, e);
+                return DNS_IN_HOLD;
+            }
         }
         e->answered = 1;
         fill(ci, e);
@@ -513,14 +533,17 @@ int dns_handle_incoming_hybrid(const uint32_t local_ip[4], uint16_t local_port,
          * 0/8, loopback and multicast stay forged for every resolver. */
         int forged = answer_forged(data, len, resolver_is_local(e->server_ip, e->is_ipv6));
         dns_resolver *r = resolver_get(e->server_ip, e->server_port, e->is_ipv6, now);
-        r->misses = 0;                                    /* it is not silent */
-        if (!e->asked_seen) {
+        /* it answers names the clean resolver does not know: worth waiting
+         * for again. Answers to other names (an A record it knows, while it
+         * drops what it does not know) say nothing about that. */
+        if (e->nx_seen) r->misses = 0;
+        if (!e->asked_seen && !e->retx) {
             uint64_t t = now - e->at;
             uint32_t sample = (uint32_t)(t > DNS_TTL_MS ? DNS_TTL_MS : t);
             if (!sample) sample = 1;
             r->srtt = r->srtt ? (3 * r->srtt + sample) / 4 : sample;
-            e->asked_seen = 1;
         }
+        e->asked_seen = 1;
         if (e->answered) return DNS_IN_DROP;              /* a late duplicate */
         if (forged) {
             hold_due_now(e, now, 0);                      /* a held clean answer is due now */

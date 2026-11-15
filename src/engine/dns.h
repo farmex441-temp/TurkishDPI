@@ -8,10 +8,10 @@
  * the first trustworthy answer wins: the network's own fast, CDN-local answer
  * for ordinary names, the clean one where the network forged its answer.
  *
- * A negative answer of the clean resolver (NXDOMAIN, NODATA, SERVFAIL...)
- * does not end the race at once while the asked resolver is still silent: it
- * is held for a short, bounded time (see "Holding" below), so that names only
- * the system's resolver knows (VPN, split DNS, a local zone) still resolve.
+ * The clean resolver's NXDOMAIN does not end the race at once while the
+ * asked resolver is still silent: it is held for a short, bounded time (see
+ * "Holding" below), so that names only the system's resolver knows (VPN,
+ * split DNS, a local zone) still resolve.
  *
  * Pure C over byte buffers (no WinDivert), unit tested in tests/dns_test.c.
  * The clock is passed in (milliseconds, e.g. GetTickCount64()). Not thread
@@ -63,9 +63,10 @@ int  dns_answer_is_forged(const char *data, unsigned int len);
 int  dns_is_dns_packet(const char *data, unsigned int len, int outgoing);
 
 /* A question leaving the machine: remembered (1) when it is one. The same
- * question again (same socket, transaction ID and resolver) while a clean
- * answer to it is held keeps the race and the hold as they are; anything else
- * that replaces an entry with a held answer makes that answer due at once. */
+ * question again (same socket, transaction ID and resolver) before its race
+ * ended is a retransmission: the race and a hold go on as they are, and its
+ * answer gives no answer-time sample (Karn's rule). Anything else that
+ * replaces an entry with a held answer makes that answer due at once. */
 int  dns_handle_outgoing(const uint32_t srcip[4], uint16_t srcport,
                          const uint32_t dstip[4], uint16_t dstport,
                          const char *data, unsigned int len, uint8_t is_ipv6, uint64_t now);
@@ -87,25 +88,37 @@ int  dns_answer_matches(const uint32_t local_ip[4], uint16_t local_port,
                         const char *data, unsigned int len, uint8_t is_ipv6, uint64_t now);
 
 /* ---------- Holding (hybrid race) ----------
- * Negative = rcode not NOERROR, or no answer record at all (NODATA): exactly
- * the answers payment learning (exclude_learn_dns) learns nothing from.
- * A negative answer of the clean resolver is held (DNS_IN_HOLD) when holding
- * is on, the asked resolver has not answered this question yet, that resolver
- * is not known to be silent, a hold slot is free and the packet fits. Then:
+ * Only NXDOMAIN (rcode 3) is held: "the name does not exist" is what a public
+ * resolver says about a name only the system's resolver knows. NODATA,
+ * SERVFAIL, REFUSED and every other answer of the clean resolver are
+ * delivered at once as before - a resolver that drops one query type (HTTPS
+ * records, AAAA) must not delay every such answer. payment learning
+ * (exclude_learn_dns) learns nothing from an NXDOMAIN.
+ * The clean NXDOMAIN is held (DNS_IN_HOLD) when holding is on, the asked
+ * resolver has not answered this question yet, that resolver is not known to
+ * be silent, it is not the clean resolver itself, a hold slot is free and the
+ * packet fits (DNS payload + 68 <= DNS_HOLD_PKT). Then:
  *   - the asked resolver's answer that is not forged (the rule that makes it
  *     DNS_IN_PASS when it comes first) wins: PASS, the held answer is thrown
  *     away and never delivered;
  *   - its forged answer (block page, error rcode, bogon, malformed) is
  *     dropped and makes the held answer due at once;
- *   - a positive answer of the clean resolver (to a retransmission) replaces
- *     the held one: REWRITE, the held answer is thrown away; another negative
- *     clean answer is a duplicate: DROP;
+ *   - any other answer of the clean resolver (to a retransmission) replaces
+ *     the held one: REWRITE, the held answer is thrown away; another
+ *     NXDOMAIN is a duplicate: DROP;
  *   - otherwise the held answer is due when its window ends:
  *       window = clamp(3 * srtt + 100, 250, 1000) ms, srtt being the asked
- *       resolver's smoothed answer time (500 ms while it has none),
+ *       resolver's smoothed answer time (srtt = (3 * srtt + sample) / 4, the
+ *       first sample taken as it is; 500 ms while it has none),
  *     and never later than the question's lifetime in the table.
- * A resolver whose last DNS_HOLD_SILENT holds all ran out without any answer
- * from it is silent: nothing is held for it until it answers again.
+ * Silence: a hold that runs out with no answer from the asked resolver is a
+ * miss (a release forced by a packet, or at shutdown, is not). After
+ * DNS_HOLD_SILENT misses nothing is held for that resolver. The count goes
+ * back to 0 only when the resolver answers a question the clean resolver
+ * said NXDOMAIN to (in either order, also late, also a forged answer): a
+ * resolver that answers the names it knows but drops the ones it does not
+ * stops costing a window per nonexistent name after DNS_HOLD_SILENT. While
+ * it is silent, such a question is still noticed, so it can come back. 
  * Due answers are taken out exactly once (dns_hold_take_due); the caller sends
  * them as it would have sent the REWRITE. */
 #define DNS_HOLD_SLOTS   32          /* answers held at the same time */
@@ -133,6 +146,9 @@ int  dns_hold_take_due(uint64_t now, void *pkt, unsigned cap, unsigned *len,
 uint64_t dns_hold_next_due(void);
 /* Counters since start: answers held, and of those delivered. */
 void dns_hold_counts(unsigned long *held, unsigned long *delivered);
+/* Tests only: forgets every question, held answer, resolver statistic and
+ * block-list address (the built-in ones come back when hybrid is on). */
+void dns_reset_for_test(void);
 
 /* Empties Windows' DNS cache (answers forged before the engine started). */
 void flush_dns_cache(void);
