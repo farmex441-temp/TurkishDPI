@@ -20,7 +20,7 @@ param(
     [string]$Out = "docs\design\screenshots\after",
     [double[]]$Scales = @(1, 1.25, 1.5, 2),
     [string[]]$Scenarios = @("active", "active-long", "partial", "scanning", "first-run", "standby",
-                             "paused", "offline", "error-driver", "error-av", "error-noprofile",
+                             "paused", "offline", "error-driver", "error-av", "error-engine", "error-noprofile",
                              "banner-update", "banner-updating", "banner-update-failed", "banner-proxy",
                              "banner-rival", "banner-multi", "manual", "payment-off", "conflict",
                              "autostart-unknown"),

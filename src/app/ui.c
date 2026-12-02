@@ -513,6 +513,7 @@ static const wchar_t *kind_headline(const ui_state_t *st) {
     case ST_OFFLINE:  return L"İnternet yok";
     default:
         if (st->driver_err == 193 || st->driver_err == 1006) return L"Dosyalar uygun değil";
+        if (st->app_err) return L"Motor başlatılamadı";
         return driver_problem(st) ? L"Sürücü başlatılamadı" : L"Çalışamıyor";
     }
 }
@@ -534,7 +535,8 @@ static const wchar_t *kind_sub(const ui_state_t *st) {
     case ST_OFFLINE:  return L"Bağlantı gelince kendiliğinden başlar.";
     default: {        /* errors: the controller's actionable text */
         static wchar_t msg[300];   /* UI thread only */
-        if (driver_problem(st)) return st->detail;
+        /* the headline names it; the detail explains it (never twice) */
+        if (driver_problem(st) || (st->app_err && st->detail[0])) return st->detail;
         if (st->detail[0] && wcscmp(st->detail, st->status) != 0) {
             _snwprintf(msg, 299, L"%ls. %ls", st->status, st->detail);
             msg[299] = 0;
@@ -565,6 +567,9 @@ static int action_for(const ui_state_t *st) {
             st->driver_err == 1920) return A_FIX;
         if (st->driver_err == 193 || st->driver_err == 1006) return A_DOWNLOAD;
         if (st->driver_err == 654 || st->driver_err == 50) return A_NONE;
+        /* no job object / a failed image check: TurkishDPI (or Windows) has
+         * to be restarted, a retry here cannot help */
+        if (st->app_err == 2) return A_NONE;
         return A_RETRY;
     default:         return A_NONE;
     }
@@ -3254,6 +3259,14 @@ static int preview_fill(const char *name) {
         g_ui.st_packets = 0;
         pv_state(ST_ERROR, L"Sürücü başlatılamadı (1275)",
                  L"Sürücü bir güvenlik yazılımı tarafından engellendi (ör. Kaspersky).");
+    } else if (!strcmp(name, "error-engine")) {
+        /* an app-defined start error (ENGINE_ERR_IMAGE): no retry offered */
+        pv_targets(3, t3, unk, NULL);
+        g_ui.preset = -1; g_ui.app_err = 2;
+        g_ui.st_packets = 0;
+        pv_state(ST_ERROR, L"Motor başlatılamadı",
+                 L"Motor başlatılmadı: başlatılan dosya çalışan TurkishDPI.exe değildi (güvenlik "
+                 L"denetimi). TurkishDPI'ı kapatıp yeniden açın.");
     } else if (!strcmp(name, "error-noprofile")) {
         pv_targets(3, t3, none, NULL);
         g_ui.preset = -1;

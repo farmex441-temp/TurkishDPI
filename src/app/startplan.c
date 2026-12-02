@@ -62,3 +62,16 @@ unsigned startplan_next_ticket(unsigned t) {
     t++;
     return t ? t : 1u;
 }
+
+finish_t startplan_finish(int kind, int auto_mode, int restart_preset, int preset_count) {
+    if (kind == STARTPLAN_ABORT_FAST && auto_mode) return FINISH_FAST;
+    if (kind == STARTPLAN_ABORT_RESTART && restart_preset >= 0 && restart_preset < preset_count)
+        return FINISH_RESTART;
+    return FINISH_SCAN;
+}
+
+int startplan_restart_kept(int score, int ntargets, int auto_mode) {
+    if (score < 0) return 0;
+    if (!auto_mode) return 1;
+    return ntargets > 0 && score >= ntargets;
+}

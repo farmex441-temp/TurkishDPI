@@ -70,10 +70,12 @@ volatile LONG g_quitting = 0;  /* uninstall/exit in progress: start nothing */
 /* An interrupted start that a later command finishes (finish_interrupted_scan):
  * 0 none, SCAN_ABORT_FULL a scan (or a manual start), SCAN_ABORT_FAST a fast
  * start before it fell back to the scan (finished as a fast start again). */
-#define SCAN_ABORT_FULL 1
-#define SCAN_ABORT_FAST 2
+#define SCAN_ABORT_FULL    STARTPLAN_ABORT_FULL
+#define SCAN_ABORT_FAST    STARTPLAN_ABORT_FAST
+#define SCAN_ABORT_RESTART STARTPLAN_ABORT_RESTART   /* the restart of one decided preset */
 static volatile LONG g_scan_aborted = 0;
 static int g_abort_why;               /* why_t trigger of an interrupted fast start */
+static int g_abort_preset = -1;       /* preset of an interrupted restart (SCAN_ABORT_RESTART) */
 /* Kind of the start the command being handled interrupted (g_scan_aborted is
  * cleared when the command is popped; finish_interrupted_scan needs it). */
 static LONG g_abort_kind_saved;
@@ -468,8 +470,9 @@ static int engine_fatal(void) {
         msgbuf[159] = 0;
         log_line("engine start error %s (0x%08lX): stopping, no preset is tried or recorded",
                  APP_ENGINE_ERR[app].name, (unsigned long)e);
-        _snwprintf(st, 63, L"Motor başlatılamadı (%ls)", APP_ENGINE_ERR[app].wname);
-        st[63] = 0;
+        /* a short headline; the explanation is the detail (the name stays
+         * in the log line only) */
+        wcscpy(st, L"Motor başlatılamadı");
     } else {
         driver_error_detail(e, msgbuf, 160);
         log_line("driver error %ld: stopping, no preset is tried or recorded", e);
@@ -477,6 +480,9 @@ static int engine_fatal(void) {
     }
     EnterCriticalSection(&g_lock);
     g_ui.driver_err = app >= 0 ? 0 : e;
+    /* a retry can help a failed CreateProcess (an antivirus let go), not a
+     * missing job object or a failed image check (those need a restart) */
+    g_ui.app_err = app < 0 ? 0 : e == ENGINE_ERR_SPAWN ? 1 : 2;
     LeaveCriticalSection(&g_lock);
     set_state(ST_ERROR, st, msg);
     g_quiet_start = 0;
@@ -520,6 +526,7 @@ static void announce(int p, int score) {
     g_last_score = score;
     EnterCriticalSection(&g_lock);
     g_ui.driver_err = 0;
+    g_ui.app_err = 0;
     LeaveCriticalSection(&g_lock);
     config_save();
     _snwprintf(d, 159, L"%ls · %ls", PRESETS[p].name, g_reason_text);
@@ -941,6 +948,24 @@ static void scan_interrupted(const char *where, int fast_trigger) {
     InterlockedExchange(&g_scan_aborted, fast_trigger >= 0 ? SCAN_ABORT_FAST : SCAN_ABORT_FULL);
 }
 
+/* The same for the restart of one decided preset p (a setting changed, the
+ * deferred DNS switch, a scan's winner, the restore after a site test): the
+ * engine is stopped or unverified, and finishing it means starting p again
+ * and checking it (restart_redo), not a whole new scan. */
+static void scan_interrupted_restart(const char *where, int p) {
+    log_line("scan: interrupted by a command (%s, preset %d)", where, p);
+    g_abort_preset = p;
+    InterlockedExchange(&g_scan_aborted, SCAN_ABORT_RESTART);
+}
+
+/* Before the restart of a preset that runs and was announced: the window
+ * must not keep saying "active" while engine_start has stopped the engine
+ * (a cancelled start leaves none running until the queued command finishes
+ * it). */
+static void show_restarting(int p) {
+    set_state(ST_SCANNING, L"Yeniden başlatılıyor…", PRESETS[p].name);
+}
+
 static void scan_walk(int carry_valid);
 
 /* Start of a full scan (before its prelude): resets and the reason line. */
@@ -1058,8 +1083,8 @@ static void scan_walk(int carry_valid) {
 
     if (winner >= 0) {
         int es = g_running_preset == winner ? ENGINE_START_OK : ENGINE_TRY(winner);
-        if (es == ENGINE_START_CANCELLED) {   /* not announced: the command replaces or finishes the scan */
-            scan_interrupted("engine start of the winner", -1);
+        if (es == ENGINE_START_CANCELLED) {   /* not announced: the command replaces or finishes it */
+            scan_interrupted_restart("engine start of the winner", winner);
             return;
         }
         if (es != ENGINE_START_OK) {
@@ -1391,6 +1416,7 @@ static void fast_start(why_t trigger);
  * the scan is the controller's own work.
  */
 static void finish_interrupted_scan_ex(int report_first);
+static void restart_redo(int p);
 
 static void finish_interrupted_scan(void) {
     finish_interrupted_scan_ex(1);
@@ -1409,12 +1435,48 @@ static void finish_interrupted_scan_ex(int report_first) {
     }
     if (report_first) cmd_report_done();
     set_activity("scan");
-    if (kind == SCAN_ABORT_FAST && g_auto) {
+    switch (startplan_finish((int)kind, g_auto, g_abort_preset, PRESET_COUNT)) {
+    case FINISH_FAST:
         log_line("scan: finishing the interrupted fast start");
         fast_start((why_t)g_abort_why);
         return;
+    case FINISH_RESTART:
+        restart_redo(g_abort_preset);
+        return;
+    default:
+        log_line("scan: finishing the interrupted scan");
+        auto_scan();
+        return;
     }
-    log_line("scan: finishing the interrupted scan");
+}
+
+/*
+ * Finishes an interrupted restart of preset p: start it again and check it
+ * once. Nothing goes into the learning statistics (a restart is not a
+ * trial; announce only marks the incumbent, as the restart would have). A
+ * preset that does not start again, or no longer opens every target in
+ * automatic mode, falls back to the full scan.
+ */
+static void restart_redo(int p) {
+    int es, s;
+    log_line("scan: finishing the interrupted restart of preset %d", p);
+    InterlockedExchange(&g_scan_aborted, 0);
+    show_restarting(p);
+    es = ENGINE_TRY(p);
+    if (es == ENGINE_START_CANCELLED) { scan_interrupted_restart("engine restart (finishing)", p); return; }
+    if (es != ENGINE_START_OK) {
+        if (engine_fatal()) return;
+        log_line("scan: preset %d did not start again, full scan", p);
+        auto_scan();
+        return;
+    }
+    s = targets_score(NULL);
+    if (s == CANCELLED) { scan_interrupted_restart("check after the restart (finishing)", p); return; }
+    if (startplan_restart_kept(s, g_ntargets, g_auto)) {
+        announce(p, s);
+        return;
+    }
+    log_line("scan: restarted preset %d opened %d/%d, full scan", p, s, g_ntargets);
     auto_scan();
 }
 
@@ -1478,10 +1540,10 @@ static site_end_t site_test(const wchar_t *raw) {
             manual_start(g_preset);                /* a manual choice stays the user's */
         else if (prev >= 0 && (es = ENGINE_TRY(prev)) == ENGINE_START_OK) {
             int s = targets_score(NULL);           /* the real score, not an assumed one */
-            if (s == CANCELLED) scan_interrupted("check of the restored preset", -1);
+            if (s == CANCELLED) scan_interrupted_restart("check of the restored preset", prev);
             else announce(prev, s);
         } else if (es == ENGINE_START_CANCELLED)
-            scan_interrupted("engine start of the restored preset", -1);
+            scan_interrupted_restart("engine start of the restored preset", prev);
         else
             auto_scan();
         break;
@@ -1505,16 +1567,17 @@ static void restart_running(int interrupted) {
     }
     /* mid-scan the running preset is only a candidate */
     if (g_running_preset >= 0 && !interrupted) {
-        int p = g_running_preset;
-        int es = ENGINE_TRY(p);
+        int p = g_running_preset, es;
+        show_restarting(p);
+        es = ENGINE_TRY(p);
         if (es == ENGINE_START_OK) {
             int s = targets_score(NULL);
-            /* unverified: finished like an interrupted scan */
-            if (s == CANCELLED) scan_interrupted("check after the restart", -1);
+            /* unverified: finished by restarting it again */
+            if (s == CANCELLED) scan_interrupted_restart("check after the restart", p);
             else announce(p, s);
         } else if (es == ENGINE_START_CANCELLED) {
-            /* the engine is stopped: the queued command finishes it as a scan */
-            scan_interrupted("engine restart for the setting", -1);
+            /* the engine is stopped: the queued command finishes the restart */
+            scan_interrupted_restart("engine restart for the setting", p);
         } else if (!engine_fatal()) {
             if (g_auto) auto_scan(); else manual_start(g_preset);
         }
@@ -1774,6 +1837,7 @@ static void deferred_run(void) {
             }
             if (startplan_dns_restart(old, g_dns, g_running_preset, g_fast_preset) && !g_quitting) {
                 log_line("fast start: DNS %d clearly faster than %d, restarting preset %d", g_dns, old, p);
+                show_restarting(p);
                 es = ENGINE_TRY(p);
                 if (es == ENGINE_START_OK) s = targets_score(&ms);
                 if (es == ENGINE_START_OK && s >= g_ntargets) {
@@ -1782,9 +1846,9 @@ static void deferred_run(void) {
                 } else if (es == ENGINE_START_CANCELLED || s == CANCELLED) {
                     /* the engine is stopped (cancelled start) or unverified:
                      * not re-armed - the step needs the fast start's preset
-                     * running; the queued command finishes it as a scan */
+                     * running; the queued command finishes the restart */
                     set_reason(WHY_DNS_SWITCH);
-                    scan_interrupted("check after the DNS switch", -1);
+                    scan_interrupted_restart("restart after the DNS switch", p);
                 } else if (!engine_fatal() && !g_quitting) {
                     set_reason(WHY_DNS_SWITCH);
                     auto_scan();

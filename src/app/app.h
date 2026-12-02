@@ -44,6 +44,8 @@ typedef struct {
     int hybrid;                 /* hybrid DNS on                      */
     int n_block_ips;            /* learned block-page addresses       */
     long driver_err;            /* last WinDivert error code, 0 = none */
+    int app_err;                /* the app's own engine start error: 0 none,
+                                 * 1 a retry can help, 2 it cannot          */
     wchar_t reason[64];         /* why the running preset was chosen   */
     int autostart;              /* Windows logon task present (-1 unknown) */
     int learned;                /* presets with history on this net */
