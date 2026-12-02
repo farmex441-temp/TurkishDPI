@@ -20,15 +20,41 @@ KULLANIM
    - Ayarlar    : Otomatik yöntem seçimi, Windows açılışında başlat,
                   Ödeme koruması, Günlüğü aç, Gelişmiş ayarlar,
                   Antivirüs yardımı, Kaldır ve temizle…
-   Klavye (Tab, Boşluk, Enter) ve ekran okuyucularla (Ekran Okuyucusu,
-   NVDA) kullanılabilir.
+   Klavye (Tab, Boşluk, Enter, sekmeler arasında ok tuşları, Esc ile
+   tepsiye kapatma) ve ekran okuyucularla (Ekran Okuyucusu, NVDA)
+   kullanılabilir. Anahtarlar gerçek onay kutusu, sekmeler gerçek seçenek
+   düğmesi olarak okunur. Saat yanındaki simgeye de klavyeyle ulaşılır
+   (Windows+B, ok tuşları, Enter ya da Boşluk pencereyi açar).
 6) Yeni sürüm çıkınca pencerenin üstünde "Yeni sürüm hazır" yazar.
    "Güncelle" düğmesine basın: TurkishDPI yeni sürümü GitHub'dan indirir,
    doğrular, kendini aynı klasörde değiştirir ve yeniden açılır. Ayarlarınız
    korunur. Güncelleme yapılamazsa düğme sürüm sayfasını açar (aşağıda
    "GÜNCELLEME OLMAZSA").
+   <!-- AUTO-UPDATE: filled in after the update package merges (automatic updates for the user: what they do, how to turn them off) -->
 7) TurkishDPI zaten çalışırken TurkishDPI.exe'yi yeniden başlatırsanız
    çalışan pencere öne gelir.
+
+2.1.0'DA NE YENİ
+- Hızlı başlangıç: öğrenilmiş bir ağda tarama yapılmaz, öğrenilmiş yöntem
+  hemen başlar ve tek turla doğrulanır. Doğrulama olmazsa her zamanki tam
+  tarama çalışır. (Süre: ölçüm bekleniyor.)
+- Duraklat, çıkış, yeniden tara ve site kontrolü taramanın ortasında bile
+  yaklaşık bir saniyede yanıtlanır. Yarıda kesilen bir test hiçbir şey
+  öğretmez.
+- VPN, şirket ağı ve modem gibi yalnızca sizin DNS'inizin bildiği adlar
+  hibrit DNS açıkken de çözülür. Yan etki: var olmayan bir adı kendisi bir
+  adresle yanıtlayan bir operatörde, tarayıcı hata yerine operatörün sayfasını
+  gösterebilir (cevap engel listesinde değilse). İstemezseniz ini dosyasında
+  DnsHybrid=0.
+- Öğrenme eskiyen sonuçları unutur ve yöntemi belirgin bir fark olmadıkça
+  değiştirmez. İlk açılışta, bir yöntem açıkça daha hızlıysa, öğrenilmiş sıra
+  değişebilir.
+- Süzgeç daraldı: motor yalnızca işine yarayan paketleri yakalar. Pencerede
+  ve günlükte görünen "paket" sayısı bu yüzden eski sürümlerden çok daha
+  küçüktür; karşılaştırılamaz.
+- Motor başlatılırken yeni güvenlik denetimleri var (hata adları: JOB, IMAGE,
+  SPAWN; aşağıda "SÜRÜCÜ HATALARI").
+- İndirme boyutu: CI derlemesinden sonra yazılacaktır (2.0.2: x64 zip 0,39 MB).
 
 ÖNEMLİ
 - WinDivert.dll ve WinDivert64.sys dosyaları TurkishDPI.exe ile aynı
@@ -75,6 +101,19 @@ SÜRÜCÜ HATALARI (kod günlükteki "err=" değeridir)
   Başka bir kodda pencere "WinDivert sürücüsü açılamadı (hata <kod>)"
   der; başka bir WinDivert aracını (GoodbyeDPI, zapret) kapatıp yeniden
   deneyin.
+
+  Uygulamanın kendi güvenlik denetimleri (2.1.0): başlık "Çalışamıyor",
+  altında "Motor başlatılamadı (JOB)", "(IMAGE)" ya da "(SPAWN)" yazar;
+  günlükte "engine start error JOB|IMAGE|SPAWN" satırı bulunur. Bunlarda da
+  program başka yöntem denemez.
+  JOB    Windows iş nesnesi kurulamadı ya da (Windows 7'de) motor kapanış
+         onayı vermedi: bilgisayarı yeniden başlatıp tekrar deneyin,
+         sürerse günlüğe bakın.
+  IMAGE  Başlatılan dosya çalışan TurkishDPI.exe değildi: programı kapatıp
+         yeniden açın; sürerse exe'yi resmi zip'ten yeniden çıkarın.
+  SPAWN  Motor işlemi başlatılamadı (pencerede Windows hata numarası
+         yazar): antivirüs TurkishDPI.exe'yi engellemiş olabilir
+         (Ayarlar > "Antivirüs yardımı").
 
 GÜNCELLEME OLMAZSA
   Güncelleme, indirilen exe'nin sürümü etiketle aynı ve çalışandan yeni
@@ -125,9 +164,24 @@ UYUMLULUK
 - ARM işlemcili Windows desteklenmez (WinDivert'in ARM64 sürücüsü yoktur);
   program bunu açıkça söyler.
 
+AYARLAR DOSYASI
+  C:\ProgramData\TurkishDPI\TurkishDPI.ini ([TurkishDPI] bölümü; programı
+  kapatıp düzenleyin, sonra yeniden açın). Okunan anahtarlar:
+  Auto (1 otomatik, 0 elle seçilen yöntem), Preset (0-9), Dns (0-5),
+  PaymentProtection (1/0), DnsHybrid (1/0), WatchdogMinutes (1-240),
+  CheckUpdates (1/0), Targets ve Control (virgülle ayrılmış site adları,
+  en çok 8; yorumu satır sonuna değil ayrı satıra, ; ile yazın).
+  [net_...] bölümleri programın öğrendikleridir; elle düzenlemeyin.
+  Ayrıntı: README.md.
+
 SINIRLAR
 - IP adresinden engellenen siteler VPN olmadan açılamaz; site kontrolü
   bunu söyler.
+- IPv6 bu sürümde yalnızca yapay paketlerle denendi, gerçek bir IPv6
+  hattında denenmedi. TLS kaydı bölme yalnızca IPv4'te çalışır.
+- Windows 7/8.1 ve Türk Telekom dışındaki operatörler gerçek hatta
+  denenmedi.
+- Dosyalar kod imzalı değildir; SmartScreen uyarı gösterebilir.
 
 LİSANS
 - TurkishDPI: Apache-2.0 (LICENSE, NOTICE). Motor çekirdeği Shroudly'den

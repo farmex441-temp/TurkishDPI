@@ -24,9 +24,10 @@ concurrency:
 # Third-party actions are pinned to full commit SHAs, as in build.yml.
 jobs:
   fuzz-linux:
-    # Pure code (proto, udpdpi, desync/tcpdpi, rawscope, updpkg, diag) with
-    # clang libFuzzer + AddressSanitizer + UndefinedBehaviorSanitizer.
-    # 6 targets x at most 60 s (tests/fuzz/targets.txt scales each one).
+    # Pure code (proto, udpdpi, desync/tcpdpi, rawscope, updpkg, diag, the
+    # tlsrec header translation) with clang libFuzzer + AddressSanitizer +
+    # UndefinedBehaviorSanitizer.
+    # 7 targets x at most 60 s (tests/fuzz/targets.txt scales each one).
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:

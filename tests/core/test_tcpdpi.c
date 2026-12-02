@@ -384,7 +384,10 @@ static void test_xlate(void) {
   uint32_t a;
   a = 1005; CHECK(tcpdpi_xlate_in(da, sa, dp, sp, &a, T) == 1 && a == 1000);
   a = 2005; CHECK(tcpdpi_xlate_in(da, sa, dp, sp, &a, T) == 1 && a == 2000);
-  a = 1004; CHECK(tcpdpi_xlate_in(da, sa, dp, sp, &a, T) == 0 && a == 1004);   /* not yet past the growth */
+  /* TurkishDPI: inside the inserted bytes: the client's bytes up to where they
+   * were inserted (formerly left at 1004 - past what the client had sent) */
+  a = 1004; CHECK(tcpdpi_xlate_in(da, sa, dp, sp, &a, T) == 1 && a == 1000);
+  a = 1000; CHECK(tcpdpi_xlate_in(da, sa, dp, sp, &a, T) == 0 && a == 1000);   /* up to them: unchanged */
   /* the sequence space wraps */
   CHECK(tcpdpi_xlate_begin(sa, da, 0x2222, dp, 0xfffffff0u, 5, T) == 1);
   s = 0x00000003u; CHECK(tcpdpi_xlate_out(sa, da, 0x2222, dp, &s, T) == 1 && s == 0x00000008u);

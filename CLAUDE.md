@@ -20,89 +20,141 @@ line remains - do not reintroduce it.
 1. **App** (no args or `--tray`): tray icon + main window. A controller thread
    picks a strategy preset, starts the engine as a child process, probes test
    sites, learns per network, watches the connection and re-tunes.
-2. **Engine** (`--engine ARGS`, options in `engine_main`, `--engine --help`):
+2. **Engine** (`--engine ARGS`, options in `engine_args.c`, `--engine --help`):
    the packet loop on WinDivert (src/engine/engine.c). The app starts it
-   hidden, reads its stdout through a pipe and kills it via a job object if
-   the app dies.
+   hidden, reads its stdout through a pipe, stops it by closing its stdin
+   (`--stop-on-stdin-eof`) and kills it via a job object if the app dies.
 
 Other modes: `--selftest` (scan, verify payment pass-through, write `SELFTEST …`
 lines to the log, exit; exits 3 if another instance runs), `--help`,
-`--ui-preview <scenario> [--scale F] [--page status|details|settings]
+`--engine --check-args ARGS` (parse the options, build the filter, compile it
+and run every synthetic packet class of `filtercase.c` through
+`WinDivertHelperEvalFilter`; needs WinDivert.dll, never the driver, no admin;
+exit 0 valid, 1 filter too long, 2 bad option, 3 filter rejected, 4 DLL not
+usable, 5 a packet class diverted wrongly; CI's smoke job runs it for every
+preset), `--ui-preview <scenario> [--scale F] [--page status|details|settings]
 [--focus N] [--shot out.bmp]` (developer tool, not in `--help`: the window with
 mock `g_ui` data, no data folder/engine/network/tray, every action gated in
 `do_click`/`command`; own window class so the real app never finds it; runs
-without admin via `__COMPAT_LAYER=RunAsInvoker`; scenarios in `preview_fill`).
+without admin via `__COMPAT_LAYER=RunAsInvoker`; scenarios in `preview_fill`;
+more developer options - `--workarea`, `--hc`, `--churn`, `--pv-*`, `--sim-*` -
+are documented above the preview code in ui.c; they open windows, so do not run
+them while the owner is using the machine).
 
-Engine -> app protocol (stdout lines): `TurkishDPI engine <ver>` and one
-settings line, `Filter activated`, `Error opening filter: <code>`,
-`STATS packets=… https=… http=… excluded=… dns=…` (STATS only when
-`engine_report_stats` is set, i.e. in `--engine` mode; every 2 s if changed).
+Engine -> app protocol (stdout lines; every line but `STATS` is copied into the
+log by `engine_reader`): `TurkishDPI engine <ver>` and one settings line;
+`Engine: stdin watch active` (before the next line; confirms the graceful stop);
+`Filter activated`; `Error opening filter: <code>`; `STATS packets=… https=…
+http=… excluded=… dns=… maxpay=… in=… dropped=… lenmis=… held=… heldsent=…
+xfull=…` (only when `engine_report_stats` is set, i.e. in `--engine` mode;
+every 2 s if changed, and once more when the engine stops). **The app parses
+only the first five fields; new fields are only ever appended** (readers must
+ignore what they do not know). `packets` counts every packet the filter handed
+to the engine (`in` the inbound ones) - the filter is much narrower than in
+2.0.2 (see Narrow filter), so the number is not comparable with older versions.
+Plain notes: `Large first segment: …`, `Length field differs: captured N, IP
+field M, port P (IPv4|IPv6)` (first 5 per run), `Translation table full: new
+connections are not record-split` (once), `DNS block list full: …`, `Engine
+note: --stop-on-stdin-eof …` (ignored/unavailable), `Engine stopping: stdin
+closed`, `Engine stopped`, `Engine stopped: receive error N`.
 
 ## Layout
 
 ```
 src/app/            the app (controller, UI, probes, learning)
-  app.c             entry point, config/ini, logging, engine process control,
-                    auto_scan / manual_start / site_test, controller thread,
-                    command queue, autostart (schtasks), conflict + uninstall
-  app.h             shared ui_state_t g_ui (guarded by g_lock), commands, prototypes
-  ui.c              400x520 dark window, pages Durum / Ayrıntılar / Ayarlar
-                    (docs/design/), GDI+ flat API + GDI text; clickable items
-                    are owner-drawn native BUTTONs (Tab/Space/Enter, screen
-                    readers); painted text is mirrored into invisible STATIC
-                    controls (`g_a11y`, empty window region, `a11y_update`) so
-                    Narrator/NVDA read status, details and site results;
-                    palette_t colours; tray icon (NIM_ADD retried on a timer
-                    while Explorer is not ready), --ui-preview; never blocks on
-                    the controller
-  smart.c           per-network learning: network id = gateway MAC, stats per
-                    preset (trials, ok, avg ms) in [net_<id>] of the ini
-  probe.c/.h        WinHTTP HTTPS probes (TCP+TLS set-up time via status
-                    callback), DNS RTT probes, forged-answer check, block-page
-                    IP learning via DnsQuery_A, facts for site diagnosis
+  app.c             entry point (main, modes), controller thread (auto_scan,
+                    fast_start, manual_start, site_test, watchdog, network
+                    events, command queue with tickets, deferred work), state
+                    updates to the UI, exit/uninstall, conflict question,
+                    block-page address handling (bt=, b0..b7)
+  app.h             shared ui_state_t g_ui (guarded by g_lock), commands,
+                    post_cmd tickets, prototypes of app.c/ui.c/smart.c
+  app_int.h         declarations shared by the app's own modules (not the UI
+                    contract): engine start results/error codes, spawn lock
+  log.c             TurkishDPI.log: log_line/log_write, rotation at 1 MB
+  config.c          ini [TurkishDPI] keys, Targets/Control lists (normalised
+                    through probe_normalize_host on load)
+  engine_proc.c     the engine child: command line from a preset, start
+                    (inside the job, only its own pipe handles, verified
+                    image), graceful stop, stdout reader, windivert_error_text
+  autostart.c       logon task (Task Scheduler XML), its cached state
+                    (autostart_enabled: 1/0/-1 unknown), migration to the
+                    Program Files copy
+  update.c          update check thread, CMD_UPDATE glue, restart into the new exe
+  selftest.c        --selftest verdict
+  startplan.c/.h    pure: fast-start decision, verification verdict, deferred
+                    DNS restart rule, control-site reuse, ticket arithmetic
+  learn.c/.h        pure: record format, ageing, reliability + speed order with
+                    incumbent, network id rules, pruning, ini section merge
+  smart.c/.h        Win32 shell of learning: finds the network (gateway MAC...),
+                    reads/writes [net_<id>] (only changed keys), smart_set_winner
+  probe.c/.h        async WinHTTP HTTPS probes (TCP+TLS set-up time, one
+                    deadline per round, cancellable), DNS RTT probes, forged-
+                    answer check, parallel block-page learning, site facts
+  dnswire.c/.h      pure: DNS wire parsing for the probes, block-page decision,
+                    host-name extraction/validation (IDN via probe.c)
   diag.c/.h         site diagnosis verdict (ok / no_dns / dns_poison /
                     tls_block / ip_block); pure C, no Win32, unit tested
+  traypolicy.h      pure: what a WM_TRAY callback may do (header only)
+  ui.c              400x520 dark window, pages Durum / Ayrıntılar / Ayarlar
+                    (docs/design/), GDI+ flat API + GDI text; clickable items
+                    are native BUTTONs (owner-drawn push buttons, switches as
+                    BS_3STATE check boxes, tabs as BS_RADIOBUTTON, painted by
+                    the app in every theme state); painted text is mirrored
+                    into invisible STATIC controls (`g_a11y`) so Narrator/NVDA
+                    read status, details, site results and the banner; tray
+                    icon (NOTIFYICON_VERSION_4); --ui-preview; never blocks on
+                    the controller
   sysdll.c/.h       winhttp.dll + iphlpapi.dll resolved at run time from
                     System32 (not linked), SetDefaultDllDirectories;
                     `sysdll_winhttp_tls` turns on TLS 1.2 on Windows 7/8.0
   system.c/.h       rival tools, broken system proxy repair, GitHub update check,
                     admin-only data folder (sys_secure_dir), protected
-                    Program Files copy for autostart (sys_install_copy, never
-                    replaces a newer copy), uninstall, one-click update
-                    (sys_update_install = upd_fetch + upd_install_files,
-                    http_get with a total deadline, sys_update_cleanup)
+                    Program Files copy for autostart (sys_install_copy,
+                    sys_autostart_plan, never replaces a newer copy),
+                    uninstall, one-click update (sys_update_install = upd_fetch
+                    + upd_install_files, http_get with a total deadline,
+                    sys_update_cleanup)
   updpkg.c/.h       update package reader: SHA256SUMS.txt lookup, zip (stored
                     + own inflate, CRC-32), tag parse, PE machine and PE file
                     version; pure C, unit tested
   presets.h         strategy presets ({DNS} placeholder) and clean DNS servers
-  version.h         version + GitHub URLs
+  version.h         version + GitHub URLs (`make VERSION=` overrides, see Build)
   TurkishDPI.rc, .exe.manifest, res/*.ico   resources (icons from tools/make_icons.py)
 src/engine/         the packet engine
-  engine.c/.h       command line (engine_main), packet loop, sending what
-                    desync.c composed, RST-drop/autottl/QUIC/Discord-voice
-                    adapted from Shroudly raw_windows.c, DNS redirection,
-                    payment exclusion, STATS reporter
+  engine.c/.h       engine_main, the receive loop (carries out decide.c's
+                    verdicts), DNS hand-over to dns.c + the hold releaser
+                    thread, payment learning, STATS reporter, --check-args,
+                    stdin watch (graceful stop); the protocol is in engine.h
+  engine_args.c/.h  pure: command line parsing; the filter options and the
+                    decision context for a command line
+  policy.c/.h       pure: the WinDivert filter text (policy_build_filter, with
+                    a fit check) and the payment-exclusion precedence
+                    (policy_excluded, ECH public names)
+  decide.c/.h       pure: the per-packet decision (one parsed view for IPv4 and
+                    IPv6): decoy/cut/tlsrec, reset drop, hop table, decoy-hurt
+                    watch, QUIC, Discord voice, DNS hand-over, payment exclusion
   desync.c/.h       pure: composes the finished packets for one first request
                     (decoy, cut, fakedsplit/fakeddisorder, seqovl, tlsrec,
                     IPv4 and IPv6 without extension headers); a captured
                     packet up to 1500 bytes gives exactly the 2.0.1 output, a
                     larger one is sent in pieces of <= 1200 payload bytes
-  policy.c/.h       pure: the WinDivert filter text (policy_build_filter, with
-                    a fit check) and the payment-exclusion precedence
-                    (policy_excluded, ECH public names)
+  filtercase.c/.h   pure: synthetic packet classes and, per filter option set,
+                    whether each must be diverted (used by --check-args and
+                    tests/presets_test.c)
   core/             from Shroudly core/src (MIT): proto (TLS/HTTP parse, decoy
                     names), tcpdpi (segment builders, hop table, tlsrec seq
                     translation), udpdpi (QUIC Initial, Discord voice), rawscope
                     (local addresses, touched servers for RST drop, no-decoy
                     table), raw_desync.h (config). Unchanged except a header
-                    line, apart from tcpdpi.c/.h: TurkishDPI added
-                    `tcpdpi_xlate_fin` and the `fins`/`dead_at` fields (retire a
-                    tlsrec translation entry after both FINs) and a high-water
-                    mark so the per-packet lookup scans only used slots (marked
+                    line, apart from tcpdpi.c/.h: TurkishDPI changed the tlsrec
+                    translation (hash index, split-aware ACK/SACK mapping,
+                    incremental checksum, close/reset/eviction rules; marked
                     `TurkishDPI:` in the source)
-  dns.c/.h          own DNS question table + hybrid race verdicts + forged-answer
-                    check (block IPs, bogons, error rcodes, malformed = forged;
-                    LAN addresses allowed from a local resolver)
+  dns.c/.h          own DNS question table + hybrid race verdicts (incl. the
+                    NXDOMAIN hold) + forged-answer check (block IPs, bogons,
+                    error rcodes, malformed = forged; LAN addresses allowed
+                    from a local resolver)
   exclude.c/.h      payment/bank "never touch" list (names + IPs learned from
                     DNS, expiring table, list-file loader)
   windivert_dyn.c   loads WinDivert.dll at runtime from the exe's folder only;
@@ -110,65 +162,86 @@ src/engine/         the packet engine
   syslib.h          load_system_dll / load_dll_path: System32-only loading
                     that also works on Windows 7 without KB2533623
 tests/              unit tests (no admin), listed in .github/scripts/build-tests.sh
-                    (13): core/test_{proto,tcpdpi,udpdpi,rawscope}.c (Shroudly's,
-                    strategy parts removed), exclude_test.c, dns_test.c,
-                    diag_test.c, updpkg_test.c (+ updpkg_vectors.h from Python's
+                    (22): core/test_{proto,tcpdpi,udpdpi,rawscope}.c (Shroudly's,
+                    strategy parts removed), exclude, dns, dnswire, diag, learn,
+                    startplan, probe_loop (fake DNS server / loopback HTTPS,
+                    cancellation), updpkg (+ updpkg_vectors.h from Python's
                     zlib; `updpkg_test pkg.zip name file` checks a real zip;
                     `--pe-version exe X.Y.Z` is what CI runs on the release
-                    exes), xlate_test.c, upd_swap_test.c (the updater's install
-                    half against real files), pieces_test.c, policy_test.c,
-                    desync_test.c. Not in the list: windivert_hash_test.c (DLL +
+                    exes), xlate, pieces, policy, desync, decide, presets (every
+                    preset through the parser + filter evaluator in
+                    filtereval.h), engproc (the engine process control against
+                    real processes), pfcopy (logon-task copy/plan rules),
+                    upd_swap (the updater's install half), tray (traypolicy.h)
+                    _test.c. Not in the list: windivert_hash_test.c (DLL +
                     driver pinning, stand-in DLL, never the driver; run by its own
-                    CI step); manual tools:
-                    probe_test.c (network/latency/diagnosis), hosts_test.c
-                    (DNS answer + TCP+TLS per host, e.g. Discord endpoints),
-                    uia_probe.c (native UI Automation dump/invoke/tray rect -
-                    what a screen reader sees)
+                    CI step); manual tools: probe_test.c (network/latency/
+                    diagnosis), hosts_test.c (DNS answer + TCP+TLS per host, e.g.
+                    Discord endpoints), uia_probe.c (native UI Automation
+                    dump/invoke/tray rect - what a screen reader sees)
+tests/fuzz/         libFuzzer harnesses for the byte parsers (10 targets, list
+                    in targets.txt, README there), corpus generator, runners
 third_party/WinDivert/include/windivert.h   header only; DLL/SYS are not in git
-tools/make_icons.py generates src/app/res/*.ico and assets/logo.png (Pillow):
-                    flat shield; tray shields coloured by state (ok, busy,
-                    idle, warn "!", error "x"); uncompressed BMP frames <=128 px
-tools/ui_shots.ps1  --ui-preview screenshots (scenario x page x scale) ->
-                    docs/design/screenshots/ (tools/bmp_to_png.py converts)
-tools/uia_e2e.ps1   elevated end-to-end check of the real app: --selftest,
-                    UIA tree per page, autostart toggle on/off + task check,
-                    tray icon, exit through the window (needs uia_probe.exe)
+tools/              see tools/README.md (written for the elevated scripts'
+                    safety rules): e2e.ps1 (release check on a real machine),
+                    e2e_update.ps1 (real one-click update), measure.ps1 (the
+                    plan's target numbers), msvc_check.ps1 (MSVC + ASan over
+                    all sources and tests, no admin), e2e_common.ps1 +
+                    e2e_helpers_test.ps1 (shared helpers and their test),
+                    ui_shots.ps1 (--ui-preview screenshots -> docs/design/
+                    screenshots/; bmp_to_png.py converts), make_icons.py
+                    (src/app/res/*.ico + assets/logo.png, Pillow: flat shield,
+                    tray shields coloured by state, uncompressed BMP frames)
 docs/design/        UI audit, design system, screens, preview plan
-.github/workflows/build.yml   CI: tests (native Windows gcc, MSVC ASan for dns +
-                    exclude, Ubuntu ASan/UBSan), build x64/x86 on Ubuntu MinGW
-                    (tag guard, import allowlist, package zips), "smoke" job
-                    (runs the cross-built tests and the shipped exes), release
-                    job on v* tags (draft, verify, publish)
+docs/IYILESTIRME-PLANI.md   the improvement plan (phases 1-3) with a status table
+docs/RELEASE-NOTES-*.md     release notes (Turkish), one per release
+.github/workflows/  build.yml (below), fuzz.yml (Linux clang libFuzzer + MSVC
+                    libFuzzer), codeql.yml (MSVC build, security-extended),
+                    static-analysis.yml (cppcheck, errors fail)
 .github/scripts/    build-tests.sh (the one list of unit tests, used by every
-                    job), smoke.ps1 (zip checks + --ui-preview scenarios)
+                    job), smoke.ps1 (zip checks, --check-args per preset,
+                    --ui-preview scenarios)
 ```
+
+build.yml jobs: `test` (native Windows gcc, all tests + WinDivert pinning),
+`test-asan-windows` (MSVC ASan: dns, exclude, then probe_loop/engproc/pfcopy via
+msvc_check.ps1), `test-sanitizers` (Ubuntu ASan/UBSan for the tests without
+Windows headers), `build` (x64/x86 on Ubuntu MinGW: tag guard, import
+allowlist, package zips, cross-built tests), `smoke` (runs the cross-built tests
+and the shipped exes), `reproducible` (builds twice, byte-identical exes; not
+required by the release), `release` (v* tags: draft, verify, publish) and
+`attest` (after the release: build provenance of the zips and SHA256SUMS.txt).
 
 Runtime data: `%ProgramData%\TurkishDPI\` (admin-owned, protected DACL):
 `TurkishDPI.ini` (settings + learned data), `TurkishDPI.log` (rotated at 1 MB).
+`[TurkishDPI]` keys read by the app: `Auto`, `Preset`, `Dns`, `PaymentProtection`,
+`DnsHybrid`, `WatchdogMinutes`, `CheckUpdates`, `Targets`, `Control`.
+`[net_<id>]`: `e<N>` records, `Dns`, `Name`, `u`, `w`, `bt`, `b0..b7`.
 
 ## Key behaviours (what was built and why)
 
 - **Auto scan** (`auto_scan`): no internet -> wait; measure all clean DNS servers
-  in parallel and keep the fastest; with hybrid DNS on, learn the ISP's
-  block-page IPs (engine must be stopped; `bt=` in `[net_<id>]` holds the
-  time: a result is reused for 24 h per network, an empty result is retried
-  after 1 h - `block_ips_stale`/`learn_block_ips_if_stale`); try
-  presets in learned order; after the first preset that opens every target,
-  try up to two more presets that were not known on this network (`extra`
-  counts every preset whose engine started after the winner, working or not;
-  a non-fatal start failure is skipped before it counts) and keep the
-  fastest (a later preset replaces the winner only if it is more than 20%
-  faster); the walk stops at a preset already known on this network, and on a
-  network with more than one learned preset a known preset that works ends it
-  at once. A driver error from the engine (any code except 87, a filter
-  syntax error) is fatal after one attempt: `engine_fatal` shows the window
-  text from `windivert_error_text` (unknown codes get a generic text that
-  contains the code), tries no other preset and records no failure for any.
-  The running engine stays on during the
-  measurements and `engine_start` keeps it when the arguments are identical,
-  so a re-check that ends on the same preset drops no connection.
-  Watchdog every `WatchdogMinutes` (1-240) with a second strike: a failed
-  check is repeated after 20 s, only a repeated failure rescans. Network
+  in parallel and keep the fastest (a stored choice is kept unless another is
+  >20% faster); with hybrid DNS on, learn the ISP's block-page IPs (engine must
+  be stopped; `bt=` in `[net_<id>]` holds the time, seconds since 1601: a
+  result is reused for 24 h per network, an empty result is retried after 1 h -
+  `block_ips_stale`/`learn_block_ips_if_stale`; the learning is cancellable and
+  stores nothing when cancelled); try presets in learned order; after the first
+  preset that opens every target, try up to two more presets that were not
+  known on this network (`extra` counts every preset whose engine started after
+  the winner, working or not; a non-fatal start failure is skipped before it
+  counts) and keep the fastest (a later preset replaces the winner only if it
+  is more than 20% faster); the walk stops at a preset already known on this
+  network, and on a network with more than one learned preset a known preset
+  that works ends it at once. A driver error from the engine (any code except
+  87, a filter syntax error) or an app-defined start error (JOB/IMAGE/SPAWN,
+  `app_int.h`) is fatal after one attempt: `engine_fatal` shows the window text
+  from `windivert_error_text` (unknown codes get a generic text that contains
+  the code), tries no other preset and records no failure for any. The running
+  engine stays on during the measurements and `engine_start` keeps it when the
+  arguments are identical, so a re-check that ends on the same preset drops no
+  connection. Watchdog every `WatchdogMinutes` (1-240) with a second strike: a
+  failed check is repeated after 20 s, only a repeated failure rescans. Network
   changes are debounced (4 s quiet, 20 s max). Partial mode only rescans if
   it gets worse. Only every 6th successful check counts in the learning
   stats (`health_record`; one counter shared by the watchdog and the
@@ -176,6 +249,69 @@ Runtime data: `%ProgramData%\TurkishDPI\` (admin-owned, protected DACL):
   hourly only at the default 10 minutes with no network changes. A confirmed
   watchdog failure always counts (outside partial mode); the post-network-
   change check has no second strike, so a single failure there counts at once.
+  Manual mode (`Auto=0`) holds the user's preset: a scan only re-checks it, a
+  site test does no preset search. A site check while paused runs without the
+  engine and starts nothing.
+- **Fast start** (2.1.0, `fast_start`, decision in `startplan_decide`): at
+  startup, when the internet is back, on resume and after a failed check on a
+  network change, a network where learning has settled (a preset with a success,
+  more than one preset with history, a stored DNS) skips the scan: the learned
+  preset starts with the network's DNS at once and ONE probe round (targets +
+  control sites together, `fast_round`) verifies it. First the prelude
+  (`start_prelude`: network id, link check - offline means wait, nothing
+  recorded). Block-page addresses are re-learned first only when due. Verdict
+  (`startplan_verdict`): all targets open = keep, record one success, reason
+  `known_network`; targets fail but the control sites work = the full scan takes
+  the round over as its first trial; control sites failed too = engine stopped,
+  the scan checks the link (records nothing). Slow work comes afterwards, one
+  step at a time between commands (`deferred_run`): the DNS re-measurement (the
+  engine restarts only when the choice changed, reason `dns_switch`), the logon
+  task query/migration. Selftest, manual mode and a network without settled
+  learning always take the full scan. Log lines `fast start: …` and
+  `start: <phase> t=<ms>` (since process creation) measure a real start.
+- **Responsiveness**: every probe is cancellable (`probe_cancel`; async WinHTTP,
+  the request handle closed by its owner; one deadline per round, a retry only
+  after a fast failure and only when a full attempt still fits). A command or
+  exit interrupts whatever the controller is doing within about a second
+  (`cmd: <name> served after N ms` in the log). **A cancelled probe or start
+  records nothing** (`PROBE_CANCELLED` / `ENGINE_START_CANCELLED` are not
+  failures: no counter, no state change). `post_cmd`/`post_site_test` return a
+  TICKET; `ui_state_t.cmd_done` is the last finished one, so the UI shows
+  pending feedback until its ticket is done (failed, ignored, held and refused
+  commands finish too). A site test a later command interrupted is repeated
+  after it (unless that command was pause, another site test, rescan, auto or
+  select). Pause/exit stop the engine through its stdin (1 s grace, then
+  `TerminateProcess`). A quiet (`--tray`) start with a conflicting service holds
+  the start (`CMD_CONFLICT_DONE`) without blocking the controller or window.
+- **Learning** (`learn.c`, ini `[net_<id>]`): record `e<N>=trials,ok,ms,day,
+  t100,o100`; `trials`/`ok` are the v2.0.x fields (kept >= 1 as "ever tried" /
+  "ever worked": ageing never makes a preset unknown), `t100`/`o100` the same
+  counts with an age weight (half-life 14 days), `ms` the smoothed TCP+TLS time,
+  `day` the last result. A v2.0.x record `trials,ok,ms` is read as today's and
+  rewritten with all fields. Order (`learn_order`): reliability tiers
+  ((ok+1)/(trials+2), tier width 0.10), inside a tier speed groups (<= 25%
+  apart), hand-tuned index order inside a group; the INCUMBENT (the preset the
+  controller runs, `w=`) stays first unless another is >20% faster or clearly
+  more reliable. **Only the controller names the incumbent**
+  (`smart_set_winner` from `announce`, automatic mode only); `smart_record`
+  never does. Network id: default gateway's MAC (IPv4 ARP or IPv6 neighbour);
+  one failed look-up on the same connection reuses the last id (memo); else
+  `gw<hex ip>` for an IPv4 gateway; `if<hash>` for an on-link default route
+  (PPPoE/VPN); else `unknown`. `u=` is the last-use day; at most 32 `[net_*]`
+  sections are kept (oldest unused dropped). Every ini write changes only what
+  changed (each `WritePrivateProfileString` rewrites the file). Known issue:
+  `learn_prune_day` is handed `bt=` (seconds since 1601, from app.c) as if it
+  were Unix seconds, so for a v2.0.2 section without `u=` the fallback never
+  matches and the section is stamped with today (only the pruning order is
+  affected).
+- **Probes**: one DNS transaction id per attempt; block-page learning asks one
+  worker per canary site (discord.com, www.wattpad.com, www.roblox.com,
+  pastebin.com, imgur.com) in parallel under one 6 s deadline, and an address is
+  a block page only when at least 2 sites got it from the network's resolver, at
+  least 2 of them have a usable clean answer and no clean answer contains it
+  (`dnsw_pick_block_ips`); `probe_normalize_host` turns what the user typed (and
+  the ini `Targets`/`Control` lists on load) into an ASCII/punycode host: no
+  scheme/path/port, strict label rules, at least two labels, IP literals refused.
 - **One-click update** (2.0.1): the update thread finds a newer
   `releases/latest` tag (digits and dots only); the banner's "Güncelle →"
   posts `CMD_UPDATE`; the controller (`update_install` -> `sys_update_install`:
@@ -207,6 +343,7 @@ Runtime data: `%ProgramData%\TurkishDPI\` (admin-owned, protected DACL):
   (`sys_update_cleanup`) only `<name>.<digits>.old` and `<known file>.upd-new`.
   Not code-signed: protects against broken/altered downloads, not against a
   compromised GitHub account (say so in docs).
+  <!-- AUTO-UPDATE: filled in after the update package merges (automatic updates: what they do, settings, safety rules) -->
 - **Explained decisions**: every scan/start has a reason (`set_reason`,
   `WHY_*`): logged as `scan: reason=…` / `decision: preset N … reason=…` and
   shown after the profile name in the window.
@@ -229,15 +366,56 @@ Runtime data: `%ProgramData%\TurkishDPI\` (admin-owned, protected DACL):
   addresses and error rcodes stay forged for every resolver. Residual risk: a
   home router forwards its ISP's answers, so a censor answering with a private
   address passes unless that address is on the block list.
-- **Narrow filter** (`build_filter`): outbound every port-80 segment that
-  carries payload (not only requests: the parser decides) and TLS records
-  22/21 on 443 (ClientHello, client alerts); with tlsrec every outbound IPv4
-  443 segment (its sequence numbers move) and, inbound, every IPv4 segment
-  from 443 (their ACKs are translated); QUIC Initials; DNS port 53 out,
-  answers from 53 (hybrid/learning) and from the clean resolver's exact
-  IP:port; inbound RST / SYN-ACK / TLS alerts from 80/443.
-  Do not widen this without a reason: every diverted packet costs two
-  context switches.
+  **NXDOMAIN hold** (2.1.0, dns.h "Holding"): the clean resolver's NXDOMAIN is
+  not delivered at once while the asked resolver is silent - it is held for
+  clamp(3*srtt + 100, 250, 1000) ms (srtt of the asked resolver, 500 ms without
+  a sample) so names only that resolver knows (VPN, split DNS) still resolve;
+  the asked resolver's non-forged answer wins and the held one is thrown away.
+  Only NXDOMAIN is held; at most 32 held answers; after 3 holds that ran out
+  with no answer the resolver counts as silent and nothing is held for it, until
+  it answers a question the clean resolver called NXDOMAIN, or 30 s after the
+  last miss (then one 250 ms probe). Needs the engine's `hold_releaser` thread
+  (otherwise delivered at once as before); at shutdown every held answer is
+  sent. Side effect: on an ISP that answers nonexistent names itself with an
+  address the clean resolver says do not exist, the system answer wins as soon
+  as it is not forged. `dns_add_block_ip` returns 1 added/present, 0 does not
+  parse, -1 list full (32 per family, built-in included); the built-in block
+  page is added first (hybrid on) so it is never the one a full list drops.
+- **Narrow filter** (`policy_build_filter`: divert only what a feature that is
+  on consumes; `filtercase.c` + `--check-args` prove it, `presets_test`
+  checks the cases): outbound a TLS ClientHello (record 22, handshake type 1)
+  to 443 or 80, and an HTTP request line to 80 (an exact method clause, not
+  every payload segment); with decoys also client TLS alerts (21) on 443; with
+  tlsrec every outbound IPv4 443 segment (its sequence numbers move) and,
+  inbound, every IPv4 segment from 443 (their ACKs are translated); QUIC
+  Initials; DNS port 53 out, answers from 53 (hybrid/learning) and from the
+  clean resolver's exact IP:port; inbound from 80/443: only resets that the
+  classifier can call forged (no payload; IPv4 IP id in the injector's window
+  except id 0 with DF; IPv6 flow label 0), SYN-ACKs only when a decoy's TTL
+  needs the hop table (autottl with TCP or UDP decoys), TLS alerts only with
+  decoys. So preset 0 (`--desync none`) diverts only ClientHello/HTTP request,
+  forged-looking resets, QUIC Initials and DNS. Do not widen this without a
+  reason: every diverted packet costs two context switches; a new feature must
+  add its clause in policy.c, its packet class in filtercase.c and a case in
+  presets_test.
+- **Packet view** (decide.c `pkt_view_parse`): the IP length field is checked
+  against the capture: equal = normal; smaller on a capture of <= 46 bytes =
+  Ethernet padding (the view ends at the field); smaller (or 0 when sending) on
+  a larger capture = a large-send segment, the whole capture is the segment;
+  larger than the capture or below the headers = `badlen`, TCP passed unchanged.
+  IPv4 fragments are passed unchanged; IPv6 with extension headers is not
+  parsed; the TLS record split only applies to port 443; the decoy-hurt watch
+  takes a server's TLS alert only when its hop count is within 1 of the
+  SYN-ACK's, in both families (IPv6 took any alert before 2.1.0).
+- **tlsrec** (presets 4 and 9; adds 5 bytes to the stream): `tcpdpi.c` keeps a
+  4096-entry table with a hash index; outbound sequence numbers shift, inbound
+  ACK and SACK edges map back (never beyond what the client sent), the TCP
+  checksum is updated incrementally (RFC 1624) following WinDivert's checksum
+  flag rules (decide.h), re-sent parts of the grown segment are rebuilt. An
+  entry is freed 60 s after both FINs or a reset (a reset the client ignores
+  keeps it); silent entries (6 h) are reclaimed only when room is needed; a
+  full table evicts one entry silent for > 30 min, otherwise the new
+  connection is refused and not record-split (`xfull`, one log line).
 - **Presets** (presets.h, measured on Türk Telekom 2026-11-08, 5 runs x 4
   sites per technique): cutting the first request after byte 2
   (`--split-pos 2`) and sending the pieces in reverse order opens every
@@ -247,14 +425,18 @@ Runtime data: `%ProgramData%\TurkishDPI\` (admin-owned, protected DACL):
   filter drops the real first segment, Windows resends after its 300 ms
   minimum RTO); a cut after byte 1 fails; fixed-TTL 5 decoys with the
   byte-2 cut work. Learned stats use keys `e<N>` in `[net_<id>]` (1.x `p<N>`
-  keys are ignored); reordering presets invalidates them.
+  keys are ignored); reordering presets invalidates them. On a tlsrec
+  connection a retransmitted segment that holds the split point is rebuilt in
+  its grown form (`resend4`) and sent WITHOUT a new decoy (the first send had
+  one); how a real filter treats such resends has not been measured.
   Large first segments (2.0.2): when segmentation offload hands the engine one
   segment over 1500 bytes (e.g. a ~1.8 KB ClientHello), it is sent in pieces of
   <= 1200 payload bytes (a decoy carries the first 1200); packets up to 1500
-  bytes are byte-identical to 2.0.1 (`desync_test`, `pieces_test`). The engine
-  prints `Large first segment: ...` (it ends up in the log). A TLS ClientHello
-  whose name is not in the segment gets the byte-2 cut instead of no cut
-  (`TCPDPI_FALLBACK_CUT`), also for the name-based and tlsrec presets.
+  bytes are byte-identical to 2.0.1 (`desync_test`, `pieces_test`, and the
+  2.1.0 differential tests). The engine prints `Large first segment: ...` (it
+  ends up in the log). A TLS ClientHello whose name is not in the segment gets
+  the byte-2 cut instead of no cut (`TCPDPI_FALLBACK_CUT`), also for the
+  name-based and tlsrec presets.
 - **Payment protection** (default on, `--no-payment-exclude` / ini
   `PaymentProtection=0` to disable): ~100 bank/payment/3-D Secure domains are
   never modified. `policy_excluded` (policy.c): the visible SNI/Host name decides
@@ -267,6 +449,44 @@ Runtime data: `%ProgramData%\TurkishDPI\` (admin-owned, protected DACL):
   built-in list (LF/CRLF/CR, UTF-8 BOM, `#` comments; NUL or over-long lines are
   skipped).
 - **QUIC** Initials are dropped (engine default, both families) so browsers fall back to TCP.
+- **Engine process** (`engine_proc.c`): created inside `g_job` (kill on close,
+  die on unhandled exception, no breakaway) with `PROC_THREAD_ATTRIBUTE_JOB_LIST`
+  (Windows 10+) and a handle list of exactly its two pipe ends (stdout write,
+  stdin read) - nothing else is inherited; where the job list is unsupported it
+  is created and assigned, with breakaway if the app's own job is in the way.
+  The image started must be the locked running exe (`image_is_self`, compared
+  with `g_self_exe`; three candidate paths) or `ENGINE_ERR_IMAGE`. Outside the
+  job only on Windows before 8 with an outer job that allows neither nesting nor
+  breakaway, and then only if the engine confirms `Engine: stdin watch active`
+  (else it is terminated and `ENGINE_ERR_JOB` is reported). App-defined start
+  errors (`ENGINE_ERR_JOB/IMAGE/SPAWN`, bit 29) are never Windows codes and are
+  fatal like driver errors; the window shows "Motor başlatılamadı (JOB|IMAGE|
+  SPAWN)". `engine_start` returns 1/0/-1 (cancelled: test `== ENGINE_START_OK`,
+  -1 is non-zero). A stop that cannot be graceful (no confirmed watch) is
+  killed by the job.
+- **Logon task** (`autostart.c`, `sys_autostart_plan`): after `sys_install_copy`
+  the task is registered when the copy succeeded; when it failed, the task is
+  KEPT (re-registered) only if the existing Program Files copy was verified (2.0.0
+  or newer, complete, pinned) or - when that cannot be told because a file is
+  held open - the existing task demonstrably runs the protected copy; otherwise
+  it is deleted (an elevated task must never run from a writable folder).
+  `autostart_enabled()` is tri-state (1 exists, 0 not, -1 not known yet:
+  compare with `== 1`). The query runs on its own thread from the start;
+  everything that changes the task waits for it.
+- **Accessibility and tray** (`ui.c`, `traypolicy.h`): switches are check boxes
+  and tabs radio buttons whose state is set from what is shown (a click only
+  posts: `WM_UI_CLICK`, so no modal box opens while a control's region is empty);
+  only the selected tab is a Tab stop, arrows move between tabs; the notice
+  banner shows one line by the rank update-installing > broken proxy > rival
+  tool > update failed > update offered (+N for the others), is disabled when it
+  has nothing to press, and its text is mirrored for screen readers and
+  announced on change; high contrast uses system colours; Esc closes to the tray
+  (in the site box: back to the tab); the window is refitted to the monitor's
+  work area; the UI does no work when nothing it shows changed. Tray: icon
+  version 4, keyboard activation only shows the window, menu letters are inert
+  and no item is preselected, a window shown by the tray/second start focuses a
+  tab button, never the control that had focus (`traypolicy.h` has the threat
+  model: a forged `WM_TRAY` can show the window or menu, never act).
 - **No bundled/embedded driver in the exe**: releases are zips with
   `TurkishDPI.exe` + WinDivert's signed `WinDivert.dll`/`WinDivert64.sys`
   (+ `WinDivert32.sys` on x86). The v1.0 single-file build that embedded and
@@ -281,11 +501,19 @@ Toolchain: MinGW-w64 GCC (CI) or llvm-mingw (local, used during development).
 ```bash
 make ARCH=x86_64          # build/x86_64/TurkishDPI.exe
 make ARCH=i686            # build/i686/TurkishDPI.exe
+make ARCH=x86_64 OUT=build/v64 VERSION=1.9.9   # relabelled test build (e2e_update.ps1)
 # put WinDivert.dll + WinDivert64.sys (x64) next to the exe to run it
 ```
 
+`make VERSION=X.Y.Z` (command line only, three numbers 0..65535 without leading
+zeros) relabels all five version macros so the exe's file version and log line
+follow; releases never use it, and the CI tag guard reads the unchanged
+`#define` lines of `version.h`. The exe's PE timestamp comes from
+`SOURCE_DATE_EPOCH` when set (CI: commit time); the Makefile has no
+`-fdata-sections` (GNU ld then stored ~0.9 MB of zeros in `.data`).
+
 Unit tests: the one list of tests lives in `.github/scripts/build-tests.sh`
-(13 tests; `<exe>|<sources>|<flags>|<libs>` per line, `-Wall -Wextra -Werror`,
+(22 tests; `<exe>|<sources>|<flags>|<libs>` per line, `-Wall -Wextra -Werror`,
 the same script for the native, cross (-static, x64/x86) and sanitizer builds):
 
 ```bash
@@ -293,17 +521,21 @@ bash .github/scripts/build-tests.sh gcc build/tests          # native
 bash .github/scripts/build-tests.sh x86_64-w64-mingw32-gcc build/t64 -static
 # sanitizers (Linux or MinGW with ASan; tests that include Windows headers need
 # TEST_ONLY=...): -g -O1 -fsanitize=address,undefined
+powershell -NoProfile -ExecutionPolicy Bypass -File tools\msvc_check.ps1   # MSVC + ASan, all sources and tests
 ```
 
-Run them under sanitizers when touching engine parsing code. dns and exclude
-need winsock: CI runs them under MSVC ASan (`cl /fsanitize=address`).
+Run them under sanitizers when touching engine parsing code. dns, exclude,
+probe_loop, engproc and pfcopy need Windows headers: CI runs them under MSVC
+ASan (`tools/msvc_check.ps1` reads the test table; `-Only tests -Test <name>`
+for one). It needs no admin and writes only `build\msvc`. Release exes link with
+`-Wl,-S` (drops only the DWARF debug info that the static MinGW libraries bring,
+so the exe is smaller); never `-s`: the symbol table stays on purpose (AV
+hygiene, see the v1.1.0-rc3 and VirusTotal notes in Status).
 
-Without MinGW, MSVC (`cl /fsanitize=address`, add `/Dssize_t=intptr_t`) can build
-and run every unit test (desync_test, pieces_test, policy_test and upd_swap_test print
-their MSVC command line in the header comment) - good for a check, the release exe is built with MinGW (CI). Release
-exes link with `-Wl,-S` (drops only the DWARF debug info that the static MinGW
-libraries bring, so the exe is smaller); never `-s`: the symbol table stays on purpose (AV hygiene, see
-the v1.1.0-rc3 and VirusTotal notes in Status).
+Fuzzing (`tests/fuzz/README.md`): 10 libFuzzer targets over the byte parsers;
+Linux/clang runs 7 of them, MSVC the 3 that include Windows headers (dns,
+exclude, exclude list); `bash tests/fuzz/run-replay.sh` replays the seed corpus
+with gcc + ASan/UBSan and needs no libFuzzer. CI: fuzz.yml (60 s per target).
 
 C runtime: a local llvm-mingw build links ucrt, the CI release build uses
 Ubuntu's `gcc-mingw-w64` and links msvcrt (the Makefile does not choose; the
@@ -315,11 +547,21 @@ DLL/driver SHA-256 pins from that folder.
 Quick checks without admin:
 - `__COMPAT_LAYER=RunAsInvoker TurkishDPI.exe --engine <args>`: "Error opening
   filter: 5" means the filter compiled (only the driver needs admin); 87 means
-  a filter syntax error.
+  a filter syntax error. Better: `TurkishDPI.exe --engine --check-args <args>`
+  (WinDivert.dll next to the exe) also checks what the filter diverts.
 - `tests/probe_test.c`: DNS RTTs, learned block IPs, per-site TCP+TLS times.
 
-Real end-to-end test (admin, UAC prompt; close any running instance first):
-`TurkishDPI.exe --selftest`, then read `SELFTEST` lines in the log.
+Real end-to-end tests (admin, UAC prompt; close any running instance first; the
+scripts refuse to run when another TurkishDPI runs and restore everything they
+touch - read the safety rules in `tools/README.md` first):
+`TurkishDPI.exe --selftest` then the `SELFTEST` lines in the log;
+`tools/e2e.ps1` (release check: logon-task round trip, selftest x64/x86, engine
+alone, window/UIA pages, tray, second start, pause/resume, autostart toggle,
+exit, copy without driver; `-DryRun` first), `tools/e2e_update.ps1` (a
+relabelled older build updates itself to the published release),
+`tools/measure.ps1` (start/pause/exit timings, diverted packets per connection,
+latency). They replace the old `tools/uia_e2e.ps1`. The UIA probe they use is
+built by hand (`tests/uia_probe.c`; the scripts never compile).
 
 ## Releasing
 
@@ -327,22 +569,31 @@ Bump `src/app/version.h` (string macros AND the three numeric
 `TURKISHDPI_VER_*` macros: the updater compares the numbers, the exe's file
 version comes from them), commit, push `main`, push a tag `vX.Y.Z` (tags with a
 `-`, e.g. `v1.1.0-rc2`, become pre-releases). CI refuses a tag that differs from
-version.h (a `-suffix` of the tag is ignored for the comparison), builds, runs
-the tests and the shipped exes ("smoke"), and the release job creates the
-GitHub Release as a DRAFT with `TurkishDPI-<tag>-x64.zip`, `-x86.zip`,
-`SHA256SUMS.txt`, verifies exactly those three assets (names, sizes, digests,
-sums) and only then publishes it (`make_latest` for normal tags, never for
-pre-releases): the one-click updater cannot see a half-uploaded release. A
-release that is already published is never touched: the job refuses; "Re-run
-jobs" or `workflow_dispatch` on a tag does not run the release job. Never
-delete or re-push a tag; publish a new version instead. WinDivert is pinned to
-2.2.2-A by SHA-256 in the workflow. Text files in the zip get CRLF line endings,
-BENIOKU.txt a UTF-8 BOM (done in the Package step; the repo files stay LF).
+version.h (a `-suffix` of the tag is ignored for the comparison), builds with
+`SOURCE_DATE_EPOCH` = the commit time, runs the tests and the shipped exes
+("smoke"), and the release job creates the GitHub Release as a DRAFT with
+`TurkishDPI-<tag>-x64.zip`, `-x86.zip`, `SHA256SUMS.txt`, verifies exactly those
+three assets (names, sizes, digests, sums) and only then publishes it
+(`make_latest` for normal tags, never for pre-releases): the one-click updater
+cannot see a half-uploaded release. Afterwards the `attest` job signs build
+provenance for the two zips and `SHA256SUMS.txt` (users check with `gh
+attestation verify <zip> --repo <owner>/TurkishDPI`); it runs in its own job
+after the release is published, so a failure there changes nothing about the
+release ("Re-run failed jobs" repeats only it). The `reproducible` job (two
+builds from two folders, byte-identical exes) is deliberately not a
+prerequisite of the release and shows only that the exe does not depend on the
+build folder or time; the zips are not reproducible. A release that is already
+published is never touched: the job refuses; "Re-run jobs" or `workflow_dispatch`
+on a tag does not run the release job. Never delete or re-push a tag; publish a
+new version instead. WinDivert is pinned to 2.2.2-A by SHA-256 in the workflow.
+Text files in the zip get CRLF line endings, BENIOKU.txt a UTF-8 BOM (done in
+the Package step; the repo files stay LF).
 
 Local builds use clang (llvm-mingw) while CI uses GCC and MSVC, so GCC-only
 warnings (e.g. `-Wmisleading-indentation` under `-Werror`) and MSVC's default C
 mode (`/std:c17` is needed for C11) only show up in CI: push the branch and let
-CI run before trusting "warning-free".
+CI run before trusting "warning-free". The CodeQL, cppcheck and fuzz workflows
+likewise first ran in CI only.
 
 ## Conventions and gotchas
 
@@ -354,14 +605,35 @@ CI run before trusting "warning-free".
   installer and demands elevation (hence `upd_swap_test`). build-tests.sh says
   so too.
 - Engine stdout lines (all but `STATS`) are copied into the log by
-  `engine_reader`: `Error opening filter: N`, `Large first segment: ...`.
-- Pure engine logic (desync.c, policy.c, parts of dns.c/exclude.c) stays free of
-  WinDivert/Win32 so it can be unit tested; keep new decisions there, not in
-  engine.c's loop.
+  `engine_reader`. STATS: new fields are only appended after `xfull`; the app
+  parses the first five (`packets https http excluded dns`).
+- Pure engine logic (desync.c, policy.c, decide.c, engine_args.c, filtercase.c,
+  parts of dns.c/exclude.c) stays free of WinDivert/Win32 so it can be unit
+  tested; keep new decisions there, not in engine.c's loop. The same holds for
+  the app's pure modules (startplan, learn, dnswire, diag, updpkg, traypolicy.h).
 - Engine buffers are packed bytes: use `memcpy`, not misaligned pointer casts.
 - `g_lock` guards `g_ui` and the command queue; file logging uses `g_log_lock`.
   Never hold `g_lock` across process waits, file I/O or message boxes.
-- The UI talks to the controller only through `post_cmd`/`post_site_test`.
+- The UI talks to the controller only through `post_cmd`/`post_site_test`
+  (they return tickets; the UI shows pending feedback until `cmd_done`
+  reaches the ticket). Clicks of switches and tabs are POSTED (`WM_UI_CLICK`)
+  and handled after the control's own message returned.
+- **Every `CreateProcess` in the app uses `bInheritHandles=FALSE`** unless it
+  passes its own handle list or holds `engine_spawn_lock` while handles are
+  inheritable (engine start, `run_hidden` with output): a stray inheritable
+  handle would reach the engine or schtasks and keep a pipe open.
+- A cancelled probe, scan, start or site test records nothing: no learning
+  record, no counter, no state change from `PROBE_CANCELLED` /
+  `ENGINE_START_CANCELLED` (a cancelled `engine_start` is `-1`, which is
+  non-zero: compare with `== ENGINE_START_OK`).
+- The controller is the only source of the learning incumbent
+  (`smart_set_winner`); learning code never decides what runs.
+- Elevated test scripts keep their backups in a protected folder (admin-only
+  DACL, created by the script, a link or foreign owner is refused), select the
+  processes they stop by their exe PATH (Program Files copy or the run folder,
+  never by name), restore everything in a `finally` block and refuse to run
+  next to a TurkishDPI that is not theirs. Never run them, or any `--ui-preview`
+  window, while the owner is using the machine.
 - Elevated code must not trust user-writable paths. Threat model: unprivileged
   code of the *same* user (same SID - "owned by the current user" is never
   trusted), other local users, the network/ISP. Rules:
@@ -382,12 +654,13 @@ CI run before trusting "warning-free".
   - the exe's own folder is NOT trusted (zips get extracted to Downloads):
     the logon task always runs the protected copy in `%ProgramFiles%\TurkishDPI`
     (`sys_install_copy`; `autostart_migrate` re-registers on every start when a
-    task exists); a failed copy deletes the task. Copy rules: only pinned
-    drivers, hash checked on the very handle that is copied
+    task exists; what happens when the copy fails: see Logon task). Copy rules:
+    only pinned drivers, hash checked on the very handle that is copied
     (`windivert_handle_ok`), single-link plain files only, the driver this OS
     needs must be present. The exe comes from `g_self_exe` (`lock_self_exe`:
     opened without delete sharing, path not truncated, same file as the mapped
-    image - otherwise the app refuses to start);
+    image - otherwise the app refuses to start); the engine is started from it
+    and its image verified;
   - WinDivert.dll **and the driver this system uses** only from the exe's own
     folder, and only if their SHA-256 match the build-time pins
     (`WINDIVERT_DLL_SHA256`, `WINDIVERT_SYS64_SHA256`, `WINDIVERT_SYS32_SHA256`;
@@ -409,8 +682,10 @@ CI run before trusting "warning-free".
   - single instance: mutex `TurkishDPI\app` in a private namespace bounded by
     the Administrators SID (`instance_mutex`), so it cannot be squatted;
   - window messages: only `TaskbarCreated` and `WM_TRAY` pass UIPI; `WM_TRAY`
-    is acted on only when the cursor is on our icon (`tray_click_genuine`) and
-    never re-entered while a menu is open; never allow `WM_COMMAND`;
+    is acted on only as `traypolicy.h` allows (pointer on our icon or a
+    keyboard anchor, never re-entered while a menu is open) and never leads to
+    an action without a deliberate input in our own UI; never allow
+    `WM_COMMAND`;
   - logon task XML: `<UserId>` is DOMAIN\user resolved from the token user's
     SID (`LookupAccountSidW`, not environment variables); the XML is written
     to the admin-only data folder and **closed before schtasks runs** -
@@ -430,7 +705,7 @@ CI run before trusting "warning-free".
 - Exit/uninstall call `stop_controller()` (sets `g_quitting`, joins the
   controller) before touching the engine or files.
 - The clean resolver on a custom port is diverted with an exact
-  `ip.SrcAddr == X and udp.SrcPort == P` clause (`add_dns_answer_filter`); a
+  `ip.SrcAddr == X and udp.SrcPort == P` clause (in `policy_build_filter`); a
   plain port rule would catch mDNS (5353) or QUIC (443).
 - Known limits (be honest in docs/UI): IP-level blocks cannot be bypassed by
   DPI tricks; no Windows service mode (logon task instead - a service would
@@ -443,7 +718,9 @@ CI run before trusting "warning-free".
   VirusTotal (see Status), same as GoodbyeDPI/zapret. Payment protection
   relies on the SNI in the first TLS segment (or, without a name / with an ECH
   public name, on addresses seen in plain DNS answers); with browser DoH and a ClientHello split over two segments it may
-  not apply (not measured yet, docs/SECURITY-REVIEW.md S6).
+  not apply (not measured yet, docs/SECURITY-REVIEW.md S6). IPv6 has only been
+  exercised with synthetic packets (unit tests, fuzzing, `--check-args`), never
+  on a real IPv6 line.
 - The log is rotated at 1 MB on write (`log_write`), not only at start.
 
 ## Status / history
@@ -469,8 +746,9 @@ CI run before trusting "warning-free".
   for the painted pages and a name for the site box (checked with native UIA
   via tests/uia_probe.c); tray icon retried until Explorer accepts it;
   Windows 7 without KB2533623 (syslib.h) and TLS 1.2 for WinHTTP on 7/8.0;
-  clear ARM64 message. Verified elevated with tools/uia_e2e.ps1: selftest
-  PASS, task created/removed, tray icon on the taskbar, clean exit.
+  clear ARM64 message. Verified elevated with tools/uia_e2e.ps1 (since
+  replaced by tools/e2e.ps1): selftest PASS, task created/removed, tray icon on
+  the taskbar, clean exit.
 - v2.0.0: own packet engine - GoodbyeDPI code removed; Shroudly core (MIT)
   for the IPv4 path, own DNS/IPv6/payment/CLI; an independent review found
   8 issues (clean NXDOMAIN dropped in the hybrid race, tlsrec close/reuse,
@@ -494,7 +772,7 @@ CI run before trusting "warning-free".
   Elevated test scripts must stop the app before its engine: killing the
   engine first makes the app start a new one that is orphaned (suspended,
   outside the job) when the app is killed right after.
-- v2.0.2 (this branch `release/v2.0.2`; merge of seven work packages, each
+- v2.0.2 (released 2026-11-14; merge of seven work packages, each
   reviewed independently by a second reviewer before merging): engine
   correctness (large first segments, nameless ClientHello cut, payment
   precedence with ECH public names, never-valid decoy checksum, `--exclude`
@@ -543,10 +821,9 @@ CI run before trusting "warning-free".
     only), the site-check interruption paths, unknown driver error codes, update
     failure/recovery paths (covered without elevation by tests/upd_swap_test.c),
     the download deadline on a throttled line, IPv6, other ISPs, Windows 7/8.1.
-  - Known issue, not fixed: starting a copy that lacks the driver file while
-    "Windows açılışında başlat" is on removes the logon task (`autostart_migrate`
-    -> `sys_install_copy` fails -> task deleted by design), although the task
-    already pointed at an intact Program Files copy.
+  - Known issue (fixed in 2.1.0, see the Logon task rule): starting a copy that
+    lacks the driver file while "Windows açılışında başlat" is on removed the
+    logon task although it already pointed at an intact Program Files copy.
   - Released 2026-11-14 (PR 5 merged as e864d33, tag v2.0.2). The first CI run
     of the reworked workflow failed on two toolchain differences that local
     builds could not show (GCC's -Wmisleading-indentation in
@@ -556,8 +833,8 @@ CI run before trusting "warning-free".
   - Release exe built by CI (GNU ld, msvcrt): x64 1,842,861 bytes, x86
     1,834,600 bytes (v2.0.1 x64: 2,159,187); zips 392,039 (x64) and 438,314
     (x86) bytes. About 0.9 MB of the exe is still a zero-filled `.data` section
-    (objdump: .data 0xdb980, .bss 0xc40) - GNU ld with -fdata-sections; left for
-    a later version.
+    (objdump: .data 0xdb980, .bss 0xc40) - GNU ld with -fdata-sections; removed
+    in 2.1.0 (no `-fdata-sections`; CI prints the sections).
   - Verified with the PUBLISHED files on the developer's machine, elevated:
     `--selftest` of the release exes PASS for x64 (3/3, 155 ms, latency -10 ms)
     and x86 (3/3, 110 ms, -5 ms); the installed v2.0.1 (Program Files copy
@@ -570,6 +847,35 @@ CI run before trusting "warning-free".
     protection on) of both zips and both exes: no threats. VirusTotal was NOT
     checked for this release (its page required a reCAPTCHA); no numbers carried
     over from earlier releases.
+- v2.1.0 (branch `release/v2.1.0`; plan phase 2, docs/IYILESTIRME-PLANI.md; 14
+  work packages merged one at a time, each reviewed by an independent second
+  agent, plus automatic updates, see below): R1 app.c split; U1 UI performance,
+  Esc, banner ranks, window fit; T2 e2e tools and `make VERSION=`; A3 fast
+  start; T1 fuzz/CodeQL/cppcheck/reproducible/attest; P1 probes (DNS id per
+  attempt, parallel block-page learning, wire parser, IDN); L1 learning (ageing,
+  speed order with incumbent, network id, pruning); E5 pure decision core, filter
+  built from consumers, `--check-args`, graceful stop, IPv6 parity; A2
+  cancellable probes and command tickets; E6 hybrid DNS NXDOMAIN hold; A4
+  engine process and logon-task rules; U2 accessibility and keyboard tray; I1
+  wiring (engine start results, cancel event, CI test lists); E4 tlsrec.
+  <!-- AUTO-UPDATE: filled in after the update package merges (status line for the automatic-update package) -->
+  How it was verified (no elevated run yet): unit tests (22) on x64 and x86
+  and under Linux ASan/UBSan, MSVC ASan runs of the Windows-only tests; each
+  package was reviewed by an independent agent (several twice or three times);
+  the E5 engine was compared with the 2.0.2 engine by a differential test with
+  no undeclared difference; the tlsrec path was checked by an end-to-end model
+  with loss and reordering; probes by 40,000 hostile async-WinHTTP rounds (half
+  under ASan); the hybrid-DNS model, the tlsrec header translation and the
+  other parsers by the fuzz harnesses. Window-based checks of the last UI fixes
+  (posted clicks of switches/tabs) were desk-checked only, the "long
+  differential sweep" for tlsrec was deferred, the CI workflows (fuzz, CodeQL,
+  cppcheck, reproducible, attest) had never run when this was written, and the
+  elevated scripts had not been run elevated.
+  Known issues carried: the `bt=` epoch mismatch in the pruning fallback
+  (see Learning); `engine.c`'s `packets` is not comparable with 2.0.2.
+  ELEVATED RESULTS: to be filled in after the elevated run (tools/e2e.ps1,
+  e2e_update.ps1, measure.ps1 numbers, real-line tests, CI results, release
+  exe sizes). Nothing here is measured yet - do not quote numbers before then.
 - Size and memory of the released v2.0.1 (measured 2026-11-14, idle): exe
   2.16 MB, x64 zip about 0.57 MB; app process 16 MB working set / 7 MB private,
   engine process 3 MB / 2 MB (README quotes these; do not quote older figures).
