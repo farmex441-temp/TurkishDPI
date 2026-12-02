@@ -277,7 +277,7 @@ try {
             Page $pg[0]
             $d = Get-UiDump
             Chk ($d -match "Window name='TurkishDPI'") "$($pg[1]) page: window is named TurkishDPI"
-            Chk ($d -notmatch "(Button|Text) name=''") "$($pg[1]) page: no unnamed button or text"
+            Chk ($d -notmatch "(Button|Text|CheckBox|RadioButton) name=''") "$($pg[1]) page: no unnamed button, switch, tab or text"
             Ev ("{0} page: {1} UI elements" -f $pg[1], (($d -split "`n").Count))
             if ($pg[1] -eq 'Settings') {
                 Chk ($d -match 'Windows a') 'settings page offers the "Windows a..." (start with Windows) toggle'
@@ -407,6 +407,9 @@ try {
         Page 'Ayarlar'
         for ($n = 1; $n -le 2; $n++) {
             $want = $(if ($n -eq 1) { -not $had } else { $had })
+            # right after a start the switch is "Windows açılışında başlat: denetleniyor…"
+            # (state not known yet, disabled): wait for the plain name before pressing
+            Chk (Wait-Until { $d = Get-UiDump; ($d -match "CheckBox name='Windows a") -and ($d -notmatch 'denetleniyor') } 20 500) 'autostart switch state known (no "denetleniyor")'
             $rc = Press 'Windows a'
             Chk ($rc -eq 0) "autostart toggle pressed ($n of 2, probe rc $rc)"
             Chk (Wait-Until { [bool](Get-LogonTask) -eq $want } 20 500) "logon task state $(if ($want) { 'present' } else { 'absent' }) within 20 s"
