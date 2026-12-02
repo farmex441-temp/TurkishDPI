@@ -27,10 +27,6 @@ int  targets_score(int *avg_ms);
 int  stop_controller(DWORD wait_ms);
 void apply_pending_payment(int controller_stopped);
 void ui_hide_for_exit(void);
-/* The single-instance mutex, created again (after a rolled-back update, or
- * at start after a hand-over that failed). NULL when it could not be
- * created; *existed: another instance holds it. */
-HANDLE app_instance_mutex(int *existed);
 /* Any thread, advisory (the controller checks again when it pops the
  * command): the controller waits for work - no activity, no command queued,
  * no deferred work, no pending network change, no interrupted start, no
@@ -114,7 +110,14 @@ void update_at_start(int quiet);
 /* Controller: CMD_UPDATE (arg UPD_CMD_*). 0 = the controller must end (the
  * new version runs, or the process is exiting). */
 int  update_command(LONG arg);
-void update_check_request(int user);     /* controller: CMD_UPDATE_CHECK */
+void update_check_request(int how);      /* controller: CMD_UPDATE_CHECK (UPD_CHECK_*) */
+void update_start_thread(void);          /* app_main: the update thread */
+/* exit / uninstall / after a hand-over: no stage write starts any more, the
+ * thread is joined (bounded; g_quit_event must be set) */
+void update_shutdown(DWORD wait_ms);
+/* app_main, before the engine, whatever AutoUpdate says: an install that a
+ * killed process left open is completed or undone (system.c's journal) */
+void update_repair_at_start(void);
 void update_setting_changed(void);       /* controller: after CMD_AUTOUPDATE */
 /* app.c's main: this process was started by an update (handover.h) */
 void update_started_by_handover(const char *from, int confirmed);

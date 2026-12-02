@@ -31,8 +31,12 @@ enum { CMD_NONE, CMD_RESCAN, CMD_SELECT, CMD_AUTO, CMD_PAUSE, CMD_RESUME,
        CMD_TESTSITE, CMD_AUTOSTART, CMD_UPDATE,
        CMD_PAYMENT /* arg: 1 on, 0 off */,
        CMD_CONFLICT_DONE /* internal: quiet start's conflicting-service question answered */,
-       CMD_UPDATE_CHECK  /* ask GitHub now; arg 1: the user asked (also "Yeniden dene") */,
+       CMD_UPDATE_CHECK  /* ask GitHub now; arg UPD_CHECK_* */,
        CMD_AUTOUPDATE    /* arg: 1 on, 0 off ("Otomatik güncelle") */ };
+/* CMD_UPDATE_CHECK's arg: the schedule / the tray's "Güncellemeleri denetle"
+ * (only checks) / the banner's "Yeniden dene" after a failure (in one-click
+ * mode downloads and installs again) */
+enum { UPD_CHECK_AUTO = 0, UPD_CHECK_USER = 1, UPD_CHECK_RETRY = 2 };
 /* CMD_UPDATE's arg */
 enum { UPD_CMD_AUTO = 0,       /* the update thread found a quiet moment           */
        UPD_CMD_USER = 1,       /* "Güncelle" / "Şimdi kur" clicked                  */

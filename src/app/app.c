@@ -469,6 +469,15 @@ static int engine_fatal(void) {
     const wchar_t *msg = msgbuf;
     int app;
     if (e == 0 || e == ENGINE_ERR_FILTER_SYNTAX) return 0;
+    {   /* "confirmed" after an update means the controller runs, not that the
+         * engine works: say so plainly the first time it does not */
+        static int said;
+        if (g_hargs.updated && !said) {
+            said = 1;
+            log_line("update: this version (updated from %s) cannot start its engine (error 0x%08lX)", g_hargs.from,
+                     (unsigned long)e);
+        }
+    }
     app = app_engine_err(e);
     if (app >= 0) {
         /* the text names the cause itself; a " (hata 536871169)" would only
@@ -650,6 +659,9 @@ void app_uninstall(void) {
     ui_hide_for_exit();
     log_line("uninstall: window hidden, stopping");
     apply_pending_payment(stop_controller(30000));   /* moot: the ini is removed below */
+    /* no stage write may run while the data folder (and its update\
+     * subfolder) is deleted below with the handle-based helpers */
+    update_shutdown(10000);
     engine_stop();
     run_hidden(L"schtasks.exe", L"/Delete /F /TN \"TurkishDPI\"");
     sys_uninstall(g_dir);
@@ -2289,7 +2301,7 @@ static DWORD WINAPI controller(LPVOID unused) {
                               if (!update_command(arg) || g_quitting) return 0;
                               break;
             case CMD_UPDATE_CHECK:
-                              update_check_request(arg != 0);
+                              update_check_request((int)arg);
                               if (interrupted) finish_interrupted_scan();
                               break;
             case CMD_AUTOUPDATE:
@@ -2558,6 +2570,7 @@ void app_exit(void) {
     ui_hide_for_exit();
     log_line("exit: window hidden, stopping");
     apply_pending_payment(stop_controller(5000));
+    update_shutdown(3000);
     engine_stop();
     probe_flush_dns_cache();
     log_line("exit");
@@ -2599,12 +2612,6 @@ static HANDLE instance_mutex(void) {
     if (sd) LocalFree(sd);
     FreeSid(admins);
     DeleteBoundaryDescriptor(boundary);
-    return m;
-}
-
-HANDLE app_instance_mutex(int *existed) {
-    HANDLE m = instance_mutex();
-    *existed = m && GetLastError() == ERROR_ALREADY_EXISTS;
     return m;
 }
 
@@ -2666,13 +2673,24 @@ static HWND find_running_window(DWORD *pid_out) {
 }
 
 static int app_main(int quiet) {
-    HANDLE mtx, t;
+    HANDLE mtx;
     MSG m;
     WSADATA wsa;
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION jl;
     wchar_t *pd = NULL;
 
-    mtx = g_mutex = instance_mutex();
+    /* Started by an update: the previous version hands its single-instance
+     * mutex over (inherited, validated: an inherited Mutant handle) - the name
+     * never disappears, so no other start can slip in between. Otherwise
+     * (or when the handle is not valid) as always. */
+    mtx = NULL;
+    if (g_hargs.updated && g_hargs.has_mutex && !g_selftest) mtx = handover_adopt_mutex(g_hargs.mutex);
+    if (mtx) {
+        g_mutex = mtx;
+        SetLastError(0);
+    } else {
+        mtx = g_mutex = instance_mutex();
+    }
     if (!mtx) {
         if (!quiet)
             MessageBoxW(NULL, L"TurkishDPI başlatılamadı: tek örnek kilidi oluşturulamadı.",
@@ -2766,11 +2784,14 @@ static int app_main(int quiet) {
      * moment: no engine, no window). Never in --selftest, never right
      * after an update (that one was just installed). */
     update_init();
+    update_repair_at_start();
     if (!g_selftest && !g_hargs.updated) update_at_start(quiet);
 
-    /* after an update the question must not hold up the confirmation the
-     * previous version waits for: asked from its own thread */
-    if (!g_selftest) check_conflicts_at_start(quiet || g_hargs.updated);
+    /* After an update the previous instance ran with whatever the user
+     * answered about a conflicting service: not asked again by the new one
+     * (at a random moment, on top) - it starts as the previous one ran. */
+    if (g_hargs.updated) log_line("start: conflicting-service check skipped (started by an update)");
+    else if (!g_selftest) check_conflicts_at_start(quiet);
     /* an automated run must never wait on a message box */
     if (g_selftest) ui_set_unattended(1);
     if (!ui_init(GetModuleHandleW(NULL))) {
@@ -2782,8 +2803,7 @@ static int app_main(int quiet) {
     g_controller = CreateThread(NULL, 256 * 1024, controller, NULL, STACK_SIZE_PARAM_IS_A_RESERVATION,
                                 &g_controller_id);
     if (!g_selftest) {   /* clean-up after an update, then the update check */
-        t = CreateThread(NULL, 64 * 1024, update_thread, NULL, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
-        if (t) CloseHandle(t);
+        update_start_thread();
     }
 
     while (GetMessageW(&m, NULL, 0, 0) > 0) {

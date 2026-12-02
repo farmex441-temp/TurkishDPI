@@ -655,7 +655,8 @@ static void banner_name(const ui_state_t *st, int kind, wchar_t *buf, int n) {
                         : kind == 1 && st->update_state == UPD_UI_FAILED
                               ? L"Yeniden dene: güncellemeyi yeniden denetler ve indirir"
                         : kind == 1 && st->update_state == UPD_UI_STAGED
-                              ? L"Şimdi kur: güncellemeyi şimdi kurar, TurkishDPI birkaç saniyede yeniden başlar"
+                              ? L"Şimdi kur: güncellemeyi şimdi kurar, TurkishDPI birkaç saniyede yeniden başlar; "
+                                L"basılmazsa bilgisayar kilitliyken ya da sonraki açılışta kurulur"
                         : kind == 1 && st->update_state == UPD_UI_OFFER
                               ? L"Güncelle: yeni sürümü indirip kurar, sonra yeniden başlar"
                         : L"";
@@ -2401,7 +2402,7 @@ static void do_click(int id) {
             /* offered / staged: install (one-click mode downloads first);
              * failed: check and download again - never a browser. want =
              * the state the click starts from: the item ends when it changes */
-            unsigned t = st.update_state == UPD_UI_FAILED ? ui_post(CMD_UPDATE_CHECK, 1)
+            unsigned t = st.update_state == UPD_UI_FAILED ? ui_post(CMD_UPDATE_CHECK, UPD_CHECK_RETRY)
                                                           : ui_post(CMD_UPDATE, UPD_CMD_USER);
             if (t) { pend_start(&g_pend_update, st.update_state, t); update_controls(); }
             return;
@@ -2520,7 +2521,7 @@ static void command(int id) {
     /* only for files the user has to replace by hand (wrong WinDivert
      * files); updates themselves never open a browser */
     case IDM_DOWNLOAD_PAGE: app_open_url(TURKISHDPI_RELEASES_URL); break;
-    case IDM_CHECK_UPDATE:  ui_post(CMD_UPDATE_CHECK, 1); break;
+    case IDM_CHECK_UPDATE:  ui_post(CMD_UPDATE_CHECK, UPD_CHECK_USER); break;   /* only checks */
     case IDM_PROXY:
         if (MessageBoxW(g_wnd, L"Windows'un proxy ayarı bu bilgisayarda artık çalışmayan bir programı "
                                L"gösteriyor (eski bir DPI/proxy aracı). Bu yüzden bazı programlar internete "
