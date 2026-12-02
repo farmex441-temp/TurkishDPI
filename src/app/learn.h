@@ -124,8 +124,11 @@ int learn_prune_pick(const int *used_day, const unsigned char *keep, int n, int 
                      unsigned char *drop);
 
 /* Last-use day of a section for pruning, from its stored u (0 = missing) or,
- * for a v2.0.2 section without u, from app.c's bt= (Unix seconds of the last
- * block-page learning there, 0 = missing). Without either, or with a damaged
+ * for a v2.0.2 section without u, from bt= (bt_secs: UNIX seconds of the last
+ * block-page learning there, 0 = missing). KNOWN ISSUE: app.c writes bt= as
+ * seconds since 1601 (FILETIME / 10^7) and smart.c passes it on unconverted,
+ * so such a value reads as a day far in the future and this fallback never
+ * matches (the section is stamped with today instead). Without either, or with a damaged
  * or future u, it is today and *stamp is set: the caller writes u = today and
  * does not drop the section in this run, so it ages from the day pruning
  * first saw it (a v2.0.2 section is never "oldest" just for having no u). */

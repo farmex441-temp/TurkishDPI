@@ -1,5 +1,10 @@
 /*
- * TurkishDPI - shared state between the controller thread and the UI.
+ * TurkishDPI - shared state between the controller thread and the UI: the
+ * UI <-> controller contract (g_ui, commands, tickets). What the app's own
+ * modules share with each other (engine process, log, config, autostart,
+ * update, selftest) is in app_int.h. Where the declarations below are
+ * defined: app.c (controller, state, exit, post_cmd), autostart.c, update.c,
+ * ui.c, smart.c.
  */
 #ifndef TURKISHDPI_APP_H
 #define TURKISHDPI_APP_H
@@ -72,7 +77,8 @@ typedef struct {
     unsigned cmd_done;
 } ui_state_t;
 
-/* app.c (autostart_enabled/autostart_set: autostart.c, app_update_done: update.c) */
+/* app.c (autostart_enabled/autostart_set: autostart.c, app_update_done: update.c;
+ * autostart_enabled() is 1 (task exists), 0 (not) or -1 (not known yet): test == 1) */
 extern CRITICAL_SECTION g_lock;
 extern ui_state_t g_ui;
 extern int g_auto, g_preset, g_paused, g_payment_protect;

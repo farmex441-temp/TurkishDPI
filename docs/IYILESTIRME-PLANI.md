@@ -118,6 +118,33 @@ Sıra: E1, E2, E3, C1, D1 paralel. A1 ve S1 ayrı dosyalarda paralel; S1'in `app
 | **T1** Test altyapısı | Sonnet | Ayrıştırıcılar için fuzz, CodeQL/cppcheck, derleme kanıtı (attestation), yinelenebilir derleme. |
 | **T2** Tekrarlanabilir uçtan uca testler | Sonnet | Güncelleme testini `tools/` altına al (`make VERSION=…`), testler hata kodu döndürsün. |
 
+**Aşama 2 durumu (`release/v2.1.0` dalı; her paket kendi dalında yapıldı, bağımsız bir ajanca incelendi ve sırayla birleştirildi).** "Birleşti" sütunu birleştirme işleminin kısa özeti; elevated (yönetici izinli) denemeler ve CI sonuçları bu tabloya henüz girmedi.
+
+| Paket | Birleşme | Durum / açık kalan |
+|---|---|---|
+| R1 `app.c`'yi böl | `a01f965` | Birleşti; davranış değişmedi |
+| U1 Arayüz performansı | `2888eba` | Birleşti; birleşme notundaki açık maddeler: komut biletleri (A2 ve U2 ile geldi), devre dışı şeridin ekran okuyucu yansıması (U2), yalnız çalışma alanı değişince konum sıkıştırma yok (kodda `user_move` ayrımı var; ayrıca denenmedi) |
+| T2 Uçtan uca araçlar | `8d34cf5` | Birleşti; betikler henüz yönetici izniyle çalıştırılmadı |
+| A3 Hızlı başlangıç | `6446066` | Birleşti; birleşme notundaki üç açık madde: başlangıç öncesi kontrol turlarının tekrarı ve bekleyen ağ değişiminde ertelenen DNS adımı kodda karşılanmış görünüyor; üçüncüsü (aynı uyanışta gelen komutla kaybolan ağ değişimi, önceden var olan) doğrulanmadı |
+| T1 Test altyapısı | `9a5b45d` | Birleşti; CI bölümleri ilk çalıştırmaya kadar doğrulanmadı |
+| P1 Yoklama | `889b4b4` | Birleşti; `probe_normalize_host` sonradan site testine bağlandı |
+| L1 Öğrenme | `49d3941` | Birleşti; `smart_set_winner` denetleyiciden çağrılıyor (inceleme bulgusu N1 kapandı) |
+| E5 Motor karar çekirdeği | `6faba22` | Birleşti; 2.0.2 motoruyla farklılık testi; IP uzunluk alanı yakalamayı aşan segmentin çevirimi E4'e bırakılmıştı |
+| A2 İptal edilebilir yoklama | `fc0b4e9` | Birleşti; motor başlatmanın iptal olayı A4 sonrası I1'de bağlandı |
+| A4 Motor işleminin başlatılması | `10af650` | Birleşti; entegrasyon açıkları I1'de kapandı |
+| U2 Erişilebilirlik | `8f8ed0f` | Birleşti; son düzeltmenin (anahtar/sekme tıklamalarının gönderilmesi) pencereli denemesi ertelendi |
+| E4 TLS kaydı bölme | `e5ff0d8` | Birleşti; uzun farklılık taraması ertelendi |
+
+**Plana eklenenler (planda yoktu):**
+
+| İş | Birleşme | İçerik |
+|---|---|---|
+| E6 Hibrit DNS NXDOMAIN tutma | `9c469f9` | Temiz çözücünün NXDOMAIN'i sorulan çözücü için kısa süre tutulur (VPN/şirket adları); `dns_add_block_ip` dönüş değerleri |
+| I1 Bağlama (wiring) | `568fdce` | Motor başlatma sonuçları ve iptal olayı denetleyicide, CI test listeleri |
+| Otomatik güncelleme | birleşmedi | <!-- AUTO-UPDATE: filled in after the update package merges (status row of the automatic-update package) --> |
+
+**Aşama 3'e kayanlar:** IPv6 için TLS kaydı bölme (şimdilik yalnızca IPv4), Pi-hole / `0.0.0.0` kararı (yerel bir çözücünün verdiği `0.0.0.0` bugün her çözücü için sahte sayılır), temiz çözücü yanıt vermezken NXDOMAIN davranışı, sessizlik kuralının sorgu türüne göre ayrılması, E4'ün uzun farklılık taraması, A3'ün açık kalan denetleyici maddeleri.
+
 ### Aşama 3 — v2.2.0: diğer sağlayıcılar
 
 Bu aşamadaki teknikler yalnız Türk Telekom hattında denenebilir. Diğer hatlarda işe yarayıp yaramadığını kullanıcı raporlarından öğreneceğiz; bu yüzden ilk iş rapor aracı.

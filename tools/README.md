@@ -11,6 +11,7 @@ prerequisites, usage, what it changes and how it restores it).
 | `measure.ps1` | admin | Numbers of the plan's targets table (start -> decision, pause/exit response during the scan, diverted packets per connection on preset 0, selftest latency) as a text table + JSON (same name, `.json`); `-CompareWith` another run's JSON. |
 | `msvc_check.ps1` | none | Compiles all sources with MSVC and runs every unit test under ASan; the test list is read from `.github/scripts/build-tests.sh`. Visual Studio is found with `vswhere`. |
 | `e2e_common.ps1` | - | Shared helpers (dot-sourced by the three scripts above). |
+| `e2e_helpers_test.ps1` | none | Checks the helpers of `e2e_common.ps1` (hash-checked restore, log reading across a rotation, task XML normalisation, process ownership by path, step-name and `-Out` validation, protected-folder detection, download URL guard) in a temp folder; exit code 1 on a failure. Run it after changing the helpers. |
 | `ui_shots.ps1`, `make_icons.py`, `bmp_to_png.py` | - | UI screenshots and icons (see the file headers). |
 
 `uia_e2e.ps1` (older UI check) was folded into `e2e.ps1` (steps `ui-pages`,
