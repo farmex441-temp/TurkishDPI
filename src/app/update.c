@@ -44,7 +44,7 @@ static volatile LONG g_upd_req;           /* REQ_* bits */
 #define REQ_DOWNLOAD 2                    /* download + install (a click, one-click) */
 #define REQ_SETTING  4                    /* "Otomatik güncelle" changed             */
 static volatile LONG g_staged_tick;       /* GetTickCount() when staged, 0 none      */
-static int g_fails;                       /* update thread: consecutive failures    */
+static volatile LONG g_fails;              /* consecutive failures (update thread; the controller adds install failures) */
 
 static unsigned long long unix_now(void) {
     FILETIME ft;
@@ -160,8 +160,8 @@ static void check_and_stage(int user, int install_after) {
         ini_set_str(L"UpdateLastCheck", b);   /* last attempt, whatever came of it */
     }
     if (r < 0) {
-        g_fails++;
-        log_line("update: check failed (%d in a row)", g_fails);
+        InterlockedIncrement(&g_fails);
+        log_line("update: check failed (%d in a row)", (int)g_fails);
         /* a staged update stays offered: the check does not matter for it */
         if (g_staged_tick && !install_after) {
             if (user) {
@@ -170,7 +170,7 @@ static void check_and_stage(int user, int install_after) {
             }
             return;
         }
-        if (updplan_show_failure(user || install_after, g_fails))
+        if (updplan_show_failure(user || install_after, (int)g_fails))
             ui_failed(NULL, L"Güncellemeler denetlenemedi");
         return;
     }
@@ -179,7 +179,7 @@ static void check_and_stage(int user, int install_after) {
     LeaveCriticalSection(&g_lock);
     if (r == 0) {
         int stale;
-        g_fails = 0;
+        InterlockedExchange(&g_fails, 0);
         log_line("update: up to date");
         EnterCriticalSection(&g_lock);
         stale = g_ui.update_state == UPD_UI_FAILED || g_ui.update_state == UPD_UI_BUSY;
@@ -207,7 +207,7 @@ static void check_and_stage(int user, int install_after) {
     }
     if (!g_auto_update && !install_after) {           /* one-click mode: offer it */
         log_line("update: %s available", tag_a);
-        g_fails = 0;
+        InterlockedExchange(&g_fails, 0);
         ui_update(tag, UPD_UI_OFFER, L"");
         return;
     }
@@ -217,9 +217,9 @@ static void check_and_stage(int user, int install_after) {
         if (install_after) ui_update(tag, UPD_UI_BUSY, L"");
         log_line("update: downloading %s", tag_a);
         if (!sys_update_stage(tag, g_stage_dir, &why)) {
-            g_fails++;
-            log_line("update: failed (%s) (%d in a row)", why, g_fails);
-            if (updplan_show_failure(user || install_after, g_fails))
+            InterlockedIncrement(&g_fails);
+            log_line("update: failed (%s) (%d in a row)", why, (int)g_fails);
+            if (updplan_show_failure(user || install_after, (int)g_fails))
                 ui_failed(tag, strncmp(why, "download", 8) ? L"Güncelleme doğrulanamadı" : L"Güncelleme indirilemedi");
             else if (install_after)
                 ui_update(tag, UPD_UI_OFFER, L"");
@@ -227,7 +227,7 @@ static void check_and_stage(int user, int install_after) {
         }
         log_line("update: %s downloaded, verified and staged", tag_a);
     }
-    g_fails = 0;
+    InterlockedExchange(&g_fails, 0);
     InterlockedExchange(&g_staged_tick, (LONG)(GetTickCount() | 1));
     ui_ready(tag);
     if (install_after) post_cmd(CMD_UPDATE, UPD_CMD_STAGED);
@@ -275,7 +275,7 @@ DWORD WINAPI update_thread(LPVOID u) {
         LONG req;
         int periodic = ini_int(L"CheckUpdates", 1) != 0;
         int user_check, setting_check = 0;
-        next = updplan_next_check(now, last, g_fails, rnd);
+        next = updplan_next_check(now, last, (int)g_fails, rnd);
         if (next < first) next = first;
         if (periodic) wait = next <= now ? 0 : next - now > 3600 ? 3600000u : (DWORD)((next - now) * 1000u);
         if (g_staged_tick && g_auto_update && wait > 60000) wait = 60000;   /* look for a quiet moment */
@@ -325,6 +325,14 @@ void update_check_request(int user) {
         wcscpy(tag, g_ui.update_tag);
         LeaveCriticalSection(&g_lock);
         ui_update(tag[0] ? tag : L"-", UPD_UI_BUSY, L"");
+        /* one-click mode, a known release ("Yeniden dene" after a failed
+         * download or install): download and install again, as the first
+         * click did */
+        if (!g_auto_update && tag[0] && wcscmp(tag, L"-")) {
+            log_line("update: retry requested");
+            wake(REQ_DOWNLOAD);
+            return;
+        }
         log_line("update: check requested");
     }
     wake(REQ_CHECK);
@@ -493,8 +501,8 @@ static int install_now(int user) {
         if (r == -1) remember_failed(tag);
         InterlockedExchange(&g_staged_tick, 0);
         sys_update_unstage(g_stage_dir);
-        g_fails++;
-        if (updplan_show_failure(user, g_fails) || r == -1) ui_failed(tag, L"Güncelleme kurulamadı");
+        InterlockedIncrement(&g_fails);
+        if (updplan_show_failure(user, (int)g_fails) || r == -1) ui_failed(tag, L"Güncelleme kurulamadı");
         else ui_update_clear();
     }
     app_protection_restart();
