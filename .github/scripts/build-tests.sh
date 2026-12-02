@@ -65,6 +65,7 @@ presets_test|tests/presets_test.c src/engine/engine_args.c src/engine/policy.c s
 engproc_test|tests/engproc_test.c|-Isrc/app -Isrc/engine|-ladvapi32
 pfcopy_test|tests/pfcopy_test.c src/app/updpkg.c|-DUPD_TEST -Isrc/app -Isrc/engine -Itests|-ladvapi32 -lshell32 -lole32 -luuid -lws2_32
 tray_test|tests/tray_test.c|-Isrc/app|-
+updplan_test|tests/updplan_test.c src/app/updplan.c src/app/updpkg.c|-Isrc/app|-
 "
 
 mkdir -p "$OUT"

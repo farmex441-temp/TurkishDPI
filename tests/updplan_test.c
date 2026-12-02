@@ -1,0 +1,323 @@
+/* MSVC: /Isrc/app tests/updplan_test.c src/app/updplan.c src/app/updpkg.c */
+/*
+ * Tests the automatic updater's pure decisions (src/app/updplan.c):
+ *   - schedule: every failure count, the jitter range and its ends, the
+ *     clock going back, a never-run check;
+ *   - install moment: EVERY combination of the facts over their interesting
+ *     values (boundaries of the idle/overdue thresholds, every QUNS value and
+ *     unknown ones) against a table written here from the rules as stated in
+ *     updplan.h, independently of the code;
+ *   - failed-tag memory and failure display;
+ *   - manifest: round trip, a list of malformed files, every one-byte change,
+ *     deletion and truncation of a valid manifest (no crash; whatever parses
+ *     writes back to exactly the same text - one canonical form);
+ *   - WinDivert swap plan: every combination of zip contents x folder state x
+ *     needed driver.
+ */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "updplan.h"
+#include "updpkg.h"
+
+static int fails, checks;
+#define CHECK(c, ...) do { checks++; if (!(c)) { fails++; if (fails < 40) { printf("FAIL %s:%d: ", __FILE__, __LINE__); printf(__VA_ARGS__); printf("\n"); } } } while (0)
+
+/* ---------- schedule ---------- */
+static void test_schedule(void) {
+    static const uint32_t rnds[] = { 0, 1, 2, 1799, 1800, 3600, 3601, 0x7FFFFFFFu, 0xFFFFFFFFu, 12345678u };
+    for (int f = -2; f <= 6; f++) {
+        uint64_t base = f <= 0 ? 6u * 3600u : f == 1 ? 3600u : f == 2 ? 6u * 3600u : 24u * 3600u;
+        uint64_t j = base / 12, lo = ~(uint64_t)0, hi = 0;
+        for (size_t i = 0; i < sizeof(rnds) / sizeof(rnds[0]); i++) {
+            uint64_t w = updplan_wait_s(f, rnds[i]);
+            CHECK(w >= base - j && w <= base + j, "fails %d rnd %u wait %lu", f, rnds[i], (unsigned long)w);
+        }
+        /* every value of the range is reachable and its ends are hit */
+        for (uint32_t r = 0; r < 2 * j + 1; r++) {
+            uint64_t w = updplan_wait_s(f, r);
+            if (w < lo) lo = w;
+            if (w > hi) hi = w;
+        }
+        CHECK(lo == base - j && hi == base + j, "fails %d range %lu..%lu", f, (unsigned long)lo,
+              (unsigned long)hi);
+    }
+    CHECK(updplan_wait_s(0, 1800) == 6u * 3600u, "no jitter in the middle");
+    /* next check */
+    CHECK(updplan_next_check(1000, 0, 0, 0) == 1000, "never checked: now");
+    CHECK(updplan_next_check(1000, 2000, 0, 0) == 1000, "last in the future: now");
+    CHECK(updplan_next_check(100000, 1, 0, 1800) == 100000, "overdue: now");
+    CHECK(updplan_next_check(1000000, 999000, 0, 1800) == 999000 + 6u * 3600u, "6 h after");
+    CHECK(updplan_next_check(1000000, 999000, 1, 300) == 999000 + 3600u, "1 h after one failure");
+    CHECK(updplan_next_check(1000000, 999000, 2, 1800) == 999000 + 6u * 3600u, "6 h after two");
+    CHECK(updplan_next_check(1000000, 999000, 3, 7200) == 999000 + 24u * 3600u, "24 h after three");
+    CHECK(updplan_next_check(1000000, 999000, 9, 7200) == 999000 + 24u * 3600u, "24 h after many");
+    CHECK(updplan_next_check(1000000, 1000000, 0, 0) == 1000000 + 6u * 3600u - 1800u, "earliest end");
+}
+
+/* ---------- moment ---------- */
+static int expect_moment(const updplan_facts_t *f) {
+    int fs = f->quns == 2 || f->quns == 3 || f->quns == 4 || f->quns == 7;
+    if (f->conflict_hold) return UPDPLAN_WAIT_BUSY;
+    if (f->user_asked) return UPDPLAN_INSTALL;
+    if (!f->auto_mode) return UPDPLAN_WAIT_OFF;
+    if (f->controller_busy) return UPDPLAN_WAIT_BUSY;
+    if (fs) return UPDPLAN_WAIT_FULLSCREEN;
+    if (f->window_in_use) return UPDPLAN_WAIT_WINDOW;
+    if (f->quns == 1) return UPDPLAN_INSTALL;
+    if (f->idle_ms >= 600000u) return UPDPLAN_INSTALL;
+    if (f->staged_ms >= 86400000u && f->idle_ms >= 60000u) return UPDPLAN_INSTALL;
+    return UPDPLAN_WAIT_ACTIVE;
+}
+
+static void test_moment(void) {
+    static const int qv[] = { -1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 99 };
+    static const uint32_t idle[] = { 0, 59999u, 60000u, 60001u, 599999u, 600000u, 600001u, 0xFFFFFFFFu };
+    static const uint32_t staged[] = { 0, 86399999u, 86400000u, 86400001u, 0xFFFFFFFFu };
+    int n = 0, installs = 0, gaming_installs = 0;
+    for (int a = 0; a < 2; a++)
+    for (int u = 0; u < 2; u++)
+    for (int b = 0; b < 2; b++)
+    for (int c = 0; c < 2; c++)
+    for (size_t q = 0; q < sizeof(qv) / sizeof(qv[0]); q++)
+    for (int w = 0; w < 2; w++)
+    for (size_t i = 0; i < sizeof(idle) / sizeof(idle[0]); i++)
+    for (size_t s = 0; s < sizeof(staged) / sizeof(staged[0]); s++) {
+        updplan_facts_t f;
+        int got, want;
+        f.auto_mode = a; f.user_asked = u; f.controller_busy = b; f.conflict_hold = c;
+        f.quns = qv[q]; f.window_in_use = w; f.idle_ms = idle[i]; f.staged_ms = staged[s];
+        got = updplan_moment(&f);
+        want = expect_moment(&f);
+        n++;
+        CHECK(got == want, "a%d u%d b%d c%d q%d w%d idle %u staged %u: got %s want %s", a, u, b, c, qv[q], w,
+              idle[i], staged[s], updplan_moment_name(got), updplan_moment_name(want));
+        if (got == UPDPLAN_INSTALL) {
+            installs++;
+            /* the promise to a player: never without a click during a game */
+            if (!u && (qv[q] == 2 || qv[q] == 3 || qv[q] == 4 || qv[q] == 7)) gaming_installs++;
+            CHECK(!c, "never with the conflict question open");
+            CHECK(u || !b, "never while the controller works (unless clicked)");
+            CHECK(u || !w, "never while the window is in use (unless clicked)");
+            CHECK(u || a, "never automatically with the switch off");
+        }
+    }
+    CHECK(gaming_installs == 0, "full-screen installs: %d", gaming_installs);
+    CHECK(installs > 0 && n == 2 * 2 * 2 * 2 * 11 * 2 * 8 * 5, "coverage %d/%d", installs, n);
+    for (int m = 0; m <= UPDPLAN_WAIT_ACTIVE; m++) CHECK(strcmp(updplan_moment_name(m), "?"), "name %d", m);
+    CHECK(!strcmp(updplan_moment_name(42), "?"), "unknown name");
+}
+
+/* ---------- failures, failed tag ---------- */
+static void test_tags(void) {
+    for (int u = 0; u < 2; u++)
+        for (int f = -1; f < 6; f++)
+            CHECK(updplan_show_failure(u, f) == (f > 0 && (u || f >= 3)), "show u%d f%d", u, f);
+    CHECK(updplan_tag_allowed("v2.1.1", ""), "no failed tag");
+    CHECK(updplan_tag_allowed("v2.1.1", NULL), "NULL failed tag");
+    CHECK(!updplan_tag_allowed("v2.1.1", "v2.1.1"), "the failed one");
+    CHECK(updplan_tag_allowed("v2.1.2", "v2.1.1"), "a newer one");
+    CHECK(updplan_tag_allowed("v2.1.0", "v2.1.1"), "another one");
+    CHECK(updplan_tag_allowed("v2.1.1", "garbage"), "garbage failed tag ignored");
+    CHECK(!updplan_tag_allowed("v2.1.1-rc1", ""), "pre-release never");
+    CHECK(!updplan_tag_allowed("", ""), "empty tag never");
+    CHECK(!updplan_failed_cleared("v2.1.1", ""), "nothing to clear");
+    CHECK(!updplan_failed_cleared("v2.1.1", "v2.1.1"), "same: kept");
+    CHECK(!updplan_failed_cleared("v2.1.0", "v2.1.1"), "older: kept");
+    CHECK(updplan_failed_cleared("v2.1.2", "v2.1.1"), "newer: cleared");
+    CHECK(updplan_failed_cleared("v3.0.0", "v2.9.9"), "major: cleared");
+    CHECK(updplan_failed_cleared("v2.1.0", "x"), "garbage: cleared");
+    CHECK(!updplan_failed_cleared("bad", "v2.1.1"), "bad latest: kept");
+    CHECK(updplan_item_index("TurkishDPI.exe") == 0 && updplan_item_index("turkishdpi.EXE") == 0, "exe index");
+    CHECK(updplan_item_index("WinDivert64.sys") == UPDPLAN_IDX_SYS64 && updplan_item_index("WinDivert32.sys") ==
+          UPDPLAN_IDX_SYS32 && updplan_item_index("WinDivert.dll") == UPDPLAN_IDX_DLL, "WinDivert indices");
+    CHECK(updplan_item_index("WinDivert64.sy") < 0 && updplan_item_index("WinDivert64.sysx") < 0 &&
+          updplan_item_index("") < 0, "near misses");
+    for (int i = 0; i < UPDPLAN_NITEMS; i++)
+        CHECK(UPDPLAN_ITEMS[i].kind == (i == 0 ? UPDPLAN_EXE : i <= 3 ? UPDPLAN_WINDIVERT : UPDPLAN_TEXT), "kind %d", i);
+}
+
+/* ---------- manifest ---------- */
+static void sample(updplan_manifest_t *m, int with_wd) {
+    memset(m, 0, sizeof(*m));
+    strcpy(m->tag, "v2.1.1");
+    for (int i = 0; i < UPDPLAN_NITEMS; i++) {
+        if (!with_wd && UPDPLAN_ITEMS[i].kind == UPDPLAN_WINDIVERT) continue;
+        if (i == UPDPLAN_IDX_SYS32) continue;
+        m->have[i] = 1;
+        m->size[i] = (uint32_t)(1000 * (i + 1) + 7);
+        for (int j = 0; j < 32; j++) m->sha[i][j] = (unsigned char)(i * 31 + j * 7);
+    }
+}
+
+static int parse_str(const char *s, updplan_manifest_t *m) { return updplan_manifest_parse(s, strlen(s), m); }
+
+static void test_manifest(void) {
+    updplan_manifest_t m, p;
+    char buf[UPDPLAN_MANIFEST_MAX], again[UPDPLAN_MANIFEST_MAX];
+    size_t n, n2;
+    static const char *H = "TurkishDPI staged update 1\n";
+    static const char *SHA = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
+    char t[512];
+
+    sample(&m, 1);
+    n = updplan_manifest_write(&m, buf, sizeof(buf));
+    CHECK(n > 0 && n == strlen(buf), "written");
+    CHECK(updplan_manifest_parse(buf, n, &p) && updplan_manifest_equal(&m, &p), "round trip");
+    CHECK(!updplan_manifest_write(&m, buf, n), "one byte short (no room for the terminator)");
+    CHECK(updplan_manifest_write(&m, buf, n + 1) == n, "exact room");
+    sample(&m, 0);
+    n = updplan_manifest_write(&m, buf, sizeof(buf));
+    CHECK(updplan_manifest_parse(buf, n, &p) && updplan_manifest_equal(&m, &p) && !p.have[1], "without WinDivert");
+    /* equality */
+    sample(&m, 1); p = m; CHECK(updplan_manifest_equal(&m, &p), "equal");
+    p.sha[2][31] ^= 1; CHECK(!updplan_manifest_equal(&m, &p), "sha differs");
+    p = m; p.size[0]++; CHECK(!updplan_manifest_equal(&m, &p), "size differs");
+    p = m; p.have[3] = 1; CHECK(!updplan_manifest_equal(&m, &p), "file set differs");
+    p = m; strcpy(p.tag, "v2.1.2"); CHECK(!updplan_manifest_equal(&m, &p), "tag differs");
+    /* invalid manifests are not written */
+    sample(&m, 1); m.have[0] = 0; CHECK(!updplan_manifest_write(&m, buf, sizeof(buf)), "no exe");
+    sample(&m, 1); strcpy(m.tag, "v2.1"); CHECK(!updplan_manifest_write(&m, buf, sizeof(buf)), "bad tag");
+    sample(&m, 1); m.size[1] = 0; CHECK(!updplan_manifest_write(&m, buf, sizeof(buf)), "size 0");
+    sample(&m, 1); m.size[1] = UPD_MAX_ENTRY + 1; CHECK(!updplan_manifest_write(&m, buf, sizeof(buf)), "too large");
+
+    /* hand-written cases */
+    snprintf(t, sizeof(t), "%stag v2.1.1\nfile TurkishDPI.exe 5 %s\nend\n", H, SHA);
+    CHECK(parse_str(t, &p) && p.size[0] == 5 && p.sha[0][1] == 0x11, "minimal");
+    {
+        static const char *bad[] = {
+            "%stag v2.1.1\nfile TurkishDPI.exe 5 %s\nend",                 /* no final newline */
+            "%stag v2.1.1\nfile TurkishDPI.exe 5 %s\nend\nx",              /* data after end */
+            "%stag v2.1.1\nfile TurkishDPI.exe 5 %s\nend\n\n",             /* empty line after end */
+            "%stag v2.1.1\nfile TurkishDPI.exe 5 %s\n",                    /* no end */
+            "%stag v2.1.1\nfile LICENSE 5 %s\nend\n",                      /* no exe */
+            "%stag v2.1.1-rc1\nfile TurkishDPI.exe 5 %s\nend\n",           /* pre-release */
+            "%stag  v2.1.1\nfile TurkishDPI.exe 5 %s\nend\n",              /* two spaces */
+            "%stag v2.1.1\r\nfile TurkishDPI.exe 5 %s\nend\n",             /* CRLF */
+            "%stag v2.1.1\nfile TurkishDPI.exe 5 %s\r\nend\n",
+            "%stag v2.1.1\nfile turkishdpi.exe 5 %s\nend\n",               /* name not exact */
+            "%stag v2.1.1\nfile evil.exe 5 %s\nend\n",
+            "%stag v2.1.1\nfile ..\\TurkishDPI.exe 5 %s\nend\n",
+            "%stag v2.1.1\nfile TurkishDPI.exe 0 %s\nend\n",               /* size 0 */
+            "%stag v2.1.1\nfile TurkishDPI.exe 05 %s\nend\n",              /* leading zero */
+            "%stag v2.1.1\nfile TurkishDPI.exe -5 %s\nend\n",
+            "%stag v2.1.1\nfile TurkishDPI.exe 33554433 %s\nend\n",        /* > UPD_MAX_ENTRY */
+            "%stag v2.1.1\nfile TurkishDPI.exe 1234567890 %s\nend\n",
+            "%stag v2.1.1\nfile TurkishDPI.exe 5  %s\nend\n",
+            "%stag v2.1.1\nfile TurkishDPI.exe 5 %sa\nend\n",              /* 65 hex */
+            "%stag v2.1.1\nfile TurkishDPI.exe 5\nend\n%s",
+            "%stag v2.1.1\nfile TurkishDPI.exe %s\nend\n",
+            "%stag v2.1.1\nfile TurkishDPI.exe 5 %s\nfile TurkishDPI.exe 5 %s\nend\n",   /* twice */
+            "%stag v2.1.1\nFILE TurkishDPI.exe 5 %s\nend\n",
+            "%sfile TurkishDPI.exe 5 %s\nend\n",                           /* no tag */
+            "TurkishDPI staged update 2\ntag v2.1.1\nfile TurkishDPI.exe 5 %s\nend\n%s",
+            "%stag v2.1.1\nfile TurkishDPI.exe 5 %s\nEND\n",
+            "%stag v2.1.1\nfile TurkishDPI.exe 5 %s\nend \n",
+        };
+        for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+            if (!strncmp(bad[i], "Turk", 4)) snprintf(t, sizeof(t), bad[i], SHA, "");
+            else snprintf(t, sizeof(t), bad[i], H, SHA, SHA);
+            CHECK(!parse_str(t, &p), "bad manifest %lu accepted: %s", (unsigned long)i, t);
+        }
+    }
+    {   /* upper-case hex is not the canonical form */
+        char up[65];
+        for (int i = 0; i < 64; i++) up[i] = SHA[i] >= 'a' ? (char)(SHA[i] - 32) : SHA[i];
+        up[64] = 0;
+        snprintf(t, sizeof(t), "%stag v2.1.1\nfile TurkishDPI.exe 5 %s\nend\n", H, up);
+        CHECK(!parse_str(t, &p), "upper-case hex");
+    }
+    CHECK(!updplan_manifest_parse(NULL, 0, &p), "NULL");
+    {   /* NUL inside */
+        snprintf(t, sizeof(t), "%stag v2.1.1\nfile TurkishDPI.exe 5 %s\nend\n", H, SHA);
+        n = strlen(t);
+        t[40] = 0;
+        CHECK(!updplan_manifest_parse(t, n, &p), "NUL byte");
+    }
+    {   /* too long overall */
+        char *big = malloc(UPDPLAN_MANIFEST_MAX + 2);
+        memset(big, 'x', UPDPLAN_MANIFEST_MAX + 1);
+        memcpy(big, H, strlen(H));
+        CHECK(!updplan_manifest_parse(big, UPDPLAN_MANIFEST_MAX + 1, &p), "over the size limit");
+        free(big);
+    }
+
+    /* every one-byte change, deletion and truncation of a full manifest */
+    sample(&m, 1);
+    n = updplan_manifest_write(&m, buf, sizeof(buf));
+    {
+        int accepted = 0;
+        static const unsigned char vals[] = { 0, '\n', ' ', '0', '9', 'a', 'f', 'g', 'A', 'x', 0x80, 0xFF };
+        for (size_t pos = 0; pos < n; pos++) {
+            char mut[UPDPLAN_MANIFEST_MAX];
+            for (size_t v = 0; v < sizeof(vals); v++) {
+                if ((unsigned char)buf[pos] == vals[v]) continue;
+                memcpy(mut, buf, n);
+                mut[pos] = (char)vals[v];
+                if (updplan_manifest_parse(mut, n, &p)) {
+                    accepted++;
+                    n2 = updplan_manifest_write(&p, again, sizeof(again));
+                    CHECK(n2 == n && !memcmp(again, mut, n), "accepted change at %lu is not canonical", (unsigned long)pos);
+                    CHECK(!updplan_manifest_equal(&p, &m), "a change that parses describes something else");
+                }
+            }
+            memcpy(mut, buf, pos);
+            memcpy(mut + pos, buf + pos + 1, n - pos - 1);
+            if (updplan_manifest_parse(mut, n - 1, &p)) {
+                n2 = updplan_manifest_write(&p, again, sizeof(again));
+                CHECK(n2 == n - 1 && !memcmp(again, mut, n - 1), "accepted deletion at %lu is not canonical", (unsigned long)pos);
+            }
+            CHECK(pos == 0 || !updplan_manifest_parse(buf, pos, &p) || pos == n, "truncated at %lu accepted", (unsigned long)pos);
+        }
+        /* changes inside the hex digits and sizes stay valid: there are some */
+        CHECK(accepted > 0, "no mutation accepted at all (hex digits should be)");
+    }
+}
+
+/* ---------- swap plan ---------- */
+static void test_swap(void) {
+    int wd[3] = { UPDPLAN_IDX_DLL, UPDPLAN_IDX_SYS64, UPDPLAN_IDX_SYS32 };
+    int combos = 0;
+    for (int need = 0; need < 2; need++) {
+        int needed = need ? UPDPLAN_IDX_SYS32 : UPDPLAN_IDX_SYS64;
+        for (int z = 0; z < 8; z++)
+        for (int f0 = 0; f0 < 3; f0++)
+        for (int f1 = 0; f1 < 3; f1++)
+        for (int f2 = 0; f2 < 3; f2++) {
+            int in_zip[UPDPLAN_NITEMS] = { 1, 0, 0, 0, 1, 1, 1, 1, 1 }, folder[UPDPLAN_NITEMS] = { 0 };
+            int act[UPDPLAN_NITEMS], ok, want_ok;
+            int fs[3] = { f0, f1, f2 };
+            for (int k = 0; k < 3; k++) { in_zip[wd[k]] = (z >> k) & 1; folder[wd[k]] = fs[k]; }
+            ok = updplan_swap_plan(in_zip, folder, needed, act);
+            want_ok = in_zip[UPDPLAN_IDX_DLL] && in_zip[needed];
+            combos++;
+            CHECK(ok == want_ok, "z%d f%d%d%d need %d: ok %d", z, f0, f1, f2, needed, ok);
+            for (int i = 0; i < UPDPLAN_NITEMS; i++) {
+                int want = UPDPLAN_A_NONE;
+                if (ok && UPDPLAN_ITEMS[i].kind == UPDPLAN_WINDIVERT) {
+                    if (!in_zip[i]) want = folder[i] == UPDPLAN_F_ABSENT ? UPDPLAN_A_NONE : UPDPLAN_A_KEEP;
+                    else if (folder[i] == UPDPLAN_F_ABSENT) want = UPDPLAN_A_ADD;
+                    else if (folder[i] == UPDPLAN_F_SAME) want = UPDPLAN_A_KEEP;
+                    else want = UPDPLAN_A_REPLACE;
+                }
+                CHECK(act[i] == want, "z%d f%d%d%d need %d item %d: %d want %d", z, f0, f1, f2, needed, i, act[i], want);
+            }
+        }
+    }
+    {
+        int in_zip[UPDPLAN_NITEMS] = { 1, 1, 1, 1 }, folder[UPDPLAN_NITEMS] = { 0 }, act[UPDPLAN_NITEMS];
+        CHECK(!updplan_swap_plan(in_zip, folder, 0, act), "needed index must be a driver");
+        CHECK(!updplan_swap_plan(in_zip, folder, UPDPLAN_IDX_DLL, act), "the DLL is not a driver");
+    }
+    CHECK(combos == 2 * 8 * 27, "swap coverage");
+}
+
+int main(void) {
+    test_schedule();
+    test_moment();
+    test_tags();
+    test_manifest();
+    test_swap();
+    printf("updplan_test: %d checks, %d failures\n", checks, fails);
+    return fails != 0;
+}
