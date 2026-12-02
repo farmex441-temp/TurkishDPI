@@ -14,10 +14,10 @@ only "does not crash".
 | `fuzz_rawscope` | `core/rawscope.c` | local-address ranges, touched / no-decoy tables, TLS alert classifier, decoy-hurt bookkeeping |
 | `fuzz_updpkg` | `app/updpkg.c` | tag (canonical round trip), SHA256SUMS lookup, zip + inflate + CRC-32 (bit-exact reference), PE machine and file version (never read past the image); inflate succeeds only when the stream ends exactly at the announced size |
 | `fuzz_diag` | `app/diag.c` | the verdict function over every combination of its facts |
-| `fuzz_dns` | `engine/dns.c` | hybrid race: an exact model of the verdicts (clean first answer = REWRITE, asked resolver's = PASS unless forged, others DROP / PASS_OTHER ...) |
-| `fuzz_exclude` | `engine/exclude.c` | no file I/O: names via `exclude_add`, host matching, learning addresses from DNS answers (a well-formed answer for a listed name must teach its addresses, which expire after 2 h) |
-| `fuzz_exclude_list` | `engine/exclude.c` | the same source with `-DEXCLUDE_LOADER`: only the list-file loader, which has no in-memory entry point (a temp file per execution, hence a target of its own: file I/O is two orders of magnitude slower) |
-| `fuzz_xlate` | `core/tcpdpi.c` | the tlsrec translation of one TCP header (sequence / acknowledgement number, SACK edges) with hostile option bytes: only those fields and the checksum change, to the documented mappings; option kinds and layout survive; a right checksum stays right (= a full recomputation) |
+| `fuzz_dns` | `engine/dns.c` | two modes (bit 7 of the first byte). RAW: hostile bytes through the parser and the hybrid race (hold off): no over-read, verdicts consistent with `dns_answer_is_forged` / `dns_is_dns_packet` (clean first answer = REWRITE, later DROP, asked resolver's = PASS unless forged, others DROP / PASS_OTHER, untracked = NOT_OURS). MODEL: the harness builds every message itself (NXDOMAIN, NODATA, error rcodes, public / LAN / block-page / bogon addresses) and an exact model written from `dns.h` ("Holding") predicts every verdict - when an NXDOMAIN must be held and when not, the hold window (srtt EWMA, Karn), the silence rule (3 misses, reset only by an answer to an NXDOMAIN question, 250 ms probe 30 s after the last miss), forced and timed releases, and which held answers `dns_hold_take_due` returns when, each exactly once |
+| `fuzz_exclude` | `engine/exclude.c` | no file I/O: names via `exclude_add` (one per line of the list bytes), host matching, `exclude_check_ip` on arbitrary bytes (0 or 1, always 0 when disabled), learning addresses from DNS answers (a well-formed answer for a listed name must teach its addresses, which expire after 2 h) |
+| `fuzz_exclude_list` | `engine/exclude.c` | the same source with `-DEXCLUDE_LOADER`: only the list-file loader, which has no in-memory entry point (a temp file per execution, hence a target of its own: file I/O is two orders of magnitude slower): the count stays within the name limit and agrees with `exclude_enabled()`, a second load adds nothing, a missing file is an error and not a crash |
+| `fuzz_xlate` | `core/tcpdpi.c` | the tlsrec translation of one TCP header (`tcpdpi_xlate_seq_hdr` / `_ack_hdr`) with hostile option bytes. Outbound: only the sequence number and the checksum change, to the mapping of an independent oracle. Inbound: nothing changes without ACK, otherwise the whole header except the checksum equals what an oracle builds from the original bytes (acknowledgement and every SACK edge mapped, blocks that held only inserted bytes dropped, the option shrunk and NOP-filled); nothing outside the TCP header changes; a right checksum stays right (= a full recomputation) whatever the alignment |
 
 `targets.txt` is the one list (sources, flags, where it is fuzzed, `-max_len`,
 time share, optional dictionary from `dict/`). `dns.c` and `exclude.c` include `<windows.h>`/`<winsock2.h>`, so
@@ -65,10 +65,12 @@ and names the failing file when an invariant aborts.
 
 ## Notes
 
-- `dns.c` keeps its question table between inputs and has no reset function, so
-  the exact model is only asserted for the question each input tracks itself;
-  a crash that needs earlier inputs is reproduced by replaying the whole
-  corpus folder (`replay` takes a folder).
+- `dns.c` keeps its question table, hold slots and resolver statistics between
+  inputs. `fuzz_dns` calls `dns_reset_for_test` before every MODEL input, so
+  the model starts from a clean state; RAW inputs share the table (the fake
+  clock moves on 100 s per input, so earlier questions have expired). A crash
+  that needs earlier RAW inputs is reproduced by replaying the whole corpus
+  folder (`replay` takes a folder).
 - `fuzz_exclude_list` writes `fuzz_exclude_list.tmp` into the current folder.
 - `dns_answer_is_forged` does not look at the QR bit (a question is "not
   forged"); every caller gates on `dns_is_dns_packet` first. Not a bug, but the
