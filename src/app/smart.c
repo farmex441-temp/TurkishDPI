@@ -204,7 +204,8 @@ static void prune(void) {
          * today, stamped below and not dropped in this run */
         GetPrivateProfileStringW(s, L"bt", L"", bt, 32, g_ini);
         used[n] = learn_prune_day((int)GetPrivateProfileIntW(s, K_USED, 0, g_ini),
-                                  bt[0] ? (long long)_wcstoui64(bt, NULL, 10) : 0, day, &st);
+                                  /* bt= is seconds since 1601 (app.c, now_seconds) */
+                                  bt[0] ? learn_unix_from_1601(_wcstoui64(bt, NULL, 10)) : 0, day, &st);
         /* current: u is written on load; otherwise within the write budget */
         stamp[n] = (unsigned char)(st && !cur && writes < PRUNE_WRITES);
         writes += stamp[n];

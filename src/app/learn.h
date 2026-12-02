@@ -124,8 +124,10 @@ int learn_prune_pick(const int *used_day, const unsigned char *keep, int n, int 
                      unsigned char *drop);
 
 /* Last-use day of a section for pruning, from its stored u (0 = missing) or,
- * for a v2.0.2 section without u, from app.c's bt= (Unix seconds of the last
- * block-page learning there, 0 = missing). Without either, or with a damaged
+ * for a v2.0.2 section without u, from app.c's bt= (the time of the last
+ * block-page learning there; app.c writes it as seconds since 1601, so the
+ * caller converts it with learn_unix_from_1601 first: bt_secs is Unix
+ * seconds, 0 = missing). Without either, or with a damaged
  * or future u, it is today and *stamp is set: the caller writes u = today and
  * does not drop the section in this run, so it ages from the day pruning
  * first saw it (a v2.0.2 section is never "oldest" just for having no u). */
@@ -176,6 +178,10 @@ int learn_net_id(const learn_net_t *n, learn_net_memo_t *memo, wchar_t *out);
 
 /* Days since 1970-01-01 for a Unix time; values before 1970 give LEARN_DAY_NONE. */
 int learn_day_from_unix(long long secs);
+/* Unix seconds for seconds since 1601-01-01 (FILETIME / 10^7, the unit of
+ * app.c's bt=); 0 ("missing") for anything not after 1970-01-01 or too
+ * large to be a time. */
+long long learn_unix_from_1601(unsigned long long secs1601);
 
 /* One key/value of an ini section change; value NULL removes the key. */
 typedef struct {
