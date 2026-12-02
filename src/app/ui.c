@@ -26,6 +26,7 @@
 #include "syslib.h"
 #include "app.h"
 #include "presets.h"
+#include "uictl.h"
 #include "traypolicy.h"
 #include "version.h"
 
@@ -279,7 +280,6 @@ static int g_was_min;                /* the last WM_SIZE was a minimize */
 static HWND g_last_focus;            /* control that had the focus when the window went inactive */
 static void preview_action(const wchar_t *what);
 
-enum { PG_STATUS, PG_DETAILS, PG_SETTINGS, PG_ALL = -1 };
 static int g_page = PG_STATUS;
 
 enum { IDM_AUTO = 1000, IDM_AUTOSTART, IDM_PAYMENT, IDM_LOG, IDM_INI, IDM_GITHUB,
@@ -288,49 +288,22 @@ enum { IDM_AUTO = 1000, IDM_AUTOSTART, IDM_PAYMENT, IDM_LOG, IDM_INI, IDM_GITHUB
        IDM_CHECK_UPDATE /* "Güncellemeleri denetle": ask GitHub now (no browser) */,
        IDM_PRESET = 1100 };
 
-#define BASE_W 400
-#define BASE_H 520
+#define BASE_W UICTL_BASE_W
+#define BASE_H UICTL_BASE_H
 
 static int S(int v) { return (int)(v * g_scale + 0.5f); }
 static float SF(float v) { return v * g_scale; }
 
 /* ---------- controls ---------- */
-enum { K_TAB, K_RING, K_PRIMARY, K_SECONDARY, K_SMALL, K_LINK, K_TOGGLE, K_BANNER, K_DANGER,
-       K_PAYLINE };
-enum { ID_TAB0 = 200, ID_TAB1, ID_TAB2, ID_POWER, ID_ACTION, ID_BANNER, ID_PAYLINE,
-       ID_CHANGE, ID_RESCAN, ID_TEST,
-       ID_T_AUTO, ID_T_START, ID_T_PAY, ID_L_LOG, ID_L_INI, ID_L_AV, ID_L_GH,
-       ID_UNINSTALL, ID_EXIT, ID_T_UPD };
-
+/* the ids, kinds, pages and positions: uictl.h (one list, unit tested) */
 typedef struct {
     int id, page, kind;
     int x, y, w, h;          /* logical px; site-test row is moved by layout() */
     HWND hwnd;
 } ctl_t;
 
-static ctl_t g_ctl[] = {
-    /* hit areas >= 32 px tall; tabs/small buttons draw a smaller shape */
-    { ID_TAB0,      PG_ALL,      K_TAB,       150,  12,  66, 32, NULL },
-    { ID_TAB1,      PG_ALL,      K_TAB,       216,  12,  88, 32, NULL },
-    { ID_TAB2,      PG_ALL,      K_TAB,       304,  12,  70, 32, NULL },
-    { ID_BANNER,    PG_STATUS,   K_BANNER,     24,  60, 352, 36, NULL },
-    { ID_POWER,     PG_STATUS,   K_RING,      128, 104, 144, 144, NULL },
-    { ID_ACTION,    PG_STATUS,   K_SECONDARY,  80, 440, 240, 36, NULL },
-    { ID_PAYLINE,   PG_STATUS,   K_PAYLINE,    24, 484, 352, 32, NULL },
-    { ID_CHANGE,    PG_DETAILS,  K_SMALL,     288,  58,  88, 32, NULL },
-    { ID_RESCAN,    PG_DETAILS,  K_SMALL,     256, 188, 120, 32, NULL },
-    { ID_TEST,      PG_DETAILS,  K_PRIMARY,   288, 300,  88, 32, NULL },
-    { ID_T_AUTO,    PG_SETTINGS, K_TOGGLE,     24,  60, 352, 56, NULL },
-    { ID_T_START,   PG_SETTINGS, K_TOGGLE,     24, 116, 352, 56, NULL },
-    { ID_T_PAY,     PG_SETTINGS, K_TOGGLE,     24, 172, 352, 56, NULL },
-    { ID_T_UPD,     PG_SETTINGS, K_TOGGLE,     24, 228, 352, 56, NULL },
-    { ID_L_LOG,     PG_SETTINGS, K_LINK,       24, 294, 172, 32, NULL },
-    { ID_L_INI,     PG_SETTINGS, K_LINK,      204, 294, 172, 32, NULL },
-    { ID_L_AV,      PG_SETTINGS, K_LINK,       24, 326, 172, 32, NULL },
-    { ID_L_GH,      PG_SETTINGS, K_LINK,      204, 326, 172, 32, NULL },
-    { ID_UNINSTALL, PG_SETTINGS, K_DANGER,     24, 474, 180, 36, NULL },
-    { ID_EXIT,      PG_SETTINGS, K_SECONDARY, 276, 474, 100, 36, NULL },
-};
+#define UICTL_CTL_(id, page, kind, x, y, w, h) { id, page, kind, x, y, w, h, NULL },
+static ctl_t g_ctl[] = { UICTL_LIST(UICTL_CTL_) };
 #define NCTL ((int)(sizeof(g_ctl) / sizeof(g_ctl[0])))
 static int g_quiet[NCTL];             /* btn_proc: nesting depth of a quiet call per control */
 static int g_quiet_on[NCTL];          /* btn_proc: redraw was switched off by the outermost call */
@@ -2986,8 +2959,8 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             HWND f = GetFocus();
             int fid = f ? GetDlgCtrlID(f) : 0;
             if (f == g_edit) do_site_test();
-            else if (fid >= ID_TAB0 && fid <= ID_EXIT && GetParent(f) == h) do_click(fid);
-        } else if (id >= ID_TAB0 && id <= ID_EXIT) {
+            else if (uictl_known(fid) && GetParent(f) == h) do_click(fid);
+        } else if (uictl_known(id)) {
             ctl_t *c = ctl(id);
             if (code == BN_CLICKED || code == BN_DOUBLECLICKED) {
                 /* A switch or tab reports its click from inside one of its own

@@ -116,7 +116,7 @@ $ErrorActionPreference = 'Continue'
 $Repo = Split-Path -Parent $PSScriptRoot
 . (Join-Path $PSScriptRoot 'e2e_common.ps1')
 $Only = Split-List $Only; $Skip = Split-List $Skip
-$AllSteps = @('task-roundtrip', 'update-relabelled', 'update-failure', 'update-installed', 'update-auto',
+$AllSteps = @('task-roundtrip', 'update-relabelled', 'update-failure', 'update-installed', 'switch-autoupdate', 'update-auto',
               'update-staged-start', 'update-windivert', 'update-rollback')
 Assert-StepNames $Only $AllSteps '-Only'
 Assert-StepNames $Skip $AllSteps '-Skip'
@@ -394,6 +394,24 @@ try {
             Invoke-UpdateOnce $PfExe $script:relDir
         } $Only $Skip $false
     }
+
+    Invoke-Step 'switch-autoupdate' {
+        # the switch through the UI (UIA Invoke = what Space/Enter/click do), read back from the ini
+        $dir = Join-Path $run 'upd_switch'
+        [void](Copy-Package $buildDir $dir)
+        [void](Stop-AllApp)
+        Set-IniValue 'AutoUpdate' '1'
+        $r = Start-AppAndWait (Join-Path $dir 'TurkishDPI.exe') @() 20 60
+        Chk $r.Window 'window appeared'
+        [void](Press (Tr 'Ayarlar')); Start-Sleep -Milliseconds 600
+        Chk ((Get-UiDump) -match "CheckBox name='Otomatik g") 'settings page has the "Otomatik guncelle" switch'
+        Chk ((Press 'Otomatik g') -eq 0) 'switch invoked (off)'
+        Chk (Wait-Until { (Get-IniInt 'AutoUpdate' -1) -eq 0 } 10 250) 'ini AutoUpdate=0 after the click'
+        Chk (Wait-Log $r.Mark 'update: automatic updates off' 10) 'log "update: automatic updates off"'
+        Chk ((Press 'Otomatik g') -eq 0) 'switch invoked (on)'
+        Chk (Wait-Until { (Get-IniInt 'AutoUpdate' -1) -eq 1 } 10 250) 'ini AutoUpdate=1 after the second click'
+        Chk (Close-AppByUi) 'the app exits through its window'
+    } $Only $Skip $false
 
     Invoke-Step 'update-auto' {
         $dir = Join-Path $run 'upd_auto'

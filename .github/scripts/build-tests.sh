@@ -68,6 +68,7 @@ tray_test|tests/tray_test.c|-Isrc/app|-
 updplan_test|tests/updplan_test.c src/app/updplan.c src/app/updpkg.c|-Isrc/app|-
 upd_stage_test|tests/upd_stage_test.c src/app/updpkg.c src/app/updplan.c|-DUPD_TEST -Isrc/app -Isrc/engine -Itests|-ladvapi32 -lshell32 -lole32 -luuid -lws2_32
 handover_test|tests/handover_test.c src/app/handover.c|-Isrc/app|-
+uictl_test|tests/uictl_test.c|-Isrc/app|-
 "
 
 mkdir -p "$OUT"
