@@ -24,6 +24,25 @@
                         "update: failed (...)" and leave the exe unchanged
     update-installed    (only with -Installed -OldPackage) the installed Program Files copy is
                         replaced by an older release, updates itself and is restored afterwards
+    update-auto         AutoUpdate=1, window closed to the tray, NO click: the relabelled build checks,
+                        downloads, verifies and stages the release by itself ("downloaded, verified and
+                        staged"), waits for a quiet moment (do not touch keyboard or mouse; up to
+                        -IdleWaitMin minutes; Windows must report "accepts notifications") and installs;
+                        the new process must run with --tray and show no window
+    update-staged-start (needs -NewBuild: a build labelled 9.9.9) a staged update is written into the
+                        admin-only stage folder; the 1.9.9 build installs it at start, BEFORE its engine
+                        starts, and 9.9.9 confirms; the stage is emptied
+    update-windivert    (needs -NewBuild) as update-staged-start, but the folder's WinDivert.dll differs
+                        (one byte appended): the update replaces it with the package's file; the
+                        moved-aside "WinDivert.dll.<n>.old" is removed by the next start
+    update-rollback     a release that never confirms its start: the published release when it is older
+                        than 2.1.0 (it does not know --ready-event) is staged and installed by the
+                        1.9.9 build; after 30 s the build ends it, puts its own files back, keeps
+                        running with protection, remembers the tag (UpdateFailedTag) and shows
+                        "... açılmadı; eski sürüme dönüldü"
+
+  Which outcome the click/automatic scenarios expect: a published release >= 2.1.0 confirms its start
+  (the update succeeds); an older one (2.0.2) cannot, so those scenarios check the rollback instead.
 
   Prerequisites
     * elevated PowerShell 5.1+ (refuses otherwise, never elevates itself)
@@ -63,6 +82,9 @@
 .PARAMETER Arch         x64 (default) or x86: only used with -Fetch to pick the zip
 .PARAMETER Installed    also run update-installed
 .PARAMETER OldPackage   folder with an OLDER published release package (exe + texts) for -Installed
+.PARAMETER NewBuild     folder with a build labelled 9.9.9 (make VERSION=9.9.9) + WinDivert files, for
+                        update-staged-start and update-windivert
+.PARAMETER IdleWaitMin  update-auto: how long to wait for the quiet moment (default 20 minutes)
 .PARAMETER RestoreFrom  finish a restore from a kept run folder
 .PARAMETER Out  result file (default: a new file under %TEMP%\TurkishDPI-e2e-results; log excerpts only, ids masked)
 .PARAMETER Probe, Work, Out, Only, Skip, DryRun, KeepWork   as in tools\e2e.ps1
@@ -79,6 +101,8 @@ param(
     [ValidateSet('x64', 'x86')][string]$Arch = 'x64',
     [switch]$Installed,
     [string]$OldPackage = '',
+    [string]$NewBuild = '',
+    [int]$IdleWaitMin = 20,
     [string]$Probe = '',
     [string]$Work = '',
     [string]$Out = '',
@@ -92,7 +116,8 @@ $ErrorActionPreference = 'Continue'
 $Repo = Split-Path -Parent $PSScriptRoot
 . (Join-Path $PSScriptRoot 'e2e_common.ps1')
 $Only = Split-List $Only; $Skip = Split-List $Skip
-$AllSteps = @('task-roundtrip', 'update-relabelled', 'update-failure', 'update-installed')
+$AllSteps = @('task-roundtrip', 'update-relabelled', 'update-failure', 'update-installed', 'update-auto',
+              'update-staged-start', 'update-windivert', 'update-rollback')
 Assert-StepNames $Only $AllSteps '-Only'
 Assert-StepNames $Skip $AllSteps '-Skip'
 
@@ -114,6 +139,8 @@ if (-not $Release -and -not $Fetch) { $problems += 'give -Release <folder> or -F
 elseif ($Release -and -not (Test-Path -LiteralPath (Join-Path $Release 'TurkishDPI.exe'))) { $problems += "no TurkishDPI.exe in $Release" }
 if ($Installed -and $Arch -eq 'x86') { $problems += '-Installed works on the 64-bit installed copy: use -Arch x64' }
 if ($Installed -and (-not $OldPackage -or -not (Test-Path -LiteralPath (Join-Path $OldPackage 'TurkishDPI.exe')))) { $problems += '-Installed needs -OldPackage <folder with an older release>' }
+if ($NewBuild -and -not (Test-Path -LiteralPath (Join-Path $NewBuild 'TurkishDPI.exe'))) { $problems += "no TurkishDPI.exe in $NewBuild" }
+elseif ($NewBuild -and (Get-FileVer (Join-Path $NewBuild 'TurkishDPI.exe')) -ne '9.9.9') { $problems += "-NewBuild must be labelled 9.9.9 (make VERSION=9.9.9)" }
 $probeSrc = Find-Probe $Probe $Repo
 if (-not $probeSrc) { $problems += 'a prebuilt uia_probe.exe is required (nothing is built by this script): see tools\README.md, or pass -Probe' }
 if (-not (Test-Path -LiteralPath $DataDir)) { $problems += "$DataDir does not exist: start the installed app once" }
@@ -160,6 +187,8 @@ try {
     if ($Release) { $relDir = Join-Path $run 'release'; [void](Copy-Package $Release $relDir) }
     $oldDir = $null
     if ($Installed) { $oldDir = Join-Path $run 'old'; [void](Copy-Package $OldPackage $oldDir) }
+    $newDir = $null
+    if ($NewBuild) { $newDir = Join-Path $run 'new999'; [void](Copy-Package $NewBuild $newDir) }
     $before = Save-State $run
     if ($before.Errors.Count -eq 0 -and -not (Save-Manifest $before)) { $before.Errors += 'manifest.json could not be written and read back' }
 } catch { Write-Host "ERROR: $($_.Exception.Message)"; exit 2 }
@@ -175,24 +204,106 @@ Set-Content -LiteralPath $Out -Value "== TurkishDPI e2e update $(Get-Date -Forma
 Out-Line "protected run folder: $run ; probe copy sha256 $(Get-FileSha $script:ProbeExe) ; relabelled build copy sha256 $buildSha"
 Show-State $before 'state before the test'
 
-# one update attempt of the exe at $ExePath (older build); returns after the new version runs or the wait ran out
-function Invoke-UpdateOnce([string]$ExePath, [string]$RelDir) {
-    $relExe = Join-Path $RelDir 'TurkishDPI.exe'
-    $relHash = Get-FileSha $relExe
-    $relVer = Get-FileVer $relExe
-    $startVer = Get-FileVer $ExePath
+# Does the version in $Dir confirm its start to the version that updated it (--ready-event, 2.1.0 and later)?
+function Test-Confirms([string]$Exe) { return (([version](Get-FileVer $Exe)) -ge [version]'2.1.0') }
+
+# After an install started at $r.Mark by process $old from $ExePath, check the outcome:
+#   $NewExe confirms  -> the old process exited, a new one runs from the same path, the exe is $NewExe's
+#                        bytes, protection is active again, the texts match, leftovers vanish, task and
+#                        Program Files copy are not downgraded
+#   it does not       -> after the 30 s bound the old process ended it, put its own files back, runs on with
+#                        protection, remembers the tag and says so in the banner
+# $Quiet: the new process must have started with --tray and shown no window (automatic install).
+function Test-UpdateOutcome($r, $old, [string]$ExePath, [string]$NewDir, [string]$OrigHash, [bool]$Quiet, [string]$Tag) {
+    $newExe = Join-Path $NewDir 'TurkishDPI.exe'
+    $newHash = Get-FileSha $newExe
+    $newVer = Get-FileVer $newExe
     $dir = Split-Path $ExePath
-    Ev "start exe: version $startVer ; release exe: version $relVer sha256 $relHash"
-    Chk (([version]$startVer) -lt ([version]$relVer)) "the test build ($startVer) is older than the release ($relVer)"
     $pfBeforeVer = Get-FileVer $PfExe
     $taskBefore = Get-TaskDesc
+    Chk (Wait-Log $r.Mark 'update: installing ' 600) 'log "update: installing ..."'
+    Chk (Wait-Log $r.Mark 'update: .* started \(pid \d+\), waiting for its confirmation' 30) 'log "... started (pid N), waiting for its confirmation"'
+    if (Test-Confirms $newExe) {
+        $script:newProc = $null
+        $okSwap = Wait-Until {
+            $script:newProc = @(Get-OurApps | Where-Object { $_.ProcessId -ne $old.Id -and $_.ExecutablePath -ieq $ExePath })[0]
+            ($old.HasExited -and $script:newProc)
+        } 90 500
+        $new = $script:newProc
+        Chk $okSwap 'the old process exited and a new one runs from the same path (within 90 s)'
+        Chk (Wait-Log $r.Mark 'update: .* confirmed its start' 40) 'log "update: ... confirmed its start" (old process)'
+        Chk (Wait-Log $r.Mark 'update: start confirmed to the previous version' 40) 'log "update: start confirmed to the previous version" (new process)'
+        Chk (Wait-Log $r.Mark 'update: started by version ' 40) 'log "update: started by version X (confirming)"'
+        if ($new) {
+            $script:ExpectPid = [int]$new.ProcessId
+            if ($Quiet) {
+                Chk ([string]$new.CommandLine -match '--tray') 'automatic install: the new process runs with --tray'
+                Start-Sleep -Seconds 3
+                Chk (-not (Test-WindowVisible)) 'automatic install: no window appeared'
+            }
+        }
+        Chk ((Get-FileSha $ExePath) -eq $newHash) 'exe is byte-identical to the installed version'
+        Chk ((Get-FileVer $ExePath) -eq $newVer) "exe file version is $newVer"
+        $startPat = "TurkishDPI $([regex]::Escape($newVer)) starting"
+        Chk (Wait-Log $r.Mark $startPat 30) "the new version logs ""TurkishDPI $newVer starting"""
+        $dec = Wait-Until {
+            $l = [string[]]@(Get-LogSince $r.Mark)
+            $i = [array]::FindIndex($l, [Predicate[string]]{ param($x) $x -match $startPat })
+            ($i -ge 0) -and (@($l[($i + 1)..($l.Length - 1)] | Where-Object { $_ -match 'decision: preset \d+ \(\d+/\d+\)' }).Count -gt 0)
+        } 90 500
+        Chk $dec 'decision line after the new version''s "starting" line (protection active again)'
+        Chk ((@(Get-AppProcs | Where-Object { $_.CommandLine -match '--engine' })).Count -ge 1) 'engine child process runs after the update'
+        foreach ($t in $TextFiles) {
+            $rt = Join-Path $NewDir $t
+            if (-not (Test-Path -LiteralPath $rt)) { continue }
+            Chk ((Get-FileSha (Join-Path $dir $t)) -eq (Get-FileSha $rt)) "$t is identical to the package"
+        }
+        foreach ($w in 'WinDivert.dll', 'WinDivert64.sys') {
+            $rw = Join-Path $NewDir $w
+            if (Test-Path -LiteralPath $rw) { Chk ((Get-FileSha (Join-Path $dir $w)) -eq (Get-FileSha $rw)) "$w is the package's" }
+        }
+        Ev ('files right after: ' + ((Get-ChildItem -LiteralPath $dir | ForEach-Object { $_.Name }) -join ', '))
+        $clean = Wait-Until { @(Get-ChildItem -LiteralPath $dir -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '\.\d+\.old$|\.upd-new$' }).Count -eq 0 } 60 1000
+        Chk $clean 'no "<name>.<n>.old" / ".upd-new" file left 60 s later'
+        Chk (@(Get-ChildItem -LiteralPath $StageDir -File -ErrorAction SilentlyContinue).Count -eq 0) 'stage folder emptied'
+        Chk ((Get-TaskDesc) -eq $taskBefore) "logon task unchanged ($taskBefore)"
+        $pfAfterVer = Get-FileVer $PfExe
+        if ($pfBeforeVer -and $pfAfterVer) { Chk (([version]$pfAfterVer) -ge ([version]$pfBeforeVer)) "Program Files copy not downgraded ($pfBeforeVer -> $pfAfterVer)" }
+    } else {
+        Ev "the package ($newVer) predates the confirmed hand-over: a rollback is expected"
+        Chk (Wait-Log $r.Mark 'update: .* (did not confirm in time|exited before confirming): ending it and rolling back' 60) 'log "... did not confirm in time: ending it and rolling back" (bound 30 s)'
+        Chk (Wait-Log $r.Mark 'update: rolled back to ' 30) 'log "update: rolled back to <old version>"'
+        Chk (-not $old.HasExited) 'the old process is still running'
+        Chk ((Get-FileSha $ExePath) -eq $OrigHash) 'the exe is the old one again (same SHA-256)'
+        Chk (@(Get-OurApps | Where-Object { $_.ProcessId -ne $old.Id }).Count -eq 0) 'the new process was ended (no second app)'
+        Chk ((Get-IniString 'UpdateFailedTag') -eq $Tag) "UpdateFailedTag=$Tag in the ini"
+        $dec = Wait-Log $r.Mark 'decision: preset \d+ \(\d+/\d+\) reason=update' 120
+        Chk $dec 'protection restarted after the rollback (decision reason=update)'
+        Chk ((@(Get-AppProcs | Where-Object { $_.CommandLine -match '--engine' })).Count -ge 1) 'engine child process runs again'
+        if (-not $Quiet) {   # an automatic install leaves the window closed: the banner is checked when it is open
+            $pat = Tr ([regex]::Escape($Tag) + ' açılmadı')
+            Chk (Wait-Until { [void](Press (Tr 'Durum')); (Get-UiDump) -match $pat } 15 1000) 'banner: "<tag> acilmadi; eski surume donuldu"'
+        }
+    }
+    Get-LogSince $r.Mark | Where-Object { $_ -match 'update|starting$|decision|autostart|exit' } | ForEach-Object { Ev "log: $_" }
+}
+
+# one update attempt in one-click mode (AutoUpdate=0): the banner "Yeni surum hazir" is pressed
+function Invoke-UpdateOnce([string]$ExePath, [string]$RelDir) {
+    $relExe = Join-Path $RelDir 'TurkishDPI.exe'
+    $relVer = Get-FileVer $relExe
+    $startVer = Get-FileVer $ExePath
+    $origHash = Get-FileSha $ExePath
+    Ev "start exe: version $startVer ; release exe: version $relVer sha256 $(Get-FileSha $relExe)"
+    Chk (([version]$startVer) -lt ([version]$relVer)) "the test build ($startVer) is older than the release ($relVer)"
     [void](Stop-AllApp)
+    Set-IniValue 'AutoUpdate' '0'
     $r = Start-AppAndWait $ExePath @() 20 60
     Chk (-not $r.Exited) 'the test build keeps running (it did not just raise another instance)'
     Chk $r.Window 'window of the test build appeared'
     Chk $r.Decision 'first decision (protection active before the update)'
     $old = $r.Proc
-    Chk (Wait-Log $r.Mark 'update available' 90) 'log "update available" within 90 s (GitHub reachable?)'
+    Chk (Wait-Log $r.Mark 'update: v[\d.]+ available' 300) 'log "update: vX available" (first check 2 min after the decision)'
     Start-Sleep -Seconds 2
     $clicked = $false
     for ($i = 0; $i -lt 20 -and -not $clicked; $i++) {
@@ -201,52 +312,12 @@ function Invoke-UpdateOnce([string]$ExePath, [string]$RelDir) {
     }
     Chk $clicked 'update banner pressed ("Yeni surum hazir")'
     if (-not $clicked) { return }
-    $script:newProc = $null
-    $okSwap = Wait-Until {
-        $script:newProc = @(Get-OurApps | Where-Object { $_.ProcessId -ne $old.Id -and $_.ExecutablePath -ieq $ExePath })[0]
-        ($old.HasExited -and $script:newProc)
-    } 90 500
-    $new = $script:newProc
-    Chk $okSwap 'the old process exited and a new one runs from the same path (within 90 s)'
-    Ev "old pid $($old.Id) exited: $($old.HasExited) ; new pid: $(if ($new) { $new.ProcessId })"
-    if ($new) { $script:ExpectPid = [int]$new.ProcessId }
-    Chk ((Get-FileSha $ExePath) -eq $relHash) 'exe is byte-identical to the published release exe'
-    Chk ((Get-FileVer $ExePath) -eq $relVer) "exe file version is $relVer"
-    Chk (Wait-Log $r.Mark 'update: installing' 5) 'log "update: installing"'
-    Chk (Wait-Log $r.Mark 'update: .* is in place, restarting' 5) 'log "update: ... is in place, restarting"'
-    Chk (Wait-Log $r.Mark 'update: new version started' 10) 'log "update: new version started"'
-    $startPat = "TurkishDPI $([regex]::Escape($relVer)) starting"
-    Chk (Wait-Log $r.Mark $startPat 30) "the new version logs ""TurkishDPI $relVer starting"""
-    # protection active again: a decision logged AFTER the new version's own "starting" line (not the old process's)
-    $dec = Wait-Until {
-        $l = [string[]]@(Get-LogSince $r.Mark)
-        $i = [array]::FindIndex($l, [Predicate[string]]{ param($x) $x -match $startPat })
-        ($i -ge 0) -and (@($l[($i + 1)..($l.Length - 1)] | Where-Object { $_ -match 'decision: preset \d+ \(\d+/\d+\)' }).Count -gt 0)
-    } 60 500
-    Chk $dec 'decision line after the new version''s "starting" line (new version rescans)'
-    Chk ((@(Get-AppProcs | Where-Object { $_.CommandLine -match '--engine' })).Count -ge 1) 'engine child process runs after the update'
-    # texts
-    foreach ($t in $TextFiles) {
-        $rt = Join-Path $RelDir $t
-        if (-not (Test-Path -LiteralPath $rt)) { continue }
-        Chk ((Get-FileSha (Join-Path $dir $t)) -eq (Get-FileSha $rt)) "$t is identical to the release"
-    }
-    $b = $null
-    try { $b = [IO.File]::ReadAllBytes((Join-Path $dir 'BENIOKU.txt')) } catch { }
-    if ($b) { Chk ($b.Length -ge 3 -and $b[0] -eq 0xEF -and $b[1] -eq 0xBB -and $b[2] -eq 0xBF) 'BENIOKU.txt starts with the UTF-8 BOM' }
-    # leftovers are removed by the new version about 20 s after its start
-    Ev ('files right after: ' + ((Get-ChildItem -LiteralPath $dir | ForEach-Object { $_.Name }) -join ', '))
-    $clean = Wait-Until { @(Get-ChildItem -LiteralPath $dir -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '\.\d+\.old$|\.upd-new$' }).Count -eq 0 } 45 1000
-    Chk $clean 'no "<name>.<tick>.old" / ".upd-new" file left after 45 s'
-    Ev ('files after: ' + ((Get-ChildItem -LiteralPath $dir | ForEach-Object { $_.Name }) -join ', '))
-    # task and installed copy
-    Chk ((Get-TaskDesc) -eq $taskBefore) "logon task unchanged ($taskBefore)"
-    $pfAfterVer = Get-FileVer $PfExe
-    if ($pfBeforeVer -and $pfAfterVer) { Chk (([version]$pfAfterVer) -ge ([version]$pfBeforeVer)) "Program Files copy not downgraded ($pfBeforeVer -> $pfAfterVer)" }
-    Get-LogSince $r.Mark | Where-Object { $_ -match 'update|starting$|decision|autostart' } | ForEach-Object { Ev "log: $_" }
-    Chk (Close-AppByUi) 'the new version exits through its window'
+    Chk (Wait-Log $r.Mark 'update: download requested' 10) 'log "update: download requested"'
+    Chk (Wait-Log $r.Mark 'update: v[\d.]+ downloaded, verified and staged' 240) 'log "... downloaded, verified and staged"'
+    Test-UpdateOutcome $r $old $ExePath $RelDir $origHash $false "v$relVer"
+    if (Test-Confirms $relExe) { Chk (Close-AppByUi) 'the new version exits through its window' }
+    else { Chk (Close-AppByUi) 'the old version exits through its window' }
 }
-
 $finished = $false
 try {
     $needPrepare = @($AllSteps | Where-Object { $_ -ne 'task-roundtrip' -and ($_ -ne 'update-installed' -or $Installed) -and (Test-Selected $_ $Only $Skip) }).Count -gt 0
@@ -282,10 +353,11 @@ try {
         $exe = Join-Path $dir 'TurkishDPI.exe'
         $origHash = Get-FileSha $exe
         [void](Stop-AllApp)
+        Set-IniValue 'AutoUpdate' '0'
         $r = Start-AppAndWait $exe @() 20 60
         Chk (-not $r.Exited) 'the test build keeps running'
         Chk $r.Window 'window of the test build appeared'
-        Chk (Wait-Log $r.Mark 'update available' 90) 'log "update available"'
+        Chk (Wait-Log $r.Mark 'update: v[\d.]+ available' 300) 'log "update: vX available"'
         Start-Sleep -Seconds 2
         # held open for reading, deletes and renames refused (no FILE_SHARE_DELETE)
         $hold = [IO.File]::Open($exe, 'Open', 'Read', 'Read')
@@ -297,13 +369,15 @@ try {
                 if ((Press 'Yeni s') -eq 0) { $clicked = $true } else { Start-Sleep -Seconds 2 }
             }
             Chk $clicked 'update banner pressed'
-            Chk (Wait-Log $m 'update: failed \(' 90) 'log "update: failed (...)"'
+            Chk (Wait-Log $m 'update: failed \(' 300) 'log "update: failed (...)" (after the download)'
             Start-Sleep -Seconds 2
             Select-LogSince $m 'update' | ForEach-Object { Ev "log: $_" }
             Chk (-not $r.Proc.HasExited) 'the same app process is still running'
             Chk (Test-WindowVisible) 'window still visible'
-            Chk (((Get-UiDump) -match (Tr 'G\u00fcncelleme yap\u0131lamad\u0131'))) 'banner says "Guncelleme yapilamadi"'
-            Chk ((Select-LogSince $m 'update: new version started|is in place, restarting').Count -eq 0) 'no restart was attempted'
+            Chk (((Get-UiDump) -match (Tr 'G\u00fcncelleme kurulamad\u0131'))) 'banner says "Guncelleme kurulamadi" with "Yeniden dene"'
+            Chk ((Select-LogSince $m 'started \(pid \d+\), waiting').Count -eq 0) 'no new version was started'
+            Chk ((Select-LogSince $m 'explorer|releases').Count -eq 0) 'no browser / releases page'
+            Chk (Wait-Log $m 'decision: preset \d+ \(\d+/\d+\) reason=update' 120) 'protection back on (reason=update)'
         } finally { $hold.Dispose() }
         Chk ((Get-FileSha $exe) -eq $origHash) 'exe unchanged (same SHA-256)'
         Ev ('files: ' + ((Get-ChildItem -LiteralPath $dir | ForEach-Object { $_.Name }) -join ', '))
@@ -320,9 +394,95 @@ try {
             Invoke-UpdateOnce $PfExe $script:relDir
         } $Only $Skip $false
     }
+
+    Invoke-Step 'update-auto' {
+        $dir = Join-Path $run 'upd_auto'
+        [void](Copy-Package $buildDir $dir)
+        $exe = Join-Path $dir 'TurkishDPI.exe'
+        $origHash = Get-FileSha $exe
+        $relVer = Get-FileVer (Join-Path $script:relDir 'TurkishDPI.exe')
+        [void](Stop-AllApp)
+        Set-IniValue 'AutoUpdate' '1'
+        Set-IniValue 'UpdateFailedTag' ''
+        $r = Start-AppAndWait $exe @() 20 60
+        Chk ($r.Window -and $r.Decision) 'the test build runs, protection decided'
+        Chk (Hide-AppWindow) 'window closed to the tray (the user is not in it)'
+        Chk (Wait-Log $r.Mark 'update: v[\d.]+ downloaded, verified and staged' 420) 'staged by itself (no click): "... downloaded, verified and staged"'
+        $q = Get-QunsState
+        Ev "SHQueryUserNotificationState = $q (5 = accepts notifications)"
+        if ($q -ne 5) { Ev 'WARNING: Windows reports a busy / full-screen / quiet state: the install will wait for it' }
+        Write-Host "   do not touch keyboard or mouse now: waiting up to $IdleWaitMin min for the quiet moment ..."
+        Chk (Wait-Log $r.Mark 'update: quiet moment, installing' ($IdleWaitMin * 60)) 'a quiet moment was found (10 min without input)'
+        Chk ((Select-LogSince $r.Mark 'update: moment: (full-screen|window in use)').Count -eq 0) 'never judged full-screen or window-in-use meanwhile'
+        Test-UpdateOutcome $r $r.Proc $exe $script:relDir $origHash $true "v$relVer"
+        [void](Stop-AllApp)
+    } $Only $Skip $false
+
+    Invoke-Step 'update-staged-start' {
+        if (-not $newDir) { Skip-Step 'needs -NewBuild (a build labelled 9.9.9)' }
+        $dir = Join-Path $run 'upd_start'
+        [void](Copy-Package $buildDir $dir)
+        $exe = Join-Path $dir 'TurkishDPI.exe'
+        [void](Stop-AllApp)
+        Set-IniValue 'AutoUpdate' '1'
+        Set-IniValue 'UpdateFailedTag' ''
+        Chk (New-StagedUpdate $newDir 'v9.9.9') 'staged update v9.9.9 written (admin-only stage folder)'
+        $m = Get-LogMark
+        $p = Start-Process -FilePath $exe -ArgumentList '--tray' -PassThru -WorkingDirectory $dir
+        $r = @{ Proc = $p; Mark = $m }
+        Chk (Wait-Log $m 'update: v9\.9\.9 is staged: installed before the engine starts' 30) 'installed at start'
+        $l = [string[]]@(Get-LogSince $m)
+        $iInst = [array]::FindIndex($l, [Predicate[string]]{ param($x) $x -match 'is staged: installed before the engine starts' })
+        $iEng = [array]::FindIndex($l, [Predicate[string]]{ param($x) $x -match 'engine|decision' })
+        Chk ($iInst -ge 0 -and ($iEng -lt 0 -or $iEng -gt $iInst)) 'before any engine start of the old version'
+        Test-UpdateOutcome $r $p $exe $newDir '' $true 'v9.9.9'
+        [void](Stop-AllApp)
+        Remove-StagedUpdate
+    } $Only $Skip $false
+
+    Invoke-Step 'update-windivert' {
+        if (-not $newDir) { Skip-Step 'needs -NewBuild (a build labelled 9.9.9)' }
+        $dir = Join-Path $run 'upd_wd'
+        [void](Copy-Package $buildDir $dir)
+        $exe = Join-Path $dir 'TurkishDPI.exe'
+        $dll = Join-Path $dir 'WinDivert.dll'
+        $f = [IO.File]::Open($dll, 'Append', 'Write'); $f.WriteByte(0); $f.Dispose()   # differs from the package's now
+        Chk ((Get-FileSha $dll) -ne (Get-FileSha (Join-Path $newDir 'WinDivert.dll'))) 'the folder''s WinDivert.dll differs'
+        [void](Stop-AllApp)
+        Set-IniValue 'AutoUpdate' '1'
+        Set-IniValue 'UpdateFailedTag' ''
+        Chk (New-StagedUpdate $newDir 'v9.9.9') 'staged update v9.9.9 written'
+        $m = Get-LogMark
+        $p = Start-Process -FilePath $exe -ArgumentList '--tray' -PassThru -WorkingDirectory $dir
+        Test-UpdateOutcome @{ Proc = $p; Mark = $m } $p $exe $newDir '' $true 'v9.9.9'
+        Chk ((Get-FileSha $dll) -eq (Get-FileSha (Join-Path $newDir 'WinDivert.dll'))) 'WinDivert.dll replaced by the package''s'
+        [void](Stop-AllApp)
+        Remove-StagedUpdate
+    } $Only $Skip $false
+
+    Invoke-Step 'update-rollback' {
+        $relExe = Join-Path $script:relDir 'TurkishDPI.exe'
+        $relVer = Get-FileVer $relExe
+        if (Test-Confirms $relExe) { Skip-Step "the published release $relVer confirms its start: no natural rollback (build a 2.0.2-like exe or use an older release)" }
+        $dir = Join-Path $run 'upd_rb'
+        [void](Copy-Package $buildDir $dir)
+        $exe = Join-Path $dir 'TurkishDPI.exe'
+        $origHash = Get-FileSha $exe
+        [void](Stop-AllApp)
+        Set-IniValue 'AutoUpdate' '1'
+        Set-IniValue 'UpdateFailedTag' ''
+        Chk (New-StagedUpdate $script:relDir "v$relVer") "staged update v$relVer (a version without the confirmation)"
+        $m = Get-LogMark
+        $p = Start-Process -FilePath $exe -ArgumentList '--tray' -PassThru -WorkingDirectory $dir
+        Test-UpdateOutcome @{ Proc = $p; Mark = $m } $p $exe $script:relDir $origHash $true "v$relVer"
+        Chk (Wait-Log $m 'update: v[\d.]+ is not installed automatically|rolled back to' 5) 'the tag is remembered'
+        [void](Stop-AllApp)
+        Remove-StagedUpdate
+    } $Only $Skip $false
     $finished = $true
 }
 finally {
+    Remove-StagedUpdate
     $script:ExitCode = Complete-Run $before 'e2e_update' $Json $Work $finished ([bool]$KeepWork) @{ machineBefore = @{ pfVersion = $before.PfVersion; task = $before.TaskDesc } }
     Out-Line "result file: $Out"
 }

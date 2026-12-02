@@ -534,6 +534,7 @@ void update_at_start(int quiet) {
         return;
     }
     log_line("update: %s is staged: installed before the engine starts", tag_a);
+    log_line("update: installing %s (at start)", tag_a);
     r = sys_update_install_staged(g_stage_dir, (void **)&g_self_exe, g_exe, &txn, &busy, &why);
     if (r == 1) {
         switch (hand_over(txn, tag, quiet, 0)) {

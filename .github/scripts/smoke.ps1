@@ -158,6 +158,8 @@ foreach ($w in 'x64', 'x86') {
     foreach ($s in $scenarios) { $jobs.Add([pscustomobject]@{ Scenario = $s; Page = 'status' }) }
     $jobs.Add([pscustomobject]@{ Scenario = 'active'; Page = 'details' })
     $jobs.Add([pscustomobject]@{ Scenario = 'active'; Page = 'settings' })
+    $jobs.Add([pscustomobject]@{ Scenario = 'updated'; Page = 'settings' })          # four switches + the update line
+    $jobs.Add([pscustomobject]@{ Scenario = 'autoupdate-off'; Page = 'settings' })
     foreach ($j in $jobs) {
         $s = $j.Scenario; $page = $j.Page
         if (-not $s -or -not $page) { Fail "${w}: internal error, empty scenario/page in the job list"; continue }
