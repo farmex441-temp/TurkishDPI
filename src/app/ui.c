@@ -408,6 +408,7 @@ static LRESULT CALLBACK a11y_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
  * take minutes (update download), so only a dead controller is caught, after
  * PEND_MAX_MS.
  */
+#define WM_UI_CLICK (WM_APP + 40)   /* a switch / tab click, run after its own message (wndproc) */
 #define PEND_MS 10000
 #define PEND_MAX_MS 300000
 #define TIMER_PEND 3
@@ -2229,8 +2230,12 @@ static LRESULT CALLBACK btn_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     if (--g_quiet[i] == 0 && g_quiet_on[i]) {
         g_quiet_on[i] = 0;
         SetWindowRgn(h, NULL, FALSE);
+        /* a click (mouse up, Space up, BM_CLICK) always repaints: its effect
+         * on what the switch shows comes later (WM_UI_CLICK), and the press
+         * state the user saw must not stay behind */
         if (before != after || msg == WM_SETTEXT || msg == WM_UPDATEUISTATE || msg == WM_CHANGEUISTATE ||
-            msg == WM_THEMECHANGED || msg == WM_SYSCOLORCHANGE || msg == WM_SETFONT)
+            msg == WM_THEMECHANGED || msg == WM_SYSCOLORCHANGE || msg == WM_SETFONT ||
+            msg == WM_LBUTTONUP || msg == WM_KEYUP || msg == BM_CLICK)
             InvalidateRect(h, NULL, FALSE);
     }
     return r;
@@ -2307,6 +2312,8 @@ static LRESULT custom_draw(const NMCUSTOMDRAW *cd) {
 
 static void command(int id);
 
+static int g_pv_paygate;              /* --sim-paygate: the preview asks before payment protection goes off */
+
 static void do_click(int id) {
     ui_state_t st;
     snapshot(&st);
@@ -2359,7 +2366,18 @@ static void do_click(int id) {
     }
     if (g_ui_preview) {
         /* nothing else runs in the preview; the payment switch flips locally */
-        if (id == ID_T_PAY) g_payment_shown = !g_payment_shown;
+        if (id == ID_T_PAY) {
+            /* --sim-paygate: the real app's confirmation box before turning
+             * payment protection off (command IDM_PAYMENT), so the sim can see
+             * the switch while a modal loop runs */
+            if (g_pv_paygate && g_payment_shown &&
+                MessageBoxW(g_wnd, L"Önizleme: ödeme koruması kapatılsın mı?", L"TurkishDPI",
+                            MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES) {
+                update_controls();
+                return;
+            }
+            g_payment_shown = !g_payment_shown;
+        }
         else if (id == ID_EXIT) { PostMessageW(g_wnd, WM_CLOSE, 0, 0); return; }
         else { wchar_t n[200]; GetWindowTextW(ctl(id)->hwnd, n, 200); preview_action(n); return; }
         update_controls();
@@ -2868,10 +2886,33 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             if (f == g_edit) do_site_test();
             else if (fid >= ID_TAB0 && fid <= ID_EXIT && GetParent(f) == h) do_click(fid);
         } else if (id >= ID_TAB0 && id <= ID_EXIT) {
-            if (code == BN_CLICKED || code == BN_DOUBLECLICKED) do_click(id);
+            ctl_t *c = ctl(id);
+            if (code == BN_CLICKED || code == BN_DOUBLECLICKED) {
+                /* A switch or tab reports its click from inside one of its own
+                 * messages (mouse up, Space up, BM_CLICK, double click, focus
+                 * on an unchecked tab), which btn_proc runs with an empty
+                 * window region. do_click may open a message box (payment
+                 * switch) - a nested message loop that must not run while the
+                 * switch is invisible and not hit-testable - so it runs later,
+                 * from WM_UI_CLICK, once that message has returned and the
+                 * region is back. One BN_CLICKED = one post = one do_click.
+                 * The owner-drawn buttons are not wrapped: direct. */
+                if (c && ctl_custom(c) && (HWND)lp == c->hwnd) PostMessageW(h, WM_UI_CLICK, (WPARAM)id, lp);
+                else do_click(id);
+            }
         } else if (id >= 1000) {
             command(id);
         }
+        return 0;
+    }
+    case WM_UI_CLICK: {
+        /* Posted by WM_COMMAND above, by this thread only. A private WM_APP
+         * message, never registered and never let through UIPI: like
+         * WM_COMMAND, a lower-integrity program cannot post it to this
+         * elevated window, so it adds nothing for an unprivileged sender.
+         * Checked anyway: only a switch or tab id with its own window. */
+        ctl_t *c = ctl((int)wp);
+        if (c && ctl_custom(c) && (HWND)lp == c->hwnd) do_click(c->id);
         return 0;
     }
     case WM_SIZE:            /* minimize/restore: start or stop the spinner, catch up */
@@ -3093,6 +3134,8 @@ HWND ui_hwnd(void) {
  *     --sim-pend out.txt   the pending feedback against the mock controller:
  *                          never answered, answered, failed, two clicks, repeat,
  *                          dropped, merged rescan
+ *     --sim-paygate out.txt  the payment switch clicked (mouse, BM_CLICK) with a modal
+ *                          confirmation box open: region, hit test, repaint
  *     --sim-menu out.txt   the tray menu opened from the preview, keys typed into
  *                          it (letters must do nothing; arrows + Enter work)
  *     --sim-unthemed       visual styles off for the preview process only (the
@@ -3819,6 +3862,79 @@ static int preview_sim_menu(const char *out) {
     return fclose(f) == 0 ? 0 : 4;
 }
 
+/* --sim-paygate out.txt: the payment switch is clicked (mouse down/up, then
+ * BM_CLICK as UI Automation's Invoke/Toggle does) while protection is on, so
+ * a modal confirmation box opens. While the box is open a thread timer looks
+ * at the switch - window region, hit test at its centre, visible - and
+ * answers "Hayır"; afterwards: region, pending repaint, a paint. */
+static int g_pg_seen, g_pg_rgn, g_pg_hit, g_pg_vis;
+
+static BOOL CALLBACK pg_find_box(HWND w, LPARAM lp) {
+    wchar_t cls[16];
+    if (GetClassNameW(w, cls, 16) && !wcscmp(cls, L"#32770") && IsWindowVisible(w)) { *(HWND *)lp = w; return FALSE; }
+    return TRUE;
+}
+
+static void CALLBACK pg_timer(HWND h, UINT msg, UINT_PTR id, DWORD t) {
+    HWND box = NULL, sw = ctl(ID_T_PAY)->hwnd;
+    RECT r;
+    POINT pt;
+    HRGN rg = CreateRectRgn(0, 0, 0, 0);
+    (void)h; (void)msg; (void)t;
+    EnumThreadWindows(GetCurrentThreadId(), pg_find_box, (LPARAM)&box);
+    if (!box) { DeleteObject(rg); return; }
+    g_pg_seen = 1;
+    g_pg_rgn = rg ? GetWindowRgn(sw, rg) : -1;      /* ERROR (0) = no region set */
+    GetClientRect(sw, &r);
+    pt.x = r.right / 2; pt.y = r.bottom / 2;
+    MapWindowPoints(sw, g_wnd, &pt, 1);
+    g_pg_hit = ChildWindowFromPointEx(g_wnd, pt, CWP_SKIPINVISIBLE) == sw;
+    g_pg_vis = IsWindowVisible(sw) != 0;
+    if (rg) DeleteObject(rg);
+    KillTimer(NULL, id);
+    PostMessageW(box, WM_COMMAND, IDNO, 0);           /* "Hayır" */
+}
+
+static int preview_sim_paygate(const char *out) {
+    static const char *how[] = { "mouse click", "BM_CLICK (UIA Invoke/Toggle)" };
+    FILE *f = fopen(out, "wb");
+    HWND sw;
+    if (!f) return 4;
+    g_pv_paygate = 1;
+    show_page(PG_SETTINGS);
+    ui_show();
+    pump();
+    sw = ctl(ID_T_PAY)->hwnd;
+    for (int i = 0; i < 2; i++) {
+        RECT ur, r;
+        unsigned long d0;
+        HRGN rg = CreateRectRgn(0, 0, 0, 0);
+        int rgn_after, pending;
+        g_pg_seen = g_pg_rgn = g_pg_hit = g_pg_vis = 0;
+        SetTimer(NULL, 0, 200, pg_timer);
+        GetClientRect(sw, &r);
+        if (i == 0) {
+            PostMessageW(sw, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(r.right / 2, r.bottom / 2));
+            PostMessageW(sw, WM_LBUTTONUP, 0, MAKELPARAM(r.right / 2, r.bottom / 2));
+        } else {
+            SendMessageW(sw, BM_CLICK, 0, 0);
+        }
+        sim_wait(1500);                               /* the posted click, the box, the timer's answer */
+        rgn_after = rg ? GetWindowRgn(sw, rg) : -1;
+        if (rg) DeleteObject(rg);
+        pending = GetUpdateRect(sw, &ur, FALSE) != 0;
+        d0 = g_cnt_item;
+        UpdateWindow(sw);
+        fprintf(f, "%-30s box seen=%d | while open: region=%s hit test on switch=%d visible=%d | after: region=%s "
+                   "repaint pending=%d painted=%lu switch=%d\n", how[i], g_pg_seen,
+                g_pg_rgn == NULLREGION ? "EMPTY" : g_pg_rgn == 0 ? "none" : "set", g_pg_hit, g_pg_vis,
+                rgn_after == NULLREGION ? "EMPTY" : rgn_after == 0 ? "none" : "set", pending, g_cnt_item - d0,
+                (int)SendMessageW(sw, BM_GETCHECK, 0, 0));
+    }
+    g_pv_paygate = 0;
+    return fclose(f) == 0 ? 0 : 4;
+}
+
 /* --sim-hc prefix: normal -> high contrast switched on (WM_SYSCOLORCHANGE)
  * -> off (WM_THEMECHANGED), one capture each: <prefix>-0.bmp, -1, -2. Uses
  * the --hc colours given (default black) for the "on" step. */
@@ -3843,7 +3959,7 @@ static int preview_sim_hc(const char *prefix, int hc) {
 /* Exit codes: 0 ok, 2 bad arguments/scenario, 3 window failed, 4 capture failed. */
 int ui_preview_main(int argc, char **argv) {
     const char *scenario, *shot = NULL, *churn_out = NULL, *sim_dpi = NULL, *sim_focus = NULL;
-    const char *sim_keys = NULL, *sim_keys_out = NULL, *sim_pend = NULL, *sim_hc = NULL, *sim_menu = NULL;
+    const char *sim_keys = NULL, *sim_keys_out = NULL, *sim_pend = NULL, *sim_hc = NULL, *sim_menu = NULL, *sim_paygate = NULL;
     int page = PG_STATUS, churn = 0, churn_hidden = 0, hc_arg = 0, unthemed = 0;
     MSG m;
 
@@ -3889,6 +4005,8 @@ int ui_preview_main(int argc, char **argv) {
             if (!hc_arg) return 2;
         } else if (!strcmp(argv[i], "--sim-menu") && i + 1 < argc) {
             sim_menu = argv[++i];
+        } else if (!strcmp(argv[i], "--sim-paygate") && i + 1 < argc) {
+            sim_paygate = argv[++i];
         } else if (!strcmp(argv[i], "--sim-unthemed")) {
             unthemed = 1;
         } else if (!strcmp(argv[i], "--pv-drop")) {
@@ -3932,6 +4050,7 @@ int ui_preview_main(int argc, char **argv) {
     if (sim_pend) return preview_sim_pend(sim_pend);
     if (sim_hc) return preview_sim_hc(sim_hc, hc_arg);
     if (sim_menu) return preview_sim_menu(sim_menu);
+    if (sim_paygate) return preview_sim_paygate(sim_paygate);
     if (shot) {
         ShowWindow(g_wnd, SW_SHOWNOACTIVATE);
         update_controls();
