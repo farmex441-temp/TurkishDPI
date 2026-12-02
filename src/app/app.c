@@ -437,16 +437,46 @@ static void driver_error_detail(long e, wchar_t *out, size_t cap) {
     out[cap - 1] = 0;
 }
 
+/* The app's own engine start errors (app_int.h, bit 29): not the driver's.
+ * Shown as "Motor başlatılamadı (<name>)"; g_ui.driver_err stays 0 for them,
+ * so the window does not call them a driver problem (its headline is then
+ * the general error one, the text below it status + detail, the action
+ * "Yeniden dene"). */
+static const struct { long code; const char *name; const wchar_t *wname; } APP_ENGINE_ERR[] = {
+    { ENGINE_ERR_JOB,   "JOB",   L"JOB" },
+    { ENGINE_ERR_IMAGE, "IMAGE", L"IMAGE" },
+    { ENGINE_ERR_SPAWN, "SPAWN", L"SPAWN" },
+};
+
+static int app_engine_err(long e) {   /* index into APP_ENGINE_ERR, or -1 */
+    for (int i = 0; i < (int)(sizeof(APP_ENGINE_ERR) / sizeof(APP_ENGINE_ERR[0])); i++)
+        if (APP_ENGINE_ERR[i].code == e) return i;
+    return -1;
+}
+
 static int engine_fatal(void) {
     long e = g_engine_err;
     wchar_t st[64], msgbuf[160];
     const wchar_t *msg = msgbuf;
+    int app;
     if (e == 0 || e == ENGINE_ERR_FILTER_SYNTAX) return 0;
-    driver_error_detail(e, msgbuf, 160);
-    log_line("driver error %ld: stopping, no preset is tried or recorded", e);
-    swprintf(st, 64, L"Sürücü başlatılamadı (%ld)", e);
+    app = app_engine_err(e);
+    if (app >= 0) {
+        /* the text names the cause itself; a " (hata 536871169)" would only
+         * confuse: the log line carries the name */
+        wcsncpy(msgbuf, windivert_error_text(e), 159);
+        msgbuf[159] = 0;
+        log_line("engine start error %s (0x%08lX): stopping, no preset is tried or recorded",
+                 APP_ENGINE_ERR[app].name, (unsigned long)e);
+        _snwprintf(st, 63, L"Motor başlatılamadı (%ls)", APP_ENGINE_ERR[app].wname);
+        st[63] = 0;
+    } else {
+        driver_error_detail(e, msgbuf, 160);
+        log_line("driver error %ld: stopping, no preset is tried or recorded", e);
+        swprintf(st, 64, L"Sürücü başlatılamadı (%ld)", e);
+    }
     EnterCriticalSection(&g_lock);
-    g_ui.driver_err = e;
+    g_ui.driver_err = app >= 0 ? 0 : e;
     LeaveCriticalSection(&g_lock);
     set_state(ST_ERROR, st, msg);
     g_quiet_start = 0;
@@ -649,6 +679,53 @@ static void cancel_reset_if_idle(void) {
     if (!g_cmdq_count && !g_quitting) probe_cancel_reset();
     LeaveCriticalSection(&g_lock);
 }
+
+/* ---------- engine starts (controller side) ---------- */
+/*
+ * engine_start with its three outcomes (app_int.h), always with g_dns:
+ *  ENGINE_START_OK         the filter is active;
+ *  ENGINE_START_FAILED     g_engine_err may say why (engine_fatal);
+ *  ENGINE_START_CANCELLED  a command or exit came first. No engine runs then
+ *                          (engine_start stopped the one that ran). The caller
+ *                          ends exactly as when a probe returns CANCELLED at
+ *                          that point: nothing recorded, announced or shown as
+ *                          an error, no balloon.
+ * A failure while quitting is reported as cancelled too: engine_start answers
+ * exit before its spawn with a failure, which must not be recorded against
+ * the preset on the way out.
+ * The cancel event is the probe signal (given to engine_proc.c once at
+ * start-up, app_main): set by post_cmd and stop_controller, cleared only by
+ * cancel_reset_if_idle - the same rule as for every probe.
+ * restore = 1: only exit cancels this start, not a queued command. For the
+ * one start that puts back what ran before while a command is known to be
+ * waiting (a site test that gave way): the command must find the previous
+ * state, not an engine that the cancelled start stopped.
+ * While it runs the activity is "engine start" ("engine restore"), so a
+ * command that interrupts it logs "served after N ms (interrupted engine
+ * start)"; the previous activity is put back afterwards.
+ */
+static HANDLE g_engine_cancel;   /* probe_cancel_event(), set in app_main */
+
+static int engine_try(int p, int restore) {
+    const char *prev;
+    int r;
+    EnterCriticalSection(&g_lock);
+    prev = g_activity;
+    g_activity = restore ? "engine restore" : "engine start";
+    LeaveCriticalSection(&g_lock);
+    if (restore) engine_set_cancel_event(g_quit_event);
+    r = engine_start(p, g_dns);
+    if (restore) engine_set_cancel_event(g_engine_cancel);
+    set_activity(prev);
+    if (r != ENGINE_START_OK && (r == ENGINE_START_CANCELLED || g_quitting)) {
+        log_line("engine start: preset %d %s, nothing recorded", p,
+                 g_quitting ? "abandoned (exit)" : "cancelled by a command");
+        return ENGINE_START_CANCELLED;
+    }
+    return r == ENGINE_START_OK ? ENGINE_START_OK : ENGINE_START_FAILED;
+}
+#define ENGINE_TRY(p)     engine_try((p), 0)
+#define ENGINE_RESTORE(p) engine_try((p), 1)
 
 static const char *cmd_name(LONG c) {
     static const char *const names[] = { "none", "rescan", "select", "auto", "pause", "resume", "testsite",
@@ -927,7 +1004,7 @@ static void scan_walk(int carry_valid) {
     learned_before = smart_learned_count();
 
     for (int k = 0; k < PRESET_COUNT; k++) {
-        int p = order[k], score, ms;
+        int p = order[k], score, ms, es;
         wchar_t st[64];
         if (cmd_pending()) {
             scan_interrupted("between trials", -1);
@@ -941,7 +1018,12 @@ static void scan_walk(int carry_valid) {
         swprintf(st, 64, winner >= 0 ? L"Optimize ediliyor (%d/%d)" : L"Taranıyor (%d/%d)",
                  k + 1, PRESET_COUNT);
         set_state(ST_SCANNING, st, PRESETS[p].name);
-        if (!engine_start(p, g_dns)) {
+        es = ENGINE_TRY(p);
+        if (es == ENGINE_START_CANCELLED) {   /* this trial has no result: not recorded */
+            scan_interrupted("engine start of a trial", -1);
+            return;
+        }
+        if (es != ENGINE_START_OK) {
             if (engine_fatal()) return;
             smart_record(p, 0, 0);
             continue;
@@ -975,7 +1057,12 @@ static void scan_walk(int carry_valid) {
     }
 
     if (winner >= 0) {
-        if (g_running_preset != winner && !engine_start(winner, g_dns)) {
+        int es = g_running_preset == winner ? ENGINE_START_OK : ENGINE_TRY(winner);
+        if (es == ENGINE_START_CANCELLED) {   /* not announced: the command replaces or finishes the scan */
+            scan_interrupted("engine start of the winner", -1);
+            return;
+        }
+        if (es != ENGINE_START_OK) {
             if (!engine_fatal()) set_state(ST_ERROR, L"Başlatılamadı", PRESETS[winner].name);
             return;
         }
@@ -986,10 +1073,17 @@ static void scan_walk(int carry_valid) {
         return;
     }
     (void)best_ms;
-    if (best >= 0 && best_score > 0 && engine_start(best, g_dns)) {
-        targets_score(NULL);
-        announce(best, best_score);
-        return;
+    if (best >= 0 && best_score > 0) {
+        int es = ENGINE_TRY(best);
+        if (es == ENGINE_START_CANCELLED) {
+            scan_interrupted("engine start of the best partial preset", -1);
+            return;
+        }
+        if (es == ENGINE_START_OK) {
+            targets_score(NULL);
+            announce(best, best_score);
+            return;
+        }
     }
     engine_stop();
     {
@@ -1003,7 +1097,12 @@ static void scan_walk(int carry_valid) {
     }
     {
         int was = g_ui.kind == ST_PARTIAL || g_ui.kind == ST_ERROR;
-        if (engine_start(g_preset, g_dns)) {
+        int es = ENGINE_TRY(g_preset);
+        if (es == ENGINE_START_CANCELLED) {   /* before any state or balloon */
+            scan_interrupted("engine start of the fallback", -1);
+            return;
+        }
+        if (es == ENGINE_START_OK) {
             int s = targets_score(NULL);
             if (s == CANCELLED) { scan_interrupted("fallback check", -1); return; }
             g_last_score = s;                      /* the watchdog compares against this */
@@ -1087,7 +1186,7 @@ static int watchdog_check(void) {
 }
 
 static void manual_start(int p) {
-    int ms, score;
+    int ms, score, es;
     g_fast_preset = -1;              /* the user's choice: no deferred DNS switch */
     g_deferred &= ~DEF_DNS;
     InterlockedExchange(&g_scan_aborted, 0);
@@ -1099,7 +1198,9 @@ static void manual_start(int p) {
     case 0:         return;
     default:        break;
     }
-    if (!engine_start(p, g_dns)) {
+    es = ENGINE_TRY(p);
+    if (es == ENGINE_START_CANCELLED) { scan_interrupted("engine start of the chosen preset", -1); return; }
+    if (es != ENGINE_START_OK) {
         if (!engine_fatal()) set_state(ST_ERROR, L"Başlatılamadı", PRESETS[p].name);
         return;
     }
@@ -1204,7 +1305,7 @@ static site_end_t site_test_run(const wchar_t *raw, int prev) {
     set_state(ST_SCANNING, L"Site için çözüm aranıyor…", show);
     smart_order(order, PRESET_COUNT);
     for (int k = 0; k < PRESET_COUNT; k++) {
-        int p = order[k], s;
+        int p = order[k], s, es;
         if (cmd_pending()) {
             /* not "no preset opened it": the search simply did not finish */
             log_line("site test: interrupted by a command after %d of %d presets", k, PRESET_COUNT);
@@ -1212,7 +1313,9 @@ static site_end_t site_test_run(const wchar_t *raw, int prev) {
             return SITE_INTERRUPTED;
         }
         if (p == prev) continue;
-        if (!engine_start(p, g_dns)) {
+        es = ENGINE_TRY(p);
+        if (es == ENGINE_START_CANCELLED) goto interrupted;
+        if (es != ENGINE_START_OK) {
             if (engine_fatal()) {
                 site_result(L"✗ %ls test edilemedi: sürücü başlatılamadı", show);
                 return SITE_SETTLED;
@@ -1320,7 +1423,7 @@ static void finish_interrupted_scan_ex(int report_first) {
  * ended (SITE_INTERRUPTED: a command or exit came). */
 static site_end_t site_test(const wchar_t *raw) {
     site_end_t end;
-    int prev = g_running_preset;
+    int prev = g_running_preset, es = ENGINE_START_FAILED;
     state_kind_t kind;
     wchar_t status[128], detail[160];
 
@@ -1352,12 +1455,19 @@ static site_end_t site_test(const wchar_t *raw) {
             break;
         }
         /* Back to what ran before, without probing (the queued command
-         * comes first). engine_start keeps an identical running engine. */
-        if (prev >= 0 && !engine_start(prev, g_dns)) {
-            if (!engine_fatal()) set_state(ST_ERROR, L"Başlatılamadı", PRESETS[prev].name);
-            break;
+         * comes first). engine_start keeps an identical running engine.
+         * A command is waiting here by definition, so only exit may cancel
+         * this start (ENGINE_RESTORE): the command finds the old state. */
+        if (prev >= 0) {
+            es = ENGINE_RESTORE(prev);
+            if (es == ENGINE_START_CANCELLED) break;   /* exit */
+            if (es != ENGINE_START_OK) {
+                if (!engine_fatal()) set_state(ST_ERROR, L"Başlatılamadı", PRESETS[prev].name);
+                break;
+            }
+        } else {
+            engine_stop();
         }
-        if (prev < 0) engine_stop();
         set_state(kind, status, detail);
         log_line("site test: previous state restored (preset %d)", prev);
         break;
@@ -1366,11 +1476,13 @@ static site_end_t site_test(const wchar_t *raw) {
             finish_interrupted_scan();             /* the scan we interrupted, in either mode */
         else if (!g_auto)
             manual_start(g_preset);                /* a manual choice stays the user's */
-        else if (prev >= 0 && engine_start(prev, g_dns)) {
+        else if (prev >= 0 && (es = ENGINE_TRY(prev)) == ENGINE_START_OK) {
             int s = targets_score(NULL);           /* the real score, not an assumed one */
             if (s == CANCELLED) scan_interrupted("check of the restored preset", -1);
             else announce(prev, s);
-        } else
+        } else if (es == ENGINE_START_CANCELLED)
+            scan_interrupted("engine start of the restored preset", -1);
+        else
             auto_scan();
         break;
     case SITE_SETTLED:
@@ -1394,11 +1506,15 @@ static void restart_running(int interrupted) {
     /* mid-scan the running preset is only a candidate */
     if (g_running_preset >= 0 && !interrupted) {
         int p = g_running_preset;
-        if (engine_start(p, g_dns)) {
+        int es = ENGINE_TRY(p);
+        if (es == ENGINE_START_OK) {
             int s = targets_score(NULL);
             /* unverified: finished like an interrupted scan */
             if (s == CANCELLED) scan_interrupted("check after the restart", -1);
             else announce(p, s);
+        } else if (es == ENGINE_START_CANCELLED) {
+            /* the engine is stopped: the queued command finishes it as a scan */
+            scan_interrupted("engine restart for the setting", -1);
         } else if (!engine_fatal()) {
             if (g_auto) auto_scan(); else manual_start(g_preset);
         }
@@ -1456,7 +1572,7 @@ static wchar_t g_fast_net[40];          /* network id the fast start decided on 
 static void fast_start(why_t trigger) {
     startplan_in_t in;
     startplan_t plan;
-    int score, ms, cok, cn;
+    int score, ms, cok, cn, es;
     DWORD t0 = GetTickCount();
     verify_t v;
 
@@ -1508,7 +1624,12 @@ static void fast_start(why_t trigger) {
         start_mark("block-page addresses learned");
     }
     if (g_quitting) return;
-    if (!engine_start(plan.preset, g_dns)) {
+    es = ENGINE_TRY(plan.preset);
+    if (es == ENGINE_START_CANCELLED) {     /* nothing started, nothing recorded */
+        scan_interrupted("fast start: engine start", (int)trigger);
+        return;
+    }
+    if (es != ENGINE_START_OK) {
         if (engine_fatal()) return;      /* driver error: no preset is tried or recorded */
         log_line("fast start: engine did not start, full scan");
         scan_begin();
@@ -1644,7 +1765,7 @@ static void deferred_run(void) {
         if (wcscmp(smart_network_id(), g_fast_net) != 0) {
             log_line("fast start: DNS not re-measured (network changed)");
         } else if (!g_paused && g_fast_preset >= 0 && g_running_preset == g_fast_preset) {
-            int old = g_dns, p = g_running_preset, ms, s = 0;
+            int old = g_dns, p = g_running_preset, ms, s = 0, es;
             /* engine on: hybrid DNS lets the probes through; >20% rule inside */
             if (pick_dns() == CANCELLED) {
                 g_deferred |= DEF_DNS;      /* a command came: measured on a later pass */
@@ -1653,10 +1774,15 @@ static void deferred_run(void) {
             }
             if (startplan_dns_restart(old, g_dns, g_running_preset, g_fast_preset) && !g_quitting) {
                 log_line("fast start: DNS %d clearly faster than %d, restarting preset %d", g_dns, old, p);
-                if (engine_start(p, g_dns) && (s = targets_score(&ms)) >= g_ntargets) {
+                es = ENGINE_TRY(p);
+                if (es == ENGINE_START_OK) s = targets_score(&ms);
+                if (es == ENGINE_START_OK && s >= g_ntargets) {
                     set_reason(WHY_KNOWN_NET);
                     announce(p, g_ntargets);
-                } else if (s == CANCELLED) {
+                } else if (es == ENGINE_START_CANCELLED || s == CANCELLED) {
+                    /* the engine is stopped (cancelled start) or unverified:
+                     * not re-armed - the step needs the fast start's preset
+                     * running; the queued command finishes it as a scan */
                     set_reason(WHY_DNS_SWITCH);
                     scan_interrupted("check after the DNS switch", -1);
                 } else if (!engine_fatal() && !g_quitting) {
@@ -1778,7 +1904,7 @@ static void site_retry_hold(const wchar_t *h) {
         g_cur_ticket = 0;
     }
     log_line("site test: interrupted, repeated after the command");
-    site_result(L"%ls testi bir komut için durdu – ardından yeniden denenecek", g_site_retry_show);
+    site_result(L"%ls testi başka bir işlem için durduruldu; ardından yeniden denenecek", g_site_retry_show);
 }
 
 /*
@@ -1925,6 +2051,7 @@ static DWORD WINAPI controller(LPVOID unused) {
         HANDLE w[4], eng;
         DWORD nw = 0, r, timeout;
         LONG cmd, arg = 0;
+        int have_eng;
 
         if (g_quitting) return 0;
         /* deferred work only when nothing else waits: no command, no
@@ -1939,15 +2066,18 @@ static DWORD WINAPI controller(LPVOID unused) {
         w[nw++] = g_cmd_event;
         w[nw++] = g_net_event;
         w[nw++] = g_resume_event;
-        EnterCriticalSection(&g_lock);
-        eng = g_engine.hProcess;
-        LeaveCriticalSection(&g_lock);
+        /* our own duplicate (SYNCHRONIZE): engine_stop on the UI thread at
+         * exit may close g_engine.hProcess while we wait. Closed right after
+         * the wait, so no path out of this iteration keeps it. */
+        eng = engine_wait_handle();
+        have_eng = eng != NULL;
         if (eng) w[nw++] = eng;
         timeout = g_paused || g_conflict_wait ? INFINITE : (DWORD)g_watchdog_min * 60000u;
         if (!g_paused && !g_conflict_wait && g_ui.kind == ST_OFFLINE) timeout = 30000;
         if (!g_paused && !g_conflict_wait && g_net_pending) timeout = 0;   /* a change is still due */
 
         r = WaitForMultipleObjects(nw, w, FALSE, timeout);
+        if (eng) CloseHandle(eng);
         if (g_quitting) return 0;
 
         /* The address-change notification is consumed and re-armed exactly
@@ -2041,8 +2171,11 @@ static DWORD WINAPI controller(LPVOID unused) {
              * finish_interrupted_scan for the rule, also in manual mode) */
             case CMD_AUTOSTART: /* never act on an unknown state: the early query first */
                               if (!autostart_known()) return 0;
-                              log_line("autostart: %s requested (task %s)", arg ? "on" : "off",
-                                       autostart_enabled() ? "present" : "absent");
+                              {   /* -1: still unknown (the early query could not run) */
+                                  int as = autostart_enabled();
+                                  log_line("autostart: %s requested (task %s)", arg ? "on" : "off",
+                                           as == 1 ? "present" : as == 0 ? "absent" : "unknown");
+                              }
                               autostart_set((int)arg);
                               if (interrupted) finish_interrupted_scan();
                               break;
@@ -2084,7 +2217,7 @@ static DWORD WINAPI controller(LPVOID unused) {
             continue;
         }
         if (r == WAIT_OBJECT_0) continue;   /* the command event without a command */
-        if (eng && r == WAIT_OBJECT_0 + 3) {
+        if (have_eng && r == WAIT_OBJECT_0 + 3) {
             /* manual mode: always the user's preset (the crashed one may have
              * been a candidate of a scan or site test) */
             int p = g_auto && g_running_preset >= 0 ? g_running_preset : g_preset;
@@ -2462,6 +2595,10 @@ static int app_main(int quiet) {
     g_resume_event = CreateEventW(NULL, FALSE, FALSE, NULL);
     g_quit_event = CreateEventW(NULL, TRUE, FALSE, NULL);
     g_engine_active = CreateEventW(NULL, TRUE, FALSE, NULL);
+    /* every engine start gives way to a command or exit like every probe
+     * (engine_try); before the controller thread exists */
+    g_engine_cancel = probe_cancel_event();
+    engine_set_cancel_event(g_engine_cancel);
 
     if (!g_selftest) check_conflicts_at_start(quiet);
     /* an automated run must never wait on a message box */

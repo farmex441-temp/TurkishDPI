@@ -105,8 +105,9 @@ jobs:
           ./build/hsysmissing/t.exe 2
 
   test-asan-windows:
-    # dns.c and exclude.c need winsock, so the Ubuntu sanitizer job cannot
-    # build them: run them under MSVC's AddressSanitizer here.
+    # dns.c and exclude.c need winsock, and probe_loop_test, engproc_test and
+    # pfcopy_test are Windows-only, so the Ubuntu sanitizer job cannot build
+    # them: run them under MSVC's AddressSanitizer here.
     runs-on: windows-2025
     timeout-minutes: 15
     steps:
@@ -130,6 +131,16 @@ jobs:
           cd build
           .\dns_asan.exe || exit /b 1
           .\exclude_asan.exe || exit /b 1
+      - name: Windows-only tests (MSVC AddressSanitizer)
+        # Built from the one test table (build-tests.sh) by tools/msvc_check.ps1:
+        # same sources, defines and libs as the MinGW jobs, ASan, a time limit
+        # per build and run.
+        shell: pwsh
+        run: |
+          foreach ($t in 'probe_loop_test', 'engproc_test', 'pfcopy_test') {
+            & .\tools\msvc_check.ps1 -Only tests -Test $t
+            if ($LASTEXITCODE -ne 0) { Write-Output "::error::$t failed under MSVC ASan"; exit 1 }
+          }
 
   test-sanitizers:
     # Platform-independent code under AddressSanitizer + UBSan.
@@ -146,7 +157,7 @@ jobs:
           # Only the tests that do not include Windows headers (dns and
           # exclude run under MSVC ASan in test-asan-windows). Same table and
           # warning policy as the other jobs: .github/scripts/build-tests.sh
-          export TEST_ONLY="diag_test updpkg_test test_proto test_tcpdpi test_udpdpi test_rawscope xlate_test pieces_test policy_test desync_test"
+          export TEST_ONLY="diag_test updpkg_test test_proto test_tcpdpi test_udpdpi test_rawscope xlate_test pieces_test policy_test desync_test startplan_test dnswire_test learn_test decide_test presets_test"
           export TEST_LIBS="" TEST_EXT=""
           bash .github/scripts/build-tests.sh gcc build/san -g -O1 -fsanitize=address,undefined -fno-sanitize-recover=all
           while read -r n; do

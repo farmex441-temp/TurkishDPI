@@ -26,6 +26,10 @@ int  probe_cancelled(void);              /* 1 while the signal is set */
 /* Exit: sets the signal for good. No probe_cancel_reset, however it
  * interleaves with this call, can clear it afterwards. */
 void probe_cancel_latch(void);
+/* The signal itself (manual-reset event; NULL if it could not be created),
+ * for waits outside probe.c (engine_set_cancel_event). Wait on it only:
+ * never set or reset it directly, the functions above keep the latch. */
+HANDLE probe_cancel_event(void);
 
 /* Parallel HTTPS reachability test. Returns how many hosts answered, or
  * PROBE_CANCELLED. results[i]=1/0, lat_ms[i]=ms or -1 (both optional; on

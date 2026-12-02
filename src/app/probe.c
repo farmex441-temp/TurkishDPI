@@ -71,6 +71,10 @@ void probe_test_unlatch(void) {
     InterlockedExchange(&g_cancel_latched, 0);
 }
 
+HANDLE probe_cancel_event(void) {
+    return cancel_event();
+}
+
 int probe_cancelled(void) {
     HANDLE e = cancel_event();
     return e && WaitForSingleObject(e, 0) == WAIT_OBJECT_0;
