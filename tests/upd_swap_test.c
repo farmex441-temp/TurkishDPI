@@ -265,18 +265,20 @@ static void hook_squat_dir(int step, const wchar_t *real, const wchar_t *base) {
 static void hook_hold_new_sharing_delete(int step, const wchar_t *real, const wchar_t *base) {
     (void)real; (void)base;
     if (step == UPD_STEP_NEW_IN_PLACE)
-        g_held = open_in_dir(EXE, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE);
+        g_held = open_in_dir(EXE, GENERIC_READ | DELETE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE);
 }
 static void hook_hold_new_no_delete(int step, const wchar_t *real, const wchar_t *base) {
     (void)real; (void)base;
     if (step == UPD_STEP_NEW_IN_PLACE)
-        g_held = open_in_dir(EXE, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE);
+        g_held = open_in_dir(EXE, GENERIC_READ | DELETE, FILE_SHARE_READ | FILE_SHARE_WRITE);
 }
+static int g_write_opened = -1;   /* the other process got write access (1) or not (0) */
 static void hook_modify_new(int step, const wchar_t *real, const wchar_t *base) {
     (void)real; (void)base;
     if (step == UPD_STEP_NEW_IN_PLACE) {
         DWORD w;
-        HANDLE h = open_in_dir(EXE, GENERIC_WRITE, FILE_SHARE_READ);
+        HANDLE h = open_in_dir(EXE, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE);
+        g_write_opened = h != INVALID_HANDLE_VALUE;
         if (h != INVALID_HANDLE_VALUE) { WriteFile(h, "X", 1, &w, NULL); CloseHandle(h); }
     }
 }
@@ -331,14 +333,15 @@ static void hook_wd_modify(int step, const wchar_t *real, const wchar_t *name) {
     (void)real;
     if (step == UPD_STEP_WD_IN_PLACE && !_wcsicmp(name, g_wd_target)) {
         DWORD w;
-        HANDLE h = open_in_dir(g_wd_target, GENERIC_WRITE, FILE_SHARE_READ);
+        HANDLE h = open_in_dir(g_wd_target, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE);
+        g_write_opened = h != INVALID_HANDLE_VALUE;
         if (h != INVALID_HANDLE_VALUE) { WriteFile(h, "X", 1, &w, NULL); CloseHandle(h); }
     }
 }
 static void hook_wd_hold_new_no_delete(int step, const wchar_t *real, const wchar_t *name) {
     (void)real;
     if (step == UPD_STEP_WD_IN_PLACE && !_wcsicmp(name, g_wd_target))
-        g_held = open_in_dir(g_wd_target, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE);
+        g_held = open_in_dir(g_wd_target, GENERIC_READ | DELETE, FILE_SHARE_READ | FILE_SHARE_WRITE);
 }
 
 static int run(HANDLE *self, upd_txn_t **txn, int *busy, const char **why) {
@@ -553,8 +556,6 @@ int main(void) {
             { "driver held by an engine (DLL already swapped)", hook_wd_hold_old, 0, 1 },
             { "DLL name squatted after the move", hook_wd_squat, 1, 0 },
             { "driver name squatted after the move", hook_wd_squat, 0, 0 },
-            { "new DLL changed after placing", hook_wd_modify, 1, 0 },
-            { "new driver changed after placing", hook_wd_modify, 0, 0 },
             { "new driver held open (no delete sharing)", hook_wd_hold_new_no_delete, 0, 0 },
         };
         for (size_t i = 0; i < sizeof(F) / sizeof(F[0]); i++) {
@@ -581,11 +582,47 @@ int main(void) {
         }
     }
 
+    /* ---- the same user cannot write the files we just placed (protected
+     * DACL, Users read+execute only): an attempt to change them between our
+     * write and our lock fails and the update goes through untouched ---- */
+    {
+        static const struct { const char *name; void (*hook)(int, const wchar_t *, const wchar_t *); const wchar_t *t; } M[] = {
+            { "new DLL written to after placing", hook_wd_modify, NULL },
+            { "new driver written to after placing", hook_wd_modify, NULL },
+            { "new exe written to before the lock", hook_modify_new, NULL },
+        };
+        for (size_t i = 0; i < sizeof(M) / sizeof(M[0]); i++) {
+            self = setup(M[i].name, 1, 0);
+            package(NEW_DLL, NEW_SYS);
+            g_wd_target = i == 0 ? DLL : SYS;
+            g_write_opened = -1;
+            g_hook = M[i].hook;
+            rc = run(&self, &txn, &busy, &why);
+            EXPECT(g_write_opened == 0, "write access refused to the same user");
+            EXPECT(rc == 1 && file_is(EXE, NEW_EXE) == 1 && file_is(DLL, NEW_DLL) == 1 && file_is(SYS, NEW_SYS) == 1,
+                   "the update went through with the right bytes");
+            if (txn) sys_update_commit(txn);
+            finish(INVALID_HANDLE_VALUE, INVALID_HANDLE_VALUE);
+        }
+    }
+    {   /* and the user can still delete them (and the folder): the right comes from the folder */
+        self = setup("user deletes the installed files", 1, 0);
+        package(NEW_DLL, NEW_SYS);
+        rc = run(&self, &txn, &busy, &why);
+        EXPECT(rc == 1, why);
+        if (txn) sys_update_commit(txn);
+        {
+            wchar_t p[MAX_PATH];
+            path_join(p, MAX_PATH, g_dir, DLL);
+            EXPECT(DeleteFileW(p) != 0, "DeleteFile on a new file works for the user");
+        }
+        finish(INVALID_HANDLE_VALUE, INVALID_HANDLE_VALUE);
+    }
+
     /* ---- the exe steps, with WinDivert changed too: undone together ---- */
     {
         static const struct { const char *name; void (*hook)(int, const wchar_t *, const wchar_t *); } E[] = {
             { "exe, squatter file after the move", hook_squat_file },
-            { "exe, new exe changed before the lock", hook_modify_new },
             { "exe, new exe swapped before the lock", hook_swap_new },
         };
         for (size_t i = 0; i < sizeof(E) / sizeof(E[0]); i++) {

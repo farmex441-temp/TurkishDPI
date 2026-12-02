@@ -171,6 +171,9 @@ static void write_at(const wchar_t *dir, const wchar_t *name, const void *b, siz
     DWORD w;
     HANDLE h;
     path_join(p, MAX_PATH, dir, name);
+    /* files the updater made have a protected DACL (no write for us): replaced,
+     * as an admin could; in the real admin-only stage folder nobody else can */
+    DeleteFileW(p);
     h = CreateFileW(p, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
     if (h == INVALID_HANDLE_VALUE) { printf("cannot write %ls\n", p); exit(2); }
     WriteFile(h, b, (DWORD)n, &w, NULL);
@@ -351,6 +354,96 @@ int main(void) {
         EXPECT(self != INVALID_HANDLE_VALUE, "running exe still locked");
         CloseHandle(self);
         rm_tree(g_dir);
+    }
+
+    /* ---- a transaction a killed process left open (journal) ---- */
+    for (int which = 0; which < 2; which++) {
+        HANDLE self = exe_folder(which ? "journal-new" : "journal-old");
+        upd_txn_t *txn = NULL;
+        int busy = 0, rc;
+        const char *why = "", *what = "";
+        wchar_t jp[MAX_PATH];
+        g_case = which ? "killed after the swap, the new version starts" : "killed during the swap, the old version starts";
+        EXPECT(stage("v9.9.9"), "staged");
+        rc = sys_update_install_staged(g_stage, (void **)&self, g_exe, &txn, &busy, &why);
+        EXPECT(rc == 1 && txn, why);
+        path_join(jp, MAX_PATH, g_stage, L"journal.txt");
+        EXPECT(GetFileAttributesW(jp) != INVALID_FILE_ATTRIBUTES, "journal open while the transaction is");
+        txn_free(txn);                                  /* "killed": handles gone, files as they are */
+        if (!which) {
+            /* emulate a kill before the exe step: the old exe under its name again */
+            wchar_t pat[MAX_PATH], from[MAX_PATH];
+            WIN32_FIND_DATAW fd;
+            HANDLE f;
+            path_join(pat, MAX_PATH, g_dir, L"TurkishDPI.exe.*.old");
+            f = FindFirstFileW(pat, &fd);
+            EXPECT(f != INVALID_HANDLE_VALUE, "old exe aside");
+            if (f != INVALID_HANDLE_VALUE) {
+                path_join(from, MAX_PATH, g_dir, fd.cFileName);
+                FindClose(f);
+                EXPECT(MoveFileExW(from, g_exe, MOVEFILE_REPLACE_EXISTING) != 0, "old exe back (emulated)");
+            }
+            EXPECT(holds(g_dir, L"WinDivert.dll", g_data[1], g_len[1]), "the new DLL is in place: a mixed set");
+            rc = sys_update_repair(g_stage, g_exe, &what);
+            EXPECT(rc == 2, what);
+            EXPECT(holds(g_dir, L"WinDivert.dll", "old dll", 7) && holds(g_dir, L"WinDivert64.sys", "old sys", 7),
+                   "the old WinDivert files are back");
+        } else {
+            installed_this_ver = 0x0009000900090000ull;   /* "this build" is the new version */
+            write_at(g_dir, L"WinDivert64.sys", "old sys", 7);     /* as if this one was not swapped yet */
+            rc = sys_update_repair(g_stage, g_exe, &what);
+            EXPECT(rc == 1, what);
+            EXPECT(holds(g_dir, L"WinDivert64.sys", g_data[2], g_len[2]) &&
+                   holds(g_dir, L"WinDivert.dll", g_data[1], g_len[1]), "the new set completed from the stage");
+            installed_this_ver = (uint64_t)2 << 48;
+        }
+        EXPECT(GetFileAttributesW(jp) == INVALID_FILE_ATTRIBUTES, "journal removed");
+        EXPECT(sys_update_repair(g_stage, g_exe, &what) == 0, "nothing left to repair");
+        sys_update_unstage(g_stage);
+        rm_tree(g_dir);
+    }
+    g_case = "journal for another folder";
+    {
+        HANDLE self = exe_folder("journal-other"), self2;
+        upd_txn_t *txn = NULL;
+        int busy = 0;
+        const char *why = "", *what = "";
+        wchar_t keep[MAX_PATH];
+        EXPECT(stage("v9.9.9"), "staged");
+        EXPECT(sys_update_install_staged(g_stage, (void **)&self, g_exe, &txn, &busy, &why) == 1, why);
+        txn_free(txn);
+        wcscpy(keep, g_exe);
+        self2 = exe_folder("journal-elsewhere");
+        CloseHandle(self2);
+        EXPECT(sys_update_repair(g_stage, g_exe, &what) == 3, what);
+        EXPECT(holds(g_dir, L"WinDivert.dll", "old dll", 7), "the other folder untouched");
+        sys_update_unstage(g_stage);
+        rm_tree(g_dir);
+        (void)keep;
+    }
+    g_case = "commit and rollback close the journal";
+    for (int rb = 0; rb < 2; rb++) {
+        HANDLE self = exe_folder(rb ? "journal-rb" : "journal-commit"), back = INVALID_HANDLE_VALUE;
+        upd_txn_t *txn = NULL;
+        int busy = 0;
+        const char *why = "";
+        wchar_t jp[MAX_PATH];
+        EXPECT(stage("v9.9.9"), "staged");
+        EXPECT(sys_update_install_staged(g_stage, (void **)&self, g_exe, &txn, &busy, &why) == 1, why);
+        if (rb) { EXPECT(sys_update_rollback(txn, (void **)&back, &why) == 1, why); if (back != INVALID_HANDLE_VALUE) CloseHandle(back); }
+        else sys_update_commit(txn);
+        path_join(jp, MAX_PATH, g_stage, L"journal.txt");
+        EXPECT(GetFileAttributesW(jp) == INVALID_FILE_ATTRIBUTES, "no journal after the end of the transaction");
+        sys_update_unstage(g_stage);
+        rm_tree(g_dir);
+    }
+    g_case = "no stage write after stop";
+    {
+        const char *why = "";
+        EXPECT(stage_write(g_stage, "v9.9.9", g_data, g_len, &why) == 1, "writes before");
+        sys_update_stage_stop();
+        EXPECT(!stage_write(g_stage, "v9.9.9", g_data, g_len, &why) && strstr(why, "stopped"), "refused after");
+        InterlockedExchange(&g_stage_stopped, 0);
     }
 
     /* ---- recovery after -2 ---- */
