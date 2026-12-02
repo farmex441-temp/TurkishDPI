@@ -56,55 +56,67 @@ static void test_schedule(void) {
 }
 
 /* ---------- moment ---------- */
+/* the rules as the owner stated them (a game is never interrupted) */
 static int expect_moment(const updplan_facts_t *f) {
     int fs = f->quns == 2 || f->quns == 3 || f->quns == 4 || f->quns == 7;
     if (f->conflict_hold) return UPDPLAN_WAIT_BUSY;
     if (f->user_asked) return UPDPLAN_INSTALL;
     if (!f->auto_mode) return UPDPLAN_WAIT_OFF;
+    if (f->next_start_only) return UPDPLAN_WAIT_NEXT_START;
     if (f->controller_busy) return UPDPLAN_WAIT_BUSY;
+    if (f->quns == 1) return f->not_present_ms >= 60000u ? UPDPLAN_INSTALL : UPDPLAN_WAIT_LOCKING;
     if (fs) return UPDPLAN_WAIT_FULLSCREEN;
     if (f->window_in_use) return UPDPLAN_WAIT_WINDOW;
-    if (f->quns == 1) return UPDPLAN_INSTALL;
-    if (f->idle_ms >= 600000u) return UPDPLAN_INSTALL;
-    if (f->staged_ms >= 86400000u && f->idle_ms >= 60000u) return UPDPLAN_INSTALL;
-    return UPDPLAN_WAIT_ACTIVE;
+    if (f->staged_ms >= 604800000u && f->idle_ms >= 3600000u && f->quns == 5 && f->shell_foreground)
+        return UPDPLAN_INSTALL;
+    return UPDPLAN_WAIT_PRESENT;
 }
 
 static void test_moment(void) {
     static const int qv[] = { -1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 99 };
-    static const uint32_t idle[] = { 0, 59999u, 60000u, 60001u, 599999u, 600000u, 600001u, 0xFFFFFFFFu };
-    static const uint32_t staged[] = { 0, 86399999u, 86400000u, 86400001u, 0xFFFFFFFFu };
-    int n = 0, installs = 0, gaming_installs = 0;
+    static const uint32_t np[] = { 0, 59999u, 60000u, 0xFFFFFFFFu };
+    static const uint32_t idle[] = { 0, 600000u, 3599999u, 3600000u, 0xFFFFFFFFu };
+    static const uint32_t staged[] = { 0, 86400000u, 604799999u, 604800000u, 0xFFFFFFFFu };
+    int n = 0, installs = 0, bad = 0;
     for (int a = 0; a < 2; a++)
     for (int u = 0; u < 2; u++)
+    for (int ns = 0; ns < 2; ns++)
     for (int b = 0; b < 2; b++)
     for (int c = 0; c < 2; c++)
     for (size_t q = 0; q < sizeof(qv) / sizeof(qv[0]); q++)
+    for (size_t k = 0; k < sizeof(np) / sizeof(np[0]); k++)
     for (int w = 0; w < 2; w++)
+    for (int sh = 0; sh < 2; sh++)
     for (size_t i = 0; i < sizeof(idle) / sizeof(idle[0]); i++)
-    for (size_t s = 0; s < sizeof(staged) / sizeof(staged[0]); s++) {
+    for (size_t s2 = 0; s2 < sizeof(staged) / sizeof(staged[0]); s2++) {
         updplan_facts_t f;
         int got, want;
-        f.auto_mode = a; f.user_asked = u; f.controller_busy = b; f.conflict_hold = c;
-        f.quns = qv[q]; f.window_in_use = w; f.idle_ms = idle[i]; f.staged_ms = staged[s];
+        f.auto_mode = a; f.user_asked = u; f.next_start_only = ns; f.controller_busy = b; f.conflict_hold = c;
+        f.quns = qv[q]; f.not_present_ms = np[k]; f.window_in_use = w; f.shell_foreground = sh;
+        f.idle_ms = idle[i]; f.staged_ms = staged[s2];
         got = updplan_moment(&f);
         want = expect_moment(&f);
         n++;
-        CHECK(got == want, "a%d u%d b%d c%d q%d w%d idle %u staged %u: got %s want %s", a, u, b, c, qv[q], w,
-              idle[i], staged[s], updplan_moment_name(got), updplan_moment_name(want));
-        if (got == UPDPLAN_INSTALL) {
+        if (got != want && bad++ < 10)
+            printf("FAIL a%d u%d ns%d b%d c%d q%d np %u w%d sh%d idle %u staged %u: got %s want %s\n", a, u, ns, b,
+                   c, qv[q], np[k], w, sh, idle[i], staged[s2], updplan_moment_name(got), updplan_moment_name(want));
+        checks++;
+        if (got != want) fails++;
+        if (got == UPDPLAN_INSTALL && !u) {
             installs++;
-            /* the promise to a player: never without a click during a game */
-            if (!u && (qv[q] == 2 || qv[q] == 3 || qv[q] == 4 || qv[q] == 7)) gaming_installs++;
-            CHECK(!c, "never with the conflict question open");
-            CHECK(u || !b, "never while the controller works (unless clicked)");
-            CHECK(u || !w, "never while the window is in use (unless clicked)");
-            CHECK(u || a, "never automatically with the switch off");
+            /* the promise to a player: an automatic install only when nobody
+             * is at the screen, or after a week with an hour without input
+             * on the bare desktop */
+            CHECK(qv[q] == 1 ? np[k] >= 60000u
+                             : qv[q] == 5 && sh && idle[i] >= 3600000u && staged[s2] >= 604800000u,
+                  "automatic install with someone possibly playing (q%d np %u sh%d idle %u)", qv[q], np[k], sh, idle[i]);
+            CHECK(!c && !b && (!w || qv[q] == 1) && a && !ns, "never with the question open, the controller busy, the window in use (unless locked), "
+                  "the switch off or after this run gave up");
         }
+        if (got == UPDPLAN_INSTALL) CHECK(!c, "never with the conflict question open");
     }
-    CHECK(gaming_installs == 0, "full-screen installs: %d", gaming_installs);
-    CHECK(installs > 0 && n == 2 * 2 * 2 * 2 * 11 * 2 * 8 * 5, "coverage %d/%d", installs, n);
-    for (int m = 0; m <= UPDPLAN_WAIT_ACTIVE; m++) CHECK(strcmp(updplan_moment_name(m), "?"), "name %d", m);
+    CHECK(installs > 0 && n == 2 * 2 * 2 * 2 * 2 * 11 * 4 * 2 * 2 * 5 * 5, "coverage %d", n);
+    for (int m = 0; m <= UPDPLAN_WAIT_PRESENT; m++) CHECK(strcmp(updplan_moment_name(m), "?"), "name %d", m);
     CHECK(!strcmp(updplan_moment_name(42), "?"), "unknown name");
 }
 
@@ -113,14 +125,37 @@ static void test_tags(void) {
     for (int u = 0; u < 2; u++)
         for (int f = -1; f < 6; f++)
             CHECK(updplan_show_failure(u, f) == (f > 0 && (u || f >= 3)), "show u%d f%d", u, f);
-    CHECK(updplan_tag_allowed("v2.1.1", ""), "no failed tag");
-    CHECK(updplan_tag_allowed("v2.1.1", NULL), "NULL failed tag");
-    CHECK(!updplan_tag_allowed("v2.1.1", "v2.1.1"), "the failed one");
-    CHECK(updplan_tag_allowed("v2.1.2", "v2.1.1"), "a newer one");
-    CHECK(updplan_tag_allowed("v2.1.0", "v2.1.1"), "another one");
-    CHECK(updplan_tag_allowed("v2.1.1", "garbage"), "garbage failed tag ignored");
-    CHECK(!updplan_tag_allowed("v2.1.1-rc1", ""), "pre-release never");
-    CHECK(!updplan_tag_allowed("", ""), "empty tag never");
+    CHECK(updplan_tag_allowed("v2.1.1", "", 0), "no failed tag");
+    CHECK(updplan_tag_allowed("v2.1.1", NULL, 5), "NULL failed tag");
+    CHECK(updplan_tag_allowed("v2.1.1", "v2.1.1", 1), "the failed one, one strike: a second chance");
+    CHECK(!updplan_tag_allowed("v2.1.1", "v2.1.1", 2), "the failed one, two strikes");
+    CHECK(!updplan_tag_allowed("v2.1.1", "v2.1.1", 9), "the failed one, many strikes");
+    CHECK(updplan_tag_allowed("v2.1.1", "v2.1.1", 0), "no strike (count missing): allowed");
+    CHECK(updplan_tag_allowed("v2.1.2", "v2.1.1", 2), "a newer one");
+    CHECK(updplan_tag_allowed("v2.1.0", "v2.1.1", 2), "another one");
+    CHECK(updplan_tag_allowed("v2.1.1", "garbage", 2), "garbage failed tag ignored");
+    CHECK(!updplan_tag_allowed("v2.1.1-rc1", "", 0), "pre-release never");
+    CHECK(!updplan_tag_allowed("", "", 0), "empty tag never");
+    /* strikes: a slow start once is a strike, twice blocks; a hard failure blocks at once */
+    CHECK(updplan_strike(0, UPDPLAN_HO_TIMEOUT) == 1, "first timeout");
+    CHECK(updplan_strike(1, UPDPLAN_HO_TIMEOUT) == 2, "second timeout");
+    CHECK(updplan_strike(7, UPDPLAN_HO_TIMEOUT) == 2, "capped");
+    CHECK(updplan_strike(-3, UPDPLAN_HO_TIMEOUT) == 1, "a broken stored count");
+    CHECK(updplan_strike(0, UPDPLAN_HO_HARD) == 2 && updplan_strike(1, UPDPLAN_HO_HARD) == 2, "hard: at once");
+    CHECK(updplan_strike(0, 99) == 2, "an unknown outcome counts fully");
+    for (int prev = -2; prev < 5; prev++)
+        for (int o = 1; o <= 2; o++)
+            CHECK(updplan_tag_allowed("v2.1.1", "v2.1.1", updplan_strike(prev, o)) ==
+                  (o == UPDPLAN_HO_TIMEOUT && prev <= 0), "strike prev %d outcome %d", prev, o);
+    /* withdrawn / replaced releases */
+    CHECK(updplan_keep_staged(1, "v2.1.1", "v2.1.1"), "the latest is the staged one: kept");
+    CHECK(!updplan_keep_staged(1, "v2.1.2", "v2.1.1"), "a newer latest: dropped (fetched instead)");
+    CHECK(!updplan_keep_staged(1, "v2.1.0", "v2.1.1"), "the staged one was withdrawn: dropped");
+    CHECK(!updplan_keep_staged(0, "", "v2.1.1"), "nothing newer than this build: dropped");
+    CHECK(updplan_keep_staged(-1, "", "v2.1.1"), "the check failed: kept");
+    CHECK(updplan_keep_staged(0, "", ""), "nothing staged: nothing to drop");
+    CHECK(updplan_keep_staged(1, "v2.1.1", ""), "nothing staged: nothing to drop (1)");
+    CHECK(!updplan_keep_staged(1, "bad", "v2.1.1"), "a broken latest tag: dropped");
     CHECK(!updplan_failed_cleared("v2.1.1", ""), "nothing to clear");
     CHECK(!updplan_failed_cleared("v2.1.1", "v2.1.1"), "same: kept");
     CHECK(!updplan_failed_cleared("v2.1.0", "v2.1.1"), "older: kept");

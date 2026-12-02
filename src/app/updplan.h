@@ -67,14 +67,32 @@ enum {
     UPDPLAN_QUNS_QUIET_TIME = 6,             /* first hour after a new user's logon */
     UPDPLAN_QUNS_APP = 7                     /* a full-screen Store app (Windows 8) */
 };
+/*
+ * An AUTOMATIC install must never interrupt a game or anything else the user
+ * does: gamepad input does not reach GetLastInputInfo and a windowed game
+ * reports QUNS_ACCEPTS_NOTIFICATIONS, so "no input for a while" alone proves
+ * nothing. Automatic installs happen only
+ *   - at app start, before the engine starts (update_at_start; not here);
+ *   - while the session has been "not present" (locked, screen saver, user
+ *     switched) for at least UPDPLAN_LOCKED_MS without a break;
+ *   - as a fallback for an always-on, never-locked machine: staged for at
+ *     least UPDPLAN_OVERDUE_MS AND no keyboard/mouse input for at least
+ *     UPDPLAN_IDLE_MS AND Windows accepts notifications AND the foreground
+ *     window is the desktop/taskbar (or there is none).
+ * A click installs at once. Everything else waits.
+ */
 typedef struct {
     int auto_mode;         /* "Otomatik güncelle" on                                    */
     int user_asked;        /* the user pressed "Şimdi kur" / "Güncelle"                 */
+    int next_start_only;   /* this run gave up (a file was in use, or the new version
+                            * was too slow once): only the next start or a click       */
     int controller_busy;   /* a scan, site test, deferred work, network change or a
                             * queued command (pause included)                          */
     int conflict_hold;     /* the conflicting-service question is open                  */
     int quns;              /* UPDPLAN_QUNS_*                                             */
+    uint32_t not_present_ms; /* how long QUNS_NOT_PRESENT has held without a break (0: not now) */
     int window_in_use;     /* our window is open, not minimized and in the foreground   */
+    int shell_foreground;  /* the foreground window is the desktop or the taskbar, or none */
     uint32_t idle_ms;      /* since the last keyboard/mouse input (whole session)       */
     uint32_t staged_ms;    /* how long this staged update has been waiting              */
 } updplan_facts_t;
@@ -82,15 +100,17 @@ enum {
     UPDPLAN_INSTALL = 0,
     UPDPLAN_WAIT_OFF,          /* automatic updates are off and nobody asked              */
     UPDPLAN_WAIT_BUSY,         /* the controller is working, or the conflict question     */
+    UPDPLAN_WAIT_NEXT_START,   /* this run gave up: the next start (or a click) installs  */
     UPDPLAN_WAIT_FULLSCREEN,   /* a game, presentation or full-screen app                 */
     UPDPLAN_WAIT_WINDOW,       /* the user is in our window: offer "Şimdi kur" there      */
-    UPDPLAN_WAIT_ACTIVE        /* the user is active: wait for an idle moment             */
+    UPDPLAN_WAIT_LOCKING,      /* locked, but for less than UPDPLAN_LOCKED_MS             */
+    UPDPLAN_WAIT_PRESENT       /* the user is there: locked screen or the next start      */
 };
-#define UPDPLAN_IDLE_MS      (10u * 60u * 1000u)        /* idle long enough: install      */
-#define UPDPLAN_OVERDUE_MS   (24u * 3600u * 1000u)      /* waited this long: ...          */
-#define UPDPLAN_SHORT_IDLE_MS (60u * 1000u)             /* ... a minute without input does */
+#define UPDPLAN_LOCKED_MS    (60u * 1000u)                 /* locked this long: install          */
+#define UPDPLAN_OVERDUE_MS   (7u * 24u * 3600u * 1000u)    /* fallback: staged a week ...        */
+#define UPDPLAN_IDLE_MS      (60u * 60u * 1000u)           /* ... and an hour without input      */
 int updplan_moment(const updplan_facts_t *f);
-const char *updplan_moment_name(int m);   /* short English word for the log */
+const char *updplan_moment_name(int m);   /* short English words for the log ("waiting: ...") */
 
 /* ---------- failures shown to the user ----------
  * Automatic mode retries silently; the banner names the reason only after
@@ -100,13 +120,34 @@ const char *updplan_moment_name(int m);   /* short English word for the log */
 int updplan_show_failure(int user_asked, int fails);
 
 /* ---------- a release that did not start ----------
- * failed: the tag remembered after a rollback ("" = none). 1 if tag may be
- * installed automatically: not the failed one (strict tags compared by
- * value). */
-int updplan_tag_allowed(const char *tag, const char *failed);
+ * After a hand-over that failed, the tag is remembered (UpdateFailedTag) with
+ * a strike count (UpdateFailedCount). A new version that was only too slow to
+ * confirm (logon, an antivirus scanning a new unsigned exe) gets a second
+ * chance - at the next app start, not in the same run; one that exited before
+ * confirming, did not start, or a package that was refused counts as
+ * UPDPLAN_STRIKES at once. A tag with UPDPLAN_STRIKES strikes is not
+ * installed automatically any more; a newer release clears the memory; a
+ * click tries it again. */
+#define UPDPLAN_STRIKES 2
+enum { UPDPLAN_HO_TIMEOUT = 1, UPDPLAN_HO_HARD = 2 };   /* too slow / exited, not started, refused */
+/* The strike count after a failure of kind outcome; prev = the count stored
+ * for the SAME tag (0 when another or none was stored). */
+int updplan_strike(int prev, int outcome);
+/* 1 if tag may be installed automatically: not a valid tag -> 0; the
+ * remembered failed tag with at least UPDPLAN_STRIKES strikes -> 0. */
+int updplan_tag_allowed(const char *tag, const char *failed, int strikes);
 /* 1 if the remembered failed tag is to be forgotten because latest is a
  * strictly newer release (or failed is not a valid tag at all). */
 int updplan_failed_cleared(const char *latest, const char *failed);
+
+/* ---------- a staged or offered release after a check ----------
+ * check: sys_check_update's answer (1 latest is newer than this build, 0 it
+ * is not, -1 the check failed); latest: its tag (check 1); staged: the tag
+ * staged or offered ("" none). 1 keep it, 0 drop it: the latest release is
+ * not newer than this build any more (withdrawn), or another release is the
+ * latest now (withdrawn, or a newer one: that one is fetched instead). A
+ * failed check changes nothing. */
+int updplan_keep_staged(int check, const char *latest, const char *staged);
 
 /* ---------- manifest of a staged update ----------
  *   TurkishDPI staged update 1\n

@@ -55,29 +55,37 @@ int updplan_moment(const updplan_facts_t *f) {
      * controller does (which finishes an interrupted start first) */
     if (f->user_asked) return UPDPLAN_INSTALL;
     if (!f->auto_mode) return UPDPLAN_WAIT_OFF;
+    if (f->next_start_only) return UPDPLAN_WAIT_NEXT_START;
     if (f->controller_busy) return UPDPLAN_WAIT_BUSY;
+    /* nobody at the screen (locked, screen saver, another user) - and not
+     * just for a moment */
+    if (f->quns == UPDPLAN_QUNS_NOT_PRESENT)
+        return f->not_present_ms >= UPDPLAN_LOCKED_MS ? UPDPLAN_INSTALL : UPDPLAN_WAIT_LOCKING;
     /* a game or a presentation never gets an engine restart */
     if (f->quns == UPDPLAN_QUNS_BUSY || f->quns == UPDPLAN_QUNS_RUNNING_D3D_FULL_SCREEN ||
         f->quns == UPDPLAN_QUNS_PRESENTATION_MODE || f->quns == UPDPLAN_QUNS_APP)
         return UPDPLAN_WAIT_FULLSCREEN;
     /* the user is in our window: "Şimdi kur" is offered there instead */
     if (f->window_in_use) return UPDPLAN_WAIT_WINDOW;
-    /* nobody at the screen (locked, screen saver, another user) */
-    if (f->quns == UPDPLAN_QUNS_NOT_PRESENT) return UPDPLAN_INSTALL;
-    if (f->idle_ms >= UPDPLAN_IDLE_MS) return UPDPLAN_INSTALL;
-    /* not forever: after a day, a minute without input is enough */
-    if (f->staged_ms >= UPDPLAN_OVERDUE_MS && f->idle_ms >= UPDPLAN_SHORT_IDLE_MS) return UPDPLAN_INSTALL;
-    return UPDPLAN_WAIT_ACTIVE;
+    /* an always-on, never-locked machine: after a week, an hour without
+     * keyboard or mouse on the bare desktop (a windowed game played with a
+     * gamepad has its own window in front) */
+    if (f->staged_ms >= UPDPLAN_OVERDUE_MS && f->idle_ms >= UPDPLAN_IDLE_MS &&
+        f->quns == UPDPLAN_QUNS_ACCEPTS_NOTIFICATIONS && f->shell_foreground)
+        return UPDPLAN_INSTALL;
+    return UPDPLAN_WAIT_PRESENT;
 }
 
 const char *updplan_moment_name(int m) {
     switch (m) {
     case UPDPLAN_INSTALL:         return "install";
-    case UPDPLAN_WAIT_OFF:        return "off";
-    case UPDPLAN_WAIT_BUSY:       return "busy";
-    case UPDPLAN_WAIT_FULLSCREEN: return "full-screen";
-    case UPDPLAN_WAIT_WINDOW:     return "window in use";
-    case UPDPLAN_WAIT_ACTIVE:     return "user active";
+    case UPDPLAN_WAIT_OFF:        return "waiting: automatic updates off";
+    case UPDPLAN_WAIT_BUSY:       return "waiting: the controller is busy";
+    case UPDPLAN_WAIT_NEXT_START: return "waiting: the next start (gave up in this run)";
+    case UPDPLAN_WAIT_FULLSCREEN: return "waiting: full-screen application";
+    case UPDPLAN_WAIT_WINDOW:     return "waiting: our window is in use";
+    case UPDPLAN_WAIT_LOCKING:    return "waiting: locked for less than a minute";
+    case UPDPLAN_WAIT_PRESENT:    return "waiting: the user is present (installs when locked or at the next start)";
     default:                      return "?";
     }
 }
@@ -87,11 +95,17 @@ int updplan_show_failure(int user_asked, int fails) {
 }
 
 /* ---------- failed tag ---------- */
-int updplan_tag_allowed(const char *tag, const char *failed) {
+int updplan_strike(int prev, int outcome) {
+    if (outcome != UPDPLAN_HO_TIMEOUT) return UPDPLAN_STRIKES;
+    if (prev < 0) prev = 0;
+    return prev + 1 >= UPDPLAN_STRIKES ? UPDPLAN_STRIKES : prev + 1;
+}
+
+int updplan_tag_allowed(const char *tag, const char *failed, int strikes) {
     uint64_t a, b;
     if (!upd_tag_parse(tag, &a)) return 0;
     if (!failed || !failed[0] || !upd_tag_parse(failed, &b)) return 1;
-    return a != b;
+    return a != b || strikes < UPDPLAN_STRIKES;
 }
 
 int updplan_failed_cleared(const char *latest, const char *failed) {
@@ -99,6 +113,13 @@ int updplan_failed_cleared(const char *latest, const char *failed) {
     if (!failed || !failed[0]) return 0;           /* nothing to clear */
     if (!upd_tag_parse(failed, &b)) return 1;      /* garbage: forget it */
     return upd_tag_parse(latest, &a) && a > b;
+}
+
+int updplan_keep_staged(int check, const char *latest, const char *staged) {
+    uint64_t a, b;
+    if (!staged || !staged[0] || check < 0) return 1;
+    if (check == 0) return 0;
+    return upd_tag_parse(latest, &a) && upd_tag_parse(staged, &b) && a == b;
 }
 
 /* ---------- manifest ---------- */
