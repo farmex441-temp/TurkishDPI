@@ -24,11 +24,15 @@
                         "update: failed (...)" and leave the exe unchanged
     update-installed    (only with -Installed -OldPackage) the installed Program Files copy is
                         replaced by an older release, updates itself and is restored afterwards
+    switch-autoupdate   the "Otomatik guncelle" switch is invoked through UI Automation (what a click,
+                        Space or Enter do) and the ini read back: AutoUpdate 1 -> 0 -> 1
     update-auto         AutoUpdate=1, window closed to the tray, NO click: the relabelled build checks,
                         downloads, verifies and stages the release by itself ("downloaded, verified and
-                        staged"), waits for a quiet moment (do not touch keyboard or mouse; up to
-                        -IdleWaitMin minutes; Windows must report "accepts notifications") and installs;
-                        the new process must run with --tray and show no window
+                        staged"); while the user is there it only waits ("waiting: the user is
+                        present"); then the script LOCKS THE WORKSTATION (LockWorkStation - log on
+                        again afterwards) and the install must follow about a minute later ("nobody at
+                        the screen for a minute, installing"); the new process runs with --tray and
+                        shows no window
     update-staged-start (needs -NewBuild: a build labelled 9.9.9) a staged update is written into the
                         admin-only stage folder; the 1.9.9 build installs it at start, BEFORE its engine
                         starts, and 9.9.9 confirms; the stage is emptied
@@ -36,10 +40,13 @@
                         (one byte appended): the update replaces it with the package's file; the
                         moved-aside "WinDivert.dll.<n>.old" is removed by the next start
     update-rollback     a release that never confirms its start: the published release when it is older
-                        than 2.1.0 (it does not know --ready-event) is staged and installed by the
-                        1.9.9 build; after 30 s the build ends it, puts its own files back, keeps
-                        running with protection, remembers the tag (UpdateFailedTag) and shows
-                        "... açılmadı; eski sürüme dönüldü"
+                        than 2.1.0 (it does not know --ready-event / --instance-mutex: it finds the
+                        inherited instance lock held and exits at once) is staged and installed by the
+                        1.9.9 build; the build sees "exited before confirming", puts its own files
+                        back, keeps running with protection, blocks the tag at once
+                        (UpdateFailedTag, UpdateFailedCount=2) and shows "... açılmadı; eski sürüme
+                        dönüldü". (A release that is only slow: one strike, retried at the next start,
+                        UpdateFailedCount=1 - see the manual steps in the report.)
 
   Which outcome the click/automatic scenarios expect: a published release >= 2.1.0 confirms its start
   (the update succeeds); an older one (2.0.2) cannot, so those scenarios check the rollback instead.
@@ -84,7 +91,7 @@
 .PARAMETER OldPackage   folder with an OLDER published release package (exe + texts) for -Installed
 .PARAMETER NewBuild     folder with a build labelled 9.9.9 (make VERSION=9.9.9) + WinDivert files, for
                         update-staged-start and update-windivert
-.PARAMETER IdleWaitMin  update-auto: how long to wait for the quiet moment (default 20 minutes)
+.PARAMETER IdleWaitMin  update-auto: how long to wait for the staging (default 20 minutes)
 .PARAMETER RestoreFrom  finish a restore from a kept run folder
 .PARAMETER Out  result file (default: a new file under %TEMP%\TurkishDPI-e2e-results; log excerpts only, ids masked)
 .PARAMETER Probe, Work, Out, Only, Skip, DryRun, KeepWork   as in tools\e2e.ps1
@@ -271,12 +278,16 @@ function Test-UpdateOutcome($r, $old, [string]$ExePath, [string]$NewDir, [string
         if ($pfBeforeVer -and $pfAfterVer) { Chk (([version]$pfAfterVer) -ge ([version]$pfBeforeVer)) "Program Files copy not downgraded ($pfBeforeVer -> $pfAfterVer)" }
     } else {
         Ev "the package ($newVer) predates the confirmed hand-over: a rollback is expected"
-        Chk (Wait-Log $r.Mark 'update: .* (did not confirm in time|exited before confirming): ending it and rolling back' 60) 'log "... did not confirm in time: ending it and rolling back" (bound 30 s)'
+        Chk (Wait-Log $r.Mark 'update: .* (did not confirm in time|exited before confirming): ending it and rolling back' 120) 'log "... exited before confirming / did not confirm in time: ending it and rolling back" (bound 90 s)'
         Chk (Wait-Log $r.Mark 'update: rolled back to ' 30) 'log "update: rolled back to <old version>"'
         Chk (-not $old.HasExited) 'the old process is still running'
         Chk ((Get-FileSha $ExePath) -eq $OrigHash) 'the exe is the old one again (same SHA-256)'
         Chk (@(Get-OurApps | Where-Object { $_.ProcessId -ne $old.Id }).Count -eq 0) 'the new process was ended (no second app)'
         Chk ((Get-IniString 'UpdateFailedTag') -eq $Tag) "UpdateFailedTag=$Tag in the ini"
+        $strikes = Get-IniInt 'UpdateFailedCount' -1
+        $early = (Select-LogSince $r.Mark 'exited before confirming').Count -gt 0
+        Chk ($strikes -eq $(if ($early) { 2 } else { 1 })) "UpdateFailedCount=$strikes (2 after an early exit, 1 after a timeout)"
+        Chk ((@(Get-OurApps)).Count -eq 1) 'exactly one app instance (the instance lock never disappeared)'
         $dec = Wait-Log $r.Mark 'decision: preset \d+ \(\d+/\d+\) reason=update' 120
         Chk $dec 'protection restarted after the rollback (decision reason=update)'
         Chk ((@(Get-AppProcs | Where-Object { $_.CommandLine -match '--engine' })).Count -ge 1) 'engine child process runs again'
@@ -421,17 +432,18 @@ try {
         $relVer = Get-FileVer (Join-Path $script:relDir 'TurkishDPI.exe')
         [void](Stop-AllApp)
         Set-IniValue 'AutoUpdate' '1'
-        Set-IniValue 'UpdateFailedTag' ''
+        Set-IniValue 'UpdateFailedTag' ''; Set-IniValue 'UpdateFailedCount' ''; Set-IniValue 'UpdateFailedKind' ''
         $r = Start-AppAndWait $exe @() 20 60
         Chk ($r.Window -and $r.Decision) 'the test build runs, protection decided'
         Chk (Hide-AppWindow) 'window closed to the tray (the user is not in it)'
         Chk (Wait-Log $r.Mark 'update: v[\d.]+ downloaded, verified and staged' 420) 'staged by itself (no click): "... downloaded, verified and staged"'
-        $q = Get-QunsState
-        Ev "SHQueryUserNotificationState = $q (5 = accepts notifications)"
-        if ($q -ne 5) { Ev 'WARNING: Windows reports a busy / full-screen / quiet state: the install will wait for it' }
-        Write-Host "   do not touch keyboard or mouse now: waiting up to $IdleWaitMin min for the quiet moment ..."
-        Chk (Wait-Log $r.Mark 'update: quiet moment, installing' ($IdleWaitMin * 60)) 'a quiet moment was found (10 min without input)'
-        Chk ((Select-LogSince $r.Mark 'update: moment: (full-screen|window in use)').Count -eq 0) 'never judged full-screen or window-in-use meanwhile'
+        Ev "SHQueryUserNotificationState = $(Get-QunsState) (5 = accepts notifications)"
+        Chk (Wait-Log $r.Mark 'update: moment: waiting: the user is present' 60) 'while the user is there: only waiting'
+        Start-Sleep -Seconds 60
+        Chk ((Select-LogSince $r.Mark 'update: .*installing').Count -eq 0) 'no install while the user is present (a minute later)'
+        Write-Host '   locking the workstation now: log on again once the install has happened (about 1-2 minutes)'
+        & (Join-Path $env:SystemRoot 'System32\rundll32.exe') user32.dll,LockWorkStation
+        Chk (Wait-Log $r.Mark 'update: nobody at the screen for a minute, installing' 300) 'installed after a minute of locked screen''
         Test-UpdateOutcome $r $r.Proc $exe $script:relDir $origHash $true "v$relVer"
         [void](Stop-AllApp)
     } $Only $Skip $false
@@ -443,7 +455,7 @@ try {
         $exe = Join-Path $dir 'TurkishDPI.exe'
         [void](Stop-AllApp)
         Set-IniValue 'AutoUpdate' '1'
-        Set-IniValue 'UpdateFailedTag' ''
+        Set-IniValue 'UpdateFailedTag' ''; Set-IniValue 'UpdateFailedCount' ''; Set-IniValue 'UpdateFailedKind' ''
         Chk (New-StagedUpdate $newDir 'v9.9.9') 'staged update v9.9.9 written (admin-only stage folder)'
         $m = Get-LogMark
         $p = Start-Process -FilePath $exe -ArgumentList '--tray' -PassThru -WorkingDirectory $dir
@@ -468,7 +480,7 @@ try {
         Chk ((Get-FileSha $dll) -ne (Get-FileSha (Join-Path $newDir 'WinDivert.dll'))) 'the folder''s WinDivert.dll differs'
         [void](Stop-AllApp)
         Set-IniValue 'AutoUpdate' '1'
-        Set-IniValue 'UpdateFailedTag' ''
+        Set-IniValue 'UpdateFailedTag' ''; Set-IniValue 'UpdateFailedCount' ''; Set-IniValue 'UpdateFailedKind' ''
         Chk (New-StagedUpdate $newDir 'v9.9.9') 'staged update v9.9.9 written'
         $m = Get-LogMark
         $p = Start-Process -FilePath $exe -ArgumentList '--tray' -PassThru -WorkingDirectory $dir
@@ -488,7 +500,7 @@ try {
         $origHash = Get-FileSha $exe
         [void](Stop-AllApp)
         Set-IniValue 'AutoUpdate' '1'
-        Set-IniValue 'UpdateFailedTag' ''
+        Set-IniValue 'UpdateFailedTag' ''; Set-IniValue 'UpdateFailedCount' ''; Set-IniValue 'UpdateFailedKind' ''
         Chk (New-StagedUpdate $script:relDir "v$relVer") "staged update v$relVer (a version without the confirmation)"
         $m = Get-LogMark
         $p = Start-Process -FilePath $exe -ArgumentList '--tray' -PassThru -WorkingDirectory $dir
