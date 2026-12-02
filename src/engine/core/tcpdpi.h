@@ -380,7 +380,6 @@ typedef struct {
   int      growth;                         /* 1..TCPDPI_TLSREC_GROWTH */
   uint8_t  bytes[TCPDPI_TLSREC_GROWTH];    /* the inserted bytes (known != 0) */
   uint16_t len1;                           /* record 1's length field on the wire (known != 0) */
-  uint16_t seglen;                         /* payload bytes of the segment that was split (known != 0) */
   int      known;                          /* bytes and len1 filled in: a re-sent part can be rebuilt */
   int      rst_pending;                    /* out (_get): a reset passed and the client was silent since */
 } tcpdpi_xlate_split;
@@ -473,7 +472,8 @@ void tcpdpi_xlate_flags(uint32_t saddr, uint32_t daddr, uint16_t sport, uint16_t
  * entries (they are not record-split), and entries evicted for room (silent
  * longer than TCPDPI_XLATE_EVICT_MS), since the last reset. When the table
  * is full after the closed and the TTL-silent entries went, the entry silent
- * longest is evicted if it has been silent longer than
+ * longest - a half-closed one (exactly one FIN seen) before any other - is
+ * evicted if it has been silent longer than
  * TCPDPI_XLATE_EVICT_MS: an evicted connection that is still alive breaks,
  * a refused new one is merely not record-split (its site may stay blocked).
  * Windows sends TCP keep-alives only on sockets that ask for them (every 2 h

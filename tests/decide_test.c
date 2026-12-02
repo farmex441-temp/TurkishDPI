@@ -98,7 +98,8 @@ static const uint8_t ALERT[7] = { 0x15, 3, 3, 0, 2, 2, 40 };
 static decide_ctx ctx;
 static desync_out out, ref;
 static int name_listed(const char *s, size_t n) { return n == 14 && !memcmp(s, "secure.bank.tr", 14); }
-static int ip_learned(const void *a, int v6) { (void)a; (void)v6; return 0; }
+static int learned_now;          /* the payment-learned address check says yes */
+static int ip_learned(const void *a, int v6) { (void)a; (void)v6; return learned_now; }
 
 static void setup(int no_decoy, int split, int mode, int split_pos, int autottl, int fake_ttl, int tlsrec) {
     memset(&ctx, 0, sizeof(ctx));
@@ -579,10 +580,12 @@ static void test_tlsrec_deep(void) {
         fix4(pkt, len);
         CHECK(run_ck(1, len, 1007, DECIDE_CK_TCP, &r) == DECIDE_REWRITE && rd32(pkt + 24) == P + 12 &&
               !memcmp(pkt + 40, hello_pay + rec1 + 7, 20) && csum_ok4(pkt, len));
-        /* the whole ClientHello again: desynced as the first time */
+        /* the whole ClientHello again: rebuilt as the first split's real pieces */
         s.seq = S;
         len = mk(&s, hello_pay, 500);
-        CHECK(run_ck(1, len, 1008, DECIDE_CK_TCP, &r) == DECIDE_SEND && out.grew && out.n == 3);
+        CHECK(run_ck(1, len, 1008, DECIDE_CK_TCP, &r) == DECIDE_SEND && out.n == 2 && out.replaced && !out.fake[0]);
+        CHECK(out.len[0] == 40 + rec1 && !memcmp(out.pkt[0] + 40, grown, (size_t)rec1) &&
+              !memcmp(out.pkt[1] + 40, grown + rec1, (size_t)(505 - rec1)) && rd32(out.pkt[1] + 24) == P);
     }
 
     /* the client's own SACK blocks refer to the server's stream: untouched */
@@ -731,7 +734,6 @@ static void test_tlsrec_review(void) {
         v = run_ck(1, len, 1100 + (uint64_t)n, DECIDE_CK_TCP, &r);
         if (v == DECIDE_SEND) {
             int ok = wire_is(grown, S, 0, &got) && got == n + (S + (uint32_t)n > P ? 5 : 0);
-            if (n == 500) ok &= out.grew;                         /* the same segment: split again */
             if (!ok) { if (bad < 5) printf("  hello again, %d bytes: wrong on the wire (%d)\n", n, got); bad++; }
         } else {
             /* in place (only record 1's length field) or nothing to change */
@@ -741,6 +743,37 @@ static void test_tlsrec_review(void) {
         }
     }
     CHECK(bad == 0);
+    /* the verdict on the hello changes between its first transmission and a
+     * retransmission: still the grown form, never the raw segment.
+     * (a) payment exclusion: the name is the ECH public name, so the learned
+     * address decides, and the address becomes learned in between */
+    {
+        static uint8_t ech[600], gech[700];
+        spec e = out_spec(0);
+        int got = 0, gl = 0;
+        setup(0, RAW_SPLIT_ON, RAW_DESYNC_FAKE, 0, 1, 4, 1);
+        learned_now = 0;
+        hello(ech, 400, "cloudflare-ech.com");
+        len = mk(&e, ech, 400);
+        fix4(pkt, len);
+        CHECK(run_ck(1, len, 1150, DECIDE_CK_TCP, &r) == DECIDE_SEND && out.grew && !r.excluded);
+        for (int i = 1; i < out.n; i++) { memcpy(gech + gl, out.pkt[i] + 40, (size_t)(out.len[i] - 40)); gl += out.len[i] - 40; }
+        learned_now = 1;
+        len = mk(&e, ech, 400);                                    /* the same again */
+        fix4(pkt, len);
+        CHECK(run_ck(1, len, 1151, DECIDE_CK_TCP, &r) == DECIDE_SEND && out.replaced && wire_is(gech, e.seq, 0, &got) && got == 405);
+        /* without the split, the same hello is now left alone */
+        e.sport = 50999;
+        len = mk(&e, ech, 400);
+        CHECK(run_ck(1, len, 1152, DECIDE_CK_TCP, &r) == DECIDE_PASS && r.excluded);
+        learned_now = 0;
+        /* (b) the retransmission no longer parses as a ClientHello (its first
+         * 5 bytes only: record 1's header with the split length) */
+        e.sport = 50123;
+        len = mk(&e, ech, 5);
+        fix4(pkt, len);
+        CHECK(run_ck(1, len, 1153, DECIDE_CK_TCP, &r) == DECIDE_REWRITE && !memcmp(pkt + 40, gech, 5) && csum_ok4(pkt, len));
+    }
     /* a resend carrying FIN from inside the hello: rebuilt, the FIN on the last piece */
     for (int from = 0; from < 500; from += 37) {          /* from 0: the whole hello with FIN */
         int got = 0;

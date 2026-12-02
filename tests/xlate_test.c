@@ -39,9 +39,14 @@ static int ref_begin(uint32_t sa, uint32_t da, uint16_t sp, uint16_t dp, uint32_
             if (R[i].used && now - R[i].t > TCPDPI_XLATE_TTL_MS) R[i].used = 0;
             if (!R[i].used && fr < 0) fr = i;
         }
-        /* still full: the entry silent longest, if silent longer than TCPDPI_XLATE_EVICT_MS */
-        for (int i = 0; fr < 0 && i < TCPDPI_XLATE_CAP; i++)
-            if (now - R[i].t > TCPDPI_XLATE_EVICT_MS && (old < 0 || R[i].t < R[old].t)) old = i;
+        /* still full: of the entries silent longer than TCPDPI_XLATE_EVICT_MS a
+         * half-closed one (exactly one FIN) first, then the one silent longest */
+        for (int i = 0; fr < 0 && i < TCPDPI_XLATE_CAP; i++) {
+            int half = R[i].used && (R[i].fins == 1 || R[i].fins == 2);
+            if (!R[i].used || now - R[i].t <= TCPDPI_XLATE_EVICT_MS) continue;
+            if (old < 0 || half > (R[old].fins == 1 || R[old].fins == 2) ||
+                (half == (R[old].fins == 1 || R[old].fins == 2) && R[i].t < R[old].t)) old = i;
+        }
         if (fr < 0 && old >= 0) { R[old].used = 0; fr = old; evicted++; }
     }
     if (fr < 0) return 0;
@@ -150,6 +155,22 @@ static void test_model(void) {
                "model: the closed one is gone");
         s = 4000; EXPECT(tcpdpi_xlate_out(0xC0A80000u + 4000 / 7, 0x01010101u * (4000 % 7 + 1), 44000, 443, &s, clock) && s == 4005,
                          "model: the others stay");
+    }
+    /* eviction for room: a half-closed entry silent > 30 min goes before an
+     * older entry with no FIN; with none of them old enough, nothing goes */
+    tcpdpi_xlate_reset();
+    for (uint32_t i = 0; i < TCPDPI_XLATE_CAP; i++)
+        tcpdpi_xlate_begin(0xC0A90000u + i, 0x02020202u, 1, 443, 1, 5, i == 7 ? clock - 10 : clock);
+    tcpdpi_xlate_fin(0xC0A90000u + 9, 0x02020202u, 1, 443, 1, clock);          /* half-closed, younger */
+    EXPECT(!tcpdpi_xlate_begin(0x0B000002u, 0x02020202u, 1, 443, 1, 5, clock + 1), "evict: none old enough");
+    EXPECT(tcpdpi_xlate_begin(0x0B000002u, 0x02020202u, 1, 443, 1, 5, clock + TCPDPI_XLATE_EVICT_MS + 5), "evict: room made");
+    {   /* (a lookup refreshes an entry's age: looked at only after the evictions) */
+        uint32_t s9 = 10, s7 = 10, s8 = 10;
+        EXPECT(tcpdpi_xlate_evicted() == 1, "evict: one evicted");
+        EXPECT(!tcpdpi_xlate_out(0xC0A90000u + 9, 0x02020202u, 1, 443, &s9, clock + TCPDPI_XLATE_EVICT_MS + 6), "evict: the half-closed one first");
+        EXPECT(tcpdpi_xlate_begin(0x0B000003u, 0x02020202u, 1, 443, 1, 5, clock + TCPDPI_XLATE_EVICT_MS + 7), "evict: next room");
+        EXPECT(!tcpdpi_xlate_out(0xC0A90000u + 7, 0x02020202u, 1, 443, &s7, clock + TCPDPI_XLATE_EVICT_MS + 8), "evict: then the one silent longest");
+        EXPECT(tcpdpi_xlate_out(0xC0A90000u + 8, 0x02020202u, 1, 443, &s8, clock + TCPDPI_XLATE_EVICT_MS + 8), "evict: the others stay");
     }
     tcpdpi_xlate_reset();
 }

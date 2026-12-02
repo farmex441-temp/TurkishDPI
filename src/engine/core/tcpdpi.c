@@ -489,7 +489,7 @@ typedef struct {
   uint32_t start, ins;                /* TurkishDPI: tcpdpi_xlate_split */
   uint32_t t;                         /* last touched */
   uint32_t retire;                    /* TurkishDPI: closed: retire after this (XL_RETIRE set) */
-  uint16_t len1, seglen;
+  uint16_t len1;
   uint8_t  growth, known;
   uint8_t  st;                        /* TurkishDPI: XL_* below */
   uint8_t  bytes[TCPDPI_TLSREC_GROWTH];
@@ -595,8 +595,14 @@ static int xl_closed(const xl_ent *e, uint64_t now_ms) {
   return (e->st & XL_RETIRE) && (int32_t)((uint32_t)now_ms - e->retire) > 0;
 }
 
+/* TurkishDPI: exactly one FIN seen (one side has closed) */
+static int xl_half(const xl_ent *e) {
+  int f = e->st & (XL_FIN_IN | XL_FIN_OUT);
+  return f == XL_FIN_IN || f == XL_FIN_OUT;
+}
+
 static void xl_store(xl_ent *e, const tcpdpi_xlate_split *sp, uint64_t now_ms) {
-  e->start = sp->start; e->ins = sp->ins; e->len1 = sp->len1; e->seglen = sp->seglen;
+  e->start = sp->start; e->ins = sp->ins; e->len1 = sp->len1;
   e->growth = (uint8_t)sp->growth; e->known = sp->known ? 1 : 0;
   memcpy(e->bytes, sp->bytes, sizeof(e->bytes));
   e->t = (uint32_t)now_ms; e->st = 0; e->retire = 0;
@@ -625,9 +631,13 @@ int tcpdpi_xlate_begin_split(uint32_t saddr, uint32_t daddr, uint16_t sport, uin
       }
     } else if (g_xl_n >= TCPDPI_XLATE_CAP) {
       int old = -1;
-      for (int i = 0; i < g_xl_n; i++)
-        if (xl_older(now_ms, g_xl[i].t, TCPDPI_XLATE_EVICT_MS) &&
-            (old < 0 || (uint32_t)now_ms - g_xl[i].t > (uint32_t)now_ms - g_xl[old].t)) old = i;
+      /* a half-closed one (exactly one FIN seen) first, then the one silent longest */
+      for (int i = 0; i < g_xl_n; i++) {
+        int half = xl_half(&g_xl[i]);
+        if (!xl_older(now_ms, g_xl[i].t, TCPDPI_XLATE_EVICT_MS)) continue;
+        if (old < 0 || half > xl_half(&g_xl[old]) ||
+            (half == xl_half(&g_xl[old]) && (uint32_t)now_ms - g_xl[i].t > (uint32_t)now_ms - g_xl[old].t)) old = i;
+      }
       if (old >= 0) { xl_free_at(old); g_xl_evicted++; }
     }
     pos = h & XI_MASK;
@@ -661,7 +671,7 @@ int tcpdpi_xlate_get(uint32_t saddr, uint32_t daddr, uint16_t sport, uint16_t dp
   e->t = (uint32_t)now_ms;
   s->start = e->start; s->ins = e->ins; s->growth = e->growth;
   memcpy(s->bytes, e->bytes, sizeof(s->bytes));
-  s->len1 = e->len1; s->seglen = e->seglen; s->known = e->known;
+  s->len1 = e->len1; s->known = e->known;
   s->rst_pending = (e->st & XL_BY_RST) != 0;
   return 1;
 }
