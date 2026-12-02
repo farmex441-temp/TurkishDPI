@@ -21,8 +21,10 @@
 #define TURKISHDPI_HANDOVER_H
 #include <windows.h>
 
-/* How long the old process waits for the new one's confirmation. */
-#define HANDOVER_WAIT_MS 30000
+/* How long the old process waits for the new one's confirmation: generous,
+ * the likeliest moment for a slow start is logon (an antivirus scanning a
+ * new, unsigned exe; a cloud lookup; a loaded disk). */
+#define HANDOVER_WAIT_MS 90000
 
 typedef struct {
     HANDLE process;      /* the new process (NULL: none) */
@@ -32,12 +34,17 @@ typedef struct {
 
 /*
  * Starts exe with: "<exe>"[ args] --updated-from <from> --ready-event 0x<H>.
- * args: extra arguments ("--tray", "--start-paused"), or NULL. image_lock: a
+ * args: extra arguments ("--tray", "--start-paused"), or NULL. mutex: the
+ * single-instance mutex, inherited too ("--instance-mutex 0x<H>"; NULL:
+ * none): the name never disappears during the hand-over - the old process
+ * keeps its own handle until it exits, the new one adopts the copy instead
+ * of creating the mutex. image_lock: a
  * handle to the file the process must run (compared by volume and file ID);
  * NULL / INVALID_HANDLE_VALUE skips that check (tests only). 1 started and
  * resumed; 0 not (anything started was ended).
  */
-int  handover_start(const wchar_t *exe, const wchar_t *args, const char *from, HANDLE image_lock, handover_t *h);
+int  handover_start(const wchar_t *exe, const wchar_t *args, const char *from, HANDLE image_lock, HANDLE mutex,
+                    handover_t *h);
 /* 1 the new process confirmed, 0 it exited first, -1 no answer within
  * timeout_ms. */
 int  handover_wait(handover_t *h, DWORD timeout_ms);
@@ -53,16 +60,24 @@ typedef struct {
     char from[16];          /* the version it was updated from (X.Y.Z)      */
     int has_ready;          /* --ready-event given                          */
     unsigned long long ready;   /* its value                                */
+    int has_mutex;          /* --instance-mutex given                       */
+    unsigned long long mutex;   /* its value                                */
 } handover_args_t;
 /* Reads the app's own arguments (argv[1..]): --tray, --start-paused,
  * --updated-from X.Y.Z (digits and dots, up to 15 characters),
- * --ready-event 0x<hex> (non-zero, a multiple of 4, below 2^32). Unknown or
+ * --ready-event 0x<hex> and --instance-mutex 0x<hex> (non-zero, a multiple of
+ * 4, below 2^32). Unknown or
  * malformed ones are ignored (a value that does not parse drops its
  * option). */
 void handover_parse(int argc, char **argv, handover_args_t *a);
-/* The ready event from value, validated (a handle of ours to an Event),
- * no longer inheritable; NULL when it is not one. */
+/* The ready event from value, validated (an INHERITED handle of ours to an
+ * Event), no longer inheritable; NULL when it is not one. */
 HANDLE handover_adopt(unsigned long long value);
+/* The single-instance mutex from value: an INHERITED handle to a Mutant
+ * object, no longer inheritable; NULL when it is not one. (Both adopt
+ * functions require HANDLE_FLAG_INHERIT: the loader's and the app's own
+ * handles never carry it.) */
+HANDLE handover_adopt_mutex(unsigned long long value);
 /* Sets and closes it (NULL: nothing). */
 void handover_signal(HANDLE ready);
 

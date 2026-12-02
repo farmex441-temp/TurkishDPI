@@ -44,6 +44,12 @@ static int child(int argc, char **argv) {
     if (!strcmp(mode, "never")) { Sleep(60000); return 0; }
     if (!strcmp(mode, "decoy") && decoy && handover_adopt(decoy)) return 23;   /* the decoy came along */
     if (!strcmp(mode, "paused") && (!a.start_paused || !a.tray)) return 24;
+    if (!strcmp(mode, "mutex")) {
+        HANDLE m;
+        if (!a.has_mutex || !(m = handover_adopt_mutex(a.mutex))) return 25;
+        if (!GetHandleInformation(m, &flags) || (flags & HANDLE_FLAG_INHERIT)) return 26;
+        if (handover_adopt(a.mutex)) return 27;          /* not an event */
+    }
     handover_signal(ready);
     Sleep(100);
     return 0;
@@ -71,15 +77,16 @@ int main(int argc, char **argv) {
     /* --- arguments --- */
     {
         handover_args_t a;
-        char *v1[] = { "x", "--tray", "--updated-from", "2.0.2", "--ready-event", "0x1A4", "--start-paused" };
+        char *v1[] = { "x", "--tray", "--updated-from", "2.0.2", "--ready-event", "0x1A4", "--start-paused",
+                       "--instance-mutex", "0x2C8" };
         char *v2[] = { "x", "--updated-from", "2.0.2;x", "--ready-event", "0x1A5" };
         char *v3[] = { "x", "--ready-event", "1A4", "--updated-from" };
         char *v4[] = { "x", "--ready-event", "0x123456780" };
         char *v5[] = { "x", "--ready-event", "0x0", "--updated-from", "1234567890123456" };
         char *v6[] = { "x" };
-        handover_parse(7, v1, &a);
-        CHECK(a.tray && a.start_paused && a.updated && !strcmp(a.from, "2.0.2") && a.has_ready && a.ready == 0x1A4,
-              "all options");
+        handover_parse(9, v1, &a);
+        CHECK(a.tray && a.start_paused && a.updated && !strcmp(a.from, "2.0.2") && a.has_ready && a.ready == 0x1A4 &&
+              a.has_mutex && a.mutex == 0x2C8, "all options");
         handover_parse(5, v2, &a);
         CHECK(!a.updated && !a.has_ready, "bad version text and misaligned value dropped");
         handover_parse(4, v3, &a);
@@ -99,7 +106,9 @@ int main(int argc, char **argv) {
         HANDLE closed = CreateEventW(NULL, TRUE, FALSE, NULL);
         unsigned long long cv = (unsigned long long)(ULONG_PTR)closed;
         CloseHandle(closed);
+        CHECK(!handover_adopt((unsigned long long)(ULONG_PTR)ev), "a non-inherited event is refused (our own, the loader's)");
         SetHandleInformation(ev, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
+        CHECK(!handover_adopt_mutex((unsigned long long)(ULONG_PTR)ev), "an event is not a mutex");
         got = handover_adopt((unsigned long long)(ULONG_PTR)ev);
         CHECK(got == ev, "an event is taken");
         {
@@ -107,6 +116,17 @@ int main(int argc, char **argv) {
             CHECK(GetHandleInformation(ev, &fl) && !(fl & HANDLE_FLAG_INHERIT), "and no longer inheritable");
         }
         CHECK(!handover_adopt((unsigned long long)(ULONG_PTR)mx), "a mutex is refused");
+        CHECK(!handover_adopt_mutex((unsigned long long)(ULONG_PTR)mx), "a non-inherited mutex is refused");
+        SetHandleInformation(mx, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
+        CHECK(handover_adopt((unsigned long long)(ULONG_PTR)mx) == NULL, "an inherited mutex is still not an event");
+        CHECK(handover_adopt_mutex((unsigned long long)(ULONG_PTR)mx) == mx, "an inherited mutex is adopted");
+        {
+            DWORD fl = 1;
+            CHECK(GetHandleInformation(mx, &fl) && !(fl & HANDLE_FLAG_INHERIT), "and no longer inheritable");
+        }
+        SetHandleInformation(f, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
+        CHECK(!handover_adopt((unsigned long long)(ULONG_PTR)f) && !handover_adopt_mutex((unsigned long long)(ULONG_PTR)f),
+              "an inherited file is refused");
         CHECK(!handover_adopt((unsigned long long)(ULONG_PTR)f), "a file is refused");
         CHECK(!handover_adopt(0) && !handover_adopt(3) && !handover_adopt(0x100000000ull), "0 / misaligned / large");
         CHECK(!handover_adopt(cv), "a closed handle value is refused");
@@ -116,7 +136,7 @@ int main(int argc, char **argv) {
     }
 
     /* --- confirms --- */
-    CHECK(handover_start(me, L"--child confirm", "2.0.2", lock, &h) == 1, "started (image = the locked file)");
+    CHECK(handover_start(me, L"--child confirm", "2.0.2", lock, NULL, &h) == 1, "started (image = the locked file)");
     if (h.process) {
         int r = handover_wait(&h, 15000);
         CHECK(r == 1, "confirmed");
@@ -125,7 +145,7 @@ int main(int argc, char **argv) {
     }
 
     /* --- never confirms --- */
-    CHECK(handover_start(me, L"--child never", "2.0.2", lock, &h) == 1, "started");
+    CHECK(handover_start(me, L"--child never", "2.0.2", lock, NULL, &h) == 1, "started");
     if (h.process) {
         DWORD t0 = GetTickCount();
         int r = handover_wait(&h, 1500);
@@ -136,7 +156,7 @@ int main(int argc, char **argv) {
     }
 
     /* --- exits early --- */
-    CHECK(handover_start(me, L"--child exit", "2.0.2", lock, &h) == 1, "started");
+    CHECK(handover_start(me, L"--child exit", "2.0.2", lock, NULL, &h) == 1, "started");
     if (h.process) {
         CHECK(handover_wait(&h, 15000) == 0, "exited: not a confirmation");
         CHECK(exit_code(&h) == 7, "its own exit code");
@@ -144,10 +164,27 @@ int main(int argc, char **argv) {
     }
 
     /* --- paused and quiet are passed on --- */
-    CHECK(handover_start(me, L"--child paused --tray --start-paused", "2.0.2", lock, &h) == 1, "started");
+    CHECK(handover_start(me, L"--child paused --tray --start-paused", "2.0.2", lock, NULL, &h) == 1, "started");
     if (h.process) {
         CHECK(handover_wait(&h, 15000) == 1 && exit_code(&h) == 0, "--tray --start-paused arrive");
         handover_close(&h);
+    }
+
+    /* --- the single-instance mutex goes along (and the name never disappears) --- */
+    {
+        HANDLE m = CreateMutexW(NULL, FALSE, NULL);
+        DWORD fl = 1;
+        CHECK(handover_start(me, L"--child mutex", "2.0.2", lock, m, &h) == 1, "started with the mutex");
+        CHECK(GetHandleInformation(m, &fl) && !(fl & HANDLE_FLAG_INHERIT), "our mutex handle is not inheritable again");
+        if (h.process) {
+            DWORD c;
+            CHECK(handover_wait(&h, 15000) == 1, "confirmed");
+            c = exit_code(&h);
+            snprintf(msg, sizeof(msg), "the child adopted an inherited, non-inheritable Mutant (exit %lu)", (unsigned long)c);
+            CHECK(c == 0, msg);
+            handover_close(&h);
+        }
+        CloseHandle(m);
     }
 
     /* --- only the ready event is inherited --- */
@@ -157,7 +194,7 @@ int main(int argc, char **argv) {
         wchar_t args[64];
         _snwprintf(args, 63, L"--child decoy --decoy %lX", (unsigned long)(ULONG_PTR)decoy);
         args[63] = 0;
-        CHECK(handover_start(me, args, "2.0.2", lock, &h) == 1, "started");
+        CHECK(handover_start(me, args, "2.0.2", lock, NULL, &h) == 1, "started");
         if (h.process) {
             DWORD c;
             CHECK(handover_wait(&h, 15000) == 1, "confirmed");
@@ -177,14 +214,14 @@ int main(int argc, char **argv) {
         other = CreateFileW(tmp, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ, NULL, CREATE_ALWAYS,
                             FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE, NULL);
         CHECK(other != INVALID_HANDLE_VALUE, "other file");
-        CHECK(handover_start(me, L"--child confirm", "2.0.2", other, &h) == 0 && !h.process && !h.ready,
+        CHECK(handover_start(me, L"--child confirm", "2.0.2", other, NULL, &h) == 0 && !h.process && !h.ready,
               "image differs: refused, nothing left running");
         CloseHandle(other);
     }
 
     /* --- a version text that could carry more arguments --- */
-    CHECK(handover_start(me, L"--child confirm", "2.0.2 --tray", lock, &h) == 0, "odd version text refused");
-    CHECK(handover_start(me, L"--child confirm", "1234567890123456", lock, &h) == 0, "over-long version refused");
+    CHECK(handover_start(me, L"--child confirm", "2.0.2 --tray", lock, NULL, &h) == 0, "odd version text refused");
+    CHECK(handover_start(me, L"--child confirm", "1234567890123456", lock, NULL, &h) == 0, "over-long version refused");
 
     CloseHandle(lock);
     printf("handover_test: %d checks, %d failures\n", checks, fails);
