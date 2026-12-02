@@ -74,22 +74,24 @@ static HANDLE wd = INVALID_HANDLE_VALUE;
  *   held     clean NXDOMAIN answers held for the asked resolver (dns.h,
  *            "Holding");
  *   heldsent of those, delivered later (the others lost to that resolver's
- *            own answer). dns counts a held answer when it is delivered. */
-static struct { volatile LONG packets, https, http, excluded, dns, maxpay, in, dropped, lenmis, held, heldsent; } stats;
-#define NSTATS 11
+ *            own answer). dns counts a held answer when it is delivered;
+ *   xfull    ClientHellos not record-split because the tlsrec translation
+ *            table was full of live connections. */
+static struct { volatile LONG packets, https, http, excluded, dns, maxpay, in, dropped, lenmis, held, heldsent, xfull; } stats;
+#define NSTATS 12
 static CRITICAL_SECTION stats_cs;   /* one STATS line at a time; none after the final one */
 static int stats_final;
 
 static void stats_print(int final) {
     LONG now[NSTATS] = { stats.packets, stats.https, stats.http, stats.excluded, stats.dns, stats.maxpay,
-                         stats.in, stats.dropped, stats.lenmis, stats.held, stats.heldsent };
-    static LONG last[NSTATS] = { -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1 };
+                         stats.in, stats.dropped, stats.lenmis, stats.held, stats.heldsent, stats.xfull };
+    static LONG last[NSTATS] = { -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1 };
     EnterCriticalSection(&stats_cs);
     if (!stats_final && (final || memcmp(now, last, sizeof(now)))) {
         memcpy(last, now, sizeof(now));
         printf("STATS packets=%ld https=%ld http=%ld excluded=%ld dns=%ld maxpay=%ld in=%ld dropped=%ld lenmis=%ld "
-               "held=%ld heldsent=%ld\n",
-               now[0], now[1], now[2], now[3], now[4], now[5], now[6], now[7], now[8], now[9], now[10]);
+               "held=%ld heldsent=%ld xfull=%ld\n",
+               now[0], now[1], now[2], now[3], now[4], now[5], now[6], now[7], now[8], now[9], now[10], now[11]);
         fflush(stdout);
     }
     if (final) stats_final = 1;
@@ -338,8 +340,8 @@ static int run_loop(void) {
         errors = 0;
         InterlockedIncrement(&stats.packets);
         if (!addr.Outbound) InterlockedIncrement(&stats.in);
-        switch (decide_packet(&dctx, &dout, pkt, (int)len, addr.IPv6, addr.Outbound,
-                              GetTickCount64(), (uint32_t)GetTickCount(), &r)) {
+        switch (decide_packet_ck(&dctx, &dout, pkt, (int)len, addr.IPv6, addr.Outbound,
+                                 GetTickCount64(), (uint32_t)GetTickCount(), addr.TCPChecksum ? DECIDE_CK_TCP : 0, &r)) {
         case DECIDE_DROP:
             InterlockedIncrement(&stats.dropped);
             break;
@@ -349,8 +351,8 @@ static int run_loop(void) {
         case DECIDE_DNS_IN:
             dns_inbound(pkt, len, addr.IPv6, r.l4, &addr);
             break;
-        case DECIDE_REWRITE:
-            WinDivertHelperCalcChecksums(pkt, len, &addr, 0);
+        case DECIDE_REWRITE:           /* translated; checksum flag 0: the driver recomputes it (decide.h) */
+            if (r.recompute) addr.TCPChecksum = 0;
             pass(pkt, len, &addr);
             break;
         case DECIDE_SEND:
@@ -372,6 +374,8 @@ static int run_loop(void) {
             InterlockedIncrement(&stats.lenmis);
             note_lenmis((int)len, r.ipfield, r.dport, addr.IPv6);
         }
+        if (r.xfull && InterlockedIncrement(&stats.xfull) == 1)
+            printf("Translation table full: new connections are not record-split\n");
     }
 }
 

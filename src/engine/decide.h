@@ -40,6 +40,7 @@ typedef struct {
     int tcphl, poff, plen;
     uint8_t flags;
     uint32_t seq, ack;       /* host order */
+    unsigned ck;             /* DECIDE_CK_* of the capture (decide_packet_ck) */
 } pkt_view;
 
 /* 1 when pkt holds a TCP or UDP packet the engine can look into (headers in
@@ -69,7 +70,9 @@ enum {
     DECIDE_PASS = 0,         /* re-inject unchanged */
     DECIDE_DROP,             /* swallow (forged reset, QUIC Initial) */
     DECIDE_SEND,             /* send out->pkt[0..n) in order, then the original unless out->replaced */
-    DECIDE_REWRITE,          /* changed in place (sequence/ack translation): checksums, then pass */
+    DECIDE_REWRITE,          /* changed in place (sequence/ack translation), its TCP checksum
+                                handled as decide_packet_ck says: pass it with the captured
+                                flags (TCPChecksum cleared when r->recompute) */
     DECIDE_DNS_OUT,          /* a DNS question: dns.c decides (pass when it does not take it) */
     DECIDE_DNS_IN            /* a DNS answer: dns.c decides */
 };
@@ -85,12 +88,41 @@ typedef struct {
     int lenmis;              /* an outbound TCP packet whose IP length field is not the captured length */
     int ipfield;             /* ... that field (IPv6: 40 + payload length) */
     int dport;               /* ... its destination port */
+    int recompute;           /* REWRITE: send it with the TCP checksum flag clear (the driver
+                                recomputes the checksum: a large-send segment, decide.c) */
+    int xfull;               /* the translation table was full: this ClientHello is not record-split */
 } decide_result;
 
 /* Decides what happens to one packet. pkt may be changed in place (REWRITE).
  * now_ms: a millisecond clock; tick: a 32-bit tick (UDP decoy seeds). */
 int decide_packet(decide_ctx *d, desync_out *out, uint8_t *pkt, int len, int v6, int outbound,
                   uint64_t now_ms, uint32_t tick, decide_result *r);
+
+/* What the capture says of the packet's TCP checksum: WinDivert's
+ * WINDIVERT_ADDRESS.TCPChecksum flag. In the WinDivert 2.2.2 driver:
+ *   on capture, outbound: flag = (no checksum offload was requested), i.e. 1
+ *           when the field holds the full checksum, 0 when it holds the
+ *           pseudo-header seed for the NIC;
+ *     inbound: flag = (the NIC did NOT report the checksum as verified), so an
+ *           inbound packet the NIC verified - and every RSC-coalesced one -
+ *           arrives with 0, and 1 means the field is the one from the wire
+ *           (right or wrong);
+ *   on send: for every flag that is 0 the driver recomputes that checksum in
+ *           software over its copy of the packet (both directions); the
+ *           injected packet carries no offload metadata, so the stack checks
+ *           an inbound one in software.
+ * A translated packet (REWRITE) keeps the flags it was captured with:
+ *   flag 0: the field is left alone (outbound) or updated (inbound, harmless):
+ *           the driver recomputes it fully - the same result as 2.0.2's full
+ *           recomputation;
+ *   flag 1: the checksum is updated incrementally (RFC 1624) and must be, and
+ *           is, exactly a full recomputation of a right one; a wrong inbound
+ *           one stays wrong and the stack drops it.
+ *   Exception: an outbound large-send segment (decide.c) - r->recompute.
+ * decide_packet is decide_packet_ck with DECIDE_CK_TCP. */
+#define DECIDE_CK_TCP 1u
+int decide_packet_ck(decide_ctx *d, desync_out *out, uint8_t *pkt, int len, int v6, int outbound,
+                     uint64_t now_ms, uint32_t tick, unsigned ck, decide_result *r);
 
 /* Hop-table key of an IPv6 address (the table is keyed by 32 bits). */
 uint32_t decide_key6(const uint8_t a[16]);

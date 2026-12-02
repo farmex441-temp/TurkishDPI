@@ -8,10 +8,12 @@
  * the process exit code. Prints "Filter activated" once the filter is open,
  * "Error opening filter: <code>" when it cannot be, and - when
  * engine_report_stats is set - "STATS ..." counter lines for the app
- * (packets= https= http= excluded= dns= maxpay= in= dropped= lenmis=; readers
- * must ignore fields they do not know). Plain lines the app logs: "Large
- * first segment: ...", "Length field differs: captured N, IP field M, port
- * P (IPv4|IPv6)" (first 5 per run), "Engine stopping: ...", "Engine stopped".
+ * (packets= https= http= excluded= dns= maxpay= in= dropped= lenmis= held=
+ * heldsent= xfull=; readers must ignore fields they do not know). Plain lines
+ * the app logs: "Large first segment: ...", "Length field differs: captured
+ * N, IP field M, port P (IPv4|IPv6)" (first 5 per run), "Translation table
+ * full: new connections are not record-split" (once per run), "Engine
+ * stopping: ...", "Engine stopped".
  *
  * --check-args: parse, build the filter, check it with WinDivert.dll
  * (compile + the synthetic packets of filtercase.c) and exit - 0 valid,

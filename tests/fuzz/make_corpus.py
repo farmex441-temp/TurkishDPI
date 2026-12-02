@@ -288,6 +288,20 @@ def main():
           rh(1, addr=b"\xff\xff" + bytes(14)) + b"\x16\x03\x03"]
     write(out, "fuzz_rawscope", rs)
 
+    # fuzz_xlate: [growth][ins offset 4][flags] tcp header + payload
+    def th(ack, opts=b"", flags=0x10, seq=0x1000):
+        hl = 20 + len(opts)
+        return u16(443) + u16(50123) + u32(seq) + u32(ack) + bytes([hl // 4 << 4, flags]) + u16(1000) + bytes(4) + opts
+    sack = lambda *e: b"\x01\x01\x05" + bytes([2 + 4 * len(e)]) + b"".join(u32(x) for x in e)
+    ts = b"\x01\x01\x08\x0a" + bytes(8)
+    xl = [bytes([5]) + u32(-3) + bytes([2]) + th(0x5000) + b"data",
+          bytes([5]) + u32(-100) + bytes([2]) + th(0x5000, sack(0x4f9e, 0x4fa1, 0x5005, 0x6005)),
+          bytes([5]) + u32(-100) + bytes([2]) + th(0x5000, ts + sack(0x4f00, 0x4f9d, 0x4f9e, 0x4fa3, 0x5005, 0x6005)),
+          bytes([5]) + u32(0) + bytes([3]) + th(0, flags=0x18, seq=0x2000) + b"x",
+          bytes([5]) + u32(-1) + bytes([2]) + th(0x5000, b"\x05\x09" + bytes(10)),
+          bytes([5]) + u32(5) + bytes([0]) + th(0x5000, b"\x00" * 4)]
+    write(out, "fuzz_xlate", xl)
+
     total = sum(len(fs) for _, _, fs in os.walk(out))
     print("corpus written to", out, "(%d files)" % total)
     return 0

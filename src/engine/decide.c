@@ -31,9 +31,6 @@
 static uint32_t rd32(const uint8_t *p) {
     return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];
 }
-static void wr32(uint8_t *p, uint32_t v) {
-    p[0] = (uint8_t)(v >> 24); p[1] = (uint8_t)(v >> 16); p[2] = (uint8_t)(v >> 8); p[3] = (uint8_t)v;
-}
 static uint16_t rd16(const uint8_t *p) { return (uint16_t)((p[0] << 8) | p[1]); }
 
 #define F_FIN 0x01
@@ -199,6 +196,108 @@ static int decide_udp(decide_ctx *d, desync_out *out, const pkt_view *v, uint32_
     return DECIDE_PASS;
 }
 
+/* ---------- the TLS record split's translation (IPv4) ---------- */
+/* An inbound segment of a translated connection: its acknowledgement and SACK
+ * edges in the client's numbering. The TCP checksum is updated incrementally
+ * whatever the capture says: with the flag set a right one stays right and a
+ * wrong one wrong (the stack checks it); with it clear the driver recomputes
+ * it anyway (decide.h). 1 when changed. */
+static int xlate_in4(pkt_view *v, uint64_t now) {
+    tcpdpi_xlate_split s;
+    if (!(v->flags & F_ACK) || !tcpdpi_xlate_get(rd32(v->dst), rd32(v->src), v->dport, v->sport, &s, now)) return 0;
+    if (!tcpdpi_xlate_ack_hdr(&s, v->pkt + v->l3, v->tcphl, 1)) return 0;
+    v->ack = rd32(v->pkt + v->l3 + 8);
+    return 1;
+}
+
+/* An outbound segment: its sequence number moved past the inserted bytes; the
+ * TCP checksum updated incrementally when the capture says it is valid, left
+ * alone otherwise - the WinDivert driver recomputes it when the packet is
+ * sent (decide.h). 1 when changed. */
+static int xlate_out4(pkt_view *v, const tcpdpi_xlate_split *s) {
+    if (!tcpdpi_xlate_seq_hdr(s, v->pkt + v->l3, (v->ck & DECIDE_CK_TCP) != 0)) return 0;
+    v->seq = rd32(v->pkt + v->l3 + 4);
+    return 1;
+}
+
+/* A part of the grown ClientHello segment sent again (the client's stack
+ * re-sends from what the server acknowledged - e.g. record 2 after only record
+ * 1 arrived - or the whole of it again, repacketised: shorter, or ending
+ * before the name). Once a connection has a registered split, every later
+ * client byte goes out in the grown numbering with the grown bytes: record 1's
+ * length field as split (len1) and record 2's header (the inserted bytes)
+ * before the client's byte ins. Bytes that only need the length field are
+ * changed in place (REWRITE); a part that holds ins is rebuilt as pieces cut
+ * at the inserted bytes, none larger than the captured segment (or than the
+ * inserted bytes alone), with valid checksums, a FIN only on the last (SEND).
+ * The very segment that was split, sent again unchanged, is rebuilt the same
+ * way (record 1, then record 2's header and the rest: the first split's real
+ * pieces, without a decoy) - before any classification, so a verdict that
+ * changed in between (payment exclusion of a learned address, a segment that
+ * no longer parses as a ClientHello) can never send it raw. -1: not such a
+ * part. */
+static int resend4(decide_ctx *d, desync_out *out, pkt_view *v, const tcpdpi_xlate_split *s,
+                   decide_result *r) {
+    uint8_t *pay = v->pkt + v->poff;
+    int32_t q = (int32_t)(s->ins - v->seq), p3 = (int32_t)(s->start + 3 - v->seq);
+    int insert = q >= 0 && q < v->plen;
+    int lo = p3 < 0 ? 0 : p3, hi = p3 + 2 > v->plen ? v->plen : p3 + 2;
+    if (!insert && hi <= lo) return -1;
+    if (!insert) {                                          /* only the length field */
+        uint8_t old[2], len1[2] = { (uint8_t)(s->len1 >> 8), (uint8_t)s->len1 };
+        memcpy(old, pay + lo, (size_t)(hi - lo));
+        memcpy(pay + lo, len1 + (lo - p3), (size_t)(hi - lo));
+        if (v->ck & DECIDE_CK_TCP) {
+            uint8_t *ck = v->pkt + v->l3 + 16;
+            uint16_t c = tcpdpi_csum_update(rd16(ck), v->tcphl + lo, old, pay + lo, hi - lo);
+            ck[0] = (uint8_t)(c >> 8); ck[1] = (uint8_t)c;
+        }
+        return DECIDE_REWRITE;
+    }
+    {
+        int g = s->growth, glen = v->plen + g, cuts[2], nc, n, ttl = v->ttl ? v->ttl : 64;
+        memcpy(out->grown, pay, (size_t)q);
+        memcpy(out->grown + q, s->bytes, (size_t)g);
+        memcpy(out->grown + q + g, pay + q, (size_t)(v->plen - q));
+        for (int i = lo; i < hi; i++) out->grown[i] = (uint8_t)(i == p3 ? s->len1 >> 8 : s->len1);
+        if (q >= g) { cuts[0] = q; nc = 1; }                 /* [.. ins), inserted + [ins ..) */
+        else if (q > 0) { cuts[0] = q; cuts[1] = q + g; nc = 2; }
+        else { cuts[0] = g; nc = 1; }                        /* inserted, [ins ..) */
+        uint8_t th[60];                                      /* the TCP header without FIN */
+        n = tcpdpi_plan_split(out->plan, TCPDPI_PIECES_MAX, glen, cuts, nc, 0, tcpdpi_piece_limit(v->len, v->poff));
+        if (n <= 0 || n > DESYNC_OUT_MAX) return -1;
+        memcpy(th, v->pkt + v->l3, (size_t)v->tcphl);
+        th[13] &= (uint8_t)~F_FIN;
+        for (int i = 0; i < n; i++) {
+            out->len[i] = tcpdpi_build_piece4(out->pkt[i], sizeof(out->pkt[i]), v->pkt, v->l3,
+                                              i == n - 1 ? v->pkt + v->l3 : th, v->tcphl,
+                                              d->ipid, v->seq, ttl, ttl, 0, out->grown, &out->plan[i]);
+            if (out->len[i] <= 0) return -1;
+            out->fake[i] = 0;
+        }
+        d->ipid = (uint16_t)(d->ipid + n);
+        out->n = n;
+        out->replaced = 1;
+        out->grew = 0;
+        out->big = v->len > TCPDPI_WIRE_MAX;
+        r->crafted = 1;
+        return DECIDE_SEND;
+    }
+}
+
+/* A TCP packet whose IP length field cannot be right (badlen): it is passed,
+ * but on a translated connection its numbers are translated first - the
+ * translation only rewrites TCP header fields and needs no IP length. Its
+ * flags do not change the connection's state (the stack drops it anyway, or
+ * it is no segment of the connection at all). */
+static int decide_tcp_badlen(decide_ctx *d, pkt_view *v, uint64_t now) {
+    tcpdpi_xlate_split s;
+    if (v->v6 || !d->cfg.tlsrec) return DECIDE_PASS;
+    if (!v->outbound) return xlate_in4(v, now) ? DECIDE_REWRITE : DECIDE_PASS;
+    if (!tcpdpi_xlate_get(rd32(v->src), rd32(v->dst), v->sport, v->dport, &s, now)) return DECIDE_PASS;
+    return xlate_out4(v, &s) ? DECIDE_REWRITE : DECIDE_PASS;
+}
+
 /* ---------- TCP, inbound ---------- */
 /* The reset classifier on the IP packet (v->len, without link padding). */
 static int injected_rst(const pkt_view *v) {
@@ -225,41 +324,57 @@ static int decide_tcp_in(decide_ctx *d, pkt_view *v, uint64_t now) {
     if (!v->v6 && d->cfg.tlsrec) {
         /* the server acknowledges grown bytes: take the growth back off. The
          * translation goes on through the close (FIN and its ACK carry
-         * shifted numbers too); only a reset ends it at once. */
-        uint32_t sa = rd32(v->src), da = rd32(v->dst), ack = v->ack;
-        int changed = (v->flags & F_ACK) && tcpdpi_xlate_in(sa, da, v->sport, v->dport, &ack, now);
-        if (v->flags & F_RST) tcpdpi_xlate_end(da, sa, v->dport, v->sport);
-        else if (v->flags & F_FIN) tcpdpi_xlate_fin(da, sa, v->dport, v->sport, 1, now);
-        if (changed) {
-            wr32(v->pkt + v->l3 + 8, ack);
-            return DECIDE_REWRITE;
-        }
+         * shifted numbers too) and for a while after a reset (the client
+         * may ignore it). */
+        int changed = xlate_in4(v, now);
+        if (v->flags & (F_RST | F_FIN))
+            tcpdpi_xlate_flags(rd32(v->dst), rd32(v->src), v->dport, v->sport, 1, v->flags, now);
+        if (changed) return DECIDE_REWRITE;
     }
     return DECIDE_PASS;
 }
 
 /* ---------- TCP, outbound ---------- */
-struct grow_ctx { uint32_t sa, da; uint16_t sp, dp; uint32_t at; uint64_t now; };
+/* The TLS record split is built (o->grown holds the two records): the
+ * translation is registered with where the inserted bytes - record 2's
+ * header - sit and what they are. */
+struct grow_ctx { uint32_t sa, da; uint16_t sp, dp; uint32_t seq; int refused; uint64_t now; const desync_out *o; };
 static int grow4(void *p) {
-    const struct grow_ctx *g = (const struct grow_ctx *)p;
-    return tcpdpi_xlate_begin(g->sa, g->da, g->sp, g->dp, g->at, TCPDPI_TLSREC_GROWTH, g->now);
+    struct grow_ctx *g = (struct grow_ctx *)p;
+    const uint8_t *gr = g->o->grown;
+    tcpdpi_xlate_split s;
+    int len1 = (gr[3] << 8) | gr[4];                  /* record 1: header + len1 body bytes */
+    memset(&s, 0, sizeof(s));
+    s.start = g->seq;
+    s.ins = g->seq + 5u + (uint32_t)len1;
+    s.growth = TCPDPI_TLSREC_GROWTH;
+    memcpy(s.bytes, gr + 5 + len1, TCPDPI_TLSREC_GROWTH);
+    s.len1 = (uint16_t)len1;
+    s.known = 1;
+    if (tcpdpi_xlate_begin_split(g->sa, g->da, g->sp, g->dp, &s, g->now)) return 1;
+    g->refused = 1;                                   /* the table is full: no split */
+    return 0;
 }
 
 static int decide_tcp_out(decide_ctx *d, desync_out *out, pkt_view *v, uint64_t now, decide_result *r) {
     const uint8_t *pay = v->pkt + v->poff;
     proto_info pi;
     if (!v->v6 && d->cfg.tlsrec) {
-        uint32_t sa = rd32(v->src), da = rd32(v->dst), s = v->seq;
-        int changed;
+        uint32_t sa = rd32(v->src), da = rd32(v->dst);
+        tcpdpi_xlate_split s;
         /* a new connection on a four-tuple seen before: the old translation
          * must not touch it */
         if ((v->flags & F_SYN) && !(v->flags & F_ACK)) tcpdpi_xlate_end(sa, da, v->sport, v->dport);
-        changed = tcpdpi_xlate_out(sa, da, v->sport, v->dport, &s, now);
-        if (v->flags & F_RST) tcpdpi_xlate_end(sa, da, v->sport, v->dport);
-        else if (v->flags & F_FIN) tcpdpi_xlate_fin(sa, da, v->sport, v->dport, 0, now);
-        if (changed) {
-            wr32(v->pkt + v->l3 + 4, s);
-            return DECIDE_REWRITE;
+        if (tcpdpi_xlate_get(sa, da, v->sport, v->dport, &s, now)) {
+            if (s.rst_pending || (v->flags & (F_RST | F_FIN)))
+                tcpdpi_xlate_flags(sa, da, v->sport, v->dport, 0, v->flags, now);
+            /* a registered split: every client data segment goes out in the
+             * grown form, before any classification or exclusion */
+            if (v->plen > 0 && !(v->flags & (F_SYN | F_RST)) && s.known) {
+                int k = resend4(d, out, v, &s, r);
+                if (k >= 0) return k;
+            }
+            if (xlate_out4(v, &s)) return DECIDE_REWRITE;
         }
     }
     if (v->plen <= 0 || TCP_CTL(v->flags)) return DECIDE_PASS;
@@ -298,9 +413,12 @@ static int decide_tcp_out(decide_ctx *d, desync_out *out, pkt_view *v, uint64_t 
             if (v->dport != 443) c.tlsrec = 0;
             g.sa = rd32(v->src); g.da = rd32(v->dst);
             g.sp = v->sport; g.dp = v->dport;
-            g.at = v->seq + (uint32_t)v->plen;
+            g.seq = v->seq;
+            g.refused = 0;
             g.now = now;
+            g.o = out;
             desync_compose4(out, &c, v->pkt, v->len, v->l3, v->tcphl, &pi, decoy, ttl, &d->ipid, grow4, &g);
+            r->xfull = g.refused;
         }
         r->large = v->len > TCPDPI_WIRE_MAX && pi.kind == PROTO_TLS;
         r->crafted = 1;
@@ -310,9 +428,15 @@ static int decide_tcp_out(decide_ctx *d, desync_out *out, pkt_view *v, uint64_t 
 
 int decide_packet(decide_ctx *d, desync_out *out, uint8_t *pkt, int len, int v6, int outbound,
                   uint64_t now_ms, uint32_t tick, decide_result *r) {
+    return decide_packet_ck(d, out, pkt, len, v6, outbound, now_ms, tick, DECIDE_CK_TCP, r);
+}
+
+int decide_packet_ck(decide_ctx *d, desync_out *out, uint8_t *pkt, int len, int v6, int outbound,
+                     uint64_t now_ms, uint32_t tick, unsigned ck, decide_result *r) {
     pkt_view v;
     memset(r, 0, sizeof(*r));
     if (!pkt_view_parse(&v, pkt, len, v6, outbound)) return r->verdict = DECIDE_PASS;
+    v.ck = ck;
     if (v.proto == 17) return r->verdict = decide_udp(d, out, &v, tick, now_ms, r);
     if (v.outbound && v.lenmis) {           /* measured: what does Windows hand over? */
         r->lenmis = 1;
@@ -324,8 +448,25 @@ int decide_packet(decide_ctx *d, desync_out *out, uint8_t *pkt, int len, int v6,
      * sequence number would get a checksum over part of the segment. Nor is
      * a TCP packet whose IP length field cannot be right (below its headers,
      * past the capture): the stack drops it anyway, and WinDivert's filter
-     * may or may not divert it - so its fate never depends on the filter. */
-    if (v.frag || v.badlen) return r->verdict = DECIDE_PASS;
+     * may or may not divert it - so its fate never depends on the filter.
+     * Only its translation on a tlsrec connection comes first (2.1.0): it
+     * needs no IP length, and untranslated numbers would break the flow. */
+    if (v.frag) return r->verdict = DECIDE_PASS;
+    /* A large-send segment (larger than one wire packet, or its IP length
+     * field is not the capture) may be captured with the TCP checksum flag
+     * set while its field holds only the pseudo-header seed for the NIC: an
+     * incremental update of a seed is wrong. Such a translated packet goes
+     * on with the flag clear, so the driver recomputes the checksum - what
+     * 2.0.2 effectively did. Whether such packets reach the engine at all is
+     * not measured yet ("Length field differs" lines of a real run). */
+    if (v.outbound && (v.lenmis || v.len > TCPDPI_WIRE_MAX) && (v.ck & DECIDE_CK_TCP)) {
+        int verdict;
+        v.ck &= ~DECIDE_CK_TCP;
+        verdict = v.badlen ? decide_tcp_badlen(d, &v, now_ms) : decide_tcp_out(d, out, &v, now_ms, r);
+        r->recompute = verdict == DECIDE_REWRITE;
+        return r->verdict = verdict;
+    }
+    if (v.badlen) return r->verdict = decide_tcp_badlen(d, &v, now_ms);
     if (!v.outbound) return r->verdict = decide_tcp_in(d, &v, now_ms);
     return r->verdict = decide_tcp_out(d, out, &v, now_ms, r);
 }
