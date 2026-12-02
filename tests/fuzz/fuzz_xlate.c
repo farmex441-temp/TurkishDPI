@@ -10,11 +10,12 @@
  *
  * Asserted:
  *  - nothing outside the TCP header changes, the header keeps its length;
- *  - outbound: only the sequence number (and the checksum) change, to
- *    tcpdpi_xlate_map_out of it;
- *  - inbound: nothing changes without ACK; the acknowledgement becomes
- *    tcpdpi_xlate_map_in of it; bytes before the options never change
- *    otherwise; every SACK option the walk reaches keeps a valid layout;
+ *  - outbound: only the sequence number (and the checksum) change, to the
+ *    mapping as computed here (oracle_out, written apart from tcpdpi.c);
+ *  - inbound: nothing changes without ACK; otherwise the whole header except
+ *    the checksum equals what oracle_hdr builds from the original bytes: the
+ *    acknowledgement and every SACK edge mapped (oracle_in), blocks that
+ *    held only inserted bytes dropped, the option shrunk and NOP-filled;
  *  - a checksum that was right is right afterwards (equal to a full
  *    recomputation), whatever the alignment of the changed bytes.
  */
@@ -34,6 +35,52 @@ static uint16_t tcp_csum(const uint8_t *p, int len) {
     if ((len - 20) & 1) s += (uint32_t)p[len - 1] << 8;
     while (s >> 16) s = (s & 0xffff) + (s >> 16);
     return (uint16_t)~s;
+}
+
+/* The mappings, written from the specification (tcpdpi.h), not from tcpdpi.c. */
+static uint32_t oracle_out(uint32_t ins, int g, uint32_t c) {
+    uint32_t ahead = c - ins;                                  /* mod 2^32 */
+    return ahead < 0x80000000u ? c + (uint32_t)g : c;          /* at or after ins */
+}
+static uint32_t oracle_in(uint32_t ins, int g, uint32_t w) {
+    uint32_t ahead = w - ins;
+    if (ahead == 0 || ahead >= 0x80000000u) return w;          /* up to ins */
+    return ahead < (uint32_t)g ? ins : w - (uint32_t)g;
+}
+static void put32(uint8_t *p, uint32_t v) { p[0] = (uint8_t)(v >> 24); p[1] = (uint8_t)(v >> 16); p[2] = (uint8_t)(v >> 8); p[3] = (uint8_t)v; }
+
+/* The expected inbound header: a receiver's option walk over the original
+ * bytes, each SACK option (length 2 + 8n, n >= 1) rebuilt block by block. */
+static void oracle_hdr(uint8_t *x, const uint8_t *h, int thl, uint32_t ins, int g) {
+    int i = 20;
+    memcpy(x, h, (size_t)thl);
+    put32(x + 8, oracle_in(ins, g, rd32(h + 8)));
+    while (i < thl && h[i] != 0) {
+        int len;
+        if (h[i] == 1) { i++; continue; }
+        if (i + 1 >= thl) return;
+        len = h[i + 1];
+        if (len < 2 || i + len > thl) return;
+        if (h[i] == 5 && len >= 10 && (len - 2) % 8 == 0) {
+            uint8_t opt[40];
+            int kept = 0;
+            for (int b = 0; b < (len - 2) / 8; b++) {
+                uint32_t l = rd32(h + i + 2 + 8 * b), r = rd32(h + i + 6 + 8 * b);
+                uint32_t l2 = oracle_in(ins, g, l), r2 = oracle_in(ins, g, r);
+                if (l != r && l2 == r2) continue;                 /* only inserted bytes */
+                put32(opt + 2 + 8 * kept, l2);
+                put32(opt + 6 + 8 * kept, r2);
+                kept++;
+            }
+            memset(x + i, 1, (size_t)len);                      /* NOPs, then the option if any block is left */
+            if (kept) {
+                opt[0] = 5;
+                opt[1] = (uint8_t)(2 + 8 * kept);
+                memcpy(x + i, opt, (size_t)opt[1]);
+            }
+        }
+        i += len;
+    }
 }
 
 int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
@@ -65,11 +112,15 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     FUZZ_CHECK(pkt[32] == before[32]);                                       /* the header length */
     FUZZ_CHECK(r == (memcmp(pkt, before, (size_t)len) != 0));
     if (out) {
-        FUZZ_CHECK(rd32(pkt + 24) == tcpdpi_xlate_map_out(&s, rd32(before + 24)));
+        FUZZ_CHECK(rd32(pkt + 24) == oracle_out(s.ins, s.growth, rd32(before + 24)));
+        FUZZ_CHECK(tcpdpi_xlate_map_out(&s, rd32(before + 24)) == rd32(pkt + 24));
         FUZZ_CHECK(!memcmp(pkt + 28, before + 28, 8) && !memcmp(pkt + 38, before + 38, (size_t)(thl - 18)));
     } else if (!(before[33] & 0x10)) {
         FUZZ_CHECK(!r);
     } else {
+        uint8_t x[60];
+        oracle_hdr(x, before + 20, thl, s.ins, s.growth);
+        FUZZ_CHECK(!memcmp(pkt + 20, x, 16) && !memcmp(pkt + 38, x + 18, (size_t)(thl - 18)));
         FUZZ_CHECK(rd32(pkt + 28) == tcpdpi_xlate_map_in(&s, rd32(before + 28)));
         FUZZ_CHECK(!memcmp(pkt + 20, before + 20, 8) && !memcmp(pkt + 32, before + 32, 4));
         for (int i = 20; i < thl;) {                     /* the walk, again: still well formed */
