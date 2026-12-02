@@ -18,6 +18,7 @@ static int fails;
  * the inserted bytes maps to where they were inserted (tcpdpi_xlate_map_in). */
 typedef struct { uint32_t sa, da; uint16_t sp, dp; uint32_t from; int growth; uint64_t t; int used, fins; uint64_t dead_at; } ref_ent;
 static ref_ent R[TCPDPI_XLATE_CAP];
+static int evicted;              /* entries the model evicted for room */
 
 static ref_ent *ref_find(uint32_t sa, uint32_t da, uint16_t sp, uint16_t dp) {
     for (int i = 0; i < TCPDPI_XLATE_CAP; i++)
@@ -32,9 +33,16 @@ static int ref_begin(uint32_t sa, uint32_t da, uint16_t sp, uint16_t dp, uint32_
         if (R[i].used && R[i].dead_at && now > R[i].dead_at) R[i].used = 0;
         if (!R[i].used && fr < 0) fr = i;
     }
-    for (int i = 0; fr < 0 && i < TCPDPI_XLATE_CAP; i++) {
-        if (R[i].used && now - R[i].t > TCPDPI_XLATE_TTL_MS) R[i].used = 0;
-        if (!R[i].used && fr < 0) fr = i;
+    if (fr < 0) {
+        int old = -1;
+        for (int i = 0; i < TCPDPI_XLATE_CAP; i++) {
+            if (R[i].used && now - R[i].t > TCPDPI_XLATE_TTL_MS) R[i].used = 0;
+            if (!R[i].used && fr < 0) fr = i;
+        }
+        /* still full: the entry silent longest, if silent longer than TCPDPI_XLATE_EVICT_MS */
+        for (int i = 0; fr < 0 && i < TCPDPI_XLATE_CAP; i++)
+            if (now - R[i].t > TCPDPI_XLATE_EVICT_MS && (old < 0 || R[i].t < R[old].t)) old = i;
+        if (fr < 0 && old >= 0) { R[old].used = 0; fr = old; evicted++; }
     }
     if (fr < 0) return 0;
     memset(&R[fr], 0, sizeof(R[fr]));
@@ -113,10 +121,14 @@ static void test_model(void) {
     /* a small tuple space: reuse, removal, refresh, FIN retirement */
     EXPECT(model_run(150000, 4, 300, 3000, &clock) == 0, "model: small tuple space");
     /* a large one under capacity pressure: the table fills, entries age out */
-    refused = 0;
+    refused = evicted = 0;
     EXPECT(model_run(150000, 64, 4000, TCPDPI_XLATE_TTL_MS / 20000, &clock) == 0, "model: capacity pressure");
-    EXPECT(refused > 100, "model: the table was full for a while");
+    EXPECT(evicted > 100 && (unsigned long)evicted == tcpdpi_xlate_evicted(), "model: entries silent > 30 min evicted for room");
     EXPECT(tcpdpi_xlate_live(clock) == ref_live(clock), "model: live count");
+    /* the same pressure within minutes: nothing is old enough to go, new ones are refused */
+    refused = 0;
+    EXPECT(model_run(150000, 64, 4000, 20, &clock) == 0, "model: capacity pressure, young entries");
+    EXPECT(refused > 100 && tcpdpi_xlate_refused() >= (unsigned long)refused, "model: the table was full for a while");
     /* a full table: every slot taken by a live entry, then the next refused */
     tcpdpi_xlate_reset();
     memset(R, 0, sizeof(R));

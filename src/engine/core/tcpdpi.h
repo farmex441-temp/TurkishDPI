@@ -357,7 +357,9 @@ void tcpdpi_refresh_csum4(uint8_t *pkt, int len, int ihl);
  *    and a re-sent part of the grown segment can be rebuilt;
  *  - lifetime: a closed connection's entry (both FINs, or a reset, plus a
  *    grace period) is freed by the next _begin; an entry silent longer than
- *    TCPDPI_XLATE_TTL_MS only when the table needs the room; a live one never.
+ *    TCPDPI_XLATE_TTL_MS only when the table needs the room; when it is still
+ *    full, the one silent longest if silent longer than TCPDPI_XLATE_EVICT_MS
+ *    (see there); otherwise the new connection is refused (counted).
  *    A reset does not end the translation at once: the client may ignore it
  *    (RFC 5961) and go on, and while it does the entry stays.
  * The packet-level functions (_seq_hdr, _ack_hdr) update the TCP checksum
@@ -378,6 +380,7 @@ typedef struct {
   int      growth;                         /* 1..TCPDPI_TLSREC_GROWTH */
   uint8_t  bytes[TCPDPI_TLSREC_GROWTH];    /* the inserted bytes (known != 0) */
   uint16_t len1;                           /* record 1's length field on the wire (known != 0) */
+  uint16_t seglen;                         /* payload bytes of the segment that was split (known != 0) */
   int      known;                          /* bytes and len1 filled in: a re-sent part can be rebuilt */
   int      rst_pending;                    /* out (_get): a reset passed and the client was silent since */
 } tcpdpi_xlate_split;
@@ -465,6 +468,22 @@ void tcpdpi_xlate_fin(uint32_t saddr, uint32_t daddr, uint16_t sport, uint16_t d
 #define TCPDPI_XLATE_RST_MS 60000
 void tcpdpi_xlate_flags(uint32_t saddr, uint32_t daddr, uint16_t sport, uint16_t dport,
                         int inbound, uint8_t flags, uint64_t now_ms);
+
+/* TurkishDPI: new connections refused because the table was full of live
+ * entries (they are not record-split), and entries evicted for room (silent
+ * longer than TCPDPI_XLATE_EVICT_MS), since the last reset. When the table
+ * is full after the closed and the TTL-silent entries went, the entry silent
+ * longest is evicted if it has been silent longer than
+ * TCPDPI_XLATE_EVICT_MS: an evicted connection that is still alive breaks,
+ * a refused new one is merely not record-split (its site may stay blocked).
+ * Windows sends TCP keep-alives only on sockets that ask for them (every 2 h
+ * by default), browsers close idle HTTPS connections after minutes and
+ * long-lived ones (WebSocket, push channels) send something well within 30
+ * minutes - an HTTPS connection silent for 30 minutes is almost always gone.
+ * Only a full table evicts, one entry per new connection. */
+#define TCPDPI_XLATE_EVICT_MS (30 * 60 * 1000)
+unsigned long tcpdpi_xlate_refused(void);
+unsigned long tcpdpi_xlate_evicted(void);
 
 /* How many connections are currently remembered (for the raw_stats line).
  * TurkishDPI: not counting closed or silent ones. */

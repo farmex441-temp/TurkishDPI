@@ -489,7 +489,7 @@ typedef struct {
   uint32_t start, ins;                /* TurkishDPI: tcpdpi_xlate_split */
   uint32_t t;                         /* last touched */
   uint32_t retire;                    /* TurkishDPI: closed: retire after this (XL_RETIRE set) */
-  uint16_t len1;
+  uint16_t len1, seglen;
   uint8_t  growth, known;
   uint8_t  st;                        /* TurkishDPI: XL_* below */
   uint8_t  bytes[TCPDPI_TLSREC_GROWTH];
@@ -515,6 +515,7 @@ static xl_ent g_xl[TCPDPI_XLATE_CAP];
 static uint16_t g_xi[XI_SIZE];
 static uint32_t g_xh[TCPDPI_XLATE_CAP];       /* each entry's hash (its home slot) */
 static int g_xl_n;
+static unsigned long g_xl_refused, g_xl_evicted;   /* TurkishDPI: tcpdpi_xlate_refused / _evicted */
 typedef char xl_index_fits[(TCPDPI_XLATE_CAP < 65536 && (XI_SIZE & XI_MASK) == 0) ? 1 : -1];
 
 /* The four-tuple mixed into 32 bits (the 64-bit finaliser of MurmurHash3). */
@@ -570,7 +571,11 @@ void tcpdpi_xlate_reset(void) {
   memset(g_xi, 0, sizeof(g_xi));
   memset(g_xh, 0, sizeof(g_xh));
   g_xl_n = 0;
+  g_xl_refused = g_xl_evicted = 0;
 }
+
+unsigned long tcpdpi_xlate_refused(void) { return g_xl_refused; }
+unsigned long tcpdpi_xlate_evicted(void) { return g_xl_evicted; }
 
 static xl_ent *xl_find(uint32_t sa, uint32_t da, uint16_t sp, uint16_t dp) {
   if (!g_xl_n) return NULL;
@@ -591,7 +596,7 @@ static int xl_closed(const xl_ent *e, uint64_t now_ms) {
 }
 
 static void xl_store(xl_ent *e, const tcpdpi_xlate_split *sp, uint64_t now_ms) {
-  e->start = sp->start; e->ins = sp->ins; e->len1 = sp->len1;
+  e->start = sp->start; e->ins = sp->ins; e->len1 = sp->len1; e->seglen = sp->seglen;
   e->growth = (uint8_t)sp->growth; e->known = sp->known ? 1 : 0;
   memcpy(e->bytes, sp->bytes, sizeof(e->bytes));
   e->t = (uint32_t)now_ms; e->st = 0; e->retire = 0;
@@ -606,18 +611,29 @@ int tcpdpi_xlate_begin_split(uint32_t saddr, uint32_t daddr, uint16_t sport, uin
    * silent longer than TCPDPI_XLATE_TTL_MS only when room is needed (the
    * table is full, or no index slot is free near the new one's hash) - an
    * idle connection keeps its translation as long as possible, since losing
-   * it breaks the connection. Live entries are never evicted. */
+   * it breaks the connection. If the table is still full, the one entry
+   * silent longest goes, provided it has been silent longer than
+   * TCPDPI_XLATE_EVICT_MS (tcpdpi.h says why). Otherwise the new connection
+   * is refused (counted: tcpdpi_xlate_refused). */
   uint32_t h = xl_hash(saddr, daddr, sport, dport), pos = 0;
-  for (int pass = 0; pass < 2; pass++) {
+  for (int pass = 0; pass < 3; pass++) {
     int k = 0;
-    for (int i = 0; i < g_xl_n;) {
-      if (xl_closed(&g_xl[i], now_ms) || (pass && xl_older(now_ms, g_xl[i].t, TCPDPI_XLATE_TTL_MS))) xl_free_at(i);
-      else i++;
+    if (pass < 2) {
+      for (int i = 0; i < g_xl_n;) {
+        if (xl_closed(&g_xl[i], now_ms) || (pass && xl_older(now_ms, g_xl[i].t, TCPDPI_XLATE_TTL_MS))) xl_free_at(i);
+        else i++;
+      }
+    } else if (g_xl_n >= TCPDPI_XLATE_CAP) {
+      int old = -1;
+      for (int i = 0; i < g_xl_n; i++)
+        if (xl_older(now_ms, g_xl[i].t, TCPDPI_XLATE_EVICT_MS) &&
+            (old < 0 || (uint32_t)now_ms - g_xl[i].t > (uint32_t)now_ms - g_xl[old].t)) old = i;
+      if (old >= 0) { xl_free_at(old); g_xl_evicted++; }
     }
     pos = h & XI_MASK;
     while (k < XI_PROBE_MAX && g_xi[pos]) { k++; pos = (pos + 1) & XI_MASK; }
     if (g_xl_n < TCPDPI_XLATE_CAP && k < XI_PROBE_MAX) break;
-    if (pass) return 0;                     /* full of live connections: do not grow */
+    if (pass == 2) { g_xl_refused++; return 0; }   /* full of live connections: do not grow */
   }
   xl_ent *s = &g_xl[g_xl_n];
   memset(s, 0, sizeof(*s));
@@ -645,7 +661,7 @@ int tcpdpi_xlate_get(uint32_t saddr, uint32_t daddr, uint16_t sport, uint16_t dp
   e->t = (uint32_t)now_ms;
   s->start = e->start; s->ins = e->ins; s->growth = e->growth;
   memcpy(s->bytes, e->bytes, sizeof(s->bytes));
-  s->len1 = e->len1; s->known = e->known;
+  s->len1 = e->len1; s->seglen = e->seglen; s->known = e->known;
   s->rst_pending = (e->st & XL_BY_RST) != 0;
   return 1;
 }
