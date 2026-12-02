@@ -165,8 +165,8 @@ static void check_and_stage(int user, int install_after) {
         /* a staged update stays offered: the check does not matter for it */
         if (g_staged_tick && !install_after) {
             if (user) {
-                wchar_t tag[32];
-                if (sys_update_staged(g_stage_dir, tag, 32)) ui_ready(tag);
+                wchar_t st[32];
+                if (sys_update_staged(g_stage_dir, st, 32)) ui_ready(st);
             }
             return;
         }
@@ -250,6 +250,8 @@ static int wait_protection_decided(void) {
 DWORD WINAPI update_thread(LPVOID u) {
     unsigned long long last = 0, first;
     wchar_t b[24], tag[32];
+    /* one jitter per run: the due time stays put between wake-ups */
+    const uint32_t rnd = ((uint32_t)GetTickCount() * 2654435761u) ^ ((uint32_t)GetCurrentProcessId() * 40503u);
     (void)u;
     /* Waits on events instead of sleeping: the thread ends at once on exit,
      * and nothing here looks like a long "sleep to outwait a sandbox". */
@@ -272,7 +274,8 @@ DWORD WINAPI update_thread(LPVOID u) {
         DWORD wait = INFINITE, r;
         LONG req;
         int periodic = ini_int(L"CheckUpdates", 1) != 0;
-        next = updplan_next_check(now, last, g_fails, (uint32_t)GetTickCount() * 2654435761u);
+        int user_check, setting_check = 0;
+        next = updplan_next_check(now, last, g_fails, rnd);
         if (next < first) next = first;
         if (periodic) wait = next <= now ? 0 : next - now > 3600 ? 3600000u : (DWORD)((next - now) * 1000u);
         if (g_staged_tick && g_auto_update && wait > 60000) wait = 60000;   /* look for a quiet moment */
@@ -282,19 +285,22 @@ DWORD WINAPI update_thread(LPVOID u) {
         if (r == WAIT_OBJECT_0 || g_quitting) return 0;
         req = InterlockedExchange(&g_upd_req, 0);
         now = unix_now();
+        user_check = (req & REQ_CHECK) != 0;
         if (req & REQ_SETTING) {
             /* the banner follows the switch: staged <-> offered */
             if (sys_update_staged(g_stage_dir, tag, 32)) {
-                InterlockedExchange(&g_staged_tick, (LONG)(GetTickCount() | 1));
+                if (!g_staged_tick) InterlockedExchange(&g_staged_tick, (LONG)(GetTickCount() | 1));
                 ui_ready(tag);
             }
-            if (g_auto_update && !(req & (REQ_CHECK | REQ_DOWNLOAD))) req |= REQ_CHECK;
+            /* switched on: look now (as the schedule would - not a click,
+             * so a rolled-back release stays remembered) */
+            setting_check = g_auto_update != 0;
         }
         if (req & REQ_DOWNLOAD) {
             check_and_stage(1, 1);
             last = now;
-        } else if ((req & REQ_CHECK) || (periodic && now >= next)) {
-            check_and_stage((req & REQ_CHECK) != 0, 0);
+        } else if (user_check || setting_check || (periodic && now >= next)) {
+            check_and_stage(user_check, 0);
             last = now;
         }
         if (g_auto_update) consider_install();
@@ -531,7 +537,10 @@ void update_at_start(int quiet) {
     r = sys_update_install_staged(g_stage_dir, (void **)&g_self_exe, g_exe, &txn, &busy, &why);
     if (r == 1) {
         switch (hand_over(txn, tag, quiet, 0)) {
-        case 1: log_line("exit (updated)"); ExitProcess(0);
+        case 1:
+            log_line("exit (updated)");
+            ExitProcess(0);
+            return;   /* not reached */
         case 0:
             ui_failed(tag, L"%ls açılmadı; eski sürüme dönüldü");
             return;

@@ -223,7 +223,7 @@ static int locks(HANDLE h, const wchar_t *path) {
 static const char *g_pkg[UPD_NITEMS];
 static size_t g_pkg_len[UPD_NITEMS];
 static void package(const char *dll, const char *sys) {
-    memset(g_pkg, 0, sizeof(g_pkg));
+    for (int i = 0; i < UPD_NITEMS; i++) g_pkg[i] = NULL;
     memset(g_pkg_len, 0, sizeof(g_pkg_len));
     g_pkg[0] = NEW_EXE;
     g_pkg[UPDPLAN_IDX_DLL] = dll;
