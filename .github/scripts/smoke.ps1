@@ -170,6 +170,23 @@ foreach ($w in 'x64', 'x86') {
         if ($hdr[0] -ne 0x42 -or $hdr[1] -ne 0x4D) { Fail "${w}: $name.bmp is not a BMP" }
         else { Write-Host "ok  $w $name ($((Get-Item $bmp).Length) bytes)" }
     }
+
+    # Without visual styles (Windows 7 Classic / High Contrast) the switches and
+    # tabs must look exactly as with them: the app paints them itself. The page
+    # pairs below hold no edit control (its cue text is the system's own drawing).
+    foreach ($u in @(@('active', 'settings', ''), @('active', 'status', ''), @('autostart-unknown', 'settings', ''),
+                     @('active', 'settings', 'black'), @('banner-update', 'status', 'white'))) {
+        $s = $u[0]; $page = $u[1]; $hc = $u[2]
+        $name = "$s-$page-$(if ($hc) { $hc } else { 'dark' })"
+        $t = Join-Path $shotDir "$name-themed.bmp"
+        $un = Join-Path $shotDir "$name-unthemed.bmp"
+        $hcArg = if ($hc) { " --hc $hc" } else { '' }
+        $c1 = Invoke-Timed $exe "--ui-preview $s --page $page$hcArg --shot `"$t`"" 60 $null
+        $c2 = Invoke-Timed $exe "--ui-preview $s --page $page$hcArg --sim-unthemed --shot `"$un`"" 60 $null
+        if ($c1 -ne 0 -or $c2 -ne 0) { Fail "${w}: unthemed check $name exit codes $c1 / $c2"; continue }
+        if ((Get-FileHash $t).Hash -ne (Get-FileHash $un).Hash) { Fail "${w}: $name differs without visual styles" }
+        else { Write-Host "ok  $w ${name}: same picture with and without visual styles" }
+    }
     Write-Host '::endgroup::'
 }
 

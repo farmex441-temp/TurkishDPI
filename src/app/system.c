@@ -21,6 +21,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <wchar.h>
+#include <wctype.h>
 #include "syslib.h"
 #include "sysdll.h"
 #include "app.h"
@@ -563,36 +564,420 @@ static int install_one(HANDLE src, const wchar_t *dst) {
     return same || copy_from_handle(src, dst);   /* a loaded driver file cannot be replaced */
 }
 
-/* File version from the VERSIONINFO resource (major<<48 | minor<<32 |
- * patch<<16 | build), 0 when it cannot be read. version.dll from System32. */
-typedef DWORD (WINAPI *gfvis_t)(LPCWSTR, LPDWORD);
-typedef BOOL (WINAPI *gfvi_t)(LPCWSTR, DWORD, DWORD, LPVOID);
-typedef BOOL (WINAPI *vqv_t)(LPCVOID, LPCWSTR, LPVOID *, PUINT);
-
-static unsigned long long file_version(const wchar_t *path) {
-    HMODULE v = load_system_dll(L"version.dll");
-    unsigned long long ver = 0;
-    if (v) {
-        gfvis_t size_fn = (gfvis_t)(void *)GetProcAddress(v, "GetFileVersionInfoSizeW");
-        gfvi_t info_fn = (gfvi_t)(void *)GetProcAddress(v, "GetFileVersionInfoW");
-        vqv_t query_fn = (vqv_t)(void *)GetProcAddress(v, "VerQueryValueW");
-        DWORD dummy = 0, n = size_fn ? size_fn(path, &dummy) : 0;
-        void *buf = n ? malloc(n) : NULL;
-        VS_FIXEDFILEINFO *ffi = NULL;
-        UINT len = 0;
-        if (buf && info_fn && query_fn && info_fn(path, 0, n, buf) &&
-            query_fn(buf, L"\\", (LPVOID *)&ffi, &len) && ffi && len >= sizeof(*ffi) &&
-            ffi->dwSignature == 0xFEEF04BDu)
-            ver = (unsigned long long)ffi->dwFileVersionMS << 32 | ffi->dwFileVersionLS;
-        free(buf);
-        FreeLibrary(v);
-    }
-    return ver;
+/* File version of an open PE file from its VERSIONINFO resource (major<<48 |
+ * minor<<32 | patch<<16 | build), read through the handle with the parser
+ * the updater uses (updpkg.c); 0 when it has none or cannot be read. */
+static unsigned long long handle_pe_version(HANDLE f) {
+    LARGE_INTEGER size, zero;
+    unsigned char *buf;
+    DWORD got = 0;
+    unsigned long long v = 0;
+    zero.QuadPart = 0;
+    if (!GetFileSizeEx(f, &size) || size.QuadPart <= 0 || size.QuadPart > 64 * 1024 * 1024) return 0;
+    if (!SetFilePointerEx(f, zero, NULL, FILE_BEGIN)) return 0;
+    buf = (unsigned char *)malloc((size_t)size.QuadPart);
+    if (!buf) return 0;
+    if (ReadFile(f, buf, (DWORD)size.QuadPart, &got, NULL) && got == (DWORD)size.QuadPart)
+        v = upd_pe_file_version(buf, got);
+    free(buf);
+    SetFilePointerEx(f, zero, NULL, FILE_BEGIN);
+    return v;
 }
 
 /* src/engine/windivert_dyn.c */
 int windivert_file_pinned(const wchar_t *name);
 int windivert_handle_ok(HANDLE f, const wchar_t *name);
+
+/* What sys_install_copy puts into the protected folder (the exe comes last,
+ * from the running exe's lock handle). */
+static const struct { const wchar_t *name; int required; } INSTALL_FILES[] = {
+    { L"WinDivert.dll", 1 }, { L"WinDivert64.sys", 0 }, { L"WinDivert32.sys", 0 },
+    { L"LICENSE", 0 }, { L"NOTICE", 0 }, { L"THIRD_PARTY_LICENSES.txt", 0 },
+    { L"WinDivert-LICENSE.txt", 0 }, { L"BENIOKU.txt", 0 },
+};
+#define INSTALL_EXE L"TurkishDPI.exe"
+
+/* The driver WinDivert loads on this system: a 32-bit build on 64-bit
+ * Windows needs the 64-bit one. */
+static const wchar_t *install_needed_driver(void) {
+#ifdef _WIN64
+    return L"WinDivert64.sys";
+#else
+    BOOL wow = FALSE;
+    IsWow64Process(GetCurrentProcess(), &wow);
+    return wow ? L"WinDivert64.sys" : L"WinDivert32.sys";
+#endif
+}
+
+#ifdef UPD_TEST
+/* tests/pfcopy_test.c: files a test makes are owned by the user, not by
+ * Administrators; the test swaps this check */
+static int (*installed_owner_ok)(HANDLE h) = handle_owner_trusted;
+#define INSTALLED_OWNER_OK(h) installed_owner_ok(h)
+#else
+#define INSTALLED_OWNER_OK(h) handle_owner_trusted(h)
+#endif
+
+#ifdef UPD_TEST
+/* tests/pfcopy_test.c: "this build's version" for the newer/older rule */
+static unsigned long long installed_this_ver;   /* 0 = own_version() */
+#define THIS_VERSION() (installed_this_ver ? installed_this_ver : own_version())
+#else
+#define THIS_VERSION() own_version()
+#endif
+
+/* How long a file of the protected copy may be held by another process (an
+ * antivirus scan) before it counts as "cannot tell", for one whole check. */
+#define INSTALLED_BUSY_MS 3000
+
+/*
+ * dir\name opened for reading, denying writes and deletes, without following
+ * a link. 1 (*out open): a plain file with one name, owned by Administrators
+ * or SYSTEM; 0: not there; -1: there but not acceptable; -2: held by another
+ * process without read sharing until deadline (GetTickCount) - cannot tell.
+ */
+static int open_installed(const wchar_t *dir, const wchar_t *name, HANDLE *out, DWORD deadline) {
+    wchar_t p[MAX_PATH];
+    BY_HANDLE_FILE_INFORMATION fi;
+    HANDLE h;
+    *out = INVALID_HANDLE_VALUE;
+    if (!path_join(p, MAX_PATH, dir, name)) return -1;
+    for (;;) {
+        DWORD e;
+        h = CreateFileW(p, GENERIC_READ | READ_CONTROL, FILE_SHARE_READ, NULL, OPEN_EXISTING,
+                        FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+        if (h != INVALID_HANDLE_VALUE) break;
+        e = GetLastError();
+        if (e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND) return 0;
+        if (e != ERROR_SHARING_VIOLATION) return -1;
+        if ((LONG)(GetTickCount() - deadline) >= 0) return -2;
+        Sleep(50);
+    }
+    if (!GetFileInformationByHandle(h, &fi) || fi.nNumberOfLinks != 1 ||
+        (fi.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) ||
+        !INSTALLED_OWNER_OK(h)) {
+        CloseHandle(h);
+        return -1;
+    }
+    *out = h;
+    return 1;
+}
+
+/*
+ * Is the protected copy in dir complete, by the rules sys_install_copy
+ * applies when it makes one?
+ *  - always: TurkishDPI.exe, WinDivert.dll and the driver this system loads
+ *    are there, each a plain single-link file owned by Administrators or
+ *    SYSTEM (opened without following links, writes and deletes denied while
+ *    it is checked; the exe's handle is held until the end, the others are
+ *    closed after their own check);
+ *  - a copy of this version or older: the DLL and the drivers (also a pinned
+ *    one this system does not load, if present) match this build's SHA-256
+ *    pins; a build without pins never has a complete copy (sys_install_copy
+ *    installs no unpinned driver);
+ *  - a NEWER copy (an update in place): structure only - its pins are not
+ *    known here, and the folder is admin-only.
+ * Returns 1 complete, 0 not, -1 cannot tell (a file stayed held by another
+ * process for INSTALLED_BUSY_MS). *ver: the exe's file version, 0 when it has
+ * none or cannot be read; set whatever the result.
+ */
+static int installed_set_ok(const wchar_t *dir, unsigned long long *ver) {
+    static const wchar_t *const DRIVERS[] = { L"WinDivert64.sys", L"WinDivert32.sys" };
+    const wchar_t *needed = install_needed_driver();
+    DWORD deadline = GetTickCount() + INSTALLED_BUSY_MS;
+    HANDLE exe, h;
+    int ok = 1, busy = 0, newer, r;
+    *ver = 0;
+    r = open_installed(dir, INSTALL_EXE, &exe, deadline);
+    if (r == -2) return -1;
+    if (r != 1) return 0;
+    *ver = handle_pe_version(exe);
+    newer = *ver > THIS_VERSION();
+    r = open_installed(dir, L"WinDivert.dll", &h, deadline);
+    if (r == -2) {
+        busy = 1;
+    } else if (r != 1) {
+        ok = 0;
+    } else {
+        if (!newer) ok = windivert_handle_ok(h, L"WinDivert.dll");
+        CloseHandle(h);
+    }
+    for (size_t i = 0; ok && i < sizeof(DRIVERS) / sizeof(DRIVERS[0]); i++) {
+        int is_needed = !_wcsicmp(DRIVERS[i], needed);
+        if (newer && !is_needed) continue;
+        if (!newer && !windivert_file_pinned(DRIVERS[i])) {
+            if (is_needed) ok = 0;
+            continue;
+        }
+        r = open_installed(dir, DRIVERS[i], &h, deadline);
+        if (r == -2) { busy = 1; continue; }
+        if (r == 0) {
+            if (is_needed) ok = 0;
+            continue;
+        }
+        ok = r == 1 && (newer || windivert_handle_ok(h, DRIVERS[i]));
+        if (r == 1) CloseHandle(h);
+    }
+    CloseHandle(exe);
+    if (!ok) return 0;
+    return busy ? -1 : 1;
+}
+
+/* Removes <known name>.new left in the protected folder by a copy that was
+ * cut short (copy_from_handle's temp files; install_one reuses one only when
+ * that file has to be copied again). Only those names, through the
+ * handle-based delete that never leaves the folder. */
+static void remove_stale_new(const wchar_t *dir) {
+    wchar_t root[MAX_PATH * 2], p[MAX_PATH];
+    HANDLE dh = open_entry(dir, FILE_READ_ATTRIBUTES);
+    int ok;
+    if (dh == INVALID_HANDLE_VALUE) return;
+    ok = final_path(dh, root, MAX_PATH * 2);
+    CloseHandle(dh);
+    if (!ok) return;
+    for (size_t i = 0; i <= sizeof(INSTALL_FILES) / sizeof(INSTALL_FILES[0]); i++) {
+        const wchar_t *name = i < sizeof(INSTALL_FILES) / sizeof(INSTALL_FILES[0]) ? INSTALL_FILES[i].name
+                                                                                    : INSTALL_EXE;
+        if (wfmt(p, MAX_PATH, L"%ls\\%ls.new", root, name)) delete_object(p, root, 0);
+    }
+}
+
+/* 2.0.0: the first release with TurkishDPI's own engine (1.x carried
+ * GoodbyeDPI-derived code, which the owner wants gone everywhere). */
+#define KEEP_MIN_VERSION ((unsigned long long)2 << 48)
+
+
+int sys_autostart_plan(int copy_ok, int existing, unsigned long long existing_ver, int task) {
+    if (copy_ok) return AS_PLAN_REGISTER;
+    if (existing < 0) {
+        /* Cannot tell (a file held open - by an antivirus scan, or by any
+         * program of the user: the folder is readable by Users). Leaving the
+         * task alone is safe only when it is KNOWN to run the protected copy;
+         * otherwise a held file would keep a legacy task that runs elevated
+         * from a writable folder. */
+        if (task == AS_TASK_PROTECTED) return AS_PLAN_KEEP;
+        return task == AS_TASK_NONE ? AS_PLAN_NONE : AS_PLAN_DELETE;
+    }
+    if (existing > 0 && existing_ver >= KEEP_MIN_VERSION) return AS_PLAN_REGISTER_EXISTING;
+    return task == AS_TASK_NONE ? AS_PLAN_NONE : AS_PLAN_DELETE;
+}
+
+/* ---------- what the logon task runs ----------
+ * A strict allow-list over the task XML: anything it does not recognise is
+ * "not ours". A tiny tokenizer over the element tags; every rule is checked
+ * in one place in task_kind_wide. */
+
+typedef struct {
+    const wchar_t *name;     /* element name (not terminated) */
+    size_t nlen;
+    int end, empty, attrs;   /* </x>, <x/>, carries any attribute */
+    size_t lt, after;        /* index of '<', index after '>' */
+} xtag;
+
+static int xml_name_char(wchar_t c) {
+    return (c >= L'a' && c <= L'z') || (c >= L'A' && c <= L'Z') || (c >= L'0' && c <= L'9') ||
+           c == L'_' || c == L':' || c == L'-' || c == L'.';
+}
+
+static int xml_space(wchar_t c) {
+    return c == L' ' || c == L'\t' || c == L'\r' || c == L'\n';
+}
+
+/* The tag starting at x[i] == '<'. 1 parsed, 0 not a plain element tag. A
+ * '<' never occurs inside an attribute value or text in well-formed XML
+ * (comments, CDATA and processing instructions are refused beforehand), so
+ * every '<' starts a tag. */
+static int xml_tag(const wchar_t *x, size_t n, size_t i, xtag *t) {
+    size_t j = i + 1;
+    ZeroMemory(t, sizeof(*t));
+    t->lt = i;
+    if (j < n && x[j] == L'/') { t->end = 1; j++; }
+    t->name = x + j;
+    while (j < n && xml_name_char(x[j])) j++;
+    t->nlen = (size_t)(x + j - t->name);
+    if (!t->nlen) return 0;
+    for (; j < n && x[j] != L'>'; j++) {
+        if (xml_space(x[j])) continue;
+        if (x[j] == L'/' && j + 1 < n && x[j + 1] == L'>' && !t->end) { t->empty = 1; continue; }
+        if (t->end) return 0;   /* nothing but white space in an end tag */
+        t->attrs = 1;
+    }
+    if (j >= n) return 0;
+    t->after = j + 1;
+    return 1;
+}
+
+static int xml_is(const xtag *t, const wchar_t *name) {
+    size_t l = wcslen(name);
+    return t->nlen == l && !wcsncmp(t->name, name, l);   /* case-sensitive, as the schema */
+}
+
+/* Text x[a..b): the five predefined entities resolved (any other entity: 0),
+ * surrounding XML white space removed, then one pair of double quotes. */
+static int xml_text(const wchar_t *x, size_t a, size_t b, wchar_t *out, size_t cap, int unquote) {
+    static const struct { const wchar_t *e; wchar_t c; } ENT[] = {
+        { L"&amp;", L'&' }, { L"&lt;", L'<' }, { L"&gt;", L'>' }, { L"&quot;", L'"' }, { L"&apos;", L'\'' },
+    };
+    size_t o = 0, s = 0;
+    while (a < b) {
+        wchar_t c = x[a];
+        size_t step = 1;
+        if (c == L'&') {
+            size_t k;
+            for (k = 0; k < sizeof(ENT) / sizeof(ENT[0]); k++) {
+                size_t l = wcslen(ENT[k].e);
+                if (b - a >= l && !wcsncmp(x + a, ENT[k].e, l)) { c = ENT[k].c; step = l; break; }
+            }
+            if (k == sizeof(ENT) / sizeof(ENT[0])) return 0;   /* numeric or other entity */
+        }
+        if (o + 1 >= cap) return 0;
+        out[o++] = c;
+        a += step;
+    }
+    out[o] = 0;
+    while (s < o && xml_space(out[s])) s++;
+    while (o > s && xml_space(out[o - 1])) o--;
+    if (unquote && o - s >= 2 && out[s] == L'"' && out[o - 1] == L'"') { s++; o--; }
+    memmove(out, out + s, (o - s) * sizeof(wchar_t));
+    out[o - s] = 0;
+    return 1;
+}
+
+#define XML_MAX_DEPTH 32
+
+/*
+ * x[0..n): the decoded task XML. PROTECTED only when ALL of these hold:
+ *  - no NUL before n; no comment, CDATA, DOCTYPE, ENTITY or processing
+ *    instruction other than one leading "<?xml ...?>";
+ *  - every tag parses and the tags nest properly;
+ *  - exactly one Actions element, a child of the root Task element; it has
+ *    exactly one child element: an Exec without attributes; no other Exec,
+ *    ComHandler, SendEmail or ShowMessage element anywhere;
+ *  - the Exec's children: exactly one Command, at most one Arguments, at
+ *    most one WorkingDirectory - each without attributes and holding text
+ *    only. WorkingDirectory does not matter for our exe: its static imports
+ *    are KnownDLLs/System32, WinDivert.dll is loaded from the exe's own
+ *    folder with pinned hashes, and every other dynamic load goes through
+ *    load_system_dll (System32);
+ *  - the Command text (five predefined entities only, white space and one
+ *    pair of quotes trimmed) is installed_exe, compared case-insensitively;
+ *    the Arguments text is empty or exactly "--tray".
+ * Tag names are compared case-sensitively. UNREADABLE when there is no
+ * Actions element or no Command at all; otherwise ELSEWHERE.
+ */
+static int task_kind_wide(const wchar_t *x, size_t n, const wchar_t *installed_exe) {
+    const xtag *stack[XML_MAX_DEPTH];
+    xtag tags[XML_MAX_DEPTH];          /* the open elements' tags */
+    xtag t, cmd_open, args_open;
+    size_t i = 0, depth = 0;
+    int actions = 0, actions_children = 0, execs = 0, commands = 0, arguments = 0, workdirs = 0;
+    int have_cmd = 0, have_args = 0;
+    wchar_t cmd[MAX_PATH * 2], args[64];
+    ZeroMemory(&cmd_open, sizeof(cmd_open));
+    ZeroMemory(&args_open, sizeof(args_open));
+    args[0] = 0;
+    if (wcslen(x) != n) return AS_TASK_ELSEWHERE;           /* a NUL inside */
+    if (i < n && x[i] == 0xFEFF) i++;
+    while (i < n && xml_space(x[i])) i++;
+    if (n - i >= 5 && !wcsncmp(x + i, L"<?xml", 5)) {
+        const wchar_t *e = wcsstr(x + i, L"?>");
+        if (!e) return AS_TASK_UNREADABLE;
+        for (size_t k = i + 1; x + k < e; k++)
+            if (x[k] == L'<' || x[k] == L'>') return AS_TASK_ELSEWHERE;   /* a malformed declaration */
+        i = (size_t)(e - x) + 2;
+    }
+    for (; i < n; i++) {
+        const xtag *parent;
+        if (x[i] != L'<') continue;
+        if (i + 1 < n && (x[i + 1] == L'!' || x[i + 1] == L'?')) return AS_TASK_ELSEWHERE;
+        if (!xml_tag(x, n, i, &t)) return AS_TASK_ELSEWHERE;
+        i = t.after - 1;
+        parent = depth ? stack[depth - 1] : NULL;
+        if (t.end) {
+            if (!parent || parent->nlen != t.nlen || wcsncmp(parent->name, t.name, t.nlen)) return AS_TASK_ELSEWHERE;
+            /* the text of a Command / Arguments ends here (text only: checked below) */
+            if (xml_is(&t, L"Command") && depth >= 2 && xml_is(stack[depth - 2], L"Exec")) {
+                if (!xml_text(x, cmd_open.after, t.lt, cmd, sizeof(cmd) / sizeof(cmd[0]), 1)) return AS_TASK_ELSEWHERE;
+                have_cmd = 1;
+            } else if (xml_is(&t, L"Arguments") && depth >= 2 && xml_is(stack[depth - 2], L"Exec")) {
+                if (!xml_text(x, args_open.after, t.lt, args, sizeof(args) / sizeof(args[0]), 0)) return AS_TASK_ELSEWHERE;
+                have_args = 1;
+            }
+            depth--;
+            continue;
+        }
+        /* a start tag */
+        if (xml_is(&t, L"Exec")) execs++;
+        if (xml_is(&t, L"ComHandler") || xml_is(&t, L"SendEmail") || xml_is(&t, L"ShowMessage"))
+            return AS_TASK_ELSEWHERE;
+        if (xml_is(&t, L"Actions")) {
+            actions++;
+            if (t.empty || depth != 1 || !xml_is(stack[0], L"Task")) return AS_TASK_ELSEWHERE;
+        }
+        if (parent && xml_is(parent, L"Actions")) {
+            actions_children++;
+            if (!xml_is(&t, L"Exec") || t.attrs || t.empty) return AS_TASK_ELSEWHERE;
+        }
+        if (parent && xml_is(parent, L"Exec")) {
+            if (t.attrs || t.empty) return AS_TASK_ELSEWHERE;
+            if (xml_is(&t, L"Command")) { commands++; cmd_open = t; }
+            else if (xml_is(&t, L"Arguments")) { arguments++; args_open = t; }
+            else if (xml_is(&t, L"WorkingDirectory")) workdirs++;
+            else return AS_TASK_ELSEWHERE;
+        }
+        /* text only inside the Exec's children */
+        if (parent && depth >= 2 && xml_is(stack[depth - 2], L"Exec")) return AS_TASK_ELSEWHERE;
+        if (t.empty) continue;
+        if (depth >= XML_MAX_DEPTH) return AS_TASK_UNREADABLE;
+        tags[depth] = t;
+        stack[depth] = &tags[depth];
+        depth++;
+    }
+    if (depth) return AS_TASK_ELSEWHERE;                     /* unclosed elements */
+    if (!actions || !commands) return AS_TASK_UNREADABLE;
+    if (actions != 1 || actions_children != 1 || execs != 1 || commands != 1 || arguments > 1 || workdirs > 1 ||
+        !have_cmd || (arguments && !have_args))
+        return AS_TASK_ELSEWHERE;
+    if (_wcsicmp(cmd, installed_exe) != 0) return AS_TASK_ELSEWHERE;
+    if (args[0] && wcscmp(args, L"--tray") != 0) return AS_TASK_ELSEWHERE;
+    return AS_TASK_PROTECTED;
+}
+
+/*
+ * What the logon task runs, from `schtasks /Query /XML` output (raw bytes):
+ * AS_TASK_PROTECTED only by the rules of task_kind_wide (its single action
+ * runs installed_exe with no arguments or "--tray"); AS_TASK_UNREADABLE when
+ * no command can be found; AS_TASK_ELSEWHERE for everything else. UTF-16
+ * (BOM) or single-byte text: schtasks writes the console code page when
+ * redirected, so both the OEM and the ANSI code page are tried - a path that
+ * matches in neither counts as elsewhere.
+ */
+int sys_task_command_kind(const char *xml, size_t len, const wchar_t *installed_exe) {
+    static wchar_t w[32768];   /* controller thread only */
+    static const UINT CPS[2] = { CP_OEMCP, CP_ACP };
+    int best = AS_TASK_UNREADABLE;
+    if (!xml || !len || !installed_exe || !installed_exe[0]) return AS_TASK_UNREADABLE;
+    if (len >= 2 && (unsigned char)xml[0] == 0xFF && (unsigned char)xml[1] == 0xFE) {
+        size_t n = (len - 2) / 2;
+        if (n >= sizeof(w) / sizeof(w[0])) return AS_TASK_UNREADABLE;
+        memcpy(w, xml + 2, n * 2);
+        w[n] = 0;
+        return task_kind_wide(w, n, installed_exe);
+    }
+    if (len >= sizeof(w) / sizeof(w[0])) return AS_TASK_UNREADABLE;
+    for (int i = 0; i < 2; i++) {
+        int n = MultiByteToWideChar(CPS[i], 0, xml, (int)len, w, (int)(sizeof(w) / sizeof(w[0])) - 1);
+        int k;
+        if (n <= 0) continue;
+        w[n] = 0;
+        k = task_kind_wide(w, (size_t)n, installed_exe);
+        if (k == AS_TASK_PROTECTED) return k;
+        if (k == AS_TASK_ELSEWHERE) best = k;
+    }
+    return best;
+}
+
+
 
 /*
  * Copies the program (exe, WinDivert DLL + driver, licences) into the
@@ -609,50 +994,58 @@ int windivert_handle_ok(HANDLE f, const wchar_t *name);
  * other file is opened without write/delete sharing and copied from that
  * handle; WinDivert.dll must match the SHA-256 pinned at build time.
  */
-int sys_install_copy(HANDLE self_exe, const wchar_t *running_exe, wchar_t *installed_exe, size_t cap) {
-    static const struct { const wchar_t *name; int required; } FILES[] = {
-        { L"WinDivert.dll", 1 }, { L"WinDivert64.sys", 0 }, { L"WinDivert32.sys", 0 },
-        { L"LICENSE", 0 }, { L"NOTICE", 0 }, { L"THIRD_PARTY_LICENSES.txt", 0 },
-        { L"WinDivert-LICENSE.txt", 0 }, { L"BENIOKU.txt", 0 },
-    };
+int sys_install_copy(HANDLE self_exe, const wchar_t *running_exe, wchar_t *installed_exe, size_t cap,
+                     int *existing, unsigned long long *existing_ver) {
     wchar_t dst_dir[MAX_PATH], src_dir[MAX_PATH], src[MAX_PATH], dst[MAX_PATH];
     wchar_t *slash;
     int have_driver = 0;
     /* the driver WinDivert loads on this system must be part of the copy */
-#ifdef _WIN64
-    const wchar_t *needed_driver = L"WinDivert64.sys";
-#else
-    BOOL wow = FALSE;
-    const wchar_t *needed_driver;
-    IsWow64Process(GetCurrentProcess(), &wow);
-    needed_driver = wow ? L"WinDivert64.sys" : L"WinDivert32.sys";
-#endif
+    const wchar_t *needed_driver = install_needed_driver();
 
+    *existing = 0;
+    *existing_ver = 0;
     if (self_exe == NULL || self_exe == INVALID_HANDLE_VALUE) return 0;
     if (!sys_install_dir(dst_dir, MAX_PATH)) return 0;
     if (!GetFullPathNameW(running_exe, MAX_PATH, src_dir, NULL)) return 0;
     if (!(slash = wcsrchr(src_dir, L'\\'))) return 0;
     *slash = 0;
-    if (!path_join(installed_exe, cap, dst_dir, L"TurkishDPI.exe")) return 0;
+    if (!path_join(installed_exe, cap, dst_dir, INSTALL_EXE)) return 0;
     if (!_wcsicmp(src_dir, dst_dir)) return 1;        /* already running from there */
     if (!sys_secure_dir(dst_dir, 1)) return 0;         /* admin-owned, runnable by users */
+    remove_stale_new(dst_dir);
     /* That copy may have been updated in place (one-click update while the
      * logon task ran it): an older exe started from elsewhere never
-     * replaces it. The task keeps pointing at the newer copy. */
-    if (file_version(installed_exe) > own_version()) return 1;
+     * replaces it. The task keeps pointing at the newer copy - only if that
+     * copy is complete (the version is read from a checked handle). */
+    /* The verdict on the copy that is there is also handed back: when this
+     * copy fails, the caller decides on it without a second check (and
+     * without paying the busy wait twice). Files copied below before a
+     * failure are this build's pinned ones, the exe comes last: the verdict
+     * cannot get worse through them. */
+    {
+        unsigned long long have = 0;
+        int complete = installed_set_ok(dst_dir, &have);
+        *existing = complete;
+        *existing_ver = have;
+        if (have > THIS_VERSION()) {
+            /* -1 (a file held by another process): the caller decides */
+            if (complete != 1) SetLastError(complete < 0 ? ERROR_SHARING_VIOLATION : ERROR_FILE_NOT_FOUND);
+            return complete == 1;
+        }
+    }
 
-    for (size_t i = 0; i < sizeof(FILES) / sizeof(FILES[0]); i++) {
+    for (size_t i = 0; i < sizeof(INSTALL_FILES) / sizeof(INSTALL_FILES[0]); i++) {
         HANDLE h;
-        int ok, is_driver = wcsstr(FILES[i].name, L".sys") != NULL;
+        int ok, is_driver = wcsstr(INSTALL_FILES[i].name, L".sys") != NULL;
         BY_HANDLE_FILE_INFORMATION fi;
         /* only drivers whose hash is pinned in this build are ever installed */
-        if (is_driver && !windivert_file_pinned(FILES[i].name)) continue;
-        if (!path_join(src, MAX_PATH, src_dir, FILES[i].name) || !path_join(dst, MAX_PATH, dst_dir, FILES[i].name))
+        if (is_driver && !windivert_file_pinned(INSTALL_FILES[i].name)) continue;
+        if (!path_join(src, MAX_PATH, src_dir, INSTALL_FILES[i].name) || !path_join(dst, MAX_PATH, dst_dir, INSTALL_FILES[i].name))
             return 0;
         h = CreateFileW(src, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING,
                         FILE_FLAG_OPEN_REPARSE_POINT, NULL);
         if (h == INVALID_HANDLE_VALUE) {
-            if (FILES[i].required || (is_driver && !_wcsicmp(FILES[i].name, needed_driver))) return 0;
+            if (INSTALL_FILES[i].required || (is_driver && !_wcsicmp(INSTALL_FILES[i].name, needed_driver))) return 0;
             continue;
         }
         /* a plain file with one name: no link, and no hard link that could
@@ -660,21 +1053,21 @@ int sys_install_copy(HANDLE self_exe, const wchar_t *running_exe, wchar_t *insta
         if (!GetFileInformationByHandle(h, &fi) || fi.nNumberOfLinks != 1 ||
             (fi.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT))) {
             CloseHandle(h);
-            if (FILES[i].required || (is_driver && !_wcsicmp(FILES[i].name, needed_driver))) return 0;
+            if (INSTALL_FILES[i].required || (is_driver && !_wcsicmp(INSTALL_FILES[i].name, needed_driver))) return 0;
             continue;
         }
         /* never install a foreign DLL or driver: hash checked on this handle */
-        if (!windivert_handle_ok(h, FILES[i].name)) {
+        if (!windivert_handle_ok(h, INSTALL_FILES[i].name)) {
             CloseHandle(h);
             return 0;
         }
-        if (is_driver && !_wcsicmp(FILES[i].name, needed_driver)) have_driver = 1;
+        if (is_driver && !_wcsicmp(INSTALL_FILES[i].name, needed_driver)) have_driver = 1;
         ok = install_one(h, dst);
         CloseHandle(h);
         if (!ok) return 0;
     }
     /* the exe last: a task only ever points at a complete set of files */
-    return have_driver && path_join(dst, MAX_PATH, dst_dir, L"TurkishDPI.exe") && install_one(self_exe, dst);
+    return have_driver && path_join(dst, MAX_PATH, dst_dir, INSTALL_EXE) && install_one(self_exe, dst);
 }
 
 /* Deletes one of our own (admin-only) folders: only an admin-owned folder,
