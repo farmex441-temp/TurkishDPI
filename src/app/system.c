@@ -28,6 +28,7 @@
 #include "system.h"
 #include "probe.h"
 #include "updpkg.h"
+#include "updplan.h"
 #include "version.h"
 
 /* ---------- other bypass / VPN tools ---------- */
@@ -148,10 +149,11 @@ int sys_check_update(wchar_t *tag_out, size_t cap) {
     HINTERNET s, c = NULL, r = NULL;
     char buf[8192];
     DWORD total = 0, n;
-    int found = 0;
+    int found = -1;                  /* no answer with a tag_name: failed */
+    if (cap) tag_out[0] = 0;
     s = WinHttpOpen(L"TurkishDPI/" TURKISHDPI_VERSION_W, WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
                     WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
-    if (!s) return 0;
+    if (!s) return -1;
     sysdll_winhttp_tls(s);
     WinHttpSetTimeouts(s, 8000, 8000, 8000, 8000);
     c = WinHttpConnect(s, L"api.github.com", INTERNET_DEFAULT_HTTPS_PORT, 0);
@@ -171,10 +173,10 @@ int sys_check_update(wchar_t *tag_out, size_t cap) {
                 t++;
                 while (*t && *t != '"' && i < 31) tag[i++] = *t++;
                 tag[i] = 0;
-                if (upd_tag_ok(tag) && version_newer(tag)) {
-                    MultiByteToWideChar(CP_UTF8, 0, tag, -1, tag_out, (int)cap);
+                found = 0;           /* an answer: up to date unless newer */
+                if (upd_tag_ok(tag) && version_newer(tag) && cap &&
+                    MultiByteToWideChar(CP_UTF8, 0, tag, -1, tag_out, (int)cap) > 0)
                     found = 1;
-                }
             }
         }
     }
@@ -1115,10 +1117,18 @@ void sys_uninstall(const wchar_t *data_dir) {
         sys_delete_dir(data_dir);
 }
 
-/* ---------- one-click update ---------- */
+/* ---------- updates: download, stage, install ---------- */
 /*
- * Installs a newer release over the running copy, in the folder it runs
- * from (the extracted zip, or the Program Files copy the logon task uses).
+ * A newer release is installed over the running copy, in the folder it runs
+ * from (the extracted zip, or the Program Files copy the logon task uses), in
+ * two stages:
+ *   1. (update thread) download SHA256SUMS.txt and the package, check the
+ *      package against it, check the exe (CPU, version == tag, newer), and
+ *      STAGE the files in the admin-only stage folder (sys_update_stage);
+ *   2. (controller, at a quiet moment, engine stopped) re-verify the staged
+ *      files against the manifest and swap them in (sys_update_install_staged);
+ *      the caller then starts the new exe and either commits (it came up) or
+ *      rolls back (it did not).
  *
  * What is trusted: the release files come over HTTPS from github.com (and
  * the *.githubusercontent.com host GitHub redirects downloads to); the zip
@@ -1126,13 +1136,13 @@ void sys_uninstall(const wchar_t *data_dir) {
  * code-signed, so this guards against a broken or altered download on the
  * way, not against someone who controls the GitHub repository itself.
  *
- * The folder may be writable by ordinary programs of the user (Downloads),
- * while this process is elevated. So every file is written under a new name
- * created without following links, checked to be inside the folder, moved
- * into place by a handle-relative rename, and the new exe is re-opened
- * denying writes and deletes and compared byte by byte before it is started.
- * WinDivert files are never replaced: if the release ships different ones,
- * the update is refused and the release page is opened instead.
+ * The exe's folder may be writable by ordinary programs of the user
+ * (Downloads), while this process is elevated. So every file is written
+ * under a new name created without following links, checked to be inside
+ * the folder, moved into place by a handle-relative rename, re-opened
+ * denying writes and deletes and compared byte by byte. The previous files
+ * are moved aside and kept open until the new version has confirmed its
+ * start.
  */
 int sha256_mem(const void *data, size_t len, unsigned char out[32]);   /* windivert_dyn.c */
 
@@ -1164,10 +1174,10 @@ static int url_allowed(const wchar_t *url) {
  * target checked with url_allowed before we connect to it); at most cap
  * bytes into a malloc'ed buffer.
  *
- * total_ms bounds the download: it runs on the controller thread, and
+ * total_ms bounds the download: a click on "Güncelle" waits for it, and
  * WinHTTP's own per-phase timeouts (and its automatic redirects, which start
  * a whole new resolve/connect/send/receive inside ReceiveResponse) would let
- * a slow or throttled network block the controller for minutes or hours.
+ * a slow or throttled network hold the update for minutes or hours.
  * So redirects are followed here, the deadline is checked before every
  * blocking call (no call starts after it), and every timeout that call can
  * use is set to min(time left, its maximum), never 0 (WinHTTP's "infinite"):
@@ -1228,7 +1238,7 @@ static void hop_timeouts(HINTERNET r, DWORD left) {
 
 static int http_get(const char *path_a, size_t cap, DWORD total_ms, unsigned char **out, size_t *len,
                     const char **detail) {
-    static char det[64];   /* controller thread only */
+    static char det[64];   /* update thread only */
     wchar_t url[4096], host[256];
     HINTERNET s, c = NULL, r = NULL;
     unsigned char *buf = NULL;
@@ -1371,24 +1381,21 @@ static int http_get(const char *path_a, size_t cap, DWORD total_ms, unsigned cha
     return HG_OK;
 }
 
-/* The folder the exe runs from, opened without following a link; its real
- * path in real. Files are renamed relative to this handle. */
-static HANDLE open_update_dir(const wchar_t *running_exe, wchar_t *real, DWORD cap) {
-    wchar_t dir[MAX_PATH], *slash;
+/* ---------- files and folders of an update ---------- */
+/* dir opened without following a link; its real path in real. Files are
+ * renamed relative to this handle. */
+static HANDLE open_dir_real(const wchar_t *dir, wchar_t *real, DWORD cap) {
     BY_HANDLE_FILE_INFORMATION fi;
     HANDLE h;
-    if (!GetFullPathNameW(running_exe, MAX_PATH, dir, NULL) || !(slash = wcsrchr(dir, L'\\')))
-        return INVALID_HANDLE_VALUE;
-    *slash = 0;
     /* Full sharing on purpose. Paths built from real stay valid because NTFS
      * refuses to rename a folder (or any folder above it) while a handle to
-     * something inside it is open - and our own lock on the running exe is
-     * always open during an update. Denying delete sharing here would add
-     * nothing and would only make this open fail whenever another process
-     * holds the folder with DELETE access. That NTFS rule was verified on
-     * NTFS only (not on FAT/exFAT or network shares); everywhere the code
-     * relies on its own later checks instead - final paths, path_within and
-     * file IDs on the handles it acts on. */
+     * something inside it is open - and during an update we always hold one
+     * (the running exe's lock, or the staged files we read). Denying delete
+     * sharing here would add nothing and would only make this open fail
+     * whenever another process holds the folder with DELETE access. That NTFS
+     * rule was verified on NTFS only (not on FAT/exFAT or network shares);
+     * everywhere the code relies on its own later checks instead - final
+     * paths, path_within and file IDs on the handles it acts on. */
     h = CreateFileW(dir, FILE_LIST_DIRECTORY | FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
                     FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING,
                     FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
@@ -1401,6 +1408,15 @@ static HANDLE open_update_dir(const wchar_t *running_exe, wchar_t *real, DWORD c
     return h;
 }
 
+/* The folder the exe runs from (see open_dir_real). */
+static HANDLE open_update_dir(const wchar_t *running_exe, wchar_t *real, DWORD cap) {
+    wchar_t dir[MAX_PATH], *slash;
+    if (!GetFullPathNameW(running_exe, MAX_PATH, dir, NULL) || !(slash = wcsrchr(dir, L'\\')))
+        return INVALID_HANDLE_VALUE;
+    *slash = 0;
+    return open_dir_real(dir, real, cap);
+}
+
 /*
  * Renames the open file f to dir\name: name only, resolved relative to the
  * dir handle, so the target is the folder we opened whatever its path is
@@ -1411,13 +1427,16 @@ static HANDLE open_update_dir(const wchar_t *running_exe, wchar_t *real, DWORD c
 typedef struct { union { LONG Status; PVOID Pointer; } u; ULONG_PTR Information; } upd_iosb_t;
 typedef LONG (NTAPI *nt_set_info_t)(HANDLE, upd_iosb_t *, PVOID, ULONG, int);
 #define UPD_FILE_RENAME_INFORMATION 10
+#define UPD_ST_ACCESS_DENIED     ((LONG)0xC0000022L)
+#define UPD_ST_NAME_COLLISION    ((LONG)0xC0000035L)
+#define UPD_ST_SHARING_VIOLATION ((LONG)0xC0000043L)
 
 /* Returns the NTSTATUS (>= 0 success; STATUS_ACCESS_DENIED when f lacks
  * DELETE access, STATUS_OBJECT_NAME_COLLISION when the name is taken and
  * replace is 0). */
 static LONG rename_in_st(HANDLE f, HANDLE dirh, const wchar_t *name, int replace) {
     union { FILE_RENAME_INFO ri; BYTE b[sizeof(FILE_RENAME_INFO) + MAX_PATH * sizeof(wchar_t)]; } u;
-    static nt_set_info_t set_info;
+    static volatile nt_set_info_t set_info;
     upd_iosb_t io;
     size_t n = wcslen(name);
     if (n == 0 || n >= MAX_PATH || wcschr(name, L'\\') || wcschr(name, L'/') || wcschr(name, L':'))
@@ -1440,21 +1459,25 @@ static int rename_in(HANDLE f, HANDLE dirh, const wchar_t *name, int replace) {
     return rename_in_st(f, dirh, name, replace) >= 0;
 }
 
-/* 1 if the open file holds exactly data[0..len) (read from the start). */
+/* 1 if the open file holds exactly data[0..len) (read from the start).
+ * Any thread (the update thread stages, the controller installs). */
 static int handle_equals(HANDLE h, const unsigned char *data, size_t len) {
-    static unsigned char buf[65536];   /* controller thread only */
     LARGE_INTEGER size, zero;
     size_t pos = 0;
+    unsigned char *buf;
+    int same = 1;
     zero.QuadPart = 0;
     if (!GetFileSizeEx(h, &size) || (unsigned long long)size.QuadPart != len ||
         !SetFilePointerEx(h, zero, NULL, FILE_BEGIN))
         return 0;
+    if (!(buf = (unsigned char *)malloc(65536))) return 0;
     while (pos < len) {
-        DWORD want = (DWORD)(len - pos > sizeof(buf) ? sizeof(buf) : len - pos), got = 0;
-        if (!ReadFile(h, buf, want, &got, NULL) || got != want || memcmp(buf, data + pos, got)) return 0;
+        DWORD want = (DWORD)(len - pos > 65536 ? 65536 : len - pos), got = 0;
+        if (!ReadFile(h, buf, want, &got, NULL) || got != want || memcmp(buf, data + pos, got)) { same = 0; break; }
         pos += got;
     }
-    return 1;
+    free(buf);
+    return same;
 }
 
 /* 1 if dir\name is a plain file (no link) with exactly these bytes. */
@@ -1514,37 +1537,48 @@ static int replace_file(HANDLE dirh, const wchar_t *real, const wchar_t *name,
     return 1;
 }
 
-typedef struct { const char *name; int kind; } upd_item_t;   /* kind: 0 exe, 1 WinDivert, 2 text */
-static const upd_item_t UPD_ITEMS[] = {
-    { "TurkishDPI.exe", 0 }, { "WinDivert.dll", 1 }, { "WinDivert64.sys", 1 }, { "WinDivert32.sys", 1 },
-    { "LICENSE", 2 }, { "NOTICE", 2 }, { "THIRD_PARTY_LICENSES.txt", 2 }, { "WinDivert-LICENSE.txt", 2 },
-    { "BENIOKU.txt", 2 },
-};
-#define UPD_NITEMS (sizeof(UPD_ITEMS) / sizeof(UPD_ITEMS[0]))
+/* The package's files (updplan.h): index 0 the exe, 1-3 WinDivert, then texts. */
+#define UPD_NITEMS UPDPLAN_NITEMS
+#define UPD_ITEMS UPDPLAN_ITEMS
+
+static void item_wname(int i, wchar_t *out, int cap) {
+    if (!MultiByteToWideChar(CP_UTF8, 0, UPD_ITEMS[i].name, -1, out, cap)) out[0] = 0;
+}
 
 static int same_file(const BY_HANDLE_FILE_INFORMATION *a, const BY_HANDLE_FILE_INFORMATION *b) {
     return a->dwVolumeSerialNumber == b->dwVolumeSerialNumber && a->nFileIndexHigh == b->nFileIndexHigh &&
            a->nFileIndexLow == b->nFileIndexLow;
 }
 
-/* Opens the running exe by path for the move: read + delete access, sharing
- * only reads (nobody else may write, rename or delete it while we hold it),
- * no link followed, and it must be the file we had locked. A scanner may
- * hold the file for a moment, so a few short retries. */
-static HANDLE open_original(const wchar_t *path, const BY_HANDLE_FILE_INFORMATION *was) {
-    for (int i = 0; i < 20; i++) {
+/* Opens path for a move: read + delete access, sharing only reads (nobody
+ * else may write, rename or delete it while we hold it), no link followed;
+ * a plain single-link file whose real path is path; was (if given): it must
+ * be that file. A scanner, or a process that just ended, may hold the file
+ * for a moment: short retries for up to busy_ms. *sharing: the last failure
+ * was a sharing violation (the file stays held). */
+static HANDLE open_for_move(const wchar_t *path, const BY_HANDLE_FILE_INFORMATION *was, DWORD busy_ms, int *sharing) {
+    DWORD t0 = GetTickCount();
+    if (sharing) *sharing = 0;
+    for (;;) {
         BY_HANDLE_FILE_INFORMATION fi;
+        wchar_t fp[MAX_PATH * 2];
         HANDLE h = CreateFileW(path, GENERIC_READ | DELETE | SYNCHRONIZE | FILE_READ_ATTRIBUTES, FILE_SHARE_READ,
                                NULL, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, NULL);
         if (h != INVALID_HANDLE_VALUE) {
-            if (GetFileInformationByHandle(h, &fi) && same_file(&fi, was)) return h;
+            if (GetFileInformationByHandle(h, &fi) && (!was || same_file(&fi, was)) && fi.nNumberOfLinks == 1 &&
+                !(fi.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) &&
+                final_path(h, fp, MAX_PATH * 2) && !_wcsicmp(fp, path))
+                return h;
             CloseHandle(h);
-            return INVALID_HANDLE_VALUE;          /* another file under that name */
+            return INVALID_HANDLE_VALUE;          /* another file, or not a plain one */
         }
         if (GetLastError() != ERROR_SHARING_VIOLATION) return INVALID_HANDLE_VALUE;
+        if (GetTickCount() - t0 >= busy_ms) {
+            if (sharing) *sharing = 1;
+            return INVALID_HANDLE_VALUE;
+        }
         Sleep(50);
     }
-    return INVALID_HANDLE_VALUE;
 }
 
 /* Re-opens the running exe like lock_self_exe (read, no write/delete
@@ -1574,13 +1608,13 @@ static LONG rename_aside(HANDLE f, HANDLE dirh, const wchar_t *base) {
         wchar_t name[MAX_PATH];
         if (!wfmt(name, MAX_PATH, L"%ls.%lu.old", base, (unsigned long)(t + k))) return st;
         st = rename_in_st(f, dirh, name, 0);
-        if (st >= 0 || st != (LONG)0xC0000035L) return st;   /* only a name collision is worth another try */
+        if (st >= 0 || st != UPD_ST_NAME_COLLISION) return st;   /* only a name collision is worth another try */
     }
     return st;
 }
 
 /*
- * Puts the original exe (open handle ho) back under its name, whatever sits
+ * Puts the original file (open handle ho) back under its name, whatever sits
  * there now: a plain file that nobody holds open is replaced by the rename
  * itself; anything else (a file held open with delete sharing, a link, a
  * directory) is opened without following links, checked to be in the
@@ -1612,17 +1646,184 @@ static int put_back(HANDLE ho, HANDLE dirh, const wchar_t *real, const wchar_t *
 }
 
 #ifdef UPD_TEST
-/* tests/upd_swap_test.c: plays the other process at these points */
-enum { UPD_STEP_UNLOCKED = 1, UPD_STEP_MOVED_ASIDE, UPD_STEP_NEW_IN_PLACE };
+/* tests/upd_swap_test.c: plays the other process at these points (step,
+ * the folder, the exe's name; for UPD_STEP_WD_* the WinDivert file's name) */
+enum { UPD_STEP_UNLOCKED = 1, UPD_STEP_MOVED_ASIDE, UPD_STEP_NEW_IN_PLACE, UPD_STEP_WD_WRITTEN,
+       UPD_STEP_WD_ASIDE, UPD_STEP_WD_IN_PLACE, UPD_STEP_EXE_WRITTEN };
 void upd_test_hook(int step, const wchar_t *real, const wchar_t *base);
 #define UPD_HOOK(step) upd_test_hook((step), real, base)
+#define UPD_HOOK_WD(step, name) upd_test_hook((step), real, (name))
+/* stage folders in a test are the user's: sys_secure_dir would need admin */
+static int (*stage_secure)(const wchar_t *dir, int users_read) = sys_secure_dir;
+#define STAGE_SECURE(d) stage_secure((d), 0)
 #else
 #define UPD_HOOK(step) ((void)0)
+#define UPD_HOOK_WD(step, name) ((void)0)
+#define STAGE_SECURE(d) sys_secure_dir((d), 0)
 #endif
 
+/* How long a WinDivert file may stay held (by the engine that just exited,
+ * a scanner) before the update gives up for now and keeps it staged. */
+#define WD_BUSY_MS 3000
+/* How long a file of the new version may stay held after its process was
+ * ended (rollback). */
+#define ROLLBACK_BUSY_MS 5000
+
+/* ---------- the install transaction ---------- */
+/* One WinDivert file the update changed. */
+typedef struct {
+    wchar_t name[32];
+    HANDLE old_h;                       /* the previous file under its aside name (REPLACE), else invalid */
+    HANDLE new_h;                       /* the new file: read, sharing reads */
+    BY_HANDLE_FILE_INFORMATION new_fi;
+} upd_wd_t;
+
+struct upd_txn {
+    HANDLE dirh;
+    wchar_t real[MAX_PATH * 2], base[MAX_PATH];
+    HANDLE old_exe;                     /* the previous exe under its aside name: read + DELETE, sharing reads */
+    HANDLE lock;                        /* the new exe: read, sharing reads */
+    BY_HANDLE_FILE_INFORMATION new_fi;
+    int nwd;
+    upd_wd_t wd[3];
+    unsigned char *data[UPD_NITEMS];    /* the package (texts replaced at commit) */
+    size_t dlen[UPD_NITEMS];
+};
+
 /*
- * (b) of the update: installs the checked package files (data/dlen as in
- * UPD_ITEMS, data[0] = the exe) into the folder the running exe is in.
+ * Takes away the new file at real\name (the file whose ID is fi; its own
+ * handle already closed) and puts old (if valid) back under the name. The
+ * new file is renamed aside, not deleted: a driver or exe image that is
+ * still mapped can be renamed but not deleted; the aside name is removed by
+ * sys_update_cleanup. Returns 1 when the name holds the old file again (or,
+ * without an old one, is free of ours).
+ */
+static int undo_place(HANDLE dirh, const wchar_t *real, const wchar_t *name, const BY_HANDLE_FILE_INFORMATION *fi,
+                      HANDLE old) {
+    wchar_t path[MAX_PATH];
+    HANDLE h;
+    if (!path_join(path, MAX_PATH, real, name)) return 0;
+    h = open_for_move(path, fi, ROLLBACK_BUSY_MS, NULL);
+    if (h != INVALID_HANDLE_VALUE) {
+        LONG st = rename_aside(h, dirh, name);
+        CloseHandle(h);
+        if (st < 0 && old == INVALID_HANDLE_VALUE) return 0;
+    } else if (old == INVALID_HANDLE_VALUE) {
+        /* gone already, or another file by now: not ours to remove */
+        DWORD a = GetFileAttributesW(path);
+        return a == INVALID_FILE_ATTRIBUTES;
+    }
+    if (old == INVALID_HANDLE_VALUE) return 1;
+    return put_back(old, dirh, real, name);
+}
+
+/* Undoes the WinDivert files of t from the last one; 1 if all are back. */
+static int wd_undo(upd_txn_t *t) {
+    int ok = 1;
+    while (t->nwd > 0) {
+        upd_wd_t *w = &t->wd[--t->nwd];
+        if (w->new_h != INVALID_HANDLE_VALUE) { CloseHandle(w->new_h); w->new_h = INVALID_HANDLE_VALUE; }
+        if (!undo_place(t->dirh, t->real, w->name, &w->new_fi, w->old_h)) ok = 0;
+        if (w->old_h != INVALID_HANDLE_VALUE) { CloseHandle(w->old_h); w->old_h = INVALID_HANDLE_VALUE; }
+    }
+    return ok;
+}
+
+/*
+ * Puts data under t->real\name: REPLACE moves the file there aside first
+ * (kept open in w->old_h so it can come back), ADD expects the name free.
+ * The new file is written under "<name>.upd-new", renamed in, then reopened
+ * read-only sharing only reads (w->new_h: nobody writes, renames or deletes
+ * it until commit) and compared byte by byte. 1 done (w filled), 0 nothing
+ * changed; *busy: the old file stayed held (in use) - worth another try
+ * later.
+ */
+static int wd_place(upd_txn_t *t, const wchar_t *name, int replace, const unsigned char *data, size_t len,
+                    upd_wd_t *w, int *busy, const char **why) {
+    wchar_t tmp[MAX_PATH], path[MAX_PATH], fp[MAX_PATH * 2];
+    const wchar_t *real = t->real;
+    BY_HANDLE_FILE_INFORMATION fi;
+    HANDLE hw, ho = INVALID_HANDLE_VALUE, h;
+    int sharing = 0;
+    ZeroMemory(w, sizeof(*w));
+    w->old_h = w->new_h = INVALID_HANDLE_VALUE;
+    if (wcslen(name) >= 32 || !wfmt(tmp, MAX_PATH, L"%ls.upd-new", name) || !path_join(path, MAX_PATH, real, name)) {
+        *why = "WinDivert file name";
+        return 0;
+    }
+    wcscpy(w->name, name);
+    if ((hw = write_new(real, tmp, data, len)) == INVALID_HANDLE_VALUE || !GetFileInformationByHandle(hw, &w->new_fi)) {
+        if (hw != INVALID_HANDLE_VALUE) discard(hw);
+        *why = "write WinDivert file";
+        return 0;
+    }
+    UPD_HOOK_WD(UPD_STEP_WD_WRITTEN, name);
+    if (replace) {
+        ho = open_for_move(path, NULL, WD_BUSY_MS, &sharing);
+        if (ho == INVALID_HANDLE_VALUE || rename_aside(ho, t->dirh, name) < 0) {
+            if (ho != INVALID_HANDLE_VALUE) CloseHandle(ho);
+            discard(hw);
+            if (sharing) *busy = 1;
+            *why = sharing ? "WinDivert file in use" : "move WinDivert file aside";
+            return 0;
+        }
+        UPD_HOOK_WD(UPD_STEP_WD_ASIDE, name);
+    }
+    if (!rename_in(hw, t->dirh, name, 0)) {
+        discard(hw);
+        if (ho != INVALID_HANDLE_VALUE && !put_back(ho, t->dirh, real, name)) {
+            *why = "WinDivert file could not be put back";
+            w->old_h = ho;                     /* the caller reports it; kept as <name>.<n>.old */
+            return -1;
+        }
+        if (ho != INVALID_HANDLE_VALUE) CloseHandle(ho);
+        *why = "move WinDivert file in place";
+        return 0;
+    }
+    CloseHandle(hw);                           /* write access must go before the read lock */
+    UPD_HOOK_WD(UPD_STEP_WD_IN_PLACE, name);
+    h = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    if (h == INVALID_HANDLE_VALUE || !GetFileInformationByHandle(h, &fi) || !same_file(&fi, &w->new_fi) ||
+        fi.nNumberOfLinks != 1 || (fi.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) ||
+        !final_path(h, fp, MAX_PATH * 2) || _wcsicmp(fp, path) != 0 || !handle_equals(h, data, len)) {
+        if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+        if (!undo_place(t->dirh, real, name, &w->new_fi, ho)) {
+            *why = "WinDivert file changed after writing; the old one could not be put back";
+            w->old_h = ho;
+            return -1;
+        }
+        if (ho != INVALID_HANDLE_VALUE) CloseHandle(ho);
+        *why = "WinDivert file changed or held open after writing";
+        return 0;
+    }
+    w->old_h = ho;
+    w->new_h = h;
+    return 1;
+}
+
+/* Frees a transaction (handles closed; files stay as they are). */
+static void txn_free(upd_txn_t *t) {
+    if (!t) return;
+    for (int i = 0; i < t->nwd; i++) {
+        if (t->wd[i].old_h != INVALID_HANDLE_VALUE) CloseHandle(t->wd[i].old_h);
+        if (t->wd[i].new_h != INVALID_HANDLE_VALUE) CloseHandle(t->wd[i].new_h);
+    }
+    if (t->old_exe != INVALID_HANDLE_VALUE) CloseHandle(t->old_exe);
+    if (t->lock != INVALID_HANDLE_VALUE) CloseHandle(t->lock);
+    if (t->dirh != INVALID_HANDLE_VALUE) CloseHandle(t->dirh);
+    for (int i = 0; i < UPD_NITEMS; i++) free(t->data[i]);
+    free(t);
+}
+
+/* The driver WinDivert loads on this system (index into UPD_ITEMS). */
+static int needed_driver_index(void) {
+    return wcscmp(install_needed_driver(), L"WinDivert32.sys") == 0 ? UPDPLAN_IDX_SYS32 : UPDPLAN_IDX_SYS64;
+}
+
+/*
+ * Installs the checked package (data/dlen as in UPD_ITEMS, data[0] = the
+ * exe; the transaction takes the buffers over, also on failure) into the
+ * folder the running exe is in. The engine must be stopped.
  * self_exe: the running exe's lock (read, no write/delete sharing). app.c's
  * lock_self_exe opens it read-only - and must stay that way: a freshly
  * updated process locks its exe while the old one still holds the update
@@ -1630,41 +1831,61 @@ void upd_test_hook(int step, const wchar_t *real, const wchar_t *base);
  * handle handed back after a failed update already has DELETE access; such
  * a handle is used for the move directly.
  *
- * Invariant: from the moment the running exe is moved aside until the end,
- * a handle to it (ho, sharing only reads) stays open, so it cannot be
- * changed, replaced or held by anyone else, and every failure puts it back
- * under its name - replacing or moving away whatever sits there - and keeps
- * ho as the new lock. Results 1, 0 and -1 leave either the old exe or the
- * verified new exe (locked in *lock_out) under the exe's name, no temp file,
- * and no handle of ours open besides that lock. Only -2 differs, and no
- * handle is handed back: either another process holds the name without
- * delete sharing - whatever file sits there is NOT verified (it is never
- * started by us) and the old exe stays as <name>.<n>.old - or the running
- * exe could not be re-opened/re-locked after the read-only lock was closed,
- * so for a moment it was unlocked and may have been moved anywhere. Texts are only replaced
- * after the exe step succeeded, so a failed update never mixes versions.
- * Returns as sys_update_install.
+ * Order: the new exe is written under a temporary name; the WinDivert files
+ * the package changes (updplan_swap_plan) are swapped one by one (old ones
+ * moved aside and kept open, new ones placed and verified); then the exe is
+ * swapped. Any failure before the end undoes everything done so far, so the
+ * folder never holds a new exe with old WinDivert files or the other way
+ * round. Texts (licences, read-me) are only replaced by sys_update_commit.
+ *
+ * Invariant for the exe: from the moment the running exe is moved aside
+ * until the end, a handle to it (sharing only reads) stays open, so it
+ * cannot be changed, replaced or held by anyone else, and every failure
+ * puts it back under its name - replacing or moving away whatever sits
+ * there - and keeps that handle as the new lock.
+ *
+ * Returns 1 with *txn_out (new files in place, old ones kept aside and open:
+ * sys_update_commit or sys_update_rollback); 0 failed, everything as before,
+ * *self_exe valid (*busy: a WinDivert file was in use - keep the update
+ * staged and try again when nothing is loaded); -1 refused (the package lacks
+ * WinDivert.dll or this system's driver), nothing touched; -2 the running exe
+ * (or a WinDivert file) could not be put back or the exe could not be locked
+ * again: *self_exe invalid, the folder's state is not verified - see
+ * sys_update_recover.
  */
-static int upd_install_files(HANDLE *self_exe, const wchar_t *running_exe, unsigned char *const data[],
-                             const size_t dlen[], HANDLE *lock_out, const char **why) {
+static int upd_install_files(HANDLE *self_exe, const wchar_t *running_exe, unsigned char *data[],
+                             const size_t dlen[], upd_txn_t **txn_out, int *busy, const char **why) {
     static char why_buf[160];
-    wchar_t real[MAX_PATH * 2], base[MAX_PATH], tmp[MAX_PATH], cur[MAX_PATH], wname[64], fp[MAX_PATH * 2];
+    wchar_t tmp[MAX_PATH], cur[MAX_PATH], wname[64], fp[MAX_PATH * 2];
+    wchar_t *real, *base;
     const wchar_t *slash;
-    BY_HANDLE_FILE_INFORMATION self_fi, new_fi, fi;
-    HANDLE dirh, hn = INVALID_HANDLE_VALUE, ho = INVALID_HANDLE_VALUE, lock;
+    BY_HANDLE_FILE_INFORMATION self_fi, fi;
+    HANDLE hn = INVALID_HANDLE_VALUE, ho = INVALID_HANDLE_VALUE, lock;
+    int in_zip[UPD_NITEMS], folder[UPD_NITEMS], action[UPD_NITEMS];
     LONG st;
     int rc = 0;
+    upd_txn_t *t;
 
-    *lock_out = INVALID_HANDLE_VALUE;
+    *txn_out = NULL;
+    *busy = 0;
     *why = "";
-    base[0] = 0;
+    if (!(t = (upd_txn_t *)calloc(1, sizeof(*t)))) {
+        for (int i = 0; i < UPD_NITEMS; i++) { free(data[i]); data[i] = NULL; }
+        *why = "out of memory";
+        return 0;
+    }
+    t->old_exe = t->lock = t->dirh = INVALID_HANDLE_VALUE;
+    for (int i = 0; i < UPD_NITEMS; i++) { t->data[i] = data[i]; t->dlen[i] = dlen[i]; data[i] = NULL; }
+    real = t->real;
+    base = t->base;
 
     /* 1. where we run from: the folder (it cannot be renamed while our lock
-     * on the exe inside it is open, see open_update_dir), and the exe's real (long) name in it taken from its locked handle - the start
-     * path may use 8.3 names */
-    if ((dirh = open_update_dir(running_exe, real, MAX_PATH * 2)) == INVALID_HANDLE_VALUE) {
+     * on the exe inside it is open, see open_dir_real), and the exe's real
+     * (long) name in it taken from its locked handle - the start path may
+     * use 8.3 names */
+    if ((t->dirh = open_update_dir(running_exe, real, MAX_PATH * 2)) == INVALID_HANDLE_VALUE) {
         *why = "open folder";
-        return 0;
+        goto out;
     }
     if (!final_path(*self_exe, fp, MAX_PATH * 2) || !path_within(fp, real, 0) ||
         !(slash = wcsrchr(fp, L'\\')) || slash != fp + wcslen(real) || wcslen(slash + 1) + 24 >= MAX_PATH) {
@@ -1677,48 +1898,81 @@ static int upd_install_files(HANDLE *self_exe, const wchar_t *running_exe, unsig
         goto out;
     }
 
-    /* 2. WinDivert must stay as it is: the running build pins these files.
-     * Every one the folder has must be in the zip with the same bytes. */
-    for (size_t i = 0; i < UPD_NITEMS; i++) {
+    /* 2. which WinDivert files change: the zip is checked against
+     * SHA256SUMS.txt like the exe, so its WinDivert files are trusted as
+     * much; the set must be complete for this system */
+    for (int i = 0; i < UPD_NITEMS; i++) {
         wchar_t p[MAX_PATH];
         DWORD attr;
-        if (UPD_ITEMS[i].kind != 1) continue;
-        MultiByteToWideChar(CP_UTF8, 0, UPD_ITEMS[i].name, -1, wname, 64);
+        in_zip[i] = t->data[i] != NULL;
+        folder[i] = UPDPLAN_F_ABSENT;
+        if (UPD_ITEMS[i].kind != UPDPLAN_WINDIVERT) continue;
+        item_wname(i, wname, 64);
         if (!path_join(p, MAX_PATH, real, wname)) { *why = "exe path"; goto out; }
         attr = GetFileAttributesW(p);
         if (attr == INVALID_FILE_ATTRIBUTES &&
             (GetLastError() == ERROR_FILE_NOT_FOUND || GetLastError() == ERROR_PATH_NOT_FOUND))
-            continue;   /* not used here: not installed either */
-        /* present (or not readable): the zip must hold exactly these bytes */
-        if (!data[i] || !file_equals(real, wname, data[i], dlen[i])) {
-            *why = "new WinDivert files (manual update needed)";
-            rc = -1;
-            goto out;
-        }
+            continue;
+        /* present (or not readable): same bytes, or it is replaced */
+        folder[i] = t->data[i] && file_equals(real, wname, t->data[i], t->dlen[i]) ? UPDPLAN_F_SAME : UPDPLAN_F_DIFFERS;
+    }
+    if (!updplan_swap_plan(in_zip, folder, needed_driver_index(), action)) {
+        *why = "package lacks WinDivert.dll or this system's driver";
+        rc = -1;
+        goto out;
     }
 
     /* 3. the new exe, written under a temporary name (no sharing) */
-    if ((hn = write_new(real, tmp, data[0], dlen[0])) == INVALID_HANDLE_VALUE ||
-        !GetFileInformationByHandle(hn, &new_fi)) {
+    if ((hn = write_new(real, tmp, t->data[0], t->dlen[0])) == INVALID_HANDLE_VALUE ||
+        !GetFileInformationByHandle(hn, &t->new_fi)) {
         *why = "write exe";
         goto out;
     }
     if (!GetFileInformationByHandle(*self_exe, &self_fi)) { *why = "self info"; goto out; }
+    UPD_HOOK(UPD_STEP_EXE_WRITTEN);
 
-    /* 4. the running exe moved aside; ho stays open until the end */
-    st = rename_aside(*self_exe, dirh, base);
+    /* 4. the WinDivert files, all or nothing */
+    for (int i = 0; i < UPD_NITEMS; i++) {
+        int r;
+        if (action[i] != UPDPLAN_A_REPLACE && action[i] != UPDPLAN_A_ADD) continue;
+        item_wname(i, wname, 64);
+        r = wd_place(t, wname, action[i] == UPDPLAN_A_REPLACE, t->data[i], t->dlen[i], &t->wd[t->nwd], busy, why);
+        if (r == 1) { t->nwd++; continue; }
+        if (r < 0) {
+            /* a WinDivert file could not be put back: undo the others, the
+             * exe was not touched (it is still the running one, locked) */
+            t->nwd++;
+            wd_undo(t);
+            snprintf(why_buf, sizeof(why_buf), "%s", *why);
+            *why = why_buf;
+            rc = -2;
+            CloseHandle(*self_exe);
+            *self_exe = INVALID_HANDLE_VALUE;
+            goto out;
+        }
+        if (!wd_undo(t)) {
+            *why = "WinDivert files could not be put back";
+            rc = -2;
+            CloseHandle(*self_exe);
+            *self_exe = INVALID_HANDLE_VALUE;
+        }
+        goto out;
+    }
+
+    /* 5. the running exe moved aside; ho stays open until commit/rollback */
+    st = rename_aside(*self_exe, t->dirh, base);
     if (st >= 0) {
         ho = *self_exe;                     /* DELETE access (handed back by a failed
                                              * update): no unlocked moment at all */
         *self_exe = INVALID_HANDLE_VALUE;
-    } else if (st == (LONG)0xC0000022L) {   /* STATUS_ACCESS_DENIED: lock_self_exe's read-only lock */
+    } else if (st == UPD_ST_ACCESS_DENIED) {   /* lock_self_exe's read-only lock */
         /* it denies delete sharing, so it must go before a DELETE handle can
-         * be opened; the gap is closed again by open_original, which shares
+         * be opened; the gap is closed again by open_for_move, which shares
          * only reads */
         CloseHandle(*self_exe);
         *self_exe = INVALID_HANDLE_VALUE;
         UPD_HOOK(UPD_STEP_UNLOCKED);
-        ho = open_original(cur, &self_fi);
+        ho = open_for_move(cur, &self_fi, 1000, NULL);
         if (ho == INVALID_HANDLE_VALUE) {
             *why = "running exe busy or not found in its folder";
             *self_exe = relock_self(running_exe, &self_fi);
@@ -1726,54 +1980,49 @@ static int upd_install_files(HANDLE *self_exe, const wchar_t *running_exe, unsig
                 *why = "running exe busy or replaced; it could not be locked again";
                 rc = -2;
             }
-            goto out;
+            goto undo_wd;
         }
-        if (rename_aside(ho, dirh, base) < 0) {
+        if (rename_aside(ho, t->dirh, base) < 0) {
             *why = "move running exe aside";
             *self_exe = ho;                 /* reads shared only: a valid lock */
             ho = INVALID_HANDLE_VALUE;
-            goto out;
+            goto undo_wd;
         }
     } else {
         *why = "move running exe aside";    /* nothing moved, *self_exe untouched */
-        goto out;
+        goto undo_wd;
     }
     UPD_HOOK(UPD_STEP_MOVED_ASIDE);
 
-    /* 5. the new exe under the exe's name */
-    if (!rename_in(hn, dirh, base, 0)) { *why = "move new exe in place"; goto restore; }
+    /* 6. the new exe under the exe's name */
+    if (!rename_in(hn, t->dirh, base, 0)) { *why = "move new exe in place"; goto restore; }
     CloseHandle(hn);                        /* write access must go before the lock below */
     hn = INVALID_HANDLE_VALUE;
     UPD_HOOK(UPD_STEP_NEW_IN_PLACE);
 
-    /* 6. the file that will be started: our file (same ID), locked against
+    /* 7. the file that will be started: our file (same ID), locked against
      * changes, one link, no reparse point, at the exe's path, same bytes */
     lock = CreateFileW(cur, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, NULL);
-    if (lock == INVALID_HANDLE_VALUE || !GetFileInformationByHandle(lock, &fi) || !same_file(&fi, &new_fi) ||
+    if (lock == INVALID_HANDLE_VALUE || !GetFileInformationByHandle(lock, &fi) || !same_file(&fi, &t->new_fi) ||
         fi.nNumberOfLinks != 1 || (fi.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) ||
-        !final_path(lock, fp, MAX_PATH * 2) || _wcsicmp(fp, cur) != 0 || !handle_equals(lock, data[0], dlen[0])) {
+        !final_path(lock, fp, MAX_PATH * 2) || _wcsicmp(fp, cur) != 0 || !handle_equals(lock, t->data[0], t->dlen[0])) {
         if (lock != INVALID_HANDLE_VALUE) CloseHandle(lock);
         *why = "new exe changed or held open after writing";
         goto restore;
     }
-    CloseHandle(ho);                        /* the old exe stays as <name>.<n>.old (cleanup) */
+    t->old_exe = ho;                        /* kept for a rollback */
     ho = INVALID_HANDLE_VALUE;
-    *lock_out = lock;
+    t->lock = lock;
+    *txn_out = t;
+    t = NULL;
     rc = 1;
-
-    /* 7. texts (licences, read-me), only now: best effort */
-    for (size_t i = 0; i < UPD_NITEMS; i++) {
-        if (UPD_ITEMS[i].kind != 2 || !data[i]) continue;
-        MultiByteToWideChar(CP_UTF8, 0, UPD_ITEMS[i].name, -1, wname, 64);
-        replace_file(dirh, real, wname, data[i], dlen[i]);
-    }
     goto out;
 
 restore:
     /* our new file goes (by its handle, wherever it is named now) and the
      * original comes back under its name; ho then is the lock again */
     if (hn != INVALID_HANDLE_VALUE) { discard(hn); hn = INVALID_HANDLE_VALUE; }
-    if (put_back(ho, dirh, real, base)) {
+    if (put_back(ho, t->dirh, real, base)) {
         *self_exe = ho;
         ho = INVALID_HANDLE_VALUE;
     } else {
@@ -1781,29 +2030,256 @@ restore:
         *why = why_buf;
         rc = -2;
     }
+undo_wd:
+    if (!wd_undo(t) && rc == 0) {
+        /* the exe is the old one again, but WinDivert is not: never mix */
+        snprintf(why_buf, sizeof(why_buf), "%s; WinDivert files could not be put back", *why);
+        *why = why_buf;
+        if (*self_exe != INVALID_HANDLE_VALUE) { CloseHandle(*self_exe); *self_exe = INVALID_HANDLE_VALUE; }
+        rc = -2;
+    }
 out:
     if (hn != INVALID_HANDLE_VALUE) discard(hn);
     if (ho != INVALID_HANDLE_VALUE) CloseHandle(ho);
-    CloseHandle(dirh);
+    if (t) txn_free(t);
     return rc;
 }
 
+void *sys_update_txn_lock(upd_txn_t *txn) {
+    return txn ? (void *)txn->lock : INVALID_HANDLE_VALUE;
+}
+
+void sys_update_commit(upd_txn_t *t) {
+    wchar_t wname[64];
+    if (!t) return;
+    /* texts (licences, read-me), only now: best effort */
+    for (int i = 0; i < UPD_NITEMS; i++) {
+        if (UPD_ITEMS[i].kind != UPDPLAN_TEXT || !t->data[i]) continue;
+        item_wname(i, wname, 64);
+        replace_file(t->dirh, t->real, wname, t->data[i], t->dlen[i]);
+    }
+    /* the previous files stay as <name>.<n>.old (sys_update_cleanup) */
+    txn_free(t);
+}
+
+int sys_update_rollback(upd_txn_t *t, void **self_exe, const char **why) {
+    int ok;
+    *self_exe = INVALID_HANDLE_VALUE;
+    *why = "";
+    if (!t) { *why = "no update"; return 0; }
+    /* the exe first: the old one comes back under its name and its handle
+     * (read + DELETE, sharing reads) is the lock again */
+    CloseHandle(t->lock);
+    t->lock = INVALID_HANDLE_VALUE;
+    ok = undo_place(t->dirh, t->real, t->base, &t->new_fi, t->old_exe);
+    if (ok) {
+        *self_exe = t->old_exe;
+        t->old_exe = INVALID_HANDLE_VALUE;
+    } else {
+        *why = "the previous exe could not be put back";
+    }
+    if (!wd_undo(t)) {
+        if (ok) *why = "the previous WinDivert files could not be put back";
+        ok = 0;
+    }
+    txn_free(t);
+    return ok;
+}
+
+/* ---------- the staged update (admin-only folder) ---------- */
 /*
- * (a) of the update: downloads SHA256SUMS.txt and the package, checks the
- * package's SHA-256 against it, extracts the UPD_ITEMS (data[i] malloc'ed or
- * NULL when absent; caller frees) and checks the exe: this CPU, file version
- * == the tag and newer than the running build. 1 ok, 0 failed (why).
+ * Stage 1 writes the verified package files and a manifest (updplan.h) into
+ * the stage folder (%ProgramData%\TurkishDPI\update, admin-only: secured by
+ * sys_secure_dir, which also removes anything not owned by Administrators
+ * or SYSTEM). The manifest is also kept in memory: stage 2 installs only
+ * files whose size and SHA-256 match it (and the copy in memory, when this
+ * process staged them), so a file changed or swapped since stage 1 is never
+ * installed; anything that does not match is removed and fetched again.
+ */
+#define STAGE_MANIFEST L"staged.txt"
+static SRWLOCK g_stage_lock = SRWLOCK_INIT;
+static updplan_manifest_t g_stage_mem;
+static int g_stage_mem_valid;
+
+/* Reads dir\name (a plain single-link file, read while nobody may write it)
+ * into a malloc'ed buffer of at most cap bytes. */
+static int read_plain(const wchar_t *real, const wchar_t *name, size_t cap, unsigned char **out, size_t *len) {
+    wchar_t path[MAX_PATH];
+    BY_HANDLE_FILE_INFORMATION fi;
+    LARGE_INTEGER size;
+    unsigned char *buf = NULL;
+    size_t pos = 0;
+    HANDLE h;
+    *out = NULL;
+    *len = 0;
+    if (!path_join(path, MAX_PATH, real, name)) return 0;
+    h = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    if (h == INVALID_HANDLE_VALUE) return 0;
+    if (!GetFileInformationByHandle(h, &fi) || fi.nNumberOfLinks != 1 ||
+        (fi.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) ||
+        !GetFileSizeEx(h, &size) || size.QuadPart < 0 || (unsigned long long)size.QuadPart > cap ||
+        !(buf = (unsigned char *)malloc((size_t)size.QuadPart + 1))) {
+        CloseHandle(h);
+        return 0;
+    }
+    while (pos < (size_t)size.QuadPart) {
+        DWORD want = (DWORD)((size_t)size.QuadPart - pos > (1u << 20) ? (1u << 20) : (size_t)size.QuadPart - pos), got = 0;
+        if (!ReadFile(h, buf + pos, want, &got, NULL) || got != want) { free(buf); CloseHandle(h); return 0; }
+        pos += got;
+    }
+    CloseHandle(h);
+    *out = buf;
+    *len = pos;
+    return 1;
+}
+
+/* Removes every entry of the stage folder (files by handle, our own
+ * subfolders by delete_tree_in; never following links). */
+static void stage_clear(const wchar_t *real) {
+    wchar_t pat[MAX_PATH], path[MAX_PATH];
+    WIN32_FIND_DATAW fd;
+    HANDLE f;
+    if (!path_join(pat, MAX_PATH, real, L"*")) return;
+    f = FindFirstFileW(pat, &fd);
+    if (f == INVALID_HANDLE_VALUE) return;
+    do {
+        if (!wcscmp(fd.cFileName, L".") || !wcscmp(fd.cFileName, L"..")) continue;
+        if (!path_join(path, MAX_PATH, real, fd.cFileName)) continue;
+        if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && !(fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT))
+            delete_tree_in(path, real, 0);
+        else
+            delete_object(path, real, 0);
+    } while (FindNextFileW(f, &fd));
+    FindClose(f);
+}
+
+static void stage_mem_set(const updplan_manifest_t *m) {
+    AcquireSRWLockExclusive(&g_stage_lock);
+    if (m) g_stage_mem = *m;
+    g_stage_mem_valid = m != NULL;
+    ReleaseSRWLockExclusive(&g_stage_lock);
+}
+
+/* 1 if m agrees with the copy kept in memory (or there is none). */
+static int stage_mem_agrees(const updplan_manifest_t *m) {
+    int ok;
+    AcquireSRWLockShared(&g_stage_lock);
+    ok = !g_stage_mem_valid || updplan_manifest_equal(&g_stage_mem, m);
+    ReleaseSRWLockShared(&g_stage_lock);
+    return ok;
+}
+
+void sys_update_unstage(const wchar_t *stage_dir) {
+    wchar_t real[MAX_PATH * 2];
+    HANDLE dirh;
+    stage_mem_set(NULL);
+    dirh = open_dir_real(stage_dir, real, MAX_PATH * 2);
+    if (dirh == INVALID_HANDLE_VALUE) return;
+    stage_clear(real);
+    CloseHandle(dirh);
+}
+
+/*
+ * Checks a package (data/dlen as UPD_ITEMS) for this build: the exe is for
+ * this CPU, its file version is exactly the tag's and newer than this build
+ * (a release built from an un-bumped version.h would otherwise update every
+ * user in a loop; an older exe under a newer tag would be a downgrade; the
+ * build number is not compared).
+ */
+static int package_ok(const char *tag, unsigned char *const data[], const size_t dlen[], const char **why) {
+    uint64_t tag_ver = 0, exe_ver;
+    if (!upd_tag_parse(tag, &tag_ver)) { *why = "bad tag"; return 0; }
+    if (!data[0]) { *why = "no exe in package"; return 0; }
+    if (upd_pe_machine(data[0], dlen[0]) != UPD_MACHINE) { *why = "exe for another CPU"; return 0; }
+    exe_ver = upd_pe_file_version(data[0], dlen[0]);
+    if ((exe_ver & ~0xFFFFull) != tag_ver) { *why = "exe version differs from the tag"; return 0; }
+    if (tag_ver <= THIS_VERSION()) { *why = "release is not newer than this version"; return 0; }
+    return 1;
+}
+
+/*
+ * Reads the staged update: manifest (agreeing with the memory copy), every
+ * file it lists with exactly its size and SHA-256, nothing else trusted.
+ * data[i] malloc'ed (caller frees) or NULL. 1 ok (m filled), 0 not.
+ */
+static int stage_read(const wchar_t *real, updplan_manifest_t *m, unsigned char *data[], size_t dlen[],
+                      const char **why) {
+    unsigned char *txt = NULL, sha[32];
+    size_t tl = 0;
+    wchar_t wname[64];
+    for (int i = 0; i < UPD_NITEMS; i++) { data[i] = NULL; dlen[i] = 0; }
+    if (!read_plain(real, STAGE_MANIFEST, UPDPLAN_MANIFEST_MAX, &txt, &tl)) { *why = "no staged update"; return 0; }
+    if (!updplan_manifest_parse((const char *)txt, tl, m)) { free(txt); *why = "staged manifest broken"; return 0; }
+    free(txt);
+    if (!stage_mem_agrees(m)) { *why = "staged manifest changed"; return 0; }
+    for (int i = 0; i < UPD_NITEMS; i++) {
+        if (!m->have[i]) continue;
+        item_wname(i, wname, 64);
+        if (!read_plain(real, wname, UPD_MAX_ENTRY, &data[i], &dlen[i]) || dlen[i] != m->size[i] ||
+            !sha256_mem(data[i], dlen[i], sha) || memcmp(sha, m->sha[i], 32)) {
+            for (int k = 0; k <= i; k++) { free(data[k]); data[k] = NULL; }
+            *why = "staged file changed or missing";
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/* Writes the package into the (cleared, secured) stage folder; the
+ * manifest last, under a temporary name renamed in. */
+static int stage_write(const wchar_t *stage_dir, const char *tag, unsigned char *const data[], const size_t dlen[],
+                       const char **why) {
+    wchar_t real[MAX_PATH * 2], wname[64];
+    char txt[UPDPLAN_MANIFEST_MAX];
+    updplan_manifest_t m;
+    size_t tl;
+    HANDLE dirh, h;
+    int ok = 0;
+    stage_mem_set(NULL);
+    if (!STAGE_SECURE(stage_dir)) { *why = "stage folder not secure"; return 0; }
+    if ((dirh = open_dir_real(stage_dir, real, MAX_PATH * 2)) == INVALID_HANDLE_VALUE) { *why = "open stage folder"; return 0; }
+    stage_clear(real);
+    memset(&m, 0, sizeof(m));
+    snprintf(m.tag, sizeof(m.tag), "%s", tag);
+    for (int i = 0; i < UPD_NITEMS; i++) {
+        if (!data[i]) continue;
+        if (!dlen[i] || dlen[i] > UPD_MAX_ENTRY || !sha256_mem(data[i], dlen[i], m.sha[i])) { *why = "hash staged file"; goto out; }
+        item_wname(i, wname, 64);
+        if ((h = write_new(real, wname, data[i], dlen[i])) == INVALID_HANDLE_VALUE) { *why = "write staged file"; goto out; }
+        CloseHandle(h);
+        m.have[i] = 1;
+        m.size[i] = (uint32_t)dlen[i];
+    }
+    if (!(tl = updplan_manifest_write(&m, txt, sizeof(txt)))) { *why = "staged manifest"; goto out; }
+    if ((h = write_new(real, STAGE_MANIFEST L".new", (const unsigned char *)txt, tl)) == INVALID_HANDLE_VALUE) {
+        *why = "write staged manifest";
+        goto out;
+    }
+    if (!rename_in(h, dirh, STAGE_MANIFEST, 1)) { discard(h); *why = "write staged manifest"; goto out; }
+    CloseHandle(h);
+    stage_mem_set(&m);
+    ok = 1;
+out:
+    if (!ok) stage_clear(real);
+    CloseHandle(dirh);
+    return ok;
+}
+
+/*
+ * Stage 1 download: SHA256SUMS.txt and the package, the package's SHA-256
+ * checked against it, the UPD_ITEMS extracted (data[i] malloc'ed or NULL
+ * when absent; caller frees) and checked (package_ok). 1 ok, 0 failed (why).
+ * The update thread only (http_get).
  */
 static int upd_fetch(const char *tag, unsigned char *data[], size_t dlen[], const char **why) {
     char path[256], asset[96];
     unsigned char *sums = NULL, *zip = NULL, want[32], got[32];
     size_t sums_len = 0, zip_len = 0;
-    static char why_buf[96];   /* controller thread only */
-    uint64_t tag_ver = 0, exe_ver;
+    static char why_buf[96];   /* update thread only */
     const char *detail = "";
     int ok = 0;
 
-    if (!upd_tag_parse(tag, &tag_ver)) { *why = "bad tag"; return 0; }
+    if (!upd_tag_ok(tag)) { *why = "bad tag"; return 0; }
     snprintf(asset, sizeof(asset), "TurkishDPI-%s-" UPD_ARCH ".zip", tag);
 
     /* checksums, then the package, checked against them */
@@ -1826,32 +2302,20 @@ static int upd_fetch(const char *tag, unsigned char *data[], size_t dlen[], cons
     for (size_t i = 0; i < UPD_NITEMS; i++) {
         int e = upd_zip_extract(zip, zip_len, UPD_ITEMS[i].name, &data[i], &dlen[i]);
         if (e < 0) { *why = "broken zip"; goto out; }
-        if (e == 0 && UPD_ITEMS[i].kind == 0) { *why = "no exe in zip"; goto out; }
+        if (e == 0 && UPD_ITEMS[i].kind == UPDPLAN_EXE) { *why = "no exe in zip"; goto out; }
     }
-    if (upd_pe_machine(data[0], dlen[0]) != UPD_MACHINE) { *why = "exe for another CPU"; goto out; }
-    /* the exe itself must be the tagged version and newer than this one: a
-     * release built from an un-bumped version.h would otherwise update every
-     * user in a loop, and an older exe under a newer tag would be a downgrade
-     * (the build number is not compared) */
-    exe_ver = upd_pe_file_version(data[0], dlen[0]);
-    if ((exe_ver & ~0xFFFFull) != tag_ver) { *why = "exe version differs from the tag"; goto out; }
-    if (tag_ver <= own_version()) { *why = "release is not newer than this version"; goto out; }
-    ok = 1;
+    ok = package_ok(tag, data, dlen, why);
 out:
     free(zip);
     free(sums);
     return ok;
 }
 
-int sys_update_install(const wchar_t *tag_w, void **self_exe_p, const wchar_t *running_exe,
-                       void **lock_out, const char **why) {
+int sys_update_stage(const wchar_t *tag_w, const wchar_t *stage_dir, const char **why) {
     char tag[32];
     unsigned char *data[UPD_NITEMS];
     size_t dlen[UPD_NITEMS];
-    HANDLE lock = INVALID_HANDLE_VALUE;
-    int rc = 0;
-
-    *lock_out = INVALID_HANDLE_VALUE;
+    int ok = 0;
     *why = "";
     memset(data, 0, sizeof(data));
     memset(dlen, 0, sizeof(dlen));
@@ -1859,19 +2323,160 @@ int sys_update_install(const wchar_t *tag_w, void **self_exe_p, const wchar_t *r
         *why = "bad tag";
         return 0;
     }
-    if (upd_fetch(tag, data, dlen, why)) {
-        rc = upd_install_files((HANDLE *)self_exe_p, running_exe, data, dlen, &lock, why);
-        *lock_out = lock;
-    }
+    if (upd_fetch(tag, data, dlen, why)) ok = stage_write(stage_dir, tag, data, dlen, why);
     for (size_t i = 0; i < UPD_NITEMS; i++) free(data[i]);
+    return ok;
+}
+
+int sys_update_staged(const wchar_t *stage_dir, wchar_t *tag_out, size_t cap) {
+    wchar_t real[MAX_PATH * 2];
+    unsigned char *data[UPD_NITEMS];
+    size_t dlen[UPD_NITEMS];
+    updplan_manifest_t m;
+    const char *why = "";
+    HANDLE dirh;
+    int ok = 0;
+    if (cap) tag_out[0] = 0;
+    {   /* nothing staged: nothing to secure (the folder is made by stage 1) */
+        DWORD a = GetFileAttributesW(stage_dir);
+        if (a == INVALID_FILE_ATTRIBUTES) { stage_mem_set(NULL); return 0; }
+    }
+    if (!STAGE_SECURE(stage_dir)) return 0;
+    if ((dirh = open_dir_real(stage_dir, real, MAX_PATH * 2)) == INVALID_HANDLE_VALUE) return 0;
+    if (stage_read(real, &m, data, dlen, &why)) {
+        ok = package_ok(m.tag, data, dlen, &why) && cap > 0 &&
+             MultiByteToWideChar(CP_UTF8, 0, m.tag, -1, tag_out, (int)cap) > 0;
+        for (int i = 0; i < UPD_NITEMS; i++) free(data[i]);
+    }
+    if (!ok) {
+        /* anything there that does not verify (or is not newer any more) goes */
+        stage_clear(real);
+        stage_mem_set(NULL);
+        if (cap) tag_out[0] = 0;
+    }
+    CloseHandle(dirh);
+    return ok;
+}
+
+int sys_update_install_staged(const wchar_t *stage_dir, void **self_exe, const wchar_t *running_exe,
+                              upd_txn_t **txn, int *busy, const char **why) {
+    wchar_t real[MAX_PATH * 2];
+    unsigned char *data[UPD_NITEMS];
+    size_t dlen[UPD_NITEMS];
+    updplan_manifest_t m;
+    HANDLE dirh;
+    int rc;
+    *txn = NULL;
+    *busy = 0;
+    *why = "";
+    if (!STAGE_SECURE(stage_dir)) { *why = "stage folder not secure"; return 0; }
+    if ((dirh = open_dir_real(stage_dir, real, MAX_PATH * 2)) == INVALID_HANDLE_VALUE) { *why = "no staged update"; return 0; }
+    if (!stage_read(real, &m, data, dlen, why)) {
+        stage_clear(real);                    /* fetched again by the next check */
+        stage_mem_set(NULL);
+        CloseHandle(dirh);
+        return 0;
+    }
+    CloseHandle(dirh);
+    if (!package_ok(m.tag, data, dlen, why)) {
+        for (int i = 0; i < UPD_NITEMS; i++) free(data[i]);
+        sys_update_unstage(stage_dir);
+        return 0;
+    }
+    /* takes the buffers over */
+    rc = upd_install_files((HANDLE *)self_exe, running_exe, data, dlen, txn, busy, why);
     return rc;
 }
 
-/* 1 if w[0..n) is one of the UPD_ITEMS names (ASCII, case-insensitive). */
-static int upd_item_name(const wchar_t *w, size_t n) {
+/*
+ * The last resort after -2: the running exe was moved aside and could not
+ * be put back (or locked again). The staged files are still in the
+ * admin-only folder and verified: put them in place (whatever sits under
+ * the exe's name is moved aside first, if it can be) and lock the new exe.
+ * 1 with *lock_out (start it), 0 not possible.
+ */
+int sys_update_recover(const wchar_t *stage_dir, const wchar_t *running_exe, void **lock_out, const char **why) {
+    wchar_t sreal[MAX_PATH * 2], real[MAX_PATH * 2], longp[MAX_PATH], tmp[MAX_PATH], cur[MAX_PATH], wname[64];
+    wchar_t fp[MAX_PATH * 2];
+    unsigned char *data[UPD_NITEMS];
+    size_t dlen[UPD_NITEMS];
+    updplan_manifest_t m;
+    BY_HANDLE_FILE_INFORMATION nfi, fi;
+    const wchar_t *base;
+    HANDLE sdir, dirh, hn = INVALID_HANDLE_VALUE, lock;
+    int ok = 0;
+    memset(&nfi, 0, sizeof(nfi));
+    *lock_out = INVALID_HANDLE_VALUE;
+    *why = "";
+    if ((sdir = open_dir_real(stage_dir, sreal, MAX_PATH * 2)) == INVALID_HANDLE_VALUE) { *why = "no staged update"; return 0; }
+    if (!stage_read(sreal, &m, data, dlen, why)) { CloseHandle(sdir); return 0; }
+    CloseHandle(sdir);
+    if (!GetLongPathNameW(running_exe, longp, MAX_PATH) && !GetFullPathNameW(running_exe, MAX_PATH, longp, NULL)) {
+        *why = "exe path";
+        goto out_free;
+    }
+    if (!(base = wcsrchr(longp, L'\\')) || !*++base) { *why = "exe path"; goto out_free; }
+    if ((dirh = open_update_dir(running_exe, real, MAX_PATH * 2)) == INVALID_HANDLE_VALUE) { *why = "open folder"; goto out_free; }
+    if (!path_join(cur, MAX_PATH, real, base) || !wfmt(tmp, MAX_PATH, L"%ls.upd-new", base) ||
+        (hn = write_new(real, tmp, data[0], dlen[0])) == INVALID_HANDLE_VALUE) {
+        *why = "write exe";
+        CloseHandle(dirh);
+        goto out_free;
+    }
+    if (!GetFileInformationByHandle(hn, &nfi)) {
+        discard(hn);
+        *why = "write exe";
+        CloseHandle(dirh);
+        goto out_free;
+    }
+    for (int attempt = 0; attempt < 3 && !ok; attempt++) {
+        HANDLE h;
+        if (rename_in(hn, dirh, base, 1)) { ok = 1; break; }
+        /* something held (with delete sharing) or a directory: aside */
+        h = open_entry(cur, DELETE | FILE_READ_ATTRIBUTES);
+        if (h == INVALID_HANDLE_VALUE) break;
+        if (!final_path(h, fp, MAX_PATH * 2) || _wcsicmp(fp, cur) || rename_aside(h, dirh, base) < 0) {
+            CloseHandle(h);
+            break;
+        }
+        CloseHandle(h);
+    }
+    if (!ok) { discard(hn); *why = "the exe's name stays held"; CloseHandle(dirh); goto out_free; }
+    CloseHandle(hn);
+    ok = 0;
+    lock = CreateFileW(cur, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    if (lock != INVALID_HANDLE_VALUE && GetFileInformationByHandle(lock, &fi) && same_file(&fi, &nfi) &&
+        fi.nNumberOfLinks == 1 && !(fi.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) &&
+        final_path(lock, fp, MAX_PATH * 2) && !_wcsicmp(fp, cur) && handle_equals(lock, data[0], dlen[0])) {
+        ok = 1;
+        *lock_out = lock;
+    } else {
+        if (lock != INVALID_HANDLE_VALUE) CloseHandle(lock);
+        *why = "new exe changed after writing";
+    }
+    if (ok) {
+        /* WinDivert as the new exe pins it (best effort: the engine refuses
+         * mismatching files by itself) */
+        for (int i = 0; i < UPD_NITEMS; i++) {
+            if (UPD_ITEMS[i].kind != UPDPLAN_WINDIVERT || !data[i]) continue;
+            item_wname(i, wname, 64);
+            replace_file(dirh, real, wname, data[i], dlen[i]);
+        }
+    }
+    CloseHandle(dirh);
+out_free:
+    for (int i = 0; i < UPD_NITEMS; i++) free(data[i]);
+    return ok;
+}
+
+/* ---------- leftovers ---------- */
+/* 1 if w[0..n) is one of the UPD_ITEMS names of kind (-1: any), ASCII,
+ * case-insensitive. */
+static int upd_item_name(const wchar_t *w, size_t n, int kind) {
     for (size_t i = 0; i < UPD_NITEMS; i++) {
         const char *a = UPD_ITEMS[i].name;
         size_t k = 0;
+        if (kind >= 0 && UPD_ITEMS[i].kind != kind) continue;
         for (; k < n && a[k]; k++) {
             wchar_t x = w[k], y = (wchar_t)(unsigned char)a[k];
             if (x >= L'A' && x <= L'Z') x = (wchar_t)(x - L'A' + L'a');
@@ -1886,25 +2491,30 @@ static int upd_item_name(const wchar_t *w, size_t n) {
 /*
  * 1 if name is something an update of the exe called base leaves behind:
  * "<base>.<digits>.old" (the previous exe, or whatever squatted the exe's
- * name during a failed update) or "<n>.upd-new" where n is base or one of
+ * name during a failed update), "<WinDivert file>.<digits>.old" (a previous
+ * or rolled-back WinDivert file) or "<n>.upd-new" where n is base or one of
  * the package's file names. Nothing else: the folder may be Downloads.
  */
 static int upd_leftover(const wchar_t *name, const wchar_t *base) {
-    size_t n = wcslen(name), bl = wcslen(base), d;
+    size_t n = wcslen(name), bl = wcslen(base), d, dot;
     if (n > 8 && !_wcsicmp(name + n - 8, L".upd-new"))
-        return (n - 8 == bl && !_wcsnicmp(name, base, bl)) || upd_item_name(name, n - 8);
-    if (n < bl + 1 + 1 + 4 || _wcsnicmp(name, base, bl) || name[bl] != L'.' || _wcsicmp(name + n - 4, L".old"))
-        return 0;
-    for (d = bl + 1; d < n - 4; d++)
-        if (name[d] < L'0' || name[d] > L'9') return 0;
-    return d - (bl + 1) <= 10;   /* a DWORD tick count */
+        return (n - 8 == bl && !_wcsnicmp(name, base, bl)) || upd_item_name(name, n - 8, -1);
+    if (n < 7 || _wcsicmp(name + n - 4, L".old")) return 0;
+    /* <stem>.<1-10 digits>.old */
+    for (d = n - 4; d > 0 && name[d - 1] >= L'0' && name[d - 1] <= L'9'; d--) {}
+    if (d == n - 4 || n - 4 - d > 10 || d < 2 || name[d - 1] != L'.') return 0;
+    dot = d - 1;                               /* the stem is name[0..dot) */
+    if (dot == bl && !_wcsnicmp(name, base, bl)) return 1;
+    return upd_item_name(name, dot, UPDPLAN_WINDIVERT);
 }
 
-/* Removes what an update left in the exe's folder: the previous exe (moved
- * aside while it ran) and unfinished writes. Only our own exact names
- * (upd_leftover), each deleted through a handle that does not follow links.
- * Directories are skipped, so a squatter directory that a failed update
- * moved aside to "<name>.<n>.old" is left for the user. */
+/* Removes what an update left in the exe's folder: the previous exe and
+ * WinDivert files (moved aside while in use) and unfinished writes. Only
+ * our own exact names (upd_leftover), each deleted through a handle that
+ * does not follow links; one that is still in use (a driver image the
+ * kernel has not unloaded yet) stays for the next start. Directories are
+ * skipped, so a squatter directory that a failed update moved aside to
+ * "<name>.<n>.old" is left for the user. */
 void sys_update_cleanup(const wchar_t *running_exe) {
     wchar_t real[MAX_PATH * 2], pat[MAX_PATH], path[MAX_PATH], longp[MAX_PATH];
     const wchar_t *slash;

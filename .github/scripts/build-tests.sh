@@ -52,7 +52,7 @@ test_tcpdpi|tests/core/test_tcpdpi.c $CORE|-Isrc/engine/core
 test_udpdpi|tests/core/test_udpdpi.c $CORE|-Isrc/engine/core
 test_rawscope|tests/core/test_rawscope.c $CORE|-Isrc/engine/core
 xlate_test|tests/xlate_test.c src/engine/core/tcpdpi.c|-Isrc/engine/core
-upd_swap_test|tests/upd_swap_test.c src/app/updpkg.c|-DUPD_TEST -Isrc/app -Isrc/engine -Itests|-ladvapi32 -lshell32 -lole32 -luuid -lws2_32
+upd_swap_test|tests/upd_swap_test.c src/app/updpkg.c src/app/updplan.c|-DUPD_TEST -Isrc/app -Isrc/engine -Itests|-ladvapi32 -lshell32 -lole32 -luuid -lws2_32
 pieces_test|tests/pieces_test.c src/engine/core/tcpdpi.c src/engine/core/proto.c|-Isrc/engine/core|-
 policy_test|tests/policy_test.c src/engine/policy.c src/engine/core/udpdpi.c|-Isrc/engine -Isrc/engine/core|-
 desync_test|tests/desync_test.c src/engine/desync.c src/engine/core/tcpdpi.c src/engine/core/proto.c|-Isrc/engine -Isrc/engine/core|-
@@ -63,9 +63,10 @@ learn_test|tests/learn_test.c src/app/learn.c|-Isrc/app|-
 decide_test|tests/decide_test.c src/engine/decide.c src/engine/desync.c src/engine/policy.c $CORE|-Isrc/engine -Isrc/engine/core|-
 presets_test|tests/presets_test.c src/engine/engine_args.c src/engine/policy.c src/engine/filtercase.c src/engine/decide.c src/engine/desync.c $CORE|-Isrc/engine -Isrc/engine/core -Isrc/app -Itests
 engproc_test|tests/engproc_test.c|-Isrc/app -Isrc/engine|-ladvapi32
-pfcopy_test|tests/pfcopy_test.c src/app/updpkg.c|-DUPD_TEST -Isrc/app -Isrc/engine -Itests|-ladvapi32 -lshell32 -lole32 -luuid -lws2_32
+pfcopy_test|tests/pfcopy_test.c src/app/updpkg.c src/app/updplan.c|-DUPD_TEST -Isrc/app -Isrc/engine -Itests|-ladvapi32 -lshell32 -lole32 -luuid -lws2_32
 tray_test|tests/tray_test.c|-Isrc/app|-
 updplan_test|tests/updplan_test.c src/app/updplan.c src/app/updpkg.c|-Isrc/app|-
+upd_stage_test|tests/upd_stage_test.c src/app/updpkg.c src/app/updplan.c|-DUPD_TEST -Isrc/app -Isrc/engine -Itests|-ladvapi32 -lshell32 -lole32 -luuid -lws2_32
 "
 
 mkdir -p "$OUT"

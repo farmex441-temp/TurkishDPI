@@ -1,0 +1,406 @@
+/* MSVC: /DUPD_TEST /Isrc/app /Isrc/engine /Itests tests/upd_stage_test.c src/app/updpkg.c src/app/updplan.c advapi32.lib shell32.lib ole32.lib uuid.lib ws2_32.lib */
+/*
+ * TurkishDPI: the staged update (src/app/system.c) against real files - no
+ * elevation, no network. The stage folder is a plain folder under the
+ * current directory (sys_secure_dir needs admin: swapped for a stand-in, the
+ * UPD_TEST stage_secure switch); SHA-256 comes from the Windows CryptoAPI
+ * here (the app's own comes from bcrypt in windivert_dyn.c). The exe of the
+ * package is a minimal PE image with a version resource (as updpkg_test
+ * makes them), so the real package checks run (CPU, version == tag, newer).
+ *   - stage, then "is a verified update staged?" (tag), from memory and
+ *     after a "restart" (memory forgotten, the manifest on disk alone);
+ *   - any staged byte changed, a file missing, a file added, the manifest
+ *     changed under the copy in memory, a version not newer any more: not
+ *     staged, and the folder is emptied (fetched again later);
+ *   - install from the stage into a folder with a "running" exe; a staged
+ *     file changed before the install: nothing installed, stage emptied;
+ *   - recovery after -2: the staged exe put under the exe's name, also over
+ *     a squatter; impossible while the name is held without delete sharing.
+ *
+ *   gcc -DUPD_TEST -Isrc/app -Isrc/engine -Itests tests/upd_stage_test.c src/app/updpkg.c src/app/updplan.c \
+ *       -ladvapi32 -lshell32 -lole32 -luuid -lws2_32 -o upd_stage_test
+ */
+#include "system.c"   /* the code under test, with UPD_TEST hooks */
+#include <wincrypt.h>
+
+/* ---------- stand-ins for what system.c links against ---------- */
+int probe_tcp_connect_ms(unsigned long ip, unsigned short port, DWORD timeout_ms) {
+    (void)ip; (void)port; (void)timeout_ms;
+    return -2;
+}
+void sysdll_winhttp_tls(void *session) { (void)session; }
+sd_WinHttpOpen_t sd_WinHttpOpen;
+sd_WinHttpCloseHandle_t sd_WinHttpCloseHandle;
+sd_WinHttpConnect_t sd_WinHttpConnect;
+sd_WinHttpOpenRequest_t sd_WinHttpOpenRequest;
+sd_WinHttpQueryHeaders_t sd_WinHttpQueryHeaders;
+sd_WinHttpQueryOption_t sd_WinHttpQueryOption;
+sd_WinHttpReadData_t sd_WinHttpReadData;
+sd_WinHttpQueryDataAvailable_t sd_WinHttpQueryDataAvailable;
+sd_WinHttpReceiveResponse_t sd_WinHttpReceiveResponse;
+sd_WinHttpSendRequest_t sd_WinHttpSendRequest;
+sd_WinHttpSetOption_t sd_WinHttpSetOption;
+sd_WinHttpSetTimeouts_t sd_WinHttpSetTimeouts;
+int windivert_file_pinned(const wchar_t *name) { (void)name; return 0; }
+int windivert_handle_ok(HANDLE f, const wchar_t *name) { (void)f; (void)name; return 0; }
+void upd_test_hook(int step, const wchar_t *real, const wchar_t *base) { (void)step; (void)real; (void)base; }
+int sha256_mem(const void *data, size_t len, unsigned char out[32]) {
+    HCRYPTPROV p = 0;
+    HCRYPTHASH h = 0;
+    DWORD n = 32;
+    int ok = CryptAcquireContextW(&p, NULL, NULL, PROV_RSA_AES, CRYPT_VERIFYCONTEXT) &&
+             CryptCreateHash(p, CALG_SHA_256, 0, 0, &h) && CryptHashData(h, (const BYTE *)data, (DWORD)len, 0) &&
+             CryptGetHashParam(h, HP_HASHVAL, out, &n, 0) && n == 32;
+    if (h) CryptDestroyHash(h);
+    if (p) CryptReleaseContext(p, 0);
+    return ok;
+}
+
+/* ---------- helpers ---------- */
+static int fails, checks;
+static const char *g_case = "";
+#define EXPECT(c, what) do { checks++; if (!(c)) { printf("FAIL: %s: %s\n", g_case, what); fails++; } } while (0)
+
+static wchar_t g_root[MAX_PATH], g_stage[MAX_PATH], g_dir[MAX_PATH], g_exe[MAX_PATH];
+
+static int stub_secure(const wchar_t *dir, int users_read) {
+    (void)users_read;
+    CreateDirectoryW(dir, NULL);
+    return (GetFileAttributesW(dir) & FILE_ATTRIBUTE_DIRECTORY) != 0 && GetFileAttributesW(dir) != INVALID_FILE_ATTRIBUTES;
+}
+
+static void put32(unsigned char *p, uint32_t v) { p[0] = (unsigned char)v; p[1] = (unsigned char)(v >> 8); p[2] = (unsigned char)(v >> 16); p[3] = (unsigned char)(v >> 24); }
+static void put16(unsigned char *p, unsigned v) { p[0] = (unsigned char)v; p[1] = (unsigned char)(v >> 8); }
+
+/* A minimal PE image with RT_VERSION -> 1 -> 0x409 -> VS_VERSIONINFO of
+ * version (tests/updpkg_test.c's make_pe without the decoy). */
+#define PE_CAP 0x2000
+static size_t make_pe(unsigned char *b, int plus, uint64_t version) {
+    static const char key[] = "VS_VERSION_INFO";
+    const size_t rsrc_raw = 0x400, rsz = 0x58 + 92;
+    size_t s, r, v, opt_size = plus ? 0xF0 : 0xE0, dd = 0x58 + (plus ? 112 : 96);
+    memset(b, 0, PE_CAP);
+    b[0] = 'M'; b[1] = 'Z';
+    put32(b + 0x3C, 0x40);
+    memcpy(b + 0x40, "PE\0\0", 4);
+    put16(b + 0x44, plus ? 0x8664 : 0x14c);
+    put16(b + 0x46, 2);
+    put16(b + 0x54, (unsigned)opt_size);
+    put16(b + 0x58, plus ? 0x20b : 0x10b);
+    put32(b + dd - 4, 16);
+    put32(b + dd + 16, 0x3000);
+    put32(b + dd + 20, (uint32_t)rsz);
+    s = 0x58 + opt_size;
+    memcpy(b + s, ".text", 5);
+    put32(b + s + 8, 0x40); put32(b + s + 12, 0x1000); put32(b + s + 16, 0x40); put32(b + s + 20, 0x1A0);
+    s += 40;
+    memcpy(b + s, ".rsrc", 5);
+    put32(b + s + 8, (uint32_t)rsz); put32(b + s + 12, 0x3000); put32(b + s + 16, (uint32_t)rsz);
+    put32(b + s + 20, (uint32_t)rsrc_raw);
+    r = rsrc_raw;
+    put16(b + r + 14, 1);         put32(b + r + 0x10, 16);    put32(b + r + 0x14, 0x80000000u | 0x18);
+    put16(b + r + 0x18 + 14, 1);  put32(b + r + 0x28, 1);     put32(b + r + 0x2C, 0x80000000u | 0x30);
+    put16(b + r + 0x30 + 14, 1);  put32(b + r + 0x40, 0x409); put32(b + r + 0x44, 0x48);
+    put32(b + r + 0x48, 0x3000 + 0x58);
+    put32(b + r + 0x4C, 92);
+    v = r + 0x58;
+    put16(b + v, 92);
+    put16(b + v + 2, 52);
+    for (size_t i = 0; i < sizeof(key); i++) b[v + 6 + 2 * i] = (unsigned char)key[i];
+    put32(b + v + 40, 0xFEEF04BDu);
+    put32(b + v + 44, 0x10000);
+    put32(b + v + 48, (uint32_t)(version >> 32));
+    put32(b + v + 52, (uint32_t)version);
+    return v + 92;
+}
+
+static unsigned char g_pe[PE_CAP];
+static size_t g_pe_len;
+static unsigned char *g_data[UPD_NITEMS];
+static size_t g_len[UPD_NITEMS];
+
+static void package(uint64_t ver) {
+    static const char *dll = "WinDivert.dll of the release", *sys = "WinDivert64.sys of the release";
+#ifdef _WIN64
+    g_pe_len = make_pe(g_pe, 1, ver);
+#else
+    g_pe_len = make_pe(g_pe, 0, ver);
+#endif
+    memset(g_data, 0, sizeof(g_data));
+    memset(g_len, 0, sizeof(g_len));
+    g_data[0] = g_pe; g_len[0] = g_pe_len;
+    g_data[UPDPLAN_IDX_DLL] = (unsigned char *)dll; g_len[UPDPLAN_IDX_DLL] = strlen(dll);
+    g_data[UPDPLAN_IDX_SYS64] = (unsigned char *)sys; g_len[UPDPLAN_IDX_SYS64] = strlen(sys);
+    g_data[4] = (unsigned char *)"licence 9"; g_len[4] = 9;
+}
+
+static void rm_tree(const wchar_t *dir) {
+    wchar_t pat[MAX_PATH], p[MAX_PATH];
+    WIN32_FIND_DATAW fd;
+    HANDLE f;
+    path_join(pat, MAX_PATH, dir, L"*");
+    f = FindFirstFileW(pat, &fd);
+    if (f != INVALID_HANDLE_VALUE) {
+        do {
+            if (!wcscmp(fd.cFileName, L".") || !wcscmp(fd.cFileName, L"..")) continue;
+            path_join(p, MAX_PATH, dir, fd.cFileName);
+            SetFileAttributesW(p, FILE_ATTRIBUTE_NORMAL);
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) rm_tree(p);
+            else DeleteFileW(p);
+        } while (FindNextFileW(f, &fd));
+        FindClose(f);
+    }
+    RemoveDirectoryW(dir);
+}
+
+static int count_in(const wchar_t *dir) {
+    wchar_t pat[MAX_PATH];
+    WIN32_FIND_DATAW fd;
+    HANDLE f;
+    int n = 0;
+    path_join(pat, MAX_PATH, dir, L"*");
+    f = FindFirstFileW(pat, &fd);
+    if (f == INVALID_HANDLE_VALUE) return 0;
+    do if (wcscmp(fd.cFileName, L".") && wcscmp(fd.cFileName, L"..")) n++; while (FindNextFileW(f, &fd));
+    FindClose(f);
+    return n;
+}
+
+static void write_at(const wchar_t *dir, const wchar_t *name, const void *b, size_t n) {
+    wchar_t p[MAX_PATH];
+    DWORD w;
+    HANDLE h;
+    path_join(p, MAX_PATH, dir, name);
+    h = CreateFileW(p, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) { printf("cannot write %ls\n", p); exit(2); }
+    WriteFile(h, b, (DWORD)n, &w, NULL);
+    CloseHandle(h);
+}
+
+/* 1 if dir\name holds exactly b[0..n) */
+static int holds(const wchar_t *dir, const wchar_t *name, const void *b, size_t n) {
+    wchar_t p[MAX_PATH];
+    unsigned char buf[PE_CAP + 16];
+    DWORD got = 0;
+    HANDLE h;
+    path_join(p, MAX_PATH, dir, name);
+    h = CreateFileW(p, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, 0, NULL);
+    if (h == INVALID_HANDLE_VALUE) return 0;
+    ReadFile(h, buf, sizeof(buf), &got, NULL);
+    CloseHandle(h);
+    return got == n && !memcmp(buf, b, n);
+}
+
+static int stage(const char *tag) {
+    const char *why = "";
+    int ok = stage_write(g_stage, tag, g_data, g_len, &why);
+    if (!ok) printf("  stage_write: %s\n", why);
+    return ok;
+}
+
+static int staged_tag_is(const wchar_t *want) {
+    wchar_t tag[32];
+    int r = sys_update_staged(g_stage, tag, 32);
+    return want ? r == 1 && !wcscmp(tag, want) : r == 0 && tag[0] == 0;
+}
+
+/* a folder with a "running" exe and the old WinDivert files; its lock */
+static HANDLE exe_folder(const char *name) {
+    wchar_t w[64];
+    HANDLE h;
+    MultiByteToWideChar(CP_UTF8, 0, name, -1, w, 64);
+    path_join(g_dir, MAX_PATH, g_root, w);
+    rm_tree(g_dir);
+    CreateDirectoryW(g_dir, NULL);
+    write_at(g_dir, L"TurkishDPI.exe", "MZ running exe", 14);
+    write_at(g_dir, L"WinDivert.dll", "old dll", 7);
+    write_at(g_dir, L"WinDivert64.sys", "old sys", 7);
+    path_join(g_exe, MAX_PATH, g_dir, L"TurkishDPI.exe");
+    h = CreateFileW(g_exe, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    if (h == INVALID_HANDLE_VALUE) exit(2);
+    return h;
+}
+
+int main(void) {
+    const uint64_t V999 = 0x0009000900090000ull;
+    DWORD n = GetCurrentDirectoryW(MAX_PATH, g_root);
+    if (!n || n >= MAX_PATH - 40) return 2;
+    wcscat(g_root, L"\\upd_stage_test");
+    rm_tree(g_root);
+    CreateDirectoryW(g_root, NULL);
+    path_join(g_stage, MAX_PATH, g_root, L"update");
+    stage_secure = stub_secure;
+    installed_this_ver = (uint64_t)2 << 48;        /* "this build" is 2.0.0 */
+
+    g_case = "nothing staged";
+    EXPECT(staged_tag_is(NULL), "no folder: nothing");
+    CreateDirectoryW(g_stage, NULL);
+    EXPECT(staged_tag_is(NULL), "empty folder: nothing");
+
+    g_case = "stage and find";
+    package(V999);
+    write_at(g_stage, L"leftover.bin", "x", 1);
+    EXPECT(stage("v9.9.9"), "staged");
+    EXPECT(count_in(g_stage) == 5, "exe, two WinDivert files, a licence, the manifest - and nothing else");
+    EXPECT(holds(g_stage, L"TurkishDPI.exe", g_pe, g_pe_len), "the exe staged byte for byte");
+    EXPECT(staged_tag_is(L"v9.9.9"), "found from memory + disk");
+    stage_mem_set(NULL);                             /* "restart": the manifest alone */
+    EXPECT(staged_tag_is(L"v9.9.9"), "found after a restart");
+
+    g_case = "a staged byte changed";
+    {
+        unsigned char bad[PE_CAP];
+        memcpy(bad, g_pe, g_pe_len);
+        bad[g_pe_len - 1] ^= 1;
+        write_at(g_stage, L"TurkishDPI.exe", bad, g_pe_len);
+        EXPECT(staged_tag_is(NULL), "not staged");
+        EXPECT(count_in(g_stage) == 0, "stage emptied");
+    }
+
+    g_case = "a staged file missing";
+    EXPECT(stage("v9.9.9"), "staged");
+    {
+        wchar_t p[MAX_PATH];
+        path_join(p, MAX_PATH, g_stage, L"WinDivert64.sys");
+        DeleteFileW(p);
+    }
+    EXPECT(staged_tag_is(NULL) && count_in(g_stage) == 0, "not staged, emptied");
+
+    g_case = "a file added next to the staged ones";
+    EXPECT(stage("v9.9.9"), "staged");
+    write_at(g_stage, L"evil.dll", "x", 1);
+    EXPECT(staged_tag_is(L"v9.9.9"), "still the staged update (the extra file is never read)");
+
+    g_case = "manifest changed under the copy in memory";
+    EXPECT(stage("v9.9.9"), "staged");
+    {   /* a consistent set for another version, written behind our back */
+        unsigned char pe2[PE_CAP];
+        updplan_manifest_t m;
+        char txt[UPDPLAN_MANIFEST_MAX];
+        size_t tl;
+        size_t l2;
+#ifdef _WIN64
+        l2 = make_pe(pe2, 1, 0x0009000900080000ull);
+#else
+        l2 = make_pe(pe2, 0, 0x0009000900080000ull);
+#endif
+        write_at(g_stage, L"TurkishDPI.exe", pe2, l2);
+        memset(&m, 0, sizeof(m));
+        strcpy(m.tag, "v9.9.8");
+        m.have[0] = 1; m.size[0] = (uint32_t)l2; sha256_mem(pe2, l2, m.sha[0]);
+        tl = updplan_manifest_write(&m, txt, sizeof(txt));
+        write_at(g_stage, L"staged.txt", txt, tl);
+        EXPECT(staged_tag_is(NULL), "refused while this process remembers another manifest");
+        EXPECT(count_in(g_stage) == 0, "emptied");
+    }
+
+    g_case = "not newer than this build any more";
+    EXPECT(stage("v9.9.9"), "staged");
+    installed_this_ver = V999;
+    EXPECT(staged_tag_is(NULL) && count_in(g_stage) == 0, "a staged update of this very version is removed");
+    installed_this_ver = (uint64_t)2 << 48;
+
+    g_case = "exe version differs from the tag";
+    EXPECT(stage("v9.9.8"), "staged (stage_write itself checks nothing)");
+    EXPECT(staged_tag_is(NULL), "but it is not a valid staged update");
+
+    g_case = "stage folder is a file";
+    {
+        wchar_t keep[MAX_PATH];
+        const char *why = "";
+        wcscpy(keep, g_stage);
+        path_join(g_stage, MAX_PATH, g_root, L"afile");
+        write_at(g_root, L"afile", "x", 1);
+        EXPECT(!stage_write(g_stage, "v9.9.9", g_data, g_len, &why), "refused");
+        wcscpy(g_stage, keep);
+    }
+
+    /* ---- install from the stage ---- */
+    g_case = "install from the stage";
+    {
+        HANDLE self = exe_folder("app1");
+        upd_txn_t *txn = NULL;
+        int busy = 0, rc;
+        const char *why = "";
+        EXPECT(stage("v9.9.9"), "staged");
+        rc = sys_update_install_staged(g_stage, (void **)&self, g_exe, &txn, &busy, &why);
+        EXPECT(rc == 1 && txn, why);
+        EXPECT(holds(g_dir, L"TurkishDPI.exe", g_pe, g_pe_len), "the staged exe installed");
+        EXPECT(holds(g_dir, L"WinDivert.dll", g_data[1], g_len[1]) &&
+               holds(g_dir, L"WinDivert64.sys", g_data[2], g_len[2]), "the staged WinDivert files installed");
+        if (txn) sys_update_commit(txn);
+        EXPECT(holds(g_dir, L"LICENSE", "licence 9", 9), "texts at commit");
+        sys_update_unstage(g_stage);
+        EXPECT(count_in(g_stage) == 0, "unstaged");
+        rm_tree(g_dir);
+    }
+
+    g_case = "a staged file changed before the install";
+    {
+        HANDLE self = exe_folder("app2");
+        upd_txn_t *txn = NULL;
+        int busy = 0, rc;
+        const char *why = "";
+        EXPECT(stage("v9.9.9"), "staged");
+        write_at(g_stage, L"WinDivert.dll", "planted dll", 11);
+        rc = sys_update_install_staged(g_stage, (void **)&self, g_exe, &txn, &busy, &why);
+        EXPECT(rc == 0 && !txn, "nothing installed");
+        EXPECT(holds(g_dir, L"TurkishDPI.exe", "MZ running exe", 14) && holds(g_dir, L"WinDivert.dll", "old dll", 7),
+               "the folder untouched");
+        EXPECT(count_in(g_stage) == 0, "stage emptied (fetched again later)");
+        EXPECT(self != INVALID_HANDLE_VALUE, "running exe still locked");
+        CloseHandle(self);
+        rm_tree(g_dir);
+    }
+
+    /* ---- recovery after -2 ---- */
+    g_case = "recover: the exe's name is empty";
+    {
+        HANDLE self = exe_folder("app3"), lock = INVALID_HANDLE_VALUE;
+        wchar_t aside[MAX_PATH];
+        const char *why = "";
+        EXPECT(stage("v9.9.9"), "staged");
+        CloseHandle(self);
+        path_join(aside, MAX_PATH, g_dir, L"TurkishDPI.exe.5.old");
+        MoveFileExW(g_exe, aside, 0);                  /* where -2 leaves the old exe */
+        EXPECT(sys_update_recover(g_stage, g_exe, (void **)&lock, &why) == 1, why);
+        EXPECT(holds(g_dir, L"TurkishDPI.exe", g_pe, g_pe_len), "the staged exe is in place");
+        EXPECT(holds(g_dir, L"WinDivert64.sys", g_data[2], g_len[2]), "and the staged driver");
+        {
+            HANDLE w = CreateFileW(g_exe, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                   NULL, OPEN_EXISTING, 0, NULL);
+            EXPECT(lock != INVALID_HANDLE_VALUE && w == INVALID_HANDLE_VALUE, "locked against writes");
+            if (w != INVALID_HANDLE_VALUE) CloseHandle(w);
+        }
+        if (lock != INVALID_HANDLE_VALUE) CloseHandle(lock);
+        rm_tree(g_dir);
+    }
+    g_case = "recover: over a squatter";
+    {
+        HANDLE self = exe_folder("app4"), lock = INVALID_HANDLE_VALUE;
+        const char *why = "";
+        CloseHandle(self);
+        write_at(g_dir, L"TurkishDPI.exe", "squatter", 8);
+        EXPECT(sys_update_recover(g_stage, g_exe, (void **)&lock, &why) == 1, why);
+        EXPECT(holds(g_dir, L"TurkishDPI.exe", g_pe, g_pe_len), "the staged exe replaced the squatter");
+        if (lock != INVALID_HANDLE_VALUE) CloseHandle(lock);
+        rm_tree(g_dir);
+    }
+    g_case = "recover: the name held without delete sharing";
+    {
+        HANDLE self = exe_folder("app5"), lock = INVALID_HANDLE_VALUE, held;
+        const char *why = "";
+        CloseHandle(self);
+        held = CreateFileW(g_exe, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+        EXPECT(sys_update_recover(g_stage, g_exe, (void **)&lock, &why) == 0 && lock == INVALID_HANDLE_VALUE,
+               "impossible: reported");
+        EXPECT(holds(g_dir, L"TurkishDPI.exe", "MZ running exe", 14), "the held file untouched");
+        CloseHandle(held);
+        rm_tree(g_dir);
+    }
+
+    rm_tree(g_root);
+    g_case = "";
+    printf("upd_stage_test: %d checks, %d failures\n", checks, fails);
+    return fails != 0;
+}
