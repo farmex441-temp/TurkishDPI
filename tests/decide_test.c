@@ -677,6 +677,143 @@ static void test_tlsrec_deep(void) {
     }
 }
 
+/* ---------- 6c. tlsrec: retransmissions from the start, FIN resends, SACK
+ * surgery, large-send checksums, a full table (2.1.0 review) ---------- */
+/* hello_pay[0..500) split as the first test does; returns rec1; grown[] the stream */
+static int split500(uint8_t *hello_pay, uint8_t *grown, spec *s) {
+    int len, glen = 0;
+    setup(0, RAW_SPLIT_ON, RAW_DESYNC_FAKE, 0, 1, 4, 1);
+    *s = out_spec(0);
+    hello(hello_pay, 500, "discord.com");
+    len = mk(s, hello_pay, 500);
+    fix4(pkt, len);
+    if (run_ck(1, len, 1000, DECIDE_CK_TCP, &(decide_result){ 0 }) != DECIDE_SEND || !out.grew) return 0;
+    for (int i = 1; i < out.n; i++) {
+        memcpy(grown + glen, out.pkt[i] + 40, (size_t)(out.len[i] - 40));
+        glen += out.len[i] - 40;
+    }
+    return glen == 505 ? out.len[1] - 40 : 0;
+}
+
+/* The wire bytes of out (real pieces) must be grown[off..off+n) from seq S+off, contiguous. */
+static int wire_is(const uint8_t *grown, uint32_t S, int fin_expected, int *bytes) {
+    static uint8_t wire[1600];
+    int cat = 0, ok = 1;
+    uint32_t first = 0;
+    for (int i = 0; i < out.n; i++) {
+        int pl = out.len[i] - 40;
+        if (out.fake[i]) continue;
+        if (!cat) first = rd32(out.pkt[i] + 24);
+        ok &= rd32(out.pkt[i] + 24) == first + (uint32_t)cat && csum_ok4(out.pkt[i], out.len[i]);
+        ok &= (out.pkt[i][33] & 0x01) == ((fin_expected && i == out.n - 1) ? 1 : 0);
+        memcpy(wire + cat, out.pkt[i] + 40, (size_t)pl);
+        cat += pl;
+    }
+    *bytes = cat;
+    return ok && !memcmp(wire, grown + (first - S), (size_t)cat);
+}
+
+static void test_tlsrec_review(void) {
+    static uint8_t hello_pay[600], grown[700];
+    decide_result r;
+    spec s;
+    int rec1 = split500(hello_pay, grown, &s), len, bad = 0;
+    uint32_t S = s.seq, P;
+    CHECK(rec1 > 5);
+    P = S + (uint32_t)rec1;
+    /* the hello again from its start, every length from 1 byte to the whole
+     * (repacketised: shorter, ending before the name): the server always gets
+     * the grown bytes at their wire positions, never a non-grown cut */
+    for (int n = 1; n <= 500; n++) {
+        int got = 0, v;
+        len = mk(&s, hello_pay, n);
+        fix4(pkt, len);
+        v = run_ck(1, len, 1100 + (uint64_t)n, DECIDE_CK_TCP, &r);
+        if (v == DECIDE_SEND) {
+            int ok = wire_is(grown, S, 0, &got) && got == n + (S + (uint32_t)n > P ? 5 : 0);
+            if (n == 500) ok &= out.grew;                         /* the same segment: split again */
+            if (!ok) { if (bad < 5) printf("  hello again, %d bytes: wrong on the wire (%d)\n", n, got); bad++; }
+        } else {
+            /* in place (only record 1's length field) or nothing to change */
+            int ok = (v == DECIDE_REWRITE || v == DECIDE_PASS) && !memcmp(pkt + 40, grown, (size_t)n) &&
+                     rd32(pkt + 24) == S && csum_ok4(pkt, len) && S + (uint32_t)n <= P;
+            if (!ok) { if (bad < 5) printf("  hello again, %d bytes: verdict %d\n", n, v); bad++; }
+        }
+    }
+    CHECK(bad == 0);
+    /* a resend carrying FIN from inside the hello: rebuilt, the FIN on the last piece */
+    for (int from = 0; from < 500; from += 37) {          /* from 0: the whole hello with FIN */
+        int got = 0;
+        rec1 = split500(hello_pay, grown, &s);
+        s.seq = S + (uint32_t)from; s.flags = 0x19;
+        len = mk(&s, hello_pay + from, 500 - from);
+        fix4(pkt, len);
+        CHECK(run_ck(1, len, 1200, DECIDE_CK_TCP, &r) == DECIDE_SEND || S + (uint32_t)from > P);
+        if (S + (uint32_t)from <= P) CHECK(wire_is(grown, S, 1, &got) && got == 505 - from);
+        else CHECK(rd32(pkt + 24) == S + (uint32_t)from + 5 && (pkt[33] & 1));
+        s.flags = 0x18;
+    }
+    /* SACK surgery at decide level: blocks inside the inserted bytes removed,
+     * the option shrunk, NOPs after, the rest mapped */
+    {
+        spec a = in_spec(0, 0x10);
+        uint8_t opt[36] = { 1, 1, 5, 34 }, want[36] = { 1, 1, 5, 18 };
+        rec1 = split500(hello_pay, grown, &s);
+        wr32(opt + 4, P + 1); wr32(opt + 8, P + 4);               /* only inserted bytes */
+        wr32(opt + 12, P + 10); wr32(opt + 16, P + 20);
+        wr32(opt + 20, P); wr32(opt + 24, P + 5);                  /* exactly the inserted bytes */
+        wr32(opt + 28, S + 600); wr32(opt + 32, S + 700);
+        wr32(want + 4, P + 5); wr32(want + 8, P + 15);
+        wr32(want + 12, S + 595); wr32(want + 16, S + 695);
+        memset(want + 20, 1, 16);
+        a.ack = P;
+        len = mk_opt(&a, opt, 36, NULL, 0);
+        fix4(pkt, len);
+        CHECK(run_ck(0, len, 1300, DECIDE_CK_TCP, &r) == DECIDE_REWRITE && !memcmp(pkt + 40, want, 36) && csum_ok4(pkt, len));
+        /* every block inside: the whole option NOPs */
+        memset(opt + 12, 0, 24); opt[3] = 10;
+        len = mk_opt(&a, opt, 12, NULL, 0);
+        CHECK(run_ck(0, len, 1301, DECIDE_CK_TCP, &r) == DECIDE_REWRITE && pkt[40] == 1 && pkt[41] == 1 &&
+              pkt[42] == 1 && pkt[43] == 1 && pkt[44] == 1 && pkt[51] == 1);
+    }
+    /* a large-send segment (larger than one wire packet, or its IP length
+     * field differs) captured with the checksum flag set: the field may be a
+     * seed, so it is not updated - the flag is cleared for the driver */
+    {
+        static uint8_t data[3000];
+        rec1 = split500(hello_pay, grown, &s);
+        s.seq = S + 500;
+        len = mk(&s, data, 3000);
+        wr16(pkt + 36, 0x1234);
+        CHECK(run_ck(1, len, 1400, DECIDE_CK_TCP, &r) == DECIDE_REWRITE && r.recompute && rd32(pkt + 24) == S + 505 &&
+              pkt[36] == 0x12 && pkt[37] == 0x34);
+        len = mk(&s, data, 100);
+        wr16(pkt + 2, 0);                                          /* the large-send 0 */
+        wr16(pkt + 36, 0x1234);
+        CHECK(run_ck(1, len, 1401, DECIDE_CK_TCP, &r) == DECIDE_REWRITE && r.recompute && pkt[36] == 0x12);
+        len = mk(&s, data, 100);                                   /* an ordinary one: incremental */
+        fix4(pkt, len);
+        CHECK(run_ck(1, len, 1402, DECIDE_CK_TCP, &r) == DECIDE_REWRITE && !r.recompute && csum_ok4(pkt, len));
+        len = mk(&s, data, 100);                                   /* flag clear: left, no extra request */
+        wr16(pkt + 36, 0x1234);
+        CHECK(run_ck(1, len, 1403, 0, &r) == DECIDE_REWRITE && !r.recompute && pkt[36] == 0x12);
+    }
+    /* a full table: the ClientHello says so (xfull), a later one with room does not */
+    {
+        spec n4 = out_spec(0);
+        setup(0, RAW_SPLIT_ON, RAW_DESYNC_FAKE, 0, 1, 4, 1);
+        for (uint32_t i = 0; i < TCPDPI_XLATE_CAP; i++) tcpdpi_xlate_begin(0x0a000000u + i, rd32(REM4), 1, 443, 1, 5, 2000);
+        n4.sport = 41001;
+        len = mk(&n4, hello_pay, 500);
+        CHECK(run_ck(1, len, 2001, DECIDE_CK_TCP, &r) == DECIDE_SEND && r.xfull && !out.grew);
+        /* half an hour later the entry silent longest gives way */
+        n4.sport = 41002;
+        len = mk(&n4, hello_pay, 500);
+        CHECK(run_ck(1, len, 2002 + TCPDPI_XLATE_EVICT_MS, DECIDE_CK_TCP, &r) == DECIDE_SEND && !r.xfull && out.grew);
+        CHECK(tcpdpi_xlate_evicted() == 1 && tcpdpi_xlate_refused() == 1);
+    }
+}
+
 /* ---------- 7. decoy-hurt watch: IPv4 / IPv6 parity ---------- */
 static void test_hurt(void) {
     uint8_t pay[300];
@@ -937,6 +1074,7 @@ int main(void) {
     test_udp();
     test_tlsrec();
     test_tlsrec_deep();
+    test_tlsrec_review();
     test_hurt();
     test_guards();
     test_large();
