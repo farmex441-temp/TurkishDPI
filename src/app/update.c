@@ -162,6 +162,14 @@ static void check_and_stage(int user, int install_after) {
     if (r < 0) {
         g_fails++;
         log_line("update: check failed (%d in a row)", g_fails);
+        /* a staged update stays offered: the check does not matter for it */
+        if (g_staged_tick && !install_after) {
+            if (user) {
+                wchar_t tag[32];
+                if (sys_update_staged(g_stage_dir, tag, 32)) ui_ready(tag);
+            }
+            return;
+        }
         if (updplan_show_failure(user || install_after, g_fails))
             ui_failed(NULL, L"Güncellemeler denetlenemedi");
         return;
@@ -170,9 +178,14 @@ static void check_and_stage(int user, int install_after) {
     g_ui.update_checked = (long long)now;
     LeaveCriticalSection(&g_lock);
     if (r == 0) {
+        int stale;
         g_fails = 0;
         log_line("update: up to date");
-        if (user || install_after) ui_update_clear();
+        EnterCriticalSection(&g_lock);
+        stale = g_ui.update_state == UPD_UI_FAILED || g_ui.update_state == UPD_UI_BUSY;
+        LeaveCriticalSection(&g_lock);
+        /* nothing newer: an old failure or "checking" line goes */
+        if (user || install_after || stale) ui_update_clear();
         else ui_refresh();
         return;
     }
@@ -342,6 +355,10 @@ static int hand_over(upd_txn_t *txn, const wchar_t *tag, int quiet, int paused) 
     started = handover_start(g_exe, args, TURKISHDPI_VERSION_A, (HANDLE)sys_update_txn_lock(txn), &h);
     engine_spawn_unlock();
     if (started) {
+        /* after a click the new window may come to the front (we may: the
+         * user just acted in ours); after an automatic install it stays in
+         * the tray */
+        if (!quiet) AllowSetForegroundWindow(h.pid);
         log_line("update: %s started (pid %lu), waiting for its confirmation", tag_a, (unsigned long)h.pid);
         r = handover_wait(&h, HANDOVER_WAIT_MS);
     } else {

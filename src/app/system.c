@@ -2098,6 +2098,12 @@ int sys_update_rollback(upd_txn_t *t, void **self_exe, const char **why) {
  */
 #define STAGE_MANIFEST L"staged.txt"
 static SRWLOCK g_stage_lock = SRWLOCK_INIT;
+/* The stage folder's files: the update thread writes them while the
+ * controller may be reading them for an install. Held around every write,
+ * read and clear of the folder (never around a download); not re-entrant. */
+static SRWLOCK g_stage_files = SRWLOCK_INIT;
+#define STAGE_FILES_LOCK()   AcquireSRWLockExclusive(&g_stage_files)
+#define STAGE_FILES_UNLOCK() ReleaseSRWLockExclusive(&g_stage_files)
 static updplan_manifest_t g_stage_mem;
 static int g_stage_mem_valid;
 
@@ -2172,11 +2178,14 @@ static int stage_mem_agrees(const updplan_manifest_t *m) {
 void sys_update_unstage(const wchar_t *stage_dir) {
     wchar_t real[MAX_PATH * 2];
     HANDLE dirh;
+    STAGE_FILES_LOCK();
     stage_mem_set(NULL);
     dirh = open_dir_real(stage_dir, real, MAX_PATH * 2);
-    if (dirh == INVALID_HANDLE_VALUE) return;
-    stage_clear(real);
-    CloseHandle(dirh);
+    if (dirh != INVALID_HANDLE_VALUE) {
+        stage_clear(real);
+        CloseHandle(dirh);
+    }
+    STAGE_FILES_UNLOCK();
 }
 
 /*
@@ -2323,7 +2332,11 @@ int sys_update_stage(const wchar_t *tag_w, const wchar_t *stage_dir, const char 
         *why = "bad tag";
         return 0;
     }
-    if (upd_fetch(tag, data, dlen, why)) ok = stage_write(stage_dir, tag, data, dlen, why);
+    if (upd_fetch(tag, data, dlen, why)) {
+        STAGE_FILES_LOCK();
+        ok = stage_write(stage_dir, tag, data, dlen, why);
+        STAGE_FILES_UNLOCK();
+    }
     for (size_t i = 0; i < UPD_NITEMS; i++) free(data[i]);
     return ok;
 }
@@ -2341,8 +2354,12 @@ int sys_update_staged(const wchar_t *stage_dir, wchar_t *tag_out, size_t cap) {
         DWORD a = GetFileAttributesW(stage_dir);
         if (a == INVALID_FILE_ATTRIBUTES) { stage_mem_set(NULL); return 0; }
     }
-    if (!STAGE_SECURE(stage_dir)) return 0;
-    if ((dirh = open_dir_real(stage_dir, real, MAX_PATH * 2)) == INVALID_HANDLE_VALUE) return 0;
+    STAGE_FILES_LOCK();
+    if (!STAGE_SECURE(stage_dir) ||
+        (dirh = open_dir_real(stage_dir, real, MAX_PATH * 2)) == INVALID_HANDLE_VALUE) {
+        STAGE_FILES_UNLOCK();
+        return 0;
+    }
     if (stage_read(real, &m, data, dlen, &why)) {
         ok = package_ok(m.tag, data, dlen, &why) && cap > 0 &&
              MultiByteToWideChar(CP_UTF8, 0, m.tag, -1, tag_out, (int)cap) > 0;
@@ -2355,6 +2372,7 @@ int sys_update_staged(const wchar_t *stage_dir, wchar_t *tag_out, size_t cap) {
         if (cap) tag_out[0] = 0;
     }
     CloseHandle(dirh);
+    STAGE_FILES_UNLOCK();
     return ok;
 }
 
@@ -2369,20 +2387,23 @@ int sys_update_install_staged(const wchar_t *stage_dir, void **self_exe, const w
     *txn = NULL;
     *busy = 0;
     *why = "";
-    if (!STAGE_SECURE(stage_dir)) { *why = "stage folder not secure"; return 0; }
-    if ((dirh = open_dir_real(stage_dir, real, MAX_PATH * 2)) == INVALID_HANDLE_VALUE) { *why = "no staged update"; return 0; }
-    if (!stage_read(real, &m, data, dlen, why)) {
+    STAGE_FILES_LOCK();
+    if (!STAGE_SECURE(stage_dir)) { STAGE_FILES_UNLOCK(); *why = "stage folder not secure"; return 0; }
+    if ((dirh = open_dir_real(stage_dir, real, MAX_PATH * 2)) == INVALID_HANDLE_VALUE) {
+        STAGE_FILES_UNLOCK();
+        *why = "no staged update";
+        return 0;
+    }
+    if (!stage_read(real, &m, data, dlen, why) || !package_ok(m.tag, data, dlen, why)) {
+        for (int i = 0; i < UPD_NITEMS; i++) { free(data[i]); data[i] = NULL; }
         stage_clear(real);                    /* fetched again by the next check */
         stage_mem_set(NULL);
         CloseHandle(dirh);
+        STAGE_FILES_UNLOCK();
         return 0;
     }
     CloseHandle(dirh);
-    if (!package_ok(m.tag, data, dlen, why)) {
-        for (int i = 0; i < UPD_NITEMS; i++) free(data[i]);
-        sys_update_unstage(stage_dir);
-        return 0;
-    }
+    STAGE_FILES_UNLOCK();                     /* the files are in memory now */
     /* takes the buffers over */
     rc = upd_install_files((HANDLE *)self_exe, running_exe, data, dlen, txn, busy, why);
     return rc;
@@ -2408,9 +2429,17 @@ int sys_update_recover(const wchar_t *stage_dir, const wchar_t *running_exe, voi
     memset(&nfi, 0, sizeof(nfi));
     *lock_out = INVALID_HANDLE_VALUE;
     *why = "";
-    if ((sdir = open_dir_real(stage_dir, sreal, MAX_PATH * 2)) == INVALID_HANDLE_VALUE) { *why = "no staged update"; return 0; }
-    if (!stage_read(sreal, &m, data, dlen, why)) { CloseHandle(sdir); return 0; }
+    STAGE_FILES_LOCK();
+    if ((sdir = open_dir_real(stage_dir, sreal, MAX_PATH * 2)) == INVALID_HANDLE_VALUE) {
+        STAGE_FILES_UNLOCK();
+        *why = "no staged update";
+        return 0;
+    }
+    ok = stage_read(sreal, &m, data, dlen, why);
     CloseHandle(sdir);
+    STAGE_FILES_UNLOCK();
+    if (!ok) return 0;
+    ok = 0;
     if (!GetLongPathNameW(running_exe, longp, MAX_PATH) && !GetFullPathNameW(running_exe, MAX_PATH, longp, NULL)) {
         *why = "exe path";
         goto out_free;
