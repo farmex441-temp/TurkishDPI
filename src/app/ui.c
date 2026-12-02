@@ -284,7 +284,9 @@ static int g_page = PG_STATUS;
 
 enum { IDM_AUTO = 1000, IDM_AUTOSTART, IDM_PAYMENT, IDM_LOG, IDM_INI, IDM_GITHUB,
        IDM_EXIT, IDM_SHOW, IDM_PAUSE, IDM_RESCAN, IDM_UNINSTALL, IDM_AVHELP, IDM_PROXY,
-       IDM_UPDATE, IDM_PRESET = 1100 };
+       IDM_DOWNLOAD_PAGE /* wrong WinDivert files (driver error 193/1006): the download page */,
+       IDM_CHECK_UPDATE /* "Güncellemeleri denetle": ask GitHub now (no browser) */,
+       IDM_PRESET = 1100 };
 
 #define BASE_W 400
 #define BASE_H 520
@@ -298,7 +300,7 @@ enum { K_TAB, K_RING, K_PRIMARY, K_SECONDARY, K_SMALL, K_LINK, K_TOGGLE, K_BANNE
 enum { ID_TAB0 = 200, ID_TAB1, ID_TAB2, ID_POWER, ID_ACTION, ID_BANNER, ID_PAYLINE,
        ID_CHANGE, ID_RESCAN, ID_TEST,
        ID_T_AUTO, ID_T_START, ID_T_PAY, ID_L_LOG, ID_L_INI, ID_L_AV, ID_L_GH,
-       ID_UNINSTALL, ID_EXIT };
+       ID_UNINSTALL, ID_EXIT, ID_T_UPD };
 
 typedef struct {
     int id, page, kind;
@@ -321,18 +323,20 @@ static ctl_t g_ctl[] = {
     { ID_T_AUTO,    PG_SETTINGS, K_TOGGLE,     24,  60, 352, 56, NULL },
     { ID_T_START,   PG_SETTINGS, K_TOGGLE,     24, 116, 352, 56, NULL },
     { ID_T_PAY,     PG_SETTINGS, K_TOGGLE,     24, 172, 352, 56, NULL },
-    { ID_L_LOG,     PG_SETTINGS, K_LINK,       24, 248, 172, 32, NULL },
-    { ID_L_INI,     PG_SETTINGS, K_LINK,      204, 248, 172, 32, NULL },
-    { ID_L_AV,      PG_SETTINGS, K_LINK,       24, 282, 172, 32, NULL },
-    { ID_L_GH,      PG_SETTINGS, K_LINK,      204, 282, 172, 32, NULL },
-    { ID_UNINSTALL, PG_SETTINGS, K_DANGER,     24, 452, 180, 36, NULL },
-    { ID_EXIT,      PG_SETTINGS, K_SECONDARY, 276, 452, 100, 36, NULL },
+    { ID_T_UPD,     PG_SETTINGS, K_TOGGLE,     24, 228, 352, 56, NULL },
+    { ID_L_LOG,     PG_SETTINGS, K_LINK,       24, 294, 172, 32, NULL },
+    { ID_L_INI,     PG_SETTINGS, K_LINK,      204, 294, 172, 32, NULL },
+    { ID_L_AV,      PG_SETTINGS, K_LINK,       24, 326, 172, 32, NULL },
+    { ID_L_GH,      PG_SETTINGS, K_LINK,      204, 326, 172, 32, NULL },
+    { ID_UNINSTALL, PG_SETTINGS, K_DANGER,     24, 474, 180, 36, NULL },
+    { ID_EXIT,      PG_SETTINGS, K_SECONDARY, 276, 474, 100, 36, NULL },
 };
 #define NCTL ((int)(sizeof(g_ctl) / sizeof(g_ctl[0])))
 static int g_quiet[NCTL];             /* btn_proc: nesting depth of a quiet call per control */
 static int g_quiet_on[NCTL];          /* btn_proc: redraw was switched off by the outermost call */
 
 static const wchar_t *toggle_title(int id);
+static void update_line(const ui_state_t *st, wchar_t *out, int n);
 
 static ctl_t *ctl(int id) {
     for (int i = 0; i < NCTL; i++)
@@ -414,7 +418,7 @@ static LRESULT CALLBACK a11y_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
 #define TIMER_PEND 3
 #define TIMER_PV 4        /* --ui-preview mock controller */
 typedef struct { int on, want; DWORD since; unsigned ticket; } pend_t;
-static pend_t g_pend_update, g_pend_start, g_pend_auto;
+static pend_t g_pend_update, g_pend_start, g_pend_auto, g_pend_upd;
 static unsigned g_done0;           /* cmd_done when the window was created */
 static int g_done0_set, g_cmd_moved;
 
@@ -461,11 +465,11 @@ static void snapshot(ui_state_t *st) {
     EnterCriticalSection(&g_lock);
     *st = g_ui;
     LeaveCriticalSection(&g_lock);
-    if (g_pend_update.on) {   /* "Güncelle" clicked: show "Güncelleniyor" until the controller says so */
-        if (st->update_state != 0 || !st->update_tag[0] || pend_over(&g_pend_update))
+    if (g_pend_update.on) {   /* a click on the update banner: "Güncelleniyor" until it is answered */
+        if (st->update_state != g_pend_update.want || !st->update_tag[0] || pend_over(&g_pend_update))
             g_pend_update.on = 0;
         else
-            st->update_state = 1;
+            st->update_state = UPD_UI_BUSY;
     }
 }
 
@@ -591,15 +595,22 @@ static const wchar_t *action_label(int a) {
  * Kind: 0 none, 1 update (any step), 2 proxy, 3 rival tool.
  *
  *   rank  notice                        text                              click
- *   1     update installing             Güncelleniyor: <sürüm>…           none (control disabled)
- *         (update_state 1, or a click
- *         the controller has not
- *         answered yet)
+ *   1     update working                Güncelleniyor: <sürüm>…           none (control disabled)
+ *         (UPD_UI_BUSY: a download after  (Güncellemeler denetleniyor…
+ *         a click, a check asked for,      while only checking)
+ *         the install; or a click the
+ *         controller has not answered)
  *   2     system proxy broken           Bozuk bir proxy ayarı bulundu     "Onar →": asks, then repairs
  *   3     rival bypass tool running     <araç> çalışıyor; …               none (nothing to press here;
  *                                                                          control disabled)
- *   4     update failed (state 2)       Güncelleme yapılamadı: <sürüm>    "Sayfa →": opens the release page
- *   5     update offered (state 0)      Yeni sürüm hazır: <sürüm>         "Güncelle →": one-click update
+ *   4     update failed (UPD_UI_FAILED: <the reason, one short line>     "Yeniden dene →": checks and
+ *         at once after a click, after                                    downloads again (no browser)
+ *         3 failures in a row when
+ *         automatic, or a rollback)
+ *   5     update staged (UPD_UI_STAGED, <sürüm> hazır: uygun anda        "Şimdi kur →": installs and
+ *         automatic mode)               kurulacak                         restarts now
+ *   6     update offered (UPD_UI_OFFER, Yeni sürüm hazır: <sürüm>         "Güncelle →": downloads,
+ *         one-click mode)                                                 installs, restarts
  *
  * Why: a running operation always stays visible, so the click that started it
  * is answered and nothing else takes its place mid-way; then what breaks the
@@ -611,20 +622,29 @@ static int banner_kind(const ui_state_t *st, int *others) {
     int upd = st->update_tag[0] != 0;
     int n = (st->proxy_broken ? 1 : 0) + (st->rival[0] ? 1 : 0) + (upd ? 1 : 0);
     *others = n > 0 ? n - 1 : 0;
-    if (upd && st->update_state == 1) return 1;
+    if (upd && st->update_state == UPD_UI_BUSY) return 1;
     return st->proxy_broken ? 2 : st->rival[0] ? 3 : upd ? 1 : 0;
 }
 
 /* Does the banner of this kind have an action right now? */
 static int banner_enabled(const ui_state_t *st, int bk) {
-    return bk == 2 || (bk == 1 && st->update_state != 1);
+    return bk == 2 || (bk == 1 && st->update_state != UPD_UI_BUSY);
+}
+
+/* the tag shown; "-" is the placeholder of a check without a known tag */
+static const wchar_t *shown_tag(const ui_state_t *st) {
+    return wcscmp(st->update_tag, L"-") ? st->update_tag : L"";
 }
 
 static void banner_text(const ui_state_t *st, int kind, wchar_t *buf, int n) {
-    if (kind == 1 && st->update_state == 1)
+    if (kind == 1 && st->update_state == UPD_UI_BUSY && !shown_tag(st)[0])
+        _snwprintf(buf, n - 1, L"%ls", L"Güncellemeler denetleniyor…");
+    else if (kind == 1 && st->update_state == UPD_UI_BUSY)
         _snwprintf(buf, n - 1, L"Güncelleniyor: %ls…", st->update_tag);
-    else if (kind == 1 && st->update_state == 2)
-        _snwprintf(buf, n - 1, L"Güncelleme yapılamadı: %ls", st->update_tag);
+    else if (kind == 1 && st->update_state == UPD_UI_FAILED)
+        _snwprintf(buf, n - 1, L"%ls", st->update_why[0] ? st->update_why : L"Güncelleme yapılamadı");
+    else if (kind == 1 && st->update_state == UPD_UI_STAGED)
+        _snwprintf(buf, n - 1, L"%ls hazır: uygun anda kurulacak", st->update_tag);
     else if (kind == 1)
         _snwprintf(buf, n - 1, L"Yeni sürüm hazır: %ls", st->update_tag);
     else if (kind == 2)
@@ -638,7 +658,12 @@ static void banner_text(const ui_state_t *st, int kind, wchar_t *buf, int n) {
 
 /* what the update banner's button does in each step */
 static const wchar_t *update_action(const ui_state_t *st) {
-    return st->update_state == 1 ? L"" : st->update_state == 2 ? L"Sayfa →" : L"Güncelle →";
+    switch (st->update_state) {
+    case UPD_UI_BUSY:   return L"";
+    case UPD_UI_FAILED: return L"Yeniden dene →";
+    case UPD_UI_STAGED: return L"Şimdi kur →";
+    default:            return L"Güncelle →";
+    }
 }
 
 /* "." unless the text already ends a sentence ("…", ".", "!", "?") */
@@ -654,8 +679,12 @@ static const wchar_t *stop(const wchar_t *s) {
 static void banner_name(const ui_state_t *st, int kind, wchar_t *buf, int n) {
     wchar_t t[200];
     const wchar_t *what = kind == 2 ? L"Onar: proxy ayarını kapatmayı sorar"
-                        : kind == 1 && st->update_state == 2 ? L"Sayfa: sürüm sayfasını tarayıcıda açar"
-                        : kind == 1 && st->update_state == 0 ? L"Güncelle: yeni sürümü indirip kurar, sonra yeniden başlar"
+                        : kind == 1 && st->update_state == UPD_UI_FAILED
+                              ? L"Yeniden dene: güncellemeyi yeniden denetler ve indirir"
+                        : kind == 1 && st->update_state == UPD_UI_STAGED
+                              ? L"Şimdi kur: güncellemeyi şimdi kurar, TurkishDPI birkaç saniyede yeniden başlar"
+                        : kind == 1 && st->update_state == UPD_UI_OFFER
+                              ? L"Güncelle: yeni sürümü indirip kurar, sonra yeniden başlar"
                         : L"";
     banner_text(st, kind, t, 200);
     if (what[0]) _snwprintf(buf, n - 1, L"%ls. %ls", t, what);
@@ -670,10 +699,10 @@ static void banner_rest(const ui_state_t *st, wchar_t *buf, int n) {
     int kinds[4], nk = 0;
     wchar_t t[200], list[560];
     list[0] = 0;
-    if (st->update_tag[0] && st->update_state == 1) kinds[nk++] = 1;
+    if (st->update_tag[0] && st->update_state == UPD_UI_BUSY) kinds[nk++] = 1;
     if (st->proxy_broken) kinds[nk++] = 2;
     if (st->rival[0]) kinds[nk++] = 3;
-    if (st->update_tag[0] && st->update_state != 1) kinds[nk++] = 1;
+    if (st->update_tag[0] && st->update_state != UPD_UI_BUSY) kinds[nk++] = 1;
     for (int i = 0; i < nk; i++) {
         if (kinds[i] == bk && banner_enabled(st, bk)) continue;   /* the button says it */
         banner_text(st, kinds[i], t, 200);
@@ -706,6 +735,14 @@ static int ui_autostart(void) {
     if (g_pend_start.on && (real == g_pend_start.want || pend_over(&g_pend_start)))
         g_pend_start.on = 0;
     return g_pend_start.on ? g_pend_start.want : real;
+}
+
+/* "Otomatik güncelle": the pending result of a click, else the setting */
+static int ui_autoupd(void) {
+    int real = g_auto_update != 0;
+    if (g_pend_upd.on && (real == g_pend_upd.want || pend_over(&g_pend_upd)))
+        g_pend_upd.on = 0;
+    return g_pend_upd.on ? g_pend_upd.want : real;
 }
 
 static int ui_auto(void) {
@@ -968,7 +1005,7 @@ static RECT a11y_rect(int i, int sy) {
     case A_SITE_LABEL:  return rc(24, sy, 256, 20);
     case A_SITE_RESULT: return rc(24, sy + 62, 352, 52);
     case A_BANNER:      return rc(24, 60, 352, 36);
-    default:            return rc(24, 334, 352, 104);
+    default:            return rc(24, 366, 352, 104);
     }
 }
 
@@ -1217,12 +1254,44 @@ static void a11y_update(const ui_state_t *st) {
     }
     a11y_set(A_SITE_RESULT, b);
 
-    a11y_set(A_SETTINGS, L"TurkishDPI " TURKISHDPI_VERSION_W L", Apache-2.0, kendi motoru, Shroudly çekirdeğinden. "
-             L"Kaldırma: TurkishDPI durdurulur; başlangıç görevi, ayarlar, öğrenilen bilgiler, günlük ve "
-             L"sürücü bu bilgisayardan silinir.");
+    {
+        wchar_t upd[160];
+        update_line(st, upd, 160);
+        _snwprintf(b, 599, L"TurkishDPI " TURKISHDPI_VERSION_W L", Apache-2.0, kendi motoru, Shroudly çekirdeğinden. "
+                   L"%ls. Kaldırma: TurkishDPI durdurulur; başlangıç görevi, ayarlar, öğrenilen bilgiler, günlük ve "
+                   L"sürücü bu bilgisayardan silinir.", upd);
+        b[599] = 0;
+        a11y_set(A_SETTINGS, b);
+    }
 
     banner_rest(st, b, 600);
     a11y_set(A_BANNER, b);
+}
+
+/* Settings page, under the version: when GitHub was last asked and, after an
+ * update, which version this one replaced. */
+static void update_line(const ui_state_t *st, wchar_t *out, int n) {
+    wchar_t when[48];
+    if (st->update_checked > 0) {
+        ULARGE_INTEGER u;
+        FILETIME ft, lft;
+        SYSTEMTIME t;
+        u.QuadPart = ((unsigned long long)st->update_checked + 11644473600ull) * 10000000ull;
+        ft.dwLowDateTime = u.LowPart;
+        ft.dwHighDateTime = u.HighPart;
+        if (FileTimeToLocalFileTime(&ft, &lft) && FileTimeToSystemTime(&lft, &t))
+            _snwprintf(when, 47, L"Son denetim: %02u.%02u.%04u %02u:%02u", t.wDay, t.wMonth, t.wYear, t.wHour, t.wMinute);
+        else
+            wcscpy(when, L"Son denetim: bilinmiyor");
+    } else {
+        wcscpy(when, L"Güncellemeler henüz denetlenmedi");
+    }
+    when[47] = 0;
+    if (st->updated_from[0])
+        _snwprintf(out, n - 1, L"%ls · %ls sürümünden güncellendi", when, st->updated_from);
+    else
+        _snwprintf(out, n - 1, L"%ls", when);
+    out[n - 1] = 0;
 }
 
 static void layout(void) {
@@ -1255,7 +1324,7 @@ static void layout(void) {
  */
 typedef struct {
     ui_state_t st;                 /* started_tick and the engine counters zeroed */
-    int page, mode_auto, auto_shown, autostart_shown, pay_shown;
+    int page, mode_auto, auto_shown, autostart_shown, pay_shown, upd_shown;
     unsigned long cnt[5];          /* engine counters, compared apart (last member) */
 } view_t;
 #define VIEW_CORE ((int)offsetof(view_t, cnt))
@@ -1275,6 +1344,7 @@ static void view_make(view_t *v) {
     v->auto_shown = ui_auto();
     v->autostart_shown = ui_autostart();
     v->pay_shown = g_payment_shown != 0;
+    v->upd_shown = ui_autoupd();
 }
 
 /* A window nobody can see (tray only, minimized) is not painted or updated;
@@ -1373,6 +1443,10 @@ static void apply_view(int hidden_ok) {
         case ID_T_PAY:
             wcscpy(buf, toggle_title(c->id));
             check = g_payment_shown ? BST_CHECKED : BST_UNCHECKED;
+            break;
+        case ID_T_UPD:
+            wcscpy(buf, toggle_title(c->id));
+            check = cur.upd_shown ? BST_CHECKED : BST_UNCHECKED;
             break;
         case ID_L_LOG:     wcscpy(buf, L"Günlüğü aç"); break;
         case ID_L_INI:     wcscpy(buf, L"Gelişmiş ayarlar"); break;
@@ -1610,15 +1684,18 @@ static void paint_details(HDC dc, const ui_state_t *st) {
     }
 }
 
-static void paint_settings(HDC dc) {
-    hline(dc, 24, 240, 352);
-    hline(dc, 24, 324, 352);
-    text(dc, f_caption, P->text3, rc(24, 334, 352, 20),
+static void paint_settings(HDC dc, const ui_state_t *st) {
+    wchar_t upd[160];
+    update_line(st, upd, 160);
+    hline(dc, 24, 290, 352);
+    hline(dc, 24, 362, 352);
+    text(dc, f_caption, P->text3, rc(24, 366, 352, 18),
          L"TurkishDPI " TURKISHDPI_VERSION_W L" · Apache-2.0 · Shroudly çekirdeğinden",
          DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-    hline(dc, 24, 364, 352);
-    text(dc, f_label, P->text3, rc(24, 376, 352, 20), L"Kaldırma", DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-    text(dc, f_caption, P->text2, rc(24, 398, 352, 40),
+    text(dc, f_caption, P->text3, rc(24, 384, 352, 18), upd, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    hline(dc, 24, 406, 352);
+    text(dc, f_label, P->text3, rc(24, 412, 352, 20), L"Kaldırma", DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    text(dc, f_caption, P->text2, rc(24, 432, 352, 38),
          L"TurkishDPI durdurulur; başlangıç görevi, ayarlar, öğrenilen bilgiler, günlük ve "
          L"sürücü bu bilgisayardan silinir.", DT_LEFT | DT_WORDBREAK | DT_EDITCONTROL);
 }
@@ -1633,24 +1710,27 @@ static void paint(HDC dc, RECT client) {
     paint_header(dc);
     if (g_page == PG_STATUS) paint_status(dc, &st);
     else if (g_page == PG_DETAILS) paint_details(dc, &st);
-    else paint_settings(dc);
+    else paint_settings(dc, &st);
 }
 
 /* ---------- painting: owner-drawn buttons ---------- */
 static const wchar_t *toggle_title(int id) {
     return id == ID_T_AUTO ? L"Otomatik yöntem seçimi"
-         : id == ID_T_START ? L"Windows açılışında başlat" : L"Ödeme koruması";
+         : id == ID_T_START ? L"Windows açılışında başlat"
+         : id == ID_T_UPD ? L"Otomatik güncelle" : L"Ödeme koruması";
 }
 
 static const wchar_t *toggle_desc(int id) {
     return id == ID_T_AUTO ? L"En iyi yöntemi kendisi bulur (önerilen)."
          : id == ID_T_START ? L"Oturum açınca tepside sessizce başlar."
+         : id == ID_T_UPD ? L"Yeni sürümü kendisi indirir, uygun anda kurar."
          : L"Banka ve ödeme sitelerinin trafiğine hiç dokunulmaz.";
 }
 
 /* 1 on, 0 off, -1 not known yet (only "Windows açılışında başlat" right after start) */
 static int toggle_state(int id) {
-    return id == ID_T_AUTO ? ui_auto() : id == ID_T_START ? ui_autostart() : g_payment_shown != 0;
+    return id == ID_T_AUTO ? ui_auto() : id == ID_T_START ? ui_autostart()
+         : id == ID_T_UPD ? ui_autoupd() : g_payment_shown != 0;
 }
 
 /* The notice banner, drawn into r (local coordinates of a bitmap of the
@@ -2099,6 +2179,7 @@ static void tray_menu_at(long x, long y) {
     g_menu_resume = st.kind == ST_PAUSED;
     AppendMenuW(m, MF_STRING, IDM_PAUSE, g_menu_resume ? L"Devam et" : L"Duraklat");
     AppendMenuW(m, MF_STRING, IDM_RESCAN, L"Yeniden tara");
+    AppendMenuW(m, MF_STRING, IDM_CHECK_UPDATE, L"Güncellemeleri denetle");
     AppendMenuW(m, MF_SEPARATOR, 0, NULL);
     AppendMenuW(m, MF_STRING, IDM_EXIT, L"Çıkış");
     g_tray_menu_open = 1;
@@ -2131,7 +2212,9 @@ static void do_site_test(void) {
     GetWindowTextW(g_edit, buf, 256);
     if (!buf[0]) return;
     if (g_ui_preview) { preview_action(L"Site testi"); return; }
-    post_site_test(buf);   /* TODO(integrator, U2): post_site_test() returns a ticket after the controller merge; the site test has no pending item, so the ticket is ignored - delete this TODO then */
+    /* the site test has no pending item: its result line answers it, so the
+     * ticket post_site_test returns is not needed */
+    (void)post_site_test(buf);
 }
 
 static LRESULT CALLBACK edit_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
@@ -2341,9 +2424,13 @@ static void do_click(int id) {
     switch (id) {
     case ID_BANNER: {
         int others, bk = banner_kind(&st, &others);
-        if (bk == 1 && st.update_state == 0) {                          /* one-click update */
-            unsigned t = ui_post(CMD_UPDATE, 0);
-            if (t) { pend_start(&g_pend_update, 1, t); update_controls(); }
+        if (bk == 1 && st.update_state != UPD_UI_BUSY) {
+            /* offered / staged: install (one-click mode downloads first);
+             * failed: check and download again - never a browser. want =
+             * the state the click starts from: the item ends when it changes */
+            unsigned t = st.update_state == UPD_UI_FAILED ? ui_post(CMD_UPDATE_CHECK, 1)
+                                                          : ui_post(CMD_UPDATE, UPD_CMD_USER);
+            if (t) { pend_start(&g_pend_update, st.update_state, t); update_controls(); }
             return;
         }
         break;
@@ -2355,6 +2442,14 @@ static void do_click(int id) {
         if (g_pend_auto.on) return;       /* the last click is still being carried out */
         t = ui_post(was ? CMD_SELECT : CMD_AUTO, was ? g_preset : 0);
         if (t) { pend_start(&g_pend_auto, !was, t); update_controls(); }
+        return;
+    }
+    case ID_T_UPD: {
+        int was = g_auto_update != 0;
+        unsigned t;
+        if (g_pend_upd.on) return;        /* the last click is still being carried out */
+        t = ui_post(CMD_AUTOUPDATE, !was);
+        if (t) { pend_start(&g_pend_upd, !was, t); update_controls(); }
         return;
     }
     case ID_T_START: {
@@ -2395,13 +2490,12 @@ static void do_click(int id) {
         case A_RETRY:  ui_post(CMD_RESCAN, 0); break;
         case A_FIX:    command(IDM_AVHELP); break;
         case A_RESUME: post_pause_or_resume(1); break;
-        case A_DOWNLOAD: command(IDM_UPDATE); break;
+        case A_DOWNLOAD: command(IDM_DOWNLOAD_PAGE); break;
         }
         break;
     case ID_BANNER: {
         int others, bk = banner_kind(&st, &others);
-        if (bk == 1 && st.update_state == 2) command(IDM_UPDATE);       /* failed: release page */
-        else if (bk == 2) command(IDM_PROXY);
+        if (bk == 2) command(IDM_PROXY);
         break;
     }
     case ID_RESCAN:    ui_post(CMD_RESCAN, 0); break;
@@ -2450,7 +2544,10 @@ static void command(int id) {
     case IDM_INI:       app_open_file(g_ini); break;
     case IDM_GITHUB:    app_open_url(TURKISHDPI_URL); break;
     case IDM_EXIT:      app_exit(); break;
-    case IDM_UPDATE:    app_open_url(TURKISHDPI_RELEASES_URL); break;
+    /* only for files the user has to replace by hand (wrong WinDivert
+     * files); updates themselves never open a browser */
+    case IDM_DOWNLOAD_PAGE: app_open_url(TURKISHDPI_RELEASES_URL); break;
+    case IDM_CHECK_UPDATE:  ui_post(CMD_UPDATE_CHECK, 1); break;
     case IDM_PROXY:
         if (MessageBoxW(g_wnd, L"Windows'un proxy ayarı bu bilgisayarda artık çalışmayan bir programı "
                                L"gösteriyor (eski bir DPI/proxy aracı). Bu yüzden bazı programlar internete "
@@ -2939,7 +3036,7 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             view_t v;
             view_make(&v);   /* lets answered or expired clicks drop out */
             update_controls();
-            if (!g_pend_update.on && !g_pend_start.on && !g_pend_auto.on) KillTimer(h, TIMER_PEND);
+            if (!g_pend_update.on && !g_pend_start.on && !g_pend_auto.on && !g_pend_upd.on) KillTimer(h, TIMER_PEND);
             return 0;
         }
         g_anim = (g_anim + 9) % 360;
@@ -2974,7 +3071,7 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         spinner_update();
         return 0;
     case WM_UPDATE_DONE:   /* posted by our own controller thread only */
-        if (!g_ui_preview) app_update_done((int)wp);
+        if (!g_ui_preview) app_update_done((int)wp, (int)lp);
         return 0;
     case WM_CLOSE:
         if (g_ui_preview) { DestroyWindow(h); PostQuitMessage(0); return 0; }
@@ -3101,6 +3198,19 @@ void ui_refresh(void) {
 
 HWND ui_hwnd(void) {
     return g_wnd;
+}
+
+int ui_window_in_use(void) {
+    HWND w = g_wnd;
+    return w && IsWindowVisible(w) && !IsIconic(w) && GetForegroundWindow() == w;
+}
+
+void ui_restore_after_update(int show) {
+    if (g_ui_preview || !g_wnd) return;
+    g_tray_tries = 0;
+    tray_add();
+    tray_update();
+    if (show) ui_show();      /* the user had the window open for the click */
 }
 
 /* ---------- --ui-preview ---------- */
@@ -3279,7 +3389,26 @@ static int preview_fill(const char *name) {
         g_ui.update_state = 1;
     } else if (!strcmp(name, "banner-update-failed")) {
         wcscpy(g_ui.update_tag, L"v2.0.2");
-        g_ui.update_state = 2;
+        g_ui.update_state = UPD_UI_FAILED;
+        wcscpy(g_ui.update_why, L"Güncelleme indirilemedi");
+    } else if (!strcmp(name, "banner-update-rolledback")) {
+        wcscpy(g_ui.update_tag, L"v2.1.1");
+        g_ui.update_state = UPD_UI_FAILED;
+        wcscpy(g_ui.update_why, L"v2.1.1 açılmadı; eski sürüme dönüldü");
+    } else if (!strcmp(name, "banner-update-staged")) {
+        wcscpy(g_ui.update_tag, L"v2.1.1");
+        g_ui.update_state = UPD_UI_STAGED;
+    } else if (!strcmp(name, "banner-update-checking")) {
+        wcscpy(g_ui.update_tag, L"-");
+        g_ui.update_state = UPD_UI_BUSY;
+    } else if (!strcmp(name, "updated")) {
+        /* after an automatic update: the settings line says so */
+        wcscpy(g_ui.updated_from, L"2.0.2");
+        g_ui.update_checked = 1796220000;   /* 2026-12-02 (a fixed time: reproducible shots) */
+    } else if (!strcmp(name, "autoupdate-off")) {
+        g_auto_update = 0;
+        wcscpy(g_ui.update_tag, L"v2.1.1");
+        g_ui.update_state = UPD_UI_OFFER;
     } else if (!strcmp(name, "banner-proxy")) {
         g_ui.proxy_broken = 1;
     } else if (!strcmp(name, "banner-rival")) {
@@ -3404,9 +3533,11 @@ static void pv_tick(void) {
     EnterCriticalSection(&g_lock);
     if (!g_pv_fail) {
         if (c.cmd == CMD_AUTOSTART) g_ui.autostart = c.arg != 0;
-        else if (c.cmd == CMD_UPDATE) g_ui.update_state = 1;
-    } else if (c.cmd == CMD_UPDATE) {
-        g_ui.update_state = 2;
+        else if (c.cmd == CMD_UPDATE || c.cmd == CMD_UPDATE_CHECK) g_ui.update_state = UPD_UI_BUSY;
+        else if (c.cmd == CMD_AUTOUPDATE) g_auto_update = c.arg != 0;
+    } else if (c.cmd == CMD_UPDATE || c.cmd == CMD_UPDATE_CHECK) {
+        g_ui.update_state = UPD_UI_FAILED;
+        wcscpy(g_ui.update_why, L"Güncelleme indirilemedi");
     }
     g_ui.cmd_done = c.ticket;      /* finished, effects written first */
     LeaveCriticalSection(&g_lock);

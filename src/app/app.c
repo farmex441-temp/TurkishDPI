@@ -34,12 +34,18 @@
 #include "engine.h"
 #include "startplan.h"
 #include "smart.h"
+#include "handover.h"
 
 /* ---------- shared state ---------- */
 CRITICAL_SECTION g_lock;
 ui_state_t g_ui;
 int g_auto = 1, g_preset = 0, g_paused = 0, g_payment_protect = 1;
 int g_payment_shown = 1;
+volatile int g_auto_update = 1;
+/* Started by an update (handover.h): the ready event to set once the
+ * controller runs (NULL: none). */
+static HANDLE g_ready_event;
+static handover_args_t g_hargs;
 wchar_t g_log[MAX_PATH], g_ini[MAX_PATH];
 
 wchar_t g_dir[MAX_PATH], g_exe[MAX_PATH];
@@ -141,7 +147,7 @@ static state_kind_t g_notified_kind = ST_STARTING;
 typedef enum {
     WHY_STARTUP, WHY_USER_RESCAN, WHY_USER_AUTO, WHY_USER_PROFILE, WHY_RESUME_PAUSE,
     WHY_SETTINGS, WHY_NETWORK, WHY_WAKE, WHY_WATCHDOG, WHY_CRASH, WHY_ONLINE, WHY_SITE_TEST,
-    WHY_KNOWN_NET, WHY_DNS_SWITCH
+    WHY_KNOWN_NET, WHY_DNS_SWITCH, WHY_UPDATE
 } why_t;
 
 static const struct { const char *code; const wchar_t *text; } WHY[] = {
@@ -159,6 +165,7 @@ static const struct { const char *code; const wchar_t *text; } WHY[] = {
     { "site_test",     L"site testi için seçildi" },
     { "known_network", L"bilinen ağda hızlı seçildi" },   /* fast_start */
     { "dns_switch",    L"DNS değişince seçildi" },        /* deferred DNS switch failed */
+    { "update",        L"güncelleme kurulamayınca seçildi" },   /* update not installed / rolled back */
 };
 static const char *g_reason_code = "startup";
 static const wchar_t *g_reason_text = L"açılışta seçildi";
@@ -736,7 +743,8 @@ static int engine_try(int p, int restore) {
 
 static const char *cmd_name(LONG c) {
     static const char *const names[] = { "none", "rescan", "select", "auto", "pause", "resume", "testsite",
-                                         "autostart", "update", "payment", "conflict_done" };
+                                         "autostart", "update", "payment", "conflict_done", "update_check",
+                                         "autoupdate" };
     return c >= 0 && c < (LONG)(sizeof(names) / sizeof(names[0])) ? names[c] : "unknown";
 }
 
@@ -2021,6 +2029,8 @@ static const char *cmd_activity(LONG c) {
     case CMD_PAYMENT:                         return "restart";
     case CMD_AUTOSTART:                       return "autostart";
     case CMD_UPDATE:                          return "update";
+    case CMD_UPDATE_CHECK:                    return "update check";
+    case CMD_AUTOUPDATE:                      return "setting";
     case CMD_PAUSE:                           return "pause";
     default:                                  return "command";
     }
@@ -2092,6 +2102,14 @@ static DWORD WINAPI controller(LPVOID unused) {
 
     network_identify();
     start_mark("controller up");
+    /* Started by an update: the previous version waits for this - the
+     * window exists (ui_init ran before this thread) and the controller
+     * runs. Not "the internet works": the network may be down. */
+    if (g_ready_event) {
+        handover_signal(g_ready_event);
+        g_ready_event = NULL;
+        log_line("update: start confirmed to the previous version");
+    }
     /* The logon task: its state is asked at once on a side thread (the
      * settings page), the migration (Program Files copy, schtasks) runs once
      * protection is on (deferred_run). */
@@ -2105,6 +2123,11 @@ static DWORD WINAPI controller(LPVOID unused) {
          * recorded) next to it until the question is answered */
         log_line("start: held until the conflicting-service question is answered");
         set_state(ST_STARTING, CONFLICT_STATUS, CONFLICT_DETAIL);
+    } else if (g_paused) {
+        /* the previous version was paused when it updated itself
+         * (--start-paused): paused it stays, as if nothing happened */
+        log_line("start: paused (as before the update)");
+        set_state(ST_PAUSED, L"Duraklatıldı", L"Açmak için düğmeye basın");
     } else {
         set_activity("startup");
         startup_start();
@@ -2243,14 +2266,39 @@ static DWORD WINAPI controller(LPVOID unused) {
                               autostart_set((int)arg);
                               if (interrupted) finish_interrupted_scan();
                               break;
-            case CMD_UPDATE:  /* The download can take minutes and cannot be
-                               * interrupted: an interrupted start (engine on a
-                               * candidate, or stopped for block-page learning)
-                               * is finished first - the update is not urgent. */
+            case CMD_UPDATE:  /* Never next to the conflict question. The
+                               * update thread posts UPD_CMD_AUTO only when the
+                               * controller was idle; if work came in between
+                               * (an interrupted start, deferred work, a
+                               * network change) it waits for the next quiet
+                               * moment. A click finishes an interrupted start
+                               * first (the download runs on the update thread,
+                               * the install takes seconds). */
+                              if (g_conflict_wait) {
+                                  log_line("update: not while the conflicting-service question is open");
+                                  break;
+                              }
+                              if (arg == UPD_CMD_AUTO && (interrupted || app_update_blocked())) {
+                                  log_line("update: not now (work came in), later");
+                                  if (interrupted) finish_interrupted_scan();
+                                  break;
+                              }
                               if (interrupted) finish_interrupted_scan_ex(0);
                               set_activity("update");
-                              update_install();
-                              if (g_quitting) return 0;
+                              set_reason(WHY_UPDATE);
+                              if (!update_command(arg) || g_quitting) return 0;
+                              break;
+            case CMD_UPDATE_CHECK:
+                              update_check_request(arg != 0);
+                              if (interrupted) finish_interrupted_scan();
+                              break;
+            case CMD_AUTOUPDATE:
+                              if ((arg != 0) != (g_auto_update != 0)) {
+                                  g_auto_update = arg != 0;
+                                  config_save();
+                                  update_setting_changed();
+                              }
+                              if (interrupted) finish_interrupted_scan();
                               break;
             case CMD_TESTSITE: {
                 wchar_t h[256];
@@ -2367,6 +2415,43 @@ unsigned post_cmd(LONG cmd, LONG arg) {
     if (!t) log_line("command %ld dropped: queue full (%d)", cmd, CMD_QUEUE);
     if (t) SetEvent(g_cmd_event);
     return t;
+}
+
+/* ---------- what the updater asks of the controller ---------- */
+int app_conflict_hold(void) {
+    return g_conflict_wait != 0;
+}
+
+int app_controller_idle(void) {
+    int idle;
+    EnterCriticalSection(&g_lock);
+    idle = g_activity == NULL && g_cmdq_count == 0;
+    LeaveCriticalSection(&g_lock);
+    /* controller-thread state read without its lock: advisory only, the
+     * controller checks again (app_update_blocked) when it pops the command */
+    return idle && !g_quitting && !g_conflict_wait && !g_deferred && !g_net_pending && !g_scan_aborted &&
+           !g_site_retry_on;
+}
+
+int app_update_blocked(void) {   /* controller thread */
+    return g_deferred || network_change_pending() || g_site_retry_on;
+}
+
+unsigned post_cmd_if_idle(LONG cmd, LONG arg) {
+    unsigned t = 0;
+    /* checked and queued under the same lock: no command, no activity in
+     * between (the critical section is recursive; post_cmd logs only when
+     * it merged or dropped, which an empty queue never does) */
+    EnterCriticalSection(&g_lock);
+    if (app_controller_idle()) t = post_cmd(cmd, arg);
+    LeaveCriticalSection(&g_lock);
+    return t;
+}
+
+void app_protection_restart(void) {
+    if (g_paused || g_quitting || g_conflict_wait) return;
+    set_reason(WHY_UPDATE);
+    if (g_auto) auto_start(WHY_UPDATE); else manual_start(g_preset);
 }
 
 unsigned post_site_test(const wchar_t *host) {
@@ -2517,6 +2602,12 @@ static HANDLE instance_mutex(void) {
     return m;
 }
 
+HANDLE app_instance_mutex(int *existed) {
+    HANDLE m = instance_mutex();
+    *existed = m && GetLastError() == ERROR_ALREADY_EXISTS;
+    return m;
+}
+
 /* The running exe, opened without delete sharing (it cannot be renamed away
  * and replaced while we run). Refused when the path was truncated or the
  * opened file is not the image this process runs from. */
@@ -2641,6 +2732,13 @@ static int app_main(int quiet) {
     swprintf(g_log, MAX_PATH, L"%ls\\TurkishDPI.log", g_dir);
     log_rotate();
     log_line("TurkishDPI " TURKISHDPI_VERSION_A " starting");
+    /* started by an update: the ready event (validated, never passed on),
+     * and paused if the previous version was */
+    if (g_hargs.updated && !g_selftest) {
+        if (g_hargs.has_ready) g_ready_event = handover_adopt(g_hargs.ready);
+        update_started_by_handover(g_hargs.from, g_ready_event != NULL);
+        if (g_hargs.start_paused) g_paused = 1;
+    }
 
     g_ui.kind = ST_STARTING;
     g_ui.preset = -1;
@@ -2664,7 +2762,15 @@ static int app_main(int quiet) {
     g_engine_cancel = probe_cancel_event();
     engine_set_cancel_event(g_engine_cancel);
 
-    if (!g_selftest) check_conflicts_at_start(quiet);
+    /* A staged update is installed now, before anything runs (the cheapest
+     * moment: no engine, no window). Never in --selftest, never right
+     * after an update (that one was just installed). */
+    update_init();
+    if (!g_selftest && !g_hargs.updated) update_at_start(quiet);
+
+    /* after an update the question must not hold up the confirmation the
+     * previous version waits for: asked from its own thread */
+    if (!g_selftest) check_conflicts_at_start(quiet || g_hargs.updated);
     /* an automated run must never wait on a message box */
     if (g_selftest) ui_set_unattended(1);
     if (!ui_init(GetModuleHandleW(NULL))) {
@@ -2776,5 +2882,8 @@ int main(int argc, char *argv[]) {
         g_selftest = 1;
         return app_main(1);
     }
-    return app_main(argc >= 2 && !strcmp(argv[1], "--tray"));
+    /* --tray, and what an update passes on (handover.h); an update by 2.0.1
+     * or 2.0.2 starts us with "--tray" or nothing, as before */
+    handover_parse(argc, argv, &g_hargs);
+    return app_main(g_hargs.tray);
 }

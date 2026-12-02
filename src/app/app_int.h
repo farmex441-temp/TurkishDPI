@@ -27,6 +27,25 @@ int  targets_score(int *avg_ms);
 int  stop_controller(DWORD wait_ms);
 void apply_pending_payment(int controller_stopped);
 void ui_hide_for_exit(void);
+/* The single-instance mutex, created again (after a rolled-back update, or
+ * at start after a hand-over that failed). NULL when it could not be
+ * created; *existed: another instance holds it. */
+HANDLE app_instance_mutex(int *existed);
+/* Any thread, advisory (the controller checks again when it pops the
+ * command): the controller waits for work - no activity, no command queued,
+ * no deferred work, no pending network change, no interrupted start, no
+ * site test to repeat. */
+int  app_controller_idle(void);
+int  app_conflict_hold(void);           /* the conflicting-service question is open */
+/* post_cmd, but only when app_controller_idle() holds at that moment (checked
+ * and queued under g_lock); 0 = not posted. */
+unsigned post_cmd_if_idle(LONG cmd, LONG arg);
+/* Controller: protection back on after an update that was not installed
+ * (or rolled back): the normal start (nothing while paused). */
+void app_protection_restart(void);
+/* Controller: an automatic install now would interrupt work: an
+ * interrupted start, deferred work or a network change waits. */
+int  app_update_blocked(void);
 
 /* log.c */
 extern CRITICAL_SECTION g_log_lock;
@@ -38,6 +57,8 @@ void log_rotate(void);
 extern const wchar_t *g_targets[PROBE_MAX_HOSTS], *g_control[PROBE_MAX_HOSTS];
 extern int g_ntargets, g_ncontrol;
 int  ini_int(const wchar_t *key, int def);
+void ini_str(const wchar_t *key, wchar_t *out, DWORD cap);   /* "" when missing */
+void ini_set_str(const wchar_t *key, const wchar_t *v);     /* v NULL: removed */
 void config_load(void);
 void config_save(void);
 int  targets_add(const wchar_t *host);
@@ -84,7 +105,19 @@ void autostart_migrate(void);
 
 /* update.c */
 DWORD WINAPI update_thread(LPVOID u);
-void update_install(void);
+void update_init(void);                  /* app_main, before any thread */
+/* app_main, before the window and the controller: a verified staged update
+ * is installed now (nothing runs yet). Returns only when this process goes
+ * on (nothing staged, refused, or rolled back); exits after a confirmed
+ * hand-over. */
+void update_at_start(int quiet);
+/* Controller: CMD_UPDATE (arg UPD_CMD_*). 0 = the controller must end (the
+ * new version runs, or the process is exiting). */
+int  update_command(LONG arg);
+void update_check_request(int user);     /* controller: CMD_UPDATE_CHECK */
+void update_setting_changed(void);       /* controller: after CMD_AUTOUPDATE */
+/* app.c's main: this process was started by an update (handover.h) */
+void update_started_by_handover(const char *from, int confirmed);
 
 /* selftest.c */
 extern int g_selftest;
