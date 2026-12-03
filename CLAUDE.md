@@ -41,6 +41,11 @@ more developer options - `--workarea`, `--hc`, `--churn`, `--pv-*`, `--sim-*` -
 are documented above the preview code in ui.c; they open windows, so do not run
 them while the owner is using the machine).
 
+App arguments (`handover_parse`): `--tray` (quiet start), `--start-paused`, and the
+three the updater passes to the new exe (never typed by hand):
+`--updated-from X.Y.Z --ready-event 0x<h> --instance-mutex 0x<h>` (inherited
+handles only; see Updates). Unknown or malformed ones are ignored.
+
 Engine -> app protocol (stdout lines; every line but `STATS` is copied into the
 log by `engine_reader`): `TurkishDPI engine <ver>` and one settings line;
 `Engine: stdin watch active` (before the next line; confirms the graceful stop);
@@ -80,7 +85,14 @@ src/app/            the app (controller, UI, probes, learning)
   autostart.c       logon task (Task Scheduler XML), its cached state
                     (autostart_enabled: 1/0/-1 unknown), migration to the
                     Program Files copy
-  update.c          update check thread, CMD_UPDATE glue, restart into the new exe
+  update.c          update thread (check, download, stage), install + hand-over
+                    on the controller, install at start, journal repair, restart
+                    or exit on the UI thread (see Updates)
+  updplan.c/.h      pure: update schedule, install moment, strikes, staged-update
+                    manifest, WinDivert swap plan (tests/updplan_test.c)
+  handover.c/.h     hand-over to the new exe: inherited ready event + instance
+                    mutex, image check, wait/kill, argument parsing
+  uictl.h           the window's controls as one list (ids, rects, dispatch)
   selftest.c        --selftest verdict
   startplan.c/.h    pure: fast-start decision, verification verdict, deferred
                     DNS restart rule, control-site reuse, ticket arithmetic
@@ -162,7 +174,7 @@ src/engine/         the packet engine
   syslib.h          load_system_dll / load_dll_path: System32-only loading
                     that also works on Windows 7 without KB2533623
 tests/              unit tests (no admin), listed in .github/scripts/build-tests.sh
-                    (22): core/test_{proto,tcpdpi,udpdpi,rawscope}.c (Shroudly's,
+                    (26): core/test_{proto,tcpdpi,udpdpi,rawscope}.c (Shroudly's,
                     strategy parts removed), exclude, dns, dnswire, diag, learn,
                     startplan, probe_loop (fake DNS server / loopback HTTPS,
                     cancellation), updpkg (+ updpkg_vectors.h from Python's
@@ -172,7 +184,9 @@ tests/              unit tests (no admin), listed in .github/scripts/build-tests
                     preset through the parser + filter evaluator in
                     filtereval.h), engproc (the engine process control against
                     real processes), pfcopy (logon-task copy/plan rules),
-                    upd_swap (the updater's install half), tray (traypolicy.h)
+                    upd_swap (the updater's install half), upd_stage (staging, manifest, journal),
+                    updplan, handover (against stand-in processes), uictl,
+                    tray (traypolicy.h)
                     _test.c. Not in the list: windivert_hash_test.c (DLL +
                     driver pinning, stand-in DLL, never the driver; run by its own
                     CI step); manual tools: probe_test.c (network/latency/
@@ -215,7 +229,8 @@ required by the release), `release` (v* tags: draft, verify, publish) and
 Runtime data: `%ProgramData%\TurkishDPI\` (admin-owned, protected DACL):
 `TurkishDPI.ini` (settings + learned data), `TurkishDPI.log` (rotated at 1 MB).
 `[TurkishDPI]` keys read by the app: `Auto`, `Preset`, `Dns`, `PaymentProtection`,
-`DnsHybrid`, `WatchdogMinutes`, `CheckUpdates`, `Targets`, `Control`.
+`DnsHybrid`, `WatchdogMinutes`, `CheckUpdates`, `AutoUpdate`, `Targets`, `Control`;
+written by the updater: `UpdateLastCheck`, `UpdateFailedTag`, `UpdateFailedCount`, `UpdateFailedKind`.
 `[net_<id>]`: `e<N>` records, `Dns`, `Name`, `u`, `w`, `bt`, `b0..b7`.
 
 ## Key behaviours (what was built and why)
@@ -299,11 +314,11 @@ Runtime data: `%ProgramData%\TurkishDPI\` (admin-owned, protected DACL):
   `gw<hex ip>` for an IPv4 gateway; `if<hash>` for an on-link default route
   (PPPoE/VPN); else `unknown`. `u=` is the last-use day; at most 32 `[net_*]`
   sections are kept (oldest unused dropped). Every ini write changes only what
-  changed (each `WritePrivateProfileString` rewrites the file). Known issue:
-  `learn_prune_day` is handed `bt=` (seconds since 1601, from app.c) as if it
-  were Unix seconds, so for a v2.0.2 section without `u=` the fallback never
-  matches and the section is stamped with today (only the pruning order is
-  affected).
+  changed (each `WritePrivateProfileString` rewrites the file). For a v2.0.2
+  section without `u=` the pruning day comes from `bt=` (seconds since 1601,
+  converted by `learn_unix_from_1601` first),
+  else the section is stamped with today
+  (`learn_prune_day`).
 - **Probes**: one DNS transaction id per attempt; block-page learning asks one
   worker per canary site (discord.com, www.wattpad.com, www.roblox.com,
   pastebin.com, imgur.com) in parallel under one 6 s deadline, and an address is
@@ -312,38 +327,87 @@ Runtime data: `%ProgramData%\TurkishDPI\` (admin-owned, protected DACL):
   (`dnsw_pick_block_ips`); `probe_normalize_host` turns what the user typed (and
   the ini `Targets`/`Control` lists on load) into an ASCII/punycode host: no
   scheme/path/port, strict label rules, at least two labels, IP literals refused.
-- **One-click update** (2.0.1): the update thread finds a newer
-  `releases/latest` tag (digits and dots only); the banner's "Güncelle →"
-  posts `CMD_UPDATE`; the controller (`update_install` -> `sys_update_install`:
-  `upd_fetch`, then `upd_install_files`) downloads `SHA256SUMS.txt` (30 s total)
-  and `TurkishDPI-<tag>-<x64|x86>.zip` (3 min total) from github.com with
-  `http_get`, which follows redirects itself (each target must be https on
-  github.com or *.githubusercontent.com, at most 3) and bounds every blocking
-  WinHTTP call by the deadline; failures carry a short reason (`why`, logged as
-  `update: failed (...)`). It checks the zip's SHA-256, extracts the exe (+
-  licence/read-me texts) and requires the exe's PE file version to equal the tag
-  and be newer than the running build (`upd_pe_file_version`, CI checks the
-  release exes with the same parser). Every WinDivert file present next to the
-  exe must be in the zip with identical bytes, otherwise -1 (opens the release
-  page). In the exe's own folder (often user-writable):
-  new files are created CREATE_NEW without following links, checked inside the
-  folder, and renamed relative to the folder handle with
-  `NtSetInformationFile` (SetFileInformationByHandle rejects a bare name with
-  error 123); the running exe (lock handle closed first) is renamed to
-  `<name>.<tick>.old`, the new one put in place, re-opened read-only without
-  delete sharing and compared byte by byte. The licence/read-me texts are
-  replaced only after the exe is in place. On failure the running exe is
-  renamed back and re-locked (our DELETE handle must be closed first) and the
-  banner says "Güncelleme yapılamadı"; only when it cannot be put back or locked
-  again (-2) the app shows "Güncelleme tamamlanamadı…", opens the releases page
-  and exits (the file at the exe's name is not trusted). On success the UI thread
-  (`app_update_done`) stops controller + engine, releases the instance mutex,
-  starts the new exe suspended, resumes it only if its image is the locked
-  file (volume + file ID), and exits. The next start deletes after 20 s
-  (`sys_update_cleanup`) only `<name>.<digits>.old` and `<known file>.upd-new`.
-  Not code-signed: protects against broken/altered downloads, not against a
-  compromised GitHub account (say so in docs).
-  <!-- AUTO-UPDATE: filled in after the update package merges (automatic updates: what they do, settings, safety rules) -->
+- **Updates** (2.0.1 one-click, 2.1.0 automatic; `update.c` threads/controller/UI glue,
+  `updplan.c` pure decisions, `handover.c` hand-over, `system.c` download, stage,
+  install, journal). Two modes, ini `AutoUpdate` (default 1; the 4th switch
+  "Otomatik güncelle" on Ayarlar): **automatic** and **one-click** (off = 2.0.2
+  behaviour: the banner's "Güncelle →" downloads, verifies, stages and installs at
+  once). `CheckUpdates=0` stops all checks.
+  - *Check* (update thread, never the controller): first decision of the run +
+    2 min, then every 6 h +- 1/12 jitter; consecutive failures back off 1 h / 6 h /
+    24 h silently (`updplan_wait_s`; `UpdateLastCheck` = last attempt, Unix s).
+    The tray item "Güncellemeleri denetle" and the Ayarlar line "Son denetim" use it.
+  - *Download/stage* (automatic: at once after a check that finds a newer tag):
+    `SHA256SUMS.txt` (30 s total) and `TurkishDPI-<tag>-<x64|x86>.zip` (3 min total)
+    from github.com through `http_get`, which follows redirects itself (each target
+    https on github.com or *.githubusercontent.com, at most 3, every blocking call
+    bounded by the deadline). Checks: zip SHA-256 against SHA256SUMS.txt, the exe's
+    PE machine, PE file version == tag and newer than the running build
+    (`upd_pe_file_version`); the WinDivert files must include WinDivert.dll and the
+    driver this system loads (`updplan_swap_plan`: replace what differs, add what
+    is missing, keep what the package does not ship; otherwise refused). Staged
+    files go to `%ProgramData%\TurkishDPI\update\` (admin-only folder, files with
+    a protected DACL) with a manifest `staged.txt` (`updplan_manifest_*`: tag, name,
+    size, SHA-256 per file; parsed strictly, re-verified before install). A later
+    check that shows the staged tag withdrawn or another tag latest unstages it
+    (`updplan_keep_staged`); a failed check changes nothing.
+  - *Install moment* (`updplan_moment`; automatic mode only): (a) at app start,
+    before the engine starts (`update_at_start`); (b) after the session has been
+    "not present" (locked, screen saver, user switched; `SHQueryUserNotificationState`)
+    for 60 s without a break; (c) fallback for never-locked machines: staged >= 7
+    days AND >= 60 min without keyboard/mouse AND Windows accepts notifications AND
+    the foreground window is the desktop/taskbar or none. A click on "Şimdi kur →"
+    (staged banner) or "Güncelle →" installs at once (`user_asked`). Never during
+    a full-screen app/game, a busy controller (scan, site test, deferred work,
+    network change, queued command), the conflicting-service question, or while
+    our window is open and in use (it offers "Şimdi kur" instead); a run that
+    gave up (file in use, one slow start) waits for the next start or a click.
+  - *Install* (controller thread): engine stopped, exe and, when the release
+    changed them, WinDivert files swapped all-or-nothing with rollback; a journal
+    `update\journal.txt` is open during the transaction and `sys_update_repair`
+    finishes or undoes it at the next start, before the engine, whatever
+    `AutoUpdate` says. Window and tray icon go away first. Old exe is moved to
+    `<name>.<tick>.old` (deleted by the next start after 20 s together with
+    `<known file>.upd-new`, nothing else: `sys_update_cleanup`); new files are
+    created CREATE_NEW without following links, checked inside the folder and
+    renamed relative to the folder handle with `NtSetInformationFile`; the new
+    exe is re-opened read-only without delete sharing and compared byte by byte;
+    the licence/read-me texts are replaced only after the exe is in place.
+  - *Hand-over* (`handover.c`): the new exe is started suspended with ONLY
+    inherited handles (explicit handle list): `--updated-from X.Y.Z --ready-event
+    0x<h> --instance-mutex 0x<h>` (plus `--tray`/`--start-paused` as the old
+    process had them). The old process checks that the process runs exactly the
+    locked file it installed (volume + file ID), resumes it and waits at most 90 s
+    (`HANDOVER_WAIT_MS`) for the ready event, which the new process sets once its
+    controller runs and its window exists. The single-instance mutex is inherited
+    too, so the name never disappears (the child adopts it with
+    `handover_adopt_mutex` instead of creating it; both adopt functions require
+    HANDLE_FLAG_INHERIT on a handle of the right object type and clear the flag at
+    once, so nothing is passed on to the engine). Confirmed: the old process exits.
+    Not confirmed (timeout, early exit, start failure): the new process is ended,
+    the previous files are put back, tray icon and protection come back (reason
+    `update`), and the tag gets strikes (`UpdateFailedTag/Count/Kind`,
+    `updplan_strike`): a timeout = 1 (second chance at the next start, not in this
+    run), early exit / refused package = 2; 2 strikes block that tag from automatic
+    installs until a newer release (`updplan_failed_cleared`) or a click. Banner
+    "Yeniden dene →" names the failure only after 3 consecutive automatic failures
+    (`updplan_show_failure`), at once after a click.
+  - *No update path opens a browser* (no `ShellExecute`, no `explorer.exe URL`):
+    the last-resort message box (old exe could not be put back) shows the releases
+    URL as text and the app exits.
+  - *UI*: banner ranks in `ui.c` (installing > proxy > rival > failed
+    "Yeniden dene →" > staged "<sürüm> hazır: uygun anda kurulacak" + "Şimdi kur →"
+    > offered "Yeni sürüm hazır" + "Güncelle →"). 2.0.1/2.0.2 users press
+    "Güncelle" once to reach 2.1.0; after that updates are automatic.
+  - *Honesty (also in README/BENIOKU)*: the exe is not code-signed; the chain
+    (HTTPS to github.com, SHA256SUMS.txt, PE checks) protects against broken or
+    altered downloads, NOT against a compromised GitHub account; with automatic
+    updates on (the default) such a release would install without a click; the
+    off switch is "Otomatik güncelle" (`AutoUpdate=0`). "Confirmed" means the new
+    version's controller runs, not that its engine works (a new version that
+    cannot start its engine logs `update: this version … cannot start its engine`
+    and shows the error as usual). The automatic flow had not been run on a real
+    system before the 2.1.0 release (unit tests and stand-in processes only).
 - **Explained decisions**: every scan/start has a reason (`set_reason`,
   `WHY_*`): logged as `scan: reason=…` / `decision: preset N … reason=…` and
   shown after the profile name in the window.
@@ -468,7 +532,7 @@ Runtime data: `%ProgramData%\TurkishDPI\` (admin-owned, protected DACL):
   the task is registered when the copy succeeded; when it failed, the task is
   KEPT (re-registered) only if the existing Program Files copy was verified (2.0.0
   or newer, complete, pinned) or - when that cannot be told because a file is
-  held open - the existing task demonstrably runs the protected copy; otherwise
+  held open - the existing task demonstrably runs the protected copy (its action is read from `schtasks /Query /XML`); otherwise
   it is deleted (an elevated task must never run from a writable folder).
   `autostart_enabled()` is tri-state (1 exists, 0 not, -1 not known yet:
   compare with `== 1`). The query runs on its own thread from the start;
@@ -513,7 +577,7 @@ follow; releases never use it, and the CI tag guard reads the unchanged
 `-fdata-sections` (GNU ld then stored ~0.9 MB of zeros in `.data`).
 
 Unit tests: the one list of tests lives in `.github/scripts/build-tests.sh`
-(22 tests; `<exe>|<sources>|<flags>|<libs>` per line, `-Wall -Wextra -Werror`,
+(26 tests; `<exe>|<sources>|<flags>|<libs>` per line, `-Wall -Wextra -Werror`,
 the same script for the native, cross (-static, x64/x86) and sanitizer builds):
 
 ```bash
@@ -628,6 +692,19 @@ likewise first ran in CI only.
   non-zero: compare with `== ENGINE_START_OK`).
 - The controller is the only source of the learning incumbent
   (`smart_set_winner`); learning code never decides what runs.
+- Update paths: the stage folder `%ProgramData%\TurkishDPI\update\` is admin-only
+  and only the update code writes into it (manifest `staged.txt`, journal
+  `journal.txt`; everything is re-verified before install, never trusted because
+  it is "ours"); the ready event and the instance mutex go to the new process
+  ONLY as inherited handles named on its command line (explicit handle list,
+  validated by object type, inherit flag cleared on adoption); no update path
+  opens a browser or calls `ShellExecute` (the last-resort box shows a URL as
+  text); an automatic install never runs during a full-screen app, a busy
+  controller or while the window is in use (`updplan_moment`: add a case and a
+  test when changing it); a hand-over that is not confirmed always rolls back.
+- UI controls live in ONE list (`uictl.h`: ids, pages, rectangles, dispatch);
+  add a control there, not by extending an id range (`tests/uictl_test.c`
+  checks that every control is dispatched, ids are unique and nothing overlaps).
 - Elevated test scripts keep their backups in a protected folder (admin-only
   DACL, created by the script, a link or foreign owner is refused), select the
   processes they stop by their exe PATH (Program Files copy or the run folder,
@@ -858,8 +935,10 @@ likewise first ran in CI only.
   cancellable probes and command tickets; E6 hybrid DNS NXDOMAIN hold; A4
   engine process and logon-task rules; U2 accessibility and keyboard tray; I1
   wiring (engine start results, cancel event, CI test lists); E4 tlsrec.
-  <!-- AUTO-UPDATE: filled in after the update package merges (status line for the automatic-update package) -->
-  How it was verified (no elevated run yet): unit tests (22) on x64 and x86
+  S2 automatic updates (staged download, install at start or while locked,
+  confirmed hand-over with rollback, no browser) merged last. The new version is
+  2.1.0 (`version.h`).
+  How it was verified (no elevated run before the release): unit tests (26) on x64 and x86
   and under Linux ASan/UBSan, MSVC ASan runs of the Windows-only tests; each
   package was reviewed by an independent agent (several twice or three times);
   the E5 engine was compared with the 2.0.2 engine by a differential test with
@@ -871,11 +950,15 @@ likewise first ran in CI only.
   differential sweep" for tlsrec was deferred, the CI workflows (fuzz, CodeQL,
   cppcheck, reproducible, attest) had never run when this was written, and the
   elevated scripts had not been run elevated.
-  Known issues carried: the `bt=` epoch mismatch in the pruning fallback
-  (see Learning); `engine.c`'s `packets` is not comparable with 2.0.2.
-  ELEVATED RESULTS: to be filled in after the elevated run (tools/e2e.ps1,
-  e2e_update.ps1, measure.ps1 numbers, real-line tests, CI results, release
-  exe sizes). Nothing here is measured yet - do not quote numbers before then.
+  NOT verified: the automatic-update flow on a real system (unit tests -
+  updplan, upd_stage, handover, upd_swap - and stand-in processes only); IPv6 on
+  a real line; the large-send path (segments over 1500 bytes were never seen on
+  the real line); Windows 7/8.1; other ISPs; "confirmed" after an update only
+  means the new controller runs, not its engine. Known issue carried: `packets`
+  in STATS/UI is not comparable with 2.0.2 (narrower filter).
+  Elevated checks for 2.1.0 (tools/e2e.ps1, e2e_update.ps1, measure.ps1, CI
+  results, release exe sizes) are recorded here after the release is verified;
+  no 2.1.0 number is quoted anywhere before then.
 - Size and memory of the released v2.0.1 (measured 2026-11-14, idle): exe
   2.16 MB, x64 zip about 0.57 MB; app process 16 MB working set / 7 MB private,
   engine process 3 MB / 2 MB (README quotes these; do not quote older figures).

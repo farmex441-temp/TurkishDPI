@@ -141,7 +141,7 @@ Sıra: E1, E2, E3, C1, D1 paralel. A1 ve S1 ayrı dosyalarda paralel; S1'in `app
 |---|---|---|
 | E6 Hibrit DNS NXDOMAIN tutma | `9c469f9` | Temiz çözücünün NXDOMAIN'i sorulan çözücü için kısa süre tutulur (VPN/şirket adları); `dns_add_block_ip` dönüş değerleri |
 | I1 Bağlama (wiring) | `568fdce` | Motor başlatma sonuçları ve iptal olayı denetleyicide, CI test listeleri |
-| Otomatik güncelleme | birleşmedi | <!-- AUTO-UPDATE: filled in after the update package merges (status row of the automatic-update package) --> |
+| S2 Otomatik güncelleme | `64e4931` | Arka planda denetim, hazırlama (`update`), kurulum anı kuralı, onaylı devir ve geri alma, tarayıcı açmaz, dördüncü anahtar; gerçek sistemde denenmedi |
 
 **Aşama 3'e kayanlar:** IPv6 için TLS kaydı bölme (şimdilik yalnızca IPv4), Pi-hole / `0.0.0.0` kararı (yerel bir çözücünün verdiği `0.0.0.0` bugün her çözücü için sahte sayılır), temiz çözücü yanıt vermezken NXDOMAIN davranışı, sessizlik kuralının sorgu türüne göre ayrılması, E4'ün uzun farklılık taraması, A3'ün açık kalan denetleyici maddeleri.
 

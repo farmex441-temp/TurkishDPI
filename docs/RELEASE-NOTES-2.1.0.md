@@ -2,15 +2,15 @@
 
 Bu sürüm hız ve sağlamlık sürümüdür: bilinen ağda çok daha hızlı başlangıç, duraklat/çıkış gibi komutlara anında yanıt, VPN ve şirket içi adların hibrit DNS ile de çözülmesi, klavye ve ekran okuyucu desteğinin güçlenmesi, daha dar bir paket süzgeci, TLS kaydı bölme profillerinin yeniden yazılması ve çok daha geniş bir test altyapısı. Yeni bir engel aşma tekniği içermez.
 
-**İndirme:** aşağıdaki `TurkishDPI-v2.1.0-x64.zip` (64 bit Windows, önerilen) ya da `TurkishDPI-v2.1.0-x86.zip` (32 bit). Zip'in tamamını bir klasöre çıkarın ve `TurkishDPI.exe`'yi çalıştırın. Dosyalar kod imzalı değildir; Windows SmartScreen "Windows bilgisayarınızı korudu" uyarısı gösterebilir. Bu durumda *Ek bilgi* → *Yine de çalıştır* deyin. İndirmenizi `SHA256SUMS.txt` ile doğrulayabilirsiniz (`certutil -hashfile <zip> SHA256`). Boyutlar: <!-- SIZE: 2.1.0 zip and exe sizes, filled in after CI builds it -->CI derlemesinden sonra yazılacaktır.
+**İndirme:** aşağıdaki `TurkishDPI-v2.1.0-x64.zip` (64 bit Windows, önerilen) ya da `TurkishDPI-v2.1.0-x86.zip` (32 bit). Zip'in tamamını bir klasöre çıkarın ve `TurkishDPI.exe`'yi çalıştırın. Dosyalar kod imzalı değildir; Windows SmartScreen "Windows bilgisayarınızı korudu" uyarısı gösterebilir. Bu durumda *Ek bilgi* → *Yine de çalıştır* deyin. İndirmenizi `SHA256SUMS.txt` ile doğrulayabilirsiniz (`certutil -hashfile <zip> SHA256`). Dosya boyutları için sürüm sayfasına bakın.
 
 **2.0.1 veya 2.0.2 kullanıyorsanız:** pencerede "Yeni sürüm hazır" yazar; **Güncelle →** düğmesi yeni sürümü indirip kendini değiştirir. Ayarlarınız ve öğrenilen bilgiler korunur.
 
-<!-- AUTO-UPDATE: filled in after the update package merges (release-note paragraph for automatic updates) -->
+**Otomatik güncelleme (yeni, varsayılan açık).** TurkishDPI yeni sürümü arka planda denetler, indirir, doğrular (zip özeti, işlemci türü, sürüm numarası) ve `C:\ProgramData\TurkishDPI\update\` klasörüne hazırlar; kurulumu yalnızca uygun bir anda yapar: uygulama açılırken, ekran bir dakika kilitli kaldığında ya da (hiç kilitlenmeyen bilgisayarlarda) paket 7 günden eskiyse ve bir saattir klavye/fare kullanılmamışsa. Oyun veya tam ekran uygulama varken kurmaz. Pencerede "vX hazır: uygun anda kurulacak" ve **Şimdi kur →** görünür. Yeni sürüm 90 saniye içinde çalıştığını bildirmezse eski sürüm geri konur; iki başarısız denemeden sonra o sürüm denenmez. Hiçbir güncelleme yolu tarayıcı açmaz. *Ayarlar → Otomatik güncelle* anahtarı (ini: `AutoUpdate=0`) kapatılırsa 2.0.2 gibi çalışır. **Dürüst not:** dosyalar kod imzalı değildir; bu zincir bozuk ya da değiştirilmiş indirmeyi yakalar, GitHub hesabının ele geçirilmesine karşı koruma sağlamaz, otomatik güncelleme açıkken öyle bir sürüm tık beklemeden kurulurdu. 2.0.1/2.0.2 kullanıcıları 2.1.0'a bir kez **Güncelle →**'ye basarak geçer.
 
 ### Kullanıcıya görünen değişiklikler
 
-- **Hızlı başlangıç.** Öğrenmenin oturduğu bir ağda (başarılı bir profil, birden çok denenmiş profil, o ağın DNS tercihi) tarama yapılmaz: öğrenilmiş profil ve DNS hemen başlar, tek bir bağlantı turuyla doğrulanır. DNS ölçümü ve başlangıç görevi denetimi koruma açıldıktan sonra yapılır. Doğrulama başarısız olursa tam tarama çalışır. Ölçülen süre: <!-- MEASURED: fast start duration (tools/measure.ps1), filled in after the elevated run -->ölçüm bekleniyor.
+- **Hızlı başlangıç.** Öğrenmenin oturduğu bir ağda (başarılı bir profil, birden çok denenmiş profil, o ağın DNS tercihi) tarama yapılmaz: öğrenilmiş profil ve DNS hemen başlar, tek bir bağlantı turuyla doğrulanır. DNS ölçümü ve başlangıç görevi denetimi koruma açıldıktan sonra yapılır. Doğrulama başarısız olursa tam tarama çalışır. Başlangıç süresi 2.1.0 için henüz ölçülmedi.
 - **Anında yanıt.** Duraklat, çıkış, yeniden tara, yöntem seçimi ve site kontrolü taramanın ortasında bile yaklaşık bir saniyede yanıtlanır; süren bağlantı testleri iptal edilir ve iptal edilen test hiçbir şey öğretmez. Bastığınız düğme işlem bitene kadar bekleme geri bildirimi gösterir. Yarıda kalan bir site kontrolü ilgili komuttan sonra yeniden yapılır.
 - **Duraklatılmışken site kontrolü** motor çalıştırılmadan yapılır ve korumayı açmaz. Elle seçim (Otomatik kapalı) yöntemi korur: tarama yalnızca onu yeniden denetler.
 - **VPN, şirket ve modem adları.** Hibrit DNS açıkken temiz DNS'in "bu ad yok" (NXDOMAIN) cevabı, sorulan DNS sustuğu sürece 250–1000 ms tutulur; sorulan DNS (VPN, şirket, modem) bu sürede geçerli cevap verirse o kazanır.
@@ -56,8 +56,12 @@ Bu sürüm hız ve sağlamlık sürümüdür: bilinen ağda çok daha hızlı ba
 - `autostart_enabled()` üç durumludur (var / yok / henüz bilinmiyor).
 
 **Güncelleme**
-<!-- AUTO-UPDATE: filled in after the update package merges (technical notes for the automatic-update package) -->
-- Tek tıkla güncellemenin iç işleyişi 2.0.2'dekiyle aynıdır.
+- Kontrol: açılıştaki ilk karardan 2 dakika sonra, sonra 6 saatte bir (±30 dakika); hatalar sessizce 1 / 6 / 24 saat bekletir. İndirme ve doğrulama güncelleme iş parçacığında yapılır, denetleyiciyi tutmaz. Hazırlanan dosyalar yönetici erişimli `update\` klasöründe, `staged.txt` bildirimiyle durur ve kurulmadan önce yeniden doğrulanır; yayından çekilen bir sürüm hazırlıktan çıkarılır (`updplan.c`).
+- Kurulum anı (`updplan_moment`): açılışta motor başlamadan önce; oturum 60 saniyedir "yok" ise (kilit, ekran koruyucu, kullanıcı değişimi); yedek: hazır ≥ 7 gün ve ≥ 60 dakika girdi yok ve Windows bildirim kabul ediyor ve ön planda masaüstü/görev çubuğu (ya da hiçbir şey) var. Tam ekran uygulama, meşgul denetleyici, çakışan hizmet sorusu ve kullanımdaki pencere varken kurulmaz.
+- Kurulum: motor durdurulur; exe ve (sürüm değiştirdiyse) WinDivert dosyaları hep ya da hiç biçiminde, geri alma ile değiştirilir; işlem günlüğü `update\journal.txt` bir sonraki açılışta onarılır; yeni dosyalar korumalı erişim izniyle yazılır.
+- Devir (`handover.c`): yeni exe `--updated-from X --ready-event 0x.. --instance-mutex 0x..` ile (yalnızca devredilen tutamaklarla) başlatılır ve 90 saniye içinde onay vermelidir; vermezse sonlandırılır, dosyalar geri konur, koruma yeniden başlar (neden `update`). Hata sayacı: zaman aşımı 1 (bir sonraki açılışta yeniden denenir), erken çıkış / reddedilen paket 2; 2 hata o sürümü daha yenisi çıkana ya da tıklamaya kadar engeller.
+- Arayüz: dördüncü anahtar "Otomatik güncelle", yeni bildirim şeritleri, tepsi menüsünde "Güncellemeleri denetle", "Son denetim" satırı. İni: `AutoUpdate`, `CheckUpdates`, `UpdateLastCheck`, `UpdateFailedTag`, `UpdateFailedCount`, `UpdateFailedKind`.
+- Tek tıkla güncellemenin indirme/doğrulama kuralları (30 sn / 3 dk süre sınırı, yönlendirme denetimi, sürüm kuralı) 2.0.2'dekiyle aynıdır.
 
 **Derleme, test ve CI**
 - 22 birim testi (2.0.2'de 13), hepsi x64 ve x86'da; Linux ASan/UBSan ve MSVC ASan altında Windows'a özgü olanlar (dns, exclude, probe_loop, engproc, pfcopy) çalıştırılır; `tools/msvc_check.ps1` aynısını yerelde yapar.
@@ -76,17 +80,17 @@ Bu belge yazılırken yapılmış olanlar (gerçek hatta yönetici izniyle yapı
 - Yoklama kodu, 40.000 düşmanca eşzamansız WinHTTP turuyla (yarısı ASan altında) denendi.
 - Hibrit DNS modeli, TLS kaydı başlık çevirisi ve diğer ayrıştırıcılar fuzz harness'leriyle denendi.
 
-ELEVATED RESULTS: to be filled in after the elevated run (`tools/e2e.ps1`, `e2e_update.ps1`, `measure.ps1` sonuçları, gerçek hatta denemeler, CI sonuçları, yayın exe boyutları). Bu sürümde henüz ölçülmüş sayı yoktur.
+2.1.0 için yönetici izniyle yapılan denemeler (`tools/e2e.ps1`, `e2e_update.ps1`, `measure.ps1`), CI sonuçları ve boyutlar, sürüm doğrulandıktan sonra buraya eklenecektir. Şimdilik ölçülmüş bir 2.1.0 sayısı yoktur.
 
 ### Bilinen sınırlamalar / doğrulanmayanlar
 
+- **Otomatik güncelleme akışı** gerçek bir sistemde hiç çalıştırılmadan yayımlandı (yalnızca birim testleri ve yapay süreçlerle denendi: kurulum anı kararları, hazırlama/bildirim dosyası, işlem günlüğü ve geri alma, devir). "Onaylandı", yeni sürümün denetleyicisinin çalıştığı demektir; motorunun çalıştığı anlamına gelmez. Otomatik güncelleme açıkken kod imzası olmayan bir sürüm tık beklemeden kurulur; kapatmak için `AutoUpdate=0`.
 - **Yalnızca sahte girdilerle sınananlar:** IPv6 (yapay paketler, fuzz, `--check-args`; gerçek IPv6 hattında denenmedi), 1500 baytı aşan büyük ilk segmentler (gerçek hatta görülmedi, 2.0.2'deki ölçümde en büyük 1412 bayttı), tlsrec'in kayıplı/sırası bozuk hatlardaki davranışı (model ve birim testleri), `Length field differs` durumu (gerçek bir çalışmada ne sıklıkla görüldüğü bilinmiyor).
 - **Pencereli denemesi yapılmayanlar:** anahtar ve sekme tıklamalarının gönderilmesine (modal kutu açılırken denetimin boş bölgesi sorunu) ilişkin son düzeltme yalnızca derleme ve kod incelemesiyle doğrulandı; pencereli denemeleri ertelendi.
 - **CI iş akışları** (fuzz, CodeQL, cppcheck, reproducible, attest) bu belge yazılırken hiç çalıştırılmamıştı; sonuçları belirsizdir. Bağlayıcının `SOURCE_DATE_EPOCH`'u dikkate alıp almadığı CI'da görülecektir.
 - **İlk açılışta sıra değişebilir:** 2.0.2'de öğrenilmiş ağlarda `w=` (çalışan profil) yoktur; 2.1.0 bu ağlarda çalışan profil olmadan sıralar. İki profilden biri belirgin biçimde daha hızlıysa ilk açılışta sıra değişebilir (sonra çalışan profil sabit kalır).
 - **Hibrit DNS yan etkisi:** var olmayan adı kendisi bir adresle yanıtlayan bir ISS'te, o adres engel listesinde değilse sorulan DNS'in cevabı kazanır ve tarayıcı hata yerine ISS'in sayfasını gösterebilir; sorulan DNS hiç cevap vermiyorsa var olmayan adların hata cevabı 250 ms–1 s gecikir. `DnsHybrid=0` bunu kapatır (ama bu durumda ağın DNS'i hiç sorulmaz).
 - **TLS kaydı bölme profillerinde yeniden gönderme:** bölünmüş ClientHello'nun yeniden gönderilen kopyası yeniden kurulur ve yeni bir sahte paket olmadan gönderilir; gerçek bir filtrenin bunu nasıl karşıladığı ölçülmedi (Superonline için tasarlanan bu profiller diğer hatlarda denenmedi).
-- **Bilinen küçük hata:** 2.0.2'den kalma `[net_*]` bölümlerinde `u=` yoksa budama sırası için `bt=` zamanı yanlış başlangıç tarihiyle yorumlanır (`bt=` saniyeleri 1601'den sayılır, kod 1970 varsayar); bölüm bugün kullanılmış sayılır. Yalnızca hangi eski ağın önce silineceğini etkiler (en çok 32 ağ tutulduğu için pratikte nadir).
 - **`packets` sayacı** 2.0.2 ile karşılaştırılamaz (yukarıya bakın).
 - IP adresinden engellenen siteler (ve Türkiye'ye hizmet vermeyen siteler) VPN olmadan açılamaz; site kontrolü bunu söyler.
 - Ev modemi, ISS'nin DNS cevaplarını olduğu gibi ilettiği için, bir ISS özel bir adresle sahte cevap verirse ve o adres engel listesinde değilse cevap geçer.
