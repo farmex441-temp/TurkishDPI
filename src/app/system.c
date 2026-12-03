@@ -2800,10 +2800,43 @@ int sys_update_repair(const wchar_t *stage_dir, const wchar_t *running_exe, cons
      * early: never act on a journal that was only read in part */
     if (ok && p != end) ok = 0;
     free(txt);
-    /* the journal must describe the folder this exe runs from */
-    if (ok && GetLongPathNameW(running_exe, longp, MAX_PATH) && (base = wcsrchr(longp, L'\\')) != NULL &&
+    /* the journal must describe the folder this exe runs from; a complete
+     * journal that names another folder (or exe name) belongs to another
+     * copy (e.g. one in Downloads while the logon task runs the Program
+     * Files copy): left for that copy's next start while it is recent
+     * (updplan_keep_foreign_journal). It is only ever acted on by a copy
+     * that runs from the folder it names - as at once before - and only an
+     * elevated instance of ours can write the admin-only stage folder. A
+     * stage write or unstage by any copy still clears it with the rest. */
+    if (ok && upd_tag_parse(tag, &tag_ver) && jdir[0] && jexe[0] && GetLongPathNameW(running_exe, longp, MAX_PATH) &&
+        (base = wcsrchr(longp, L'\\')) != NULL &&
         (dirh = open_update_dir(running_exe, real, MAX_PATH * 2)) != INVALID_HANDLE_VALUE &&
-        !_wcsicmp(real, jdir) && !_wcsicmp(base + 1, jexe) && upd_tag_parse(tag, &tag_ver)) {
+        (_wcsicmp(real, jdir) || _wcsicmp(base + 1, jexe))) {
+        WIN32_FILE_ATTRIBUTE_DATA fa;
+        FILETIME nowft;
+        int64_t age = 0;
+        int known = 0;
+        if (GetFileAttributesExW(jp, GetFileExInfoStandard, &fa)) {
+            ULARGE_INTEGER w, n;
+            GetSystemTimeAsFileTime(&nowft);
+            w.LowPart = fa.ftLastWriteTime.dwLowDateTime;
+            w.HighPart = fa.ftLastWriteTime.dwHighDateTime;
+            n.LowPart = nowft.dwLowDateTime;
+            n.HighPart = nowft.dwHighDateTime;
+            age = n.QuadPart >= w.QuadPart ? (int64_t)((n.QuadPart - w.QuadPart) / 10000000ull)
+                                           : -1 - (int64_t)((w.QuadPart - n.QuadPart) / 10000000ull);
+            known = 1;
+        }
+        if (updplan_keep_foreign_journal(known, age)) {
+            snprintf(msg, sizeof(msg), "a journal for another folder: left for that copy's next start");
+            rc = 4;
+        } else {
+            snprintf(msg, sizeof(msg), "a journal for another folder, too old: dropped");
+            rc = 3;
+        }
+    } else if (dirh != INVALID_HANDLE_VALUE) {
+        /* dirh is open only when every test above but the last held: the
+         * journal is complete and names this folder and this exe */
         if ((tag_ver & ~0xFFFFull) == (THIS_VERSION() & ~0xFFFFull)) {
             /* the new version runs: complete its WinDivert set from the stage */
             unsigned char *data[UPD_NITEMS];
@@ -2847,11 +2880,13 @@ int sys_update_repair(const wchar_t *stage_dir, const wchar_t *running_exe, cons
                      rc == 2 ? "its WinDivert files put back" : "some WinDivert files could not be put back");
         }
     } else {
-        snprintf(msg, sizeof(msg), "a journal for another folder, or unreadable: dropped");
+        snprintf(msg, sizeof(msg), "an unreadable or incomplete journal (or this exe's folder unknown): dropped");
         rc = 3;
     }
     if (dirh != INVALID_HANDLE_VALUE) CloseHandle(dirh);
-    if (rc != -1) delete_object(jp, sreal, 0);       /* a failed repair is tried again at the next start */
+    /* a failed repair is tried again at the next start; another copy's
+     * journal stays for that copy */
+    if (rc != -1 && rc != 4) delete_object(jp, sreal, 0);
     CloseHandle(sdir);
     *what = msg;
     return rc;

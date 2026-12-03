@@ -118,6 +118,40 @@ const char *updplan_moment_name(int m);   /* short English words for the log ("w
  * dene") is answered at once. */
 #define UPDPLAN_SHOW_FAILS 3
 int updplan_show_failure(int user_asked, int fails);
+/* The count of consecutive failures (update.c's g_fails: the schedule's
+ * back-off above and the banner) after one result. A check that found
+ * something to download counts as done only once that download is verified
+ * and staged: a download, SHA-256 or package failure after a successful
+ * check is a failure like a failed check, so a release that cannot be
+ * fetched is retried after 1 h, 6 h, then every 24 h and named in the banner
+ * after UPDPLAN_SHOW_FAILS - not downloaded again every hour for ever.
+ *   UPDPLAN_R_FAILED  the check, the download/verify/stage, or the install
+ *                     from a broken stage failed: fails + 1 (capped)
+ *   UPDPLAN_R_DONE    nothing to do (up to date, offered, blocked), or the
+ *                     release is staged: 0 */
+enum { UPDPLAN_R_FAILED = 1, UPDPLAN_R_DONE = 2 };
+#define UPDPLAN_FAILS_CAP 1000
+int updplan_fails_after(int fails, int result);
+
+/* ---------- repair at start ----------
+ * The repair of an install transaction a killed process left open
+ * (sys_update_repair) runs at a normal start only: never in --selftest and
+ * never in the process an update just started (--updated-from) - its parent
+ * still holds the transaction and its journal (it rolls back if this start
+ * is not confirmed); a repair there would complete or drop that journal under
+ * it. The next normal start repairs whatever is left. 1 = repair now. */
+int updplan_repair_at_start(int started_by_update, int selftest);
+
+/* ---------- a journal that names another folder ----------
+ * A journal left by a copy in another folder (or under another exe name) is
+ * that copy's repair information: left in place for that copy's next start,
+ * unless it is older than UPDPLAN_FOREIGN_JOURNAL_S (or its time lies in the
+ * future: a clock that went back): then it is dropped, so a forgotten copy's
+ * journal does not stay for ever. age_known 0 = the time could not be read
+ * (dropped). 1 = keep it. Unreadable or malformed journals are dropped by the
+ * caller without asking. */
+#define UPDPLAN_FOREIGN_JOURNAL_S (14u * 24u * 3600u)
+int updplan_keep_foreign_journal(int age_known, int64_t age_s);
 
 /* ---------- a release that did not start ----------
  * After a hand-over that failed, the tag is remembered (UpdateFailedTag) with

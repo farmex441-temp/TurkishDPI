@@ -408,18 +408,102 @@ int main(void) {
         upd_txn_t *txn = NULL;
         int busy = 0;
         const char *why = "", *what = "";
-        wchar_t keep[MAX_PATH];
+        wchar_t keep_exe[MAX_PATH], keep_dir[MAX_PATH], jp[MAX_PATH];
+        EXPECT(stage("v9.9.9"), "staged");
+        EXPECT(sys_update_install_staged(g_stage, (void **)&self, g_exe, &txn, &busy, &why) == 1, why);
+        txn_free(txn);                                  /* "killed" in the middle */
+        wcscpy(keep_exe, g_exe);
+        wcscpy(keep_dir, g_dir);
+        path_join(jp, MAX_PATH, g_stage, L"journal.txt");
+        /* the copy in another folder (the logon task's) starts first */
+        self2 = exe_folder("journal-elsewhere");
+        CloseHandle(self2);
+        EXPECT(sys_update_repair(g_stage, g_exe, &what) == 4, what);
+        EXPECT(holds(g_dir, L"WinDivert.dll", "old dll", 7), "the other folder untouched");
+        EXPECT(GetFileAttributesW(jp) != INVALID_FILE_ATTRIBUTES, "the journal is left for its own copy");
+        EXPECT(sys_update_repair(g_stage, g_exe, &what) == 4, "and again at the next start of the other copy");
+        rm_tree(g_dir);
+        /* then the copy the journal names starts (the old version): repaired */
+        wcscpy(g_exe, keep_exe);
+        wcscpy(g_dir, keep_dir);
+        {   /* emulate the kill before the exe step: the old exe under its name */
+            wchar_t pat[MAX_PATH], from[MAX_PATH];
+            WIN32_FIND_DATAW fd;
+            HANDLE f;
+            path_join(pat, MAX_PATH, g_dir, L"TurkishDPI.exe.*.old");
+            f = FindFirstFileW(pat, &fd);
+            if (f != INVALID_HANDLE_VALUE) {
+                path_join(from, MAX_PATH, g_dir, fd.cFileName);
+                FindClose(f);
+                MoveFileExW(from, g_exe, MOVEFILE_REPLACE_EXISTING);
+            }
+        }
+        EXPECT(sys_update_repair(g_stage, g_exe, &what) == 2, what);
+        EXPECT(holds(g_dir, L"WinDivert.dll", "old dll", 7) && holds(g_dir, L"WinDivert64.sys", "old sys", 7),
+               "its own copy put its old WinDivert files back");
+        EXPECT(GetFileAttributesW(jp) == INVALID_FILE_ATTRIBUTES, "journal removed by its own copy");
+        sys_update_unstage(g_stage);
+        rm_tree(g_dir);
+    }
+    g_case = "an old journal for another folder";
+    {
+        HANDLE self = exe_folder("journal-old-other"), self2, h;
+        upd_txn_t *txn = NULL;
+        int busy = 0;
+        const char *why = "", *what = "";
+        wchar_t jp[MAX_PATH];
+        unsigned char *txt = NULL;
+        size_t tl = 0;
         EXPECT(stage("v9.9.9"), "staged");
         EXPECT(sys_update_install_staged(g_stage, (void **)&self, g_exe, &txn, &busy, &why) == 1, why);
         txn_free(txn);
-        wcscpy(keep, g_exe);
-        self2 = exe_folder("journal-elsewhere");
+        path_join(jp, MAX_PATH, g_stage, L"journal.txt");
+        /* the same journal, written UPDPLAN_FOREIGN_JOURNAL_S + 1 h ago (the
+         * updater's own file is read-only for us: rewritten as an admin could) */
+        EXPECT(read_plain(g_stage, L"journal.txt", 4096, &txt, &tl), "journal readable");
+        if (txt) {
+            FILETIME ft;
+            ULARGE_INTEGER u;
+            write_at(g_stage, L"journal.txt", txt, tl);
+            free(txt);
+            GetSystemTimeAsFileTime(&ft);
+            u.LowPart = ft.dwLowDateTime;
+            u.HighPart = ft.dwHighDateTime;
+            u.QuadPart -= ((unsigned long long)UPDPLAN_FOREIGN_JOURNAL_S + 3600u) * 10000000ull;
+            ft.dwLowDateTime = u.LowPart;
+            ft.dwHighDateTime = u.HighPart;
+            h = CreateFileW(jp, FILE_WRITE_ATTRIBUTES, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+            EXPECT(h != INVALID_HANDLE_VALUE && SetFileTime(h, NULL, NULL, &ft), "journal made old");
+            if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+        }
+        rm_tree(g_dir);
+        self2 = exe_folder("journal-old-elsewhere");
         CloseHandle(self2);
         EXPECT(sys_update_repair(g_stage, g_exe, &what) == 3, what);
+        EXPECT(GetFileAttributesW(jp) == INVALID_FILE_ATTRIBUTES, "an old foreign journal is dropped");
         EXPECT(holds(g_dir, L"WinDivert.dll", "old dll", 7), "the other folder untouched");
         sys_update_unstage(g_stage);
         rm_tree(g_dir);
-        (void)keep;
+    }
+    g_case = "a stage write clears a foreign journal (it never blocks staging)";
+    {
+        HANDLE self = exe_folder("journal-stage"), self2;
+        upd_txn_t *txn = NULL;
+        int busy = 0;
+        const char *why = "", *what = "";
+        wchar_t jp[MAX_PATH];
+        EXPECT(stage("v9.9.9"), "staged");
+        EXPECT(sys_update_install_staged(g_stage, (void **)&self, g_exe, &txn, &busy, &why) == 1, why);
+        txn_free(txn);
+        path_join(jp, MAX_PATH, g_stage, L"journal.txt");
+        rm_tree(g_dir);
+        self2 = exe_folder("journal-stage-elsewhere");
+        CloseHandle(self2);
+        EXPECT(sys_update_repair(g_stage, g_exe, &what) == 4, what);
+        EXPECT(stage("v9.9.9") && staged_tag_is(L"v9.9.9"), "a new stage is written");
+        EXPECT(GetFileAttributesW(jp) == INVALID_FILE_ATTRIBUTES, "and the foreign journal went with the old stage");
+        sys_update_unstage(g_stage);
+        rm_tree(g_dir);
     }
     g_case = "a journal with a value that does not fit is dropped, never cut";
     for (int kind = 0; kind < 3; kind++) {
