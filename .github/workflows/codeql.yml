@@ -45,6 +45,10 @@ jobs:
           languages: c-cpp
           build-mode: manual
           queries: security-extended
+          # Two queries are taken out of the suite there, each with its
+          # reason and the residual risk: cpp/path-injection and
+          # cpp/world-writable-file-creation. Every other query stays on.
+          config-file: ./.github/codeql/codeql-config.yml
           # No paths-ignore: for compiled languages CodeQL analyses what the
           # build step compiles, and path filters do not apply to them. The
           # build below compiles only src/ (not tests/ or third_party/), so

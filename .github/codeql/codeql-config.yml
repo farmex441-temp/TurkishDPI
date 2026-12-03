@@ -1,0 +1,33 @@
+# CodeQL configuration, used by .github/workflows/codeql.yml (config-file).
+# The query suite (security-extended) is chosen in the workflow; this file only
+# takes two queries out of it. Every other query stays on.
+#
+# Residual risk, for both exclusions below: the whole query is off, so a
+# future REAL instance of the same kind (a new fopen of a path that an
+# unprivileged user controls, or a file created where others can write to it)
+# would be hidden as well. The manual check for that stays the security rule
+# in CLAUDE.md, "Elevated code must not trust user-writable paths" (trusted
+# owners only, handle-based opens and deletes, no user-writable locations);
+# every review of a change that opens or creates files must apply it.
+name: TurkishDPI CodeQL config
+
+query-filters:
+  # cpp/path-injection ("uncontrolled data used in path expression"): the
+  # only sources are the program's own command line - `--engine ... --exclude
+  # <file>` (src/engine/engine.c -> exclude_load_list -> fopen) and the
+  # developer tool `--ui-preview ... --shot/--out <file>` (src/app/ui.c).
+  # TurkishDPI.exe has a requireAdministrator manifest: whoever chooses that
+  # command line is already an administrator and could open the file
+  # directly; --ui-preview runs no engine, network or data folder and only
+  # writes the screenshot it was asked for. The app itself never builds
+  # these paths from data an unprivileged user controls.
+  - exclude:
+      id: cpp/path-injection
+  # cpp/world-writable-file-creation ("file may be created with mode 0666"):
+  # reported for fopen(..., "w"/"wb") in the --ui-preview developer tool
+  # (src/app/ui.c). POSIX mode bits do not exist on Windows: a new file
+  # inherits the DACL of its folder, there is no umask and no 0666. The
+  # files the elevated app itself creates go through the handle-based code
+  # in system.c (explicit owner and protected DACL, sys_secure_dir).
+  - exclude:
+      id: cpp/world-writable-file-creation
