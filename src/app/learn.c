@@ -410,6 +410,12 @@ unknown:
 
 /* ---- helpers ---------------------------------------------------------------- */
 
+long long learn_unix_from_1601(unsigned long long secs1601) {
+    const unsigned long long off = 11644473600ull;   /* 1601-01-01 -> 1970-01-01 */
+    if (secs1601 <= off || secs1601 - off > 86400ull * LEARN_MAX_DAY) return 0;
+    return (long long)(secs1601 - off);
+}
+
 int learn_day_from_unix(long long secs) {
     long long d;
     if (secs < 0) return LEARN_DAY_NONE;

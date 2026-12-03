@@ -34,12 +34,18 @@
 #include "engine.h"
 #include "startplan.h"
 #include "smart.h"
+#include "handover.h"
 
 /* ---------- shared state ---------- */
 CRITICAL_SECTION g_lock;
 ui_state_t g_ui;
 int g_auto = 1, g_preset = 0, g_paused = 0, g_payment_protect = 1;
 int g_payment_shown = 1;
+volatile int g_auto_update = 1;
+/* Started by an update (handover.h): the ready event to set once the
+ * controller runs (NULL: none). */
+static HANDLE g_ready_event;
+static handover_args_t g_hargs;
 wchar_t g_log[MAX_PATH], g_ini[MAX_PATH];
 
 wchar_t g_dir[MAX_PATH], g_exe[MAX_PATH];
@@ -70,10 +76,12 @@ volatile LONG g_quitting = 0;  /* uninstall/exit in progress: start nothing */
 /* An interrupted start that a later command finishes (finish_interrupted_scan):
  * 0 none, SCAN_ABORT_FULL a scan (or a manual start), SCAN_ABORT_FAST a fast
  * start before it fell back to the scan (finished as a fast start again). */
-#define SCAN_ABORT_FULL 1
-#define SCAN_ABORT_FAST 2
+#define SCAN_ABORT_FULL    STARTPLAN_ABORT_FULL
+#define SCAN_ABORT_FAST    STARTPLAN_ABORT_FAST
+#define SCAN_ABORT_RESTART STARTPLAN_ABORT_RESTART   /* the restart of one decided preset */
 static volatile LONG g_scan_aborted = 0;
 static int g_abort_why;               /* why_t trigger of an interrupted fast start */
+static int g_abort_preset = -1;       /* preset of an interrupted restart (SCAN_ABORT_RESTART) */
 /* Kind of the start the command being handled interrupted (g_scan_aborted is
  * cleared when the command is popped; finish_interrupted_scan needs it). */
 static LONG g_abort_kind_saved;
@@ -139,7 +147,7 @@ static state_kind_t g_notified_kind = ST_STARTING;
 typedef enum {
     WHY_STARTUP, WHY_USER_RESCAN, WHY_USER_AUTO, WHY_USER_PROFILE, WHY_RESUME_PAUSE,
     WHY_SETTINGS, WHY_NETWORK, WHY_WAKE, WHY_WATCHDOG, WHY_CRASH, WHY_ONLINE, WHY_SITE_TEST,
-    WHY_KNOWN_NET, WHY_DNS_SWITCH
+    WHY_KNOWN_NET, WHY_DNS_SWITCH, WHY_UPDATE
 } why_t;
 
 static const struct { const char *code; const wchar_t *text; } WHY[] = {
@@ -157,6 +165,7 @@ static const struct { const char *code; const wchar_t *text; } WHY[] = {
     { "site_test",     L"site testi için seçildi" },
     { "known_network", L"bilinen ağda hızlı seçildi" },   /* fast_start */
     { "dns_switch",    L"DNS değişince seçildi" },        /* deferred DNS switch failed */
+    { "update",        L"güncelleme kurulamayınca seçildi" },   /* update not installed / rolled back */
 };
 static const char *g_reason_code = "startup";
 static const wchar_t *g_reason_text = L"açılışta seçildi";
@@ -460,6 +469,15 @@ static int engine_fatal(void) {
     const wchar_t *msg = msgbuf;
     int app;
     if (e == 0 || e == ENGINE_ERR_FILTER_SYNTAX) return 0;
+    {   /* "confirmed" after an update means the controller runs, not that the
+         * engine works: say so plainly the first time it does not */
+        static int said;
+        if (g_hargs.updated && !said) {
+            said = 1;
+            log_line("update: this version (updated from %s) cannot start its engine (error 0x%08lX)", g_hargs.from,
+                     (unsigned long)e);
+        }
+    }
     app = app_engine_err(e);
     if (app >= 0) {
         /* the text names the cause itself; a " (hata 536871169)" would only
@@ -468,8 +486,9 @@ static int engine_fatal(void) {
         msgbuf[159] = 0;
         log_line("engine start error %s (0x%08lX): stopping, no preset is tried or recorded",
                  APP_ENGINE_ERR[app].name, (unsigned long)e);
-        _snwprintf(st, 63, L"Motor başlatılamadı (%ls)", APP_ENGINE_ERR[app].wname);
-        st[63] = 0;
+        /* a short headline; the explanation is the detail (the name stays
+         * in the log line only) */
+        wcscpy(st, L"Motor başlatılamadı");
     } else {
         driver_error_detail(e, msgbuf, 160);
         log_line("driver error %ld: stopping, no preset is tried or recorded", e);
@@ -477,6 +496,9 @@ static int engine_fatal(void) {
     }
     EnterCriticalSection(&g_lock);
     g_ui.driver_err = app >= 0 ? 0 : e;
+    /* a retry can help a failed CreateProcess (an antivirus let go), not a
+     * missing job object or a failed image check (those need a restart) */
+    g_ui.app_err = app < 0 ? 0 : e == ENGINE_ERR_SPAWN ? 1 : 2;
     LeaveCriticalSection(&g_lock);
     set_state(ST_ERROR, st, msg);
     g_quiet_start = 0;
@@ -520,6 +542,7 @@ static void announce(int p, int score) {
     g_last_score = score;
     EnterCriticalSection(&g_lock);
     g_ui.driver_err = 0;
+    g_ui.app_err = 0;
     LeaveCriticalSection(&g_lock);
     config_save();
     _snwprintf(d, 159, L"%ls · %ls", PRESETS[p].name, g_reason_text);
@@ -636,6 +659,9 @@ void app_uninstall(void) {
     ui_hide_for_exit();
     log_line("uninstall: window hidden, stopping");
     apply_pending_payment(stop_controller(30000));   /* moot: the ini is removed below */
+    /* no stage write may run while the data folder (and its update\
+     * subfolder) is deleted below with the handle-based helpers */
+    update_shutdown(10000);
     engine_stop();
     run_hidden(L"schtasks.exe", L"/Delete /F /TN \"TurkishDPI\"");
     sys_uninstall(g_dir);
@@ -729,7 +755,8 @@ static int engine_try(int p, int restore) {
 
 static const char *cmd_name(LONG c) {
     static const char *const names[] = { "none", "rescan", "select", "auto", "pause", "resume", "testsite",
-                                         "autostart", "update", "payment", "conflict_done" };
+                                         "autostart", "update", "payment", "conflict_done", "update_check",
+                                         "autoupdate" };
     return c >= 0 && c < (LONG)(sizeof(names) / sizeof(names[0])) ? names[c] : "unknown";
 }
 
@@ -941,6 +968,24 @@ static void scan_interrupted(const char *where, int fast_trigger) {
     InterlockedExchange(&g_scan_aborted, fast_trigger >= 0 ? SCAN_ABORT_FAST : SCAN_ABORT_FULL);
 }
 
+/* The same for the restart of one decided preset p (a setting changed, the
+ * deferred DNS switch, a scan's winner, the restore after a site test): the
+ * engine is stopped or unverified, and finishing it means starting p again
+ * and checking it (restart_redo), not a whole new scan. */
+static void scan_interrupted_restart(const char *where, int p) {
+    log_line("scan: interrupted by a command (%s, preset %d)", where, p);
+    g_abort_preset = p;
+    InterlockedExchange(&g_scan_aborted, SCAN_ABORT_RESTART);
+}
+
+/* Before the restart of a preset that runs and was announced: the window
+ * must not keep saying "active" while engine_start has stopped the engine
+ * (a cancelled start leaves none running until the queued command finishes
+ * it). */
+static void show_restarting(int p) {
+    set_state(ST_SCANNING, L"Yeniden başlatılıyor…", PRESETS[p].name);
+}
+
 static void scan_walk(int carry_valid);
 
 /* Start of a full scan (before its prelude): resets and the reason line. */
@@ -1058,8 +1103,8 @@ static void scan_walk(int carry_valid) {
 
     if (winner >= 0) {
         int es = g_running_preset == winner ? ENGINE_START_OK : ENGINE_TRY(winner);
-        if (es == ENGINE_START_CANCELLED) {   /* not announced: the command replaces or finishes the scan */
-            scan_interrupted("engine start of the winner", -1);
+        if (es == ENGINE_START_CANCELLED) {   /* not announced: the command replaces or finishes it */
+            scan_interrupted_restart("engine start of the winner", winner);
             return;
         }
         if (es != ENGINE_START_OK) {
@@ -1391,6 +1436,7 @@ static void fast_start(why_t trigger);
  * the scan is the controller's own work.
  */
 static void finish_interrupted_scan_ex(int report_first);
+static void restart_redo(int p);
 
 static void finish_interrupted_scan(void) {
     finish_interrupted_scan_ex(1);
@@ -1409,12 +1455,48 @@ static void finish_interrupted_scan_ex(int report_first) {
     }
     if (report_first) cmd_report_done();
     set_activity("scan");
-    if (kind == SCAN_ABORT_FAST && g_auto) {
+    switch (startplan_finish((int)kind, g_auto, g_abort_preset, PRESET_COUNT)) {
+    case FINISH_FAST:
         log_line("scan: finishing the interrupted fast start");
         fast_start((why_t)g_abort_why);
         return;
+    case FINISH_RESTART:
+        restart_redo(g_abort_preset);
+        return;
+    default:
+        log_line("scan: finishing the interrupted scan");
+        auto_scan();
+        return;
     }
-    log_line("scan: finishing the interrupted scan");
+}
+
+/*
+ * Finishes an interrupted restart of preset p: start it again and check it
+ * once. Nothing goes into the learning statistics (a restart is not a
+ * trial; announce only marks the incumbent, as the restart would have). A
+ * preset that does not start again, or no longer opens every target in
+ * automatic mode, falls back to the full scan.
+ */
+static void restart_redo(int p) {
+    int es, s;
+    log_line("scan: finishing the interrupted restart of preset %d", p);
+    InterlockedExchange(&g_scan_aborted, 0);
+    show_restarting(p);
+    es = ENGINE_TRY(p);
+    if (es == ENGINE_START_CANCELLED) { scan_interrupted_restart("engine restart (finishing)", p); return; }
+    if (es != ENGINE_START_OK) {
+        if (engine_fatal()) return;
+        log_line("scan: preset %d did not start again, full scan", p);
+        auto_scan();
+        return;
+    }
+    s = targets_score(NULL);
+    if (s == CANCELLED) { scan_interrupted_restart("check after the restart (finishing)", p); return; }
+    if (startplan_restart_kept(s, g_ntargets, g_auto)) {
+        announce(p, s);
+        return;
+    }
+    log_line("scan: restarted preset %d opened %d/%d, full scan", p, s, g_ntargets);
     auto_scan();
 }
 
@@ -1478,10 +1560,10 @@ static site_end_t site_test(const wchar_t *raw) {
             manual_start(g_preset);                /* a manual choice stays the user's */
         else if (prev >= 0 && (es = ENGINE_TRY(prev)) == ENGINE_START_OK) {
             int s = targets_score(NULL);           /* the real score, not an assumed one */
-            if (s == CANCELLED) scan_interrupted("check of the restored preset", -1);
+            if (s == CANCELLED) scan_interrupted_restart("check of the restored preset", prev);
             else announce(prev, s);
         } else if (es == ENGINE_START_CANCELLED)
-            scan_interrupted("engine start of the restored preset", -1);
+            scan_interrupted_restart("engine start of the restored preset", prev);
         else
             auto_scan();
         break;
@@ -1505,16 +1587,17 @@ static void restart_running(int interrupted) {
     }
     /* mid-scan the running preset is only a candidate */
     if (g_running_preset >= 0 && !interrupted) {
-        int p = g_running_preset;
-        int es = ENGINE_TRY(p);
+        int p = g_running_preset, es;
+        show_restarting(p);
+        es = ENGINE_TRY(p);
         if (es == ENGINE_START_OK) {
             int s = targets_score(NULL);
-            /* unverified: finished like an interrupted scan */
-            if (s == CANCELLED) scan_interrupted("check after the restart", -1);
+            /* unverified: finished by restarting it again */
+            if (s == CANCELLED) scan_interrupted_restart("check after the restart", p);
             else announce(p, s);
         } else if (es == ENGINE_START_CANCELLED) {
-            /* the engine is stopped: the queued command finishes it as a scan */
-            scan_interrupted("engine restart for the setting", -1);
+            /* the engine is stopped: the queued command finishes the restart */
+            scan_interrupted_restart("engine restart for the setting", p);
         } else if (!engine_fatal()) {
             if (g_auto) auto_scan(); else manual_start(g_preset);
         }
@@ -1774,6 +1857,7 @@ static void deferred_run(void) {
             }
             if (startplan_dns_restart(old, g_dns, g_running_preset, g_fast_preset) && !g_quitting) {
                 log_line("fast start: DNS %d clearly faster than %d, restarting preset %d", g_dns, old, p);
+                show_restarting(p);
                 es = ENGINE_TRY(p);
                 if (es == ENGINE_START_OK) s = targets_score(&ms);
                 if (es == ENGINE_START_OK && s >= g_ntargets) {
@@ -1782,9 +1866,9 @@ static void deferred_run(void) {
                 } else if (es == ENGINE_START_CANCELLED || s == CANCELLED) {
                     /* the engine is stopped (cancelled start) or unverified:
                      * not re-armed - the step needs the fast start's preset
-                     * running; the queued command finishes it as a scan */
+                     * running; the queued command finishes the restart */
                     set_reason(WHY_DNS_SWITCH);
-                    scan_interrupted("check after the DNS switch", -1);
+                    scan_interrupted_restart("restart after the DNS switch", p);
                 } else if (!engine_fatal() && !g_quitting) {
                     set_reason(WHY_DNS_SWITCH);
                     auto_scan();
@@ -1957,6 +2041,8 @@ static const char *cmd_activity(LONG c) {
     case CMD_PAYMENT:                         return "restart";
     case CMD_AUTOSTART:                       return "autostart";
     case CMD_UPDATE:                          return "update";
+    case CMD_UPDATE_CHECK:                    return "update check";
+    case CMD_AUTOUPDATE:                      return "setting";
     case CMD_PAUSE:                           return "pause";
     default:                                  return "command";
     }
@@ -2028,6 +2114,14 @@ static DWORD WINAPI controller(LPVOID unused) {
 
     network_identify();
     start_mark("controller up");
+    /* Started by an update: the previous version waits for this - the
+     * window exists (ui_init ran before this thread) and the controller
+     * runs. Not "the internet works": the network may be down. */
+    if (g_ready_event) {
+        handover_signal(g_ready_event);
+        g_ready_event = NULL;
+        log_line("update: start confirmed to the previous version");
+    }
     /* The logon task: its state is asked at once on a side thread (the
      * settings page), the migration (Program Files copy, schtasks) runs once
      * protection is on (deferred_run). */
@@ -2041,6 +2135,11 @@ static DWORD WINAPI controller(LPVOID unused) {
          * recorded) next to it until the question is answered */
         log_line("start: held until the conflicting-service question is answered");
         set_state(ST_STARTING, CONFLICT_STATUS, CONFLICT_DETAIL);
+    } else if (g_paused) {
+        /* the previous version was paused when it updated itself
+         * (--start-paused): paused it stays, as if nothing happened */
+        log_line("start: paused (as before the update)");
+        set_state(ST_PAUSED, L"Duraklatıldı", L"Açmak için düğmeye basın");
     } else {
         set_activity("startup");
         startup_start();
@@ -2179,14 +2278,39 @@ static DWORD WINAPI controller(LPVOID unused) {
                               autostart_set((int)arg);
                               if (interrupted) finish_interrupted_scan();
                               break;
-            case CMD_UPDATE:  /* The download can take minutes and cannot be
-                               * interrupted: an interrupted start (engine on a
-                               * candidate, or stopped for block-page learning)
-                               * is finished first - the update is not urgent. */
+            case CMD_UPDATE:  /* Never next to the conflict question. The
+                               * update thread posts UPD_CMD_AUTO only when the
+                               * controller was idle; if work came in between
+                               * (an interrupted start, deferred work, a
+                               * network change) it waits for the next quiet
+                               * moment. A click finishes an interrupted start
+                               * first (the download runs on the update thread,
+                               * the install takes seconds). */
+                              if (g_conflict_wait) {
+                                  log_line("update: not while the conflicting-service question is open");
+                                  break;
+                              }
+                              if (arg == UPD_CMD_AUTO && (interrupted || app_update_blocked())) {
+                                  log_line("update: not now (work came in), later");
+                                  if (interrupted) finish_interrupted_scan();
+                                  break;
+                              }
                               if (interrupted) finish_interrupted_scan_ex(0);
                               set_activity("update");
-                              update_install();
-                              if (g_quitting) return 0;
+                              set_reason(WHY_UPDATE);
+                              if (!update_command(arg) || g_quitting) return 0;
+                              break;
+            case CMD_UPDATE_CHECK:
+                              update_check_request((int)arg);
+                              if (interrupted) finish_interrupted_scan();
+                              break;
+            case CMD_AUTOUPDATE:
+                              if ((arg != 0) != (g_auto_update != 0)) {
+                                  g_auto_update = arg != 0;
+                                  config_save();
+                                  update_setting_changed();
+                              }
+                              if (interrupted) finish_interrupted_scan();
                               break;
             case CMD_TESTSITE: {
                 wchar_t h[256];
@@ -2305,6 +2429,43 @@ unsigned post_cmd(LONG cmd, LONG arg) {
     return t;
 }
 
+/* ---------- what the updater asks of the controller ---------- */
+int app_conflict_hold(void) {
+    return g_conflict_wait != 0;
+}
+
+int app_controller_idle(void) {
+    int idle;
+    EnterCriticalSection(&g_lock);
+    idle = g_activity == NULL && g_cmdq_count == 0;
+    LeaveCriticalSection(&g_lock);
+    /* controller-thread state read without its lock: advisory only, the
+     * controller checks again (app_update_blocked) when it pops the command */
+    return idle && !g_quitting && !g_conflict_wait && !g_deferred && !g_net_pending && !g_scan_aborted &&
+           !g_site_retry_on;
+}
+
+int app_update_blocked(void) {   /* controller thread */
+    return g_deferred || network_change_pending() || g_site_retry_on;
+}
+
+unsigned post_cmd_if_idle(LONG cmd, LONG arg) {
+    unsigned t = 0;
+    /* checked and queued under the same lock: no command, no activity in
+     * between (the critical section is recursive; post_cmd logs only when
+     * it merged or dropped, which an empty queue never does) */
+    EnterCriticalSection(&g_lock);
+    if (app_controller_idle()) t = post_cmd(cmd, arg);
+    LeaveCriticalSection(&g_lock);
+    return t;
+}
+
+void app_protection_restart(void) {
+    if (g_paused || g_quitting || g_conflict_wait) return;
+    set_reason(WHY_UPDATE);
+    if (g_auto) auto_start(WHY_UPDATE); else manual_start(g_preset);
+}
+
 unsigned post_site_test(const wchar_t *host) {
     EnterCriticalSection(&g_lock);
     wcsncpy(g_site_req, host, 255);
@@ -2409,6 +2570,7 @@ void app_exit(void) {
     ui_hide_for_exit();
     log_line("exit: window hidden, stopping");
     apply_pending_payment(stop_controller(5000));
+    update_shutdown(3000);
     engine_stop();
     probe_flush_dns_cache();
     log_line("exit");
@@ -2511,13 +2673,24 @@ static HWND find_running_window(DWORD *pid_out) {
 }
 
 static int app_main(int quiet) {
-    HANDLE mtx, t;
+    HANDLE mtx;
     MSG m;
     WSADATA wsa;
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION jl;
     wchar_t *pd = NULL;
 
-    mtx = g_mutex = instance_mutex();
+    /* Started by an update: the previous version hands its single-instance
+     * mutex over (inherited, validated: an inherited Mutant handle) - the name
+     * never disappears, so no other start can slip in between. Otherwise
+     * (or when the handle is not valid) as always. */
+    mtx = NULL;
+    if (g_hargs.updated && g_hargs.has_mutex && !g_selftest) mtx = handover_adopt_mutex(g_hargs.mutex);
+    if (mtx) {
+        g_mutex = mtx;
+        SetLastError(0);
+    } else {
+        mtx = g_mutex = instance_mutex();
+    }
     if (!mtx) {
         if (!quiet)
             MessageBoxW(NULL, L"TurkishDPI başlatılamadı: tek örnek kilidi oluşturulamadı.",
@@ -2577,6 +2750,13 @@ static int app_main(int quiet) {
     swprintf(g_log, MAX_PATH, L"%ls\\TurkishDPI.log", g_dir);
     log_rotate();
     log_line("TurkishDPI " TURKISHDPI_VERSION_A " starting");
+    /* started by an update: the ready event (validated, never passed on),
+     * and paused if the previous version was */
+    if (g_hargs.updated && !g_selftest) {
+        if (g_hargs.has_ready) g_ready_event = handover_adopt(g_hargs.ready);
+        update_started_by_handover(g_hargs.from, g_ready_event != NULL);
+        if (g_hargs.start_paused) g_paused = 1;
+    }
 
     g_ui.kind = ST_STARTING;
     g_ui.preset = -1;
@@ -2600,7 +2780,18 @@ static int app_main(int quiet) {
     g_engine_cancel = probe_cancel_event();
     engine_set_cancel_event(g_engine_cancel);
 
-    if (!g_selftest) check_conflicts_at_start(quiet);
+    /* A staged update is installed now, before anything runs (the cheapest
+     * moment: no engine, no window). Never in --selftest, never right
+     * after an update (that one was just installed). */
+    update_init();
+    update_repair_at_start();
+    if (!g_selftest && !g_hargs.updated) update_at_start(quiet);
+
+    /* After an update the previous instance ran with whatever the user
+     * answered about a conflicting service: not asked again by the new one
+     * (at a random moment, on top) - it starts as the previous one ran. */
+    if (g_hargs.updated) log_line("start: conflicting-service check skipped (started by an update)");
+    else if (!g_selftest) check_conflicts_at_start(quiet);
     /* an automated run must never wait on a message box */
     if (g_selftest) ui_set_unattended(1);
     if (!ui_init(GetModuleHandleW(NULL))) {
@@ -2612,8 +2803,7 @@ static int app_main(int quiet) {
     g_controller = CreateThread(NULL, 256 * 1024, controller, NULL, STACK_SIZE_PARAM_IS_A_RESERVATION,
                                 &g_controller_id);
     if (!g_selftest) {   /* clean-up after an update, then the update check */
-        t = CreateThread(NULL, 64 * 1024, update_thread, NULL, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
-        if (t) CloseHandle(t);
+        update_start_thread();
     }
 
     while (GetMessageW(&m, NULL, 0, 0) > 0) {
@@ -2712,5 +2902,8 @@ int main(int argc, char *argv[]) {
         g_selftest = 1;
         return app_main(1);
     }
-    return app_main(argc >= 2 && !strcmp(argv[1], "--tray"));
+    /* --tray, and what an update passes on (handover.h); an update by 2.0.1
+     * or 2.0.2 starts us with "--tray" or nothing, as before */
+    handover_parse(argc, argv, &g_hargs);
+    return app_main(g_hargs.tray);
 }

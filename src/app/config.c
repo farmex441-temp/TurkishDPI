@@ -22,6 +22,16 @@ int ini_int(const wchar_t *key, int def) {
     return (int)GetPrivateProfileIntW(L"TurkishDPI", key, def, g_ini);
 }
 
+void ini_str(const wchar_t *key, wchar_t *out, DWORD cap) {
+    if (!cap) return;
+    GetPrivateProfileStringW(L"TurkishDPI", key, L"", out, cap, g_ini);
+    out[cap - 1] = 0;
+}
+
+void ini_set_str(const wchar_t *key, const wchar_t *v) {
+    WritePrivateProfileStringW(L"TurkishDPI", key, v, g_ini);
+}
+
 static void ini_set_int(const wchar_t *key, int v) {
     wchar_t b[16];
     swprintf(b, 16, L"%d", v);
@@ -116,6 +126,8 @@ void config_load(void) {
         wcscpy(g_control_buf, L"www.google.com,www.microsoft.com");
         g_ncontrol = split_hosts(g_control_buf, g_control);
     }
+    /* a 2.0.2 ini has no AutoUpdate: on */
+    g_auto_update = ini_int(L"AutoUpdate", 1) != 0;
     g_ui.hybrid = g_dns_hybrid;
     targets_reload();
 }
@@ -127,6 +139,7 @@ void config_save(void) {
     ini_set_int(L"PaymentProtection", g_payment_protect);
     ini_set_int(L"DnsHybrid", g_dns_hybrid);
     ini_set_int(L"WatchdogMinutes", g_watchdog_min);
+    ini_set_int(L"AutoUpdate", g_auto_update);
 }
 
 /* host: as probe_normalize_host gives it; the list holds the same form. */

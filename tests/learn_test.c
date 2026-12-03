@@ -785,6 +785,19 @@ static void test_day(void) {
     CHECK(learn_day_from_unix(86400LL * 20406 + 5) == 20406);
     CHECK(learn_day_from_unix(-5) == LEARN_DAY_NONE);
     CHECK(learn_day_from_unix(86400LL * 1000000) == LEARN_DAY_NONE);   /* beyond LEARN_MAX_DAY */
+    /* app.c's bt= is seconds since 1601 (FILETIME / 1e7): converted first */
+    CHECK(learn_unix_from_1601(13439088000ull) == 86400LL * 20771);            /* 2026-11-14 00:00 UTC */
+    CHECK(learn_day_from_unix(learn_unix_from_1601(13439088000ull + 50000)) == 20771);
+    CHECK(learn_unix_from_1601(11644473600ull) == 0);                          /* 1970-01-01 itself: no day */
+    CHECK(learn_unix_from_1601(0) == 0);
+    CHECK(learn_unix_from_1601(1700000000ull) == 0);                           /* a Unix time: too small */
+    CHECK(learn_unix_from_1601(11644473599ull) == 0);
+    CHECK(learn_unix_from_1601(0xFFFFFFFFFFFFFFFFull) == 0);                   /* garbage */
+    {   /* the v2.0.2 fallback end to end: a section without u, bt of 2026-11-14 */
+        int stamp = 1, today = 20800;
+        CHECK(learn_prune_day(0, learn_unix_from_1601(13439088000ull + 3600), today, &stamp) == 20771 && !stamp);
+        CHECK(learn_prune_day(0, learn_unix_from_1601(5), today, &stamp) == today && stamp);
+    }
 }
 
 int main(void) {

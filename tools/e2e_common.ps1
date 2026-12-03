@@ -964,3 +964,61 @@ function Start-EngineAlone([string]$Exe, [string]$OutFile) {
     $ready = Wait-Until { (Test-Path -LiteralPath $OutFile) -and ((Get-Content -LiteralPath $OutFile -ErrorAction SilentlyContinue | Where-Object { $_ -match 'Filter activated|Error opening filter' }).Count -gt 0) } 15 250
     return @{ Proc = $p; Ready = $ready; Args = $a }
 }
+
+# ---------- staged updates (tools\e2e_update.ps1) ----------
+# The app's stage folder (admin-only, inside the data folder).
+$script:StageDir = Join-Path $script:DataDir 'update'
+
+# Writes a staged update by hand, exactly as the app's stage 1 would: the files of $From (exe, WinDivert
+# files, texts that exist) and "staged.txt" (format: src/app/updplan.h; LF, no BOM). Every entry is made
+# Administrators-owned (sys_secure_dir removes anything else). $Tag must equal the exe's file version.
+# Returns $true when the folder holds the manifest afterwards.
+function New-StagedUpdate([string]$From, [string]$Tag) {
+    $names = @('TurkishDPI.exe', 'WinDivert.dll', 'WinDivert64.sys', 'WinDivert32.sys', 'LICENSE', 'NOTICE',
+               'THIRD_PARTY_LICENSES.txt', 'WinDivert-LICENSE.txt', 'BENIOKU.txt')
+    Remove-StagedUpdate
+    if (-not (Test-Path -LiteralPath $script:StageDir)) { New-Item -ItemType Directory -Path $script:StageDir | Out-Null }
+    $lines = New-Object System.Collections.Generic.List[string]
+    $lines.Add('TurkishDPI staged update 1')
+    $lines.Add("tag $Tag")
+    foreach ($n in $names) {
+        $src = Join-Path $From $n
+        if (-not (Test-Path -LiteralPath $src)) { continue }
+        $dst = Join-Path $script:StageDir $n
+        Copy-Item -LiteralPath $src -Destination $dst -Force
+        $len = (Get-Item -LiteralPath $dst).Length
+        $lines.Add("file $n $len $((Get-FileSha $dst).ToLowerInvariant())")
+    }
+    $lines.Add('end')
+    $text = ($lines -join "`n") + "`n"
+    [IO.File]::WriteAllBytes((Join-Path $script:StageDir 'staged.txt'), [Text.Encoding]::ASCII.GetBytes($text))
+    & icacls.exe $script:StageDir /setowner '*S-1-5-32-544' /T /C /Q | Out-Null
+    return (Test-Path -LiteralPath (Join-Path $script:StageDir 'staged.txt'))
+}
+
+# A string value of the app's [TurkishDPI] section ("" when missing).
+function Get-IniString([string]$Key) {
+    $sec = $false
+    foreach ($line in @(Get-Content -LiteralPath $script:IniFile -ErrorAction SilentlyContinue)) {
+        if ($line -match '^\s*\[(.+)\]\s*$') { $sec = $Matches[1] -eq 'TurkishDPI'; continue }
+        if ($sec -and $line -match ('^\s*' + [regex]::Escape($Key) + '\s*=(.*)$')) { return $Matches[1].Trim() }
+    }
+    return ''
+}
+
+# Empties the stage folder (only the files directly in it; the folder itself is the app's).
+function Remove-StagedUpdate {
+    if (-not (Test-Path -LiteralPath $script:StageDir)) { return }
+    Get-ChildItem -LiteralPath $script:StageDir -Force -ErrorAction SilentlyContinue |
+        Where-Object { -not $_.PSIsContainer } | Remove-Item -Force -ErrorAction SilentlyContinue
+}
+
+# Windows' answer to "may I bother the user now?" (QUNS_*: 5 accepts notifications; 0 unknown)
+function Get-QunsState {
+    if (-not ('E2E.Quns' -as [type])) {
+        Add-Type -Namespace E2E -Name Quns -MemberDefinition '[DllImport("shell32.dll")] public static extern int SHQueryUserNotificationState(out int state);'
+    }
+    $s = 0
+    if ([E2E.Quns]::SHQueryUserNotificationState([ref]$s) -ne 0) { return 0 }
+    return $s
+}

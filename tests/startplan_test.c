@@ -167,6 +167,28 @@ int main(void) {
     if (startplan_next_ticket(0xFFFFFFFFu) != 1u) { printf("FAIL ticket wrap\n"); fails++; }
     if (startplan_next_ticket(0u) != 1u) { printf("FAIL ticket 0\n"); fails++; }
 
+    /* --- finishing an interrupted start: every kind x mode x preset --- */
+    for (int kind = -1; kind <= 5; kind++)
+        for (int am = 0; am <= 1; am++)
+            for (int p = -2; p <= PRESETS + 1; p++) {
+                finish_t want = FINISH_SCAN, got = startplan_finish(kind, am, p, PRESETS);
+                if (kind == STARTPLAN_ABORT_FAST && am) want = FINISH_FAST;
+                else if (kind == STARTPLAN_ABORT_RESTART && p >= 0 && p < PRESETS) want = FINISH_RESTART;
+                checks++;
+                if (got != want) { printf("FAIL finish kind %d auto %d preset %d: %d want %d\n", kind, am, p, got, want); fails++; }
+            }
+    /* --- the redone restart: kept or full scan --- */
+    for (int am = 0; am <= 1; am++)
+        for (int nt = 0; nt <= 4; nt++)
+            for (int s = -3; s <= 5; s++) {
+                int want = s >= 0 && (!am || (nt > 0 && s >= nt));
+                checks++;
+                if (startplan_restart_kept(s, nt, am) != want) {
+                    printf("FAIL restart_kept score %d of %d auto %d\n", s, nt, am);
+                    fails++;
+                }
+            }
+
     if (fails) printf("%d failures in %d checks\n", fails, checks);
     else printf("all passed (%d checks)\n", checks);
     return fails != 0;

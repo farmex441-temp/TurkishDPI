@@ -62,4 +62,28 @@ int startplan_ctl_reuse(int valid, unsigned long then_tick, unsigned long now_ti
  * "dropped" to post_cmd's callers), so after 0xFFFFFFFF comes 1. */
 unsigned startplan_next_ticket(unsigned t);
 
+/*
+ * Finishing a start that a command interrupted (finish_interrupted_scan).
+ * kind: what was interrupted -
+ *   STARTPLAN_ABORT_FULL     a scan or a manual start (also the default),
+ *   STARTPLAN_ABORT_FAST     a fast start before it fell back to the scan,
+ *   STARTPLAN_ABORT_RESTART  the restart of one decided preset (a setting
+ *                            changed, the deferred DNS switch, a scan's winner,
+ *                            the restore after a site test) - restart_preset.
+ * Returns how to finish it: the full scan (in manual mode that re-checks the
+ * user's preset), the fast start again (automatic mode only), or the restart
+ * of that preset again (any mode, a valid preset only).
+ */
+#define STARTPLAN_ABORT_FULL    1
+#define STARTPLAN_ABORT_FAST    2
+#define STARTPLAN_ABORT_RESTART 3
+typedef enum { FINISH_SCAN, FINISH_FAST, FINISH_RESTART } finish_t;
+finish_t startplan_finish(int kind, int auto_mode, int restart_preset, int preset_count);
+
+/* The redone restart was verified with score of ntargets: 1 keep it
+ * (announce), 0 fall back to the full scan. Every target open keeps it; in
+ * manual mode the user's preset is kept whatever it scores (as a manual start
+ * does). A start that failed or a cancelled check never gets here. */
+int startplan_restart_kept(int score, int ntargets, int auto_mode);
+
 #endif

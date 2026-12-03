@@ -1,4 +1,4 @@
-/* MSVC: /DUPD_TEST /Isrc/app /Isrc/engine /Itests tests/pfcopy_test.c src/app/updpkg.c advapi32.lib shell32.lib ole32.lib uuid.lib ws2_32.lib */
+/* MSVC: /DUPD_TEST /Isrc/app /Isrc/engine /Itests tests/pfcopy_test.c src/app/updpkg.c src/app/updplan.c advapi32.lib shell32.lib ole32.lib uuid.lib ws2_32.lib */
 /*
  * TurkishDPI: the logon task's protected copy (src/app/system.c) - no
  * elevation, never the real %ProgramFiles%\TurkishDPI:
