@@ -54,6 +54,17 @@ static volatile LONG g_fails;             /* consecutive failures (update thread
  * or the new version was too slow once): the next start or a click does it. */
 static volatile LONG g_next_start_only;
 
+/* g_fails after one result (updplan_fails_after); the controller (install
+ * failures) and the update thread both write it. Returns the new count. */
+static int fails_note(int result) {
+    LONG o, n;
+    do {
+        o = g_fails;
+        n = (LONG)updplan_fails_after((int)o, result);
+    } while (InterlockedCompareExchange(&g_fails, n, o) != o);
+    return (int)n;
+}
+
 static unsigned long long unix_now(void) {
     FILETIME ft;
     ULARGE_INTEGER u;
@@ -238,24 +249,27 @@ static void check_and_stage(int user, int install_after) {
         ini_set_str(L"UpdateLastCheck", b);   /* last attempt, whatever came of it */
     }
     if (r < 0) {
-        InterlockedIncrement(&g_fails);
-        log_line("update: check failed (%d in a row)", (int)g_fails);
+        int n = fails_note(UPDPLAN_R_FAILED);
+        log_line("update: check failed (%d in a row)", n);
         /* a staged update stays offered: the check does not matter for it */
         if (g_staged_tick && !install_after) {
             if (user && sys_update_staged(g_stage_dir, staged, 32)) ui_ready(staged);
             return;
         }
-        if (updplan_show_failure(user || install_after, (int)g_fails))
+        if (updplan_show_failure(user || install_after, n))
             ui_failed(NULL, L"Güncellemeler denetlenemedi");
         return;
     }
     EnterCriticalSection(&g_lock);
     g_ui.update_checked = (long long)now;
     LeaveCriticalSection(&g_lock);
-    InterlockedExchange(&g_fails, 0);
+    /* g_fails is reset only when nothing is left to do or the release is
+     * staged: a download/verify failure after a successful check keeps
+     * counting (back-off, banner after UPDPLAN_SHOW_FAILS) */
     have_stage = sys_update_staged(g_stage_dir, staged, 32);
     to_utf8(have_stage ? staged : L"", staged_a, sizeof(staged_a));
     if (r == 0) {
+        fails_note(UPDPLAN_R_DONE);
         log_line("update: up to date");
         /* a staged or offered release that is no longer newer (withdrawn) goes */
         if (have_stage && !updplan_keep_staged(0, "", staged_a)) drop_stage("the release is not newer any more");
@@ -275,6 +289,7 @@ static void check_and_stage(int user, int install_after) {
     }
     if (!updplan_tag_allowed(tag_a, fl.tag, fl.strikes)) {
         if (!user && !install_after) {
+            fails_note(UPDPLAN_R_DONE);       /* nothing to fetch: not a failure of this run */
             log_line("update: %s failed before: not installed automatically", tag_a);
             if (have_stage) drop_stage("its release failed before");
             ui_blocked(tag, fl.package);
@@ -284,6 +299,7 @@ static void check_and_stage(int user, int install_after) {
         failed_clear();
     }
     if (!g_auto_update && !install_after) {           /* one-click mode: offer it */
+        fails_note(UPDPLAN_R_DONE);
         log_line("update: %s available", tag_a);
         if (have_stage) InterlockedExchange(&g_staged_tick, (LONG)(GetTickCount() | 1));
         ui_update(tag, UPD_UI_OFFER, L"");
@@ -295,9 +311,9 @@ static void check_and_stage(int user, int install_after) {
         if (install_after) ui_update(tag, UPD_UI_BUSY, L"");
         log_line("update: downloading %s", tag_a);
         if (!sys_update_stage(tag, g_stage_dir, &why)) {
-            InterlockedIncrement(&g_fails);
-            log_line("update: failed (%s) (%d in a row)", why, (int)g_fails);
-            if (updplan_show_failure(user || install_after, (int)g_fails))
+            int n = fails_note(UPDPLAN_R_FAILED);
+            log_line("update: failed (%s) (%d in a row)", why, n);
+            if (updplan_show_failure(user || install_after, n))
                 ui_failed(tag, stage_failure_text(why));
             else if (install_after)
                 ui_update(tag, UPD_UI_OFFER, L"");
@@ -305,6 +321,7 @@ static void check_and_stage(int user, int install_after) {
         }
         log_line("update: %s downloaded, verified and staged", tag_a);
     }
+    fails_note(UPDPLAN_R_DONE);
     if (!g_staged_tick) InterlockedExchange(&g_staged_tick, (LONG)(GetTickCount() | 1));
     ui_ready(tag);
     if (install_after) post_cmd(CMD_UPDATE, UPD_CMD_STAGED);
@@ -637,8 +654,7 @@ static int install_now(int user) {
         /* broken (a staged file changed): fetched again later */
         InterlockedExchange(&g_staged_tick, 0);
         sys_update_unstage(g_stage_dir);
-        InterlockedIncrement(&g_fails);
-        if (updplan_show_failure(user, (int)g_fails)) ui_failed(tag, L"Güncelleme kurulamadı");
+        if (updplan_show_failure(user, fails_note(UPDPLAN_R_FAILED))) ui_failed(tag, L"Güncelleme kurulamadı");
         else ui_update_clear();
     }
     app_protection_restart();
@@ -666,7 +682,8 @@ int update_command(LONG arg) {
 void update_repair_at_start(void) {
     const char *what = "";
     int r = sys_update_repair(g_stage_dir, g_exe, &what);
-    if (r) log_line("update: an interrupted install was found: %s", what);
+    if (r == 4) log_line("update: %s", what);
+    else if (r) log_line("update: an interrupted install was found: %s", what);
 }
 
 void update_at_start(int quiet) {

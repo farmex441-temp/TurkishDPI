@@ -35,6 +35,7 @@
 #include "startplan.h"
 #include "smart.h"
 #include "handover.h"
+#include "updplan.h"
 
 /* ---------- shared state ---------- */
 CRITICAL_SECTION g_lock;
@@ -2782,9 +2783,12 @@ static int app_main(int quiet) {
 
     /* A staged update is installed now, before anything runs (the cheapest
      * moment: no engine, no window). Never in --selftest, never right
-     * after an update (that one was just installed). */
+     * after an update (that one was just installed). The repair of an
+     * interrupted install neither: the previous version that started us
+     * still holds its transaction and journal (updplan_repair_at_start);
+     * the next normal start repairs what is left. */
     update_init();
-    update_repair_at_start();
+    if (updplan_repair_at_start(g_hargs.updated, g_selftest)) update_repair_at_start();
     if (!g_selftest && !g_hargs.updated) update_at_start(quiet);
 
     /* After an update the previous instance ran with whatever the user

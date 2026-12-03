@@ -7,7 +7,9 @@
  *     values (boundaries of the idle/overdue thresholds, every QUNS value and
  *     unknown ones) against a table written here from the rules as stated in
  *     updplan.h, independently of the code;
- *   - failed-tag memory and failure display;
+ *   - failed-tag memory and failure display; the failure count across a
+ *     successful check followed by a failed download (back-off, banner);
+ *     repair at start; how long another folder's journal is kept;
  *   - manifest: round trip, a list of malformed files, every one-byte change,
  *     deletion and truncation of a valid manifest (no crash; whatever parses
  *     writes back to exactly the same text - one canonical form);
@@ -170,6 +172,45 @@ static void test_tags(void) {
           updplan_item_index("") < 0, "near misses");
     for (int i = 0; i < UPDPLAN_NITEMS; i++)
         CHECK(UPDPLAN_ITEMS[i].kind == (i == 0 ? UPDPLAN_EXE : i <= 3 ? UPDPLAN_WINDIVERT : UPDPLAN_TEXT), "kind %d", i);
+}
+
+/* ---------- the failure count, repair at start, foreign journals ---------- */
+static void test_fails(void) {
+    int f = 0, shown_at = 0;
+    uint64_t waits[6];
+    CHECK(updplan_fails_after(0, UPDPLAN_R_FAILED) == 1, "first failure");
+    CHECK(updplan_fails_after(5, UPDPLAN_R_FAILED) == 6, "counts on");
+    CHECK(updplan_fails_after(-4, UPDPLAN_R_FAILED) == 1, "a broken count");
+    CHECK(updplan_fails_after(UPDPLAN_FAILS_CAP, UPDPLAN_R_FAILED) == UPDPLAN_FAILS_CAP, "capped");
+    CHECK(updplan_fails_after(0x7FFFFFFF, UPDPLAN_R_FAILED) == UPDPLAN_FAILS_CAP, "no overflow");
+    CHECK(updplan_fails_after(7, UPDPLAN_R_DONE) == 0 && updplan_fails_after(0, UPDPLAN_R_DONE) == 0, "done: 0");
+    /* the regression: every check succeeds, every download/verify fails.
+     * The count must grow (it was reset by the check and never passed 1):
+     * the waits grow to 24 h and the automatic banner appears. */
+    for (int i = 0; i < 6; i++) {
+        f = updplan_fails_after(f, UPDPLAN_R_FAILED);       /* the check ok, then the stage failed */
+        waits[i] = updplan_wait_s(f, 1800);
+        if (!shown_at && updplan_show_failure(0, f)) shown_at = i + 1;
+    }
+    CHECK(f == 6, "six failures in a row: %d", f);
+    CHECK(shown_at == UPDPLAN_SHOW_FAILS, "automatic banner after %d (got %d)", UPDPLAN_SHOW_FAILS, shown_at);
+#define IN_BAND(w, base) ((w) >= (base) - (base) / 12 && (w) <= (base) + (base) / 12)
+    CHECK(IN_BAND(waits[0], 3600u) && IN_BAND(waits[1], 6u * 3600u) && IN_BAND(waits[2], 24u * 3600u) &&
+          IN_BAND(waits[5], 24u * 3600u), "back-off 1 h, 6 h, then 24 h");
+    f = updplan_fails_after(f, UPDPLAN_R_DONE);             /* staged at last */
+    CHECK(f == 0 && updplan_wait_s(f, 1800) == 6u * 3600u, "staged: the normal interval again");
+#undef IN_BAND
+    /* repair at start: only a normal start */
+    CHECK(updplan_repair_at_start(0, 0), "normal start repairs");
+    CHECK(!updplan_repair_at_start(1, 0), "never in the process an update started (the parent holds the journal)");
+    CHECK(!updplan_repair_at_start(0, 1) && !updplan_repair_at_start(1, 1), "never in --selftest");
+    /* another folder's journal: kept for a while, then dropped */
+    CHECK(updplan_keep_foreign_journal(1, 0), "fresh: kept");
+    CHECK(updplan_keep_foreign_journal(1, (int64_t)UPDPLAN_FOREIGN_JOURNAL_S - 1), "just under the bound: kept");
+    CHECK(!updplan_keep_foreign_journal(1, (int64_t)UPDPLAN_FOREIGN_JOURNAL_S), "at the bound: dropped");
+    CHECK(!updplan_keep_foreign_journal(1, (int64_t)1 << 40), "ancient: dropped");
+    CHECK(!updplan_keep_foreign_journal(1, -1), "from the future (clock went back): dropped");
+    CHECK(!updplan_keep_foreign_journal(0, 10), "time unknown: dropped");
 }
 
 /* ---------- manifest ---------- */
@@ -351,6 +392,7 @@ int main(void) {
     test_schedule();
     test_moment();
     test_tags();
+    test_fails();
     test_manifest();
     test_swap();
     printf("updplan_test: %d checks, %d failures\n", checks, fails);

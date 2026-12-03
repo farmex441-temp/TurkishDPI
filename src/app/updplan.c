@@ -94,6 +94,20 @@ int updplan_show_failure(int user_asked, int fails) {
     return fails > 0 && (user_asked || fails >= UPDPLAN_SHOW_FAILS);
 }
 
+int updplan_fails_after(int fails, int result) {
+    if (result != UPDPLAN_R_FAILED) return 0;
+    if (fails < 0) fails = 0;
+    return fails >= UPDPLAN_FAILS_CAP ? UPDPLAN_FAILS_CAP : fails + 1;
+}
+
+int updplan_repair_at_start(int started_by_update, int selftest) {
+    return !started_by_update && !selftest;
+}
+
+int updplan_keep_foreign_journal(int age_known, int64_t age_s) {
+    return age_known && age_s >= 0 && age_s < (int64_t)UPDPLAN_FOREIGN_JOURNAL_S;
+}
+
 /* ---------- failed tag ---------- */
 int updplan_strike(int prev, int outcome) {
     if (outcome != UPDPLAN_HO_TIMEOUT) return UPDPLAN_STRIKES;

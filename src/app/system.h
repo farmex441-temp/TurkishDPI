@@ -99,9 +99,12 @@ int  sys_update_recover(const wchar_t *stage_dir, const wchar_t *running_exe, vo
  * transaction that a killed process left open (journal in the stage folder)
  * is completed (the new version runs: its WinDivert files from the stage) or
  * undone (the old version runs: its WinDivert files put back). 0 nothing to
- * do, 1 completed, 2 undone, 3 journal dropped (another folder, unreadable),
- * -1 not everything could be repaired (tried again next time). what: one
- * line for the log. */
+ * do, 1 completed, 2 undone, 3 journal dropped (unreadable, incomplete, or
+ * another folder's and older than UPDPLAN_FOREIGN_JOURNAL_S), 4 another
+ * folder's (or exe name's) journal left in place for that copy, -1 not
+ * everything could be repaired (tried again next time). Not called in
+ * --selftest or in a process an update started (updplan_repair_at_start).
+ * what: one line for the log. */
 int  sys_update_repair(const wchar_t *stage_dir, const wchar_t *running_exe, const char **what);
 /* Exit / uninstall: no stage write starts any more (one in progress ends first). */
 void sys_update_stage_stop(void);
