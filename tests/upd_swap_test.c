@@ -272,15 +272,78 @@ static void hook_hold_new_no_delete(int step, const wchar_t *real, const wchar_t
     if (step == UPD_STEP_NEW_IN_PLACE)
         g_held = open_in_dir(EXE, GENERIC_READ | DELETE, FILE_SHARE_READ | FILE_SHARE_WRITE);
 }
+/* The attacker the product defends against is unprivileged code of the same
+ * user. The test may run elevated (CI's windows runner): its own token then
+ * has Administrators enabled and the files' "Administrators: full control"
+ * ACE would let it write. So the write attempt runs impersonating a
+ * restricted copy of our token: Administrators deny-only, every privilege
+ * but SeChangeNotify removed - the same user, unprivileged, whether the test
+ * runs elevated or not (unelevated, Administrators is deny-only already). */
+static HANDLE g_unpriv_tok;   /* impersonation token, made once */
+static BYTE g_admins_sid[SECURITY_MAX_SID_SIZE];
+
+static int unpriv_token(void) {
+    HANDLE tok = NULL, rtok = NULL;
+    DWORD n = sizeof(g_admins_sid);
+    SID_AND_ATTRIBUTES deny;
+    int ok;
+    if (g_unpriv_tok) return 1;
+    if (!CreateWellKnownSid(WinBuiltinAdministratorsSid, NULL, g_admins_sid, &n)) return 0;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_DUPLICATE | TOKEN_QUERY, &tok)) return 0;
+    deny.Sid = (PSID)g_admins_sid;
+    deny.Attributes = 0;
+    ok = CreateRestrictedToken(tok, DISABLE_MAX_PRIVILEGE, 1, &deny, 0, NULL, 0, NULL, &rtok) &&
+         DuplicateTokenEx(rtok, TOKEN_IMPERSONATE | TOKEN_QUERY, NULL, SecurityImpersonation, TokenImpersonation,
+                          &g_unpriv_tok);
+    if (!ok) g_unpriv_tok = NULL;
+    if (rtok) CloseHandle(rtok);
+    CloseHandle(tok);
+    return ok;
+}
+
+/* open_in_dir as the unprivileged same user; *err: GetLastError of the open
+ * (0 if it opened). Fails the test loudly if the impersonation cannot be set
+ * up or is not in effect - never falls back to our own (maybe elevated) token. */
+static HANDLE open_in_dir_unprivileged(const wchar_t *name, DWORD access, DWORD share, DWORD *err) {
+    HANDLE h = INVALID_HANDLE_VALUE;
+    BOOL admin = TRUE;
+    *err = ERROR_INVALID_FUNCTION;
+    if (!unpriv_token()) {
+        printf("FAIL: %s: cannot make the unprivileged token (error %lu)\n", g_case, GetLastError());
+        fails++;
+        return h;
+    }
+    if (!SetThreadToken(NULL, g_unpriv_tok)) {
+        printf("FAIL: %s: cannot impersonate the unprivileged token (error %lu)\n", g_case, GetLastError());
+        fails++;
+        return h;
+    }
+    if (!CheckTokenMembership(NULL, (PSID)g_admins_sid, &admin) || admin) {
+        printf("FAIL: %s: impersonation not in effect (Administrators still enabled)\n", g_case);
+        fails++;
+    } else {
+        h = open_in_dir(name, access, share);
+        *err = h == INVALID_HANDLE_VALUE ? GetLastError() : 0;
+    }
+    if (!RevertToSelf()) {
+        printf("FAIL: %s: RevertToSelf failed (error %lu)\n", g_case, GetLastError());
+        exit(2);
+    }
+    return h;
+}
+
 static int g_write_opened = -1;   /* the other process got write access (1) or not (0) */
+static DWORD g_write_err;         /* why not (GetLastError of its open) */
+static void try_write_unprivileged(const wchar_t *name) {
+    DWORD w;
+    HANDLE h = open_in_dir_unprivileged(name, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                        &g_write_err);
+    g_write_opened = h != INVALID_HANDLE_VALUE;
+    if (h != INVALID_HANDLE_VALUE) { WriteFile(h, "X", 1, &w, NULL); CloseHandle(h); }
+}
 static void hook_modify_new(int step, const wchar_t *real, const wchar_t *base) {
     (void)real; (void)base;
-    if (step == UPD_STEP_NEW_IN_PLACE) {
-        DWORD w;
-        HANDLE h = open_in_dir(EXE, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE);
-        g_write_opened = h != INVALID_HANDLE_VALUE;
-        if (h != INVALID_HANDLE_VALUE) { WriteFile(h, "X", 1, &w, NULL); CloseHandle(h); }
-    }
+    if (step == UPD_STEP_NEW_IN_PLACE) try_write_unprivileged(EXE);
 }
 static void hook_swap_new(int step, const wchar_t *real, const wchar_t *base) {
     (void)real; (void)base;
@@ -331,12 +394,7 @@ static void hook_wd_squat(int step, const wchar_t *real, const wchar_t *name) {
 }
 static void hook_wd_modify(int step, const wchar_t *real, const wchar_t *name) {
     (void)real;
-    if (step == UPD_STEP_WD_IN_PLACE && !_wcsicmp(name, g_wd_target)) {
-        DWORD w;
-        HANDLE h = open_in_dir(g_wd_target, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE);
-        g_write_opened = h != INVALID_HANDLE_VALUE;
-        if (h != INVALID_HANDLE_VALUE) { WriteFile(h, "X", 1, &w, NULL); CloseHandle(h); }
-    }
+    if (step == UPD_STEP_WD_IN_PLACE && !_wcsicmp(name, g_wd_target)) try_write_unprivileged(g_wd_target);
 }
 static void hook_wd_hold_new_no_delete(int step, const wchar_t *real, const wchar_t *name) {
     (void)real;
@@ -596,9 +654,14 @@ int main(void) {
             package(NEW_DLL, NEW_SYS);
             g_wd_target = i == 0 ? DLL : SYS;
             g_write_opened = -1;
+            g_write_err = 0;
             g_hook = M[i].hook;
             rc = run(&self, &txn, &busy, &why);
             EXPECT(g_write_opened == 0, "write access refused to the same user");
+            if (g_write_opened == 0 && g_write_err != ERROR_ACCESS_DENIED) {
+                printf("FAIL: %s: refused for another reason (error %lu, want access denied)\n", g_case, g_write_err);
+                fails++;
+            }
             EXPECT(rc == 1 && file_is(EXE, NEW_EXE) == 1 && file_is(DLL, NEW_DLL) == 1 && file_is(SYS, NEW_SYS) == 1,
                    "the update went through with the right bytes");
             if (txn) sys_update_commit(txn);
