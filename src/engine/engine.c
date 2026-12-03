@@ -1,24 +1,21 @@
 /*
  * TurkishDPI - the packet engine.
  *
- * One WinDivert handle sees only what the engine acts on (see build_filter):
- * the first data segment of web connections, QUIC Initials, DNS, and the
- * inbound resets / SYN-ACKs / TLS alerts the desync logic needs. For a TLS
- * ClientHello or an HTTP request it sends a decoy copy that reaches the ISP's
- * filter but dies before the server (low TTL, bad TCP checksum, the name
- * scrambled), then the real request cut so that no segment carries the whole
- * name. Resets the filter forges against such a connection are dropped.
- * What is sent is composed by desync.c: a captured packet that fits one
- * wire packet gives exactly what was measured on real lines; a larger one
- * (WinDivert sees segments before NIC segmentation offload) is sent in pieces
- * of at most TCPDPI_PIECE_MAX payload bytes (before 2.0.2: over-MTU pieces up
- * to TCPDPI_SEG_MAX bytes, the original unmodified above that).
+ * One WinDivert handle sees only what the engine acts on (policy.c builds the
+ * filter from the features that are on): the first request of web
+ * connections, QUIC Initials, DNS, and the inbound packets an enabled feature
+ * reads. What happens to each packet is decided by decide.c (pure, unit
+ * tested): for a TLS ClientHello or an HTTP request a decoy copy that reaches
+ * the ISP's filter but dies before the server (low TTL, bad TCP checksum, the
+ * name scrambled) and/or the real request cut so that no segment carries the
+ * whole name (composed by desync.c); resets the filter forges against such a
+ * connection are dropped. This file only receives, carries out the verdict
+ * and reports.
  * Payment and bank connections are never touched (exclude.c); DNS goes to a
  * clean resolver as well (dns.c, the hybrid race).
  *
- * The IPv4 packet path - the decoy, the cut, the sequence overlap, the TLS
- * record split, the reset drop, the hop-distance TTL and the QUIC / Discord
- * voice handling - is adapted from Shroudly's packet backend
+ * The packet backend this is built on - receive, decide, re-inject, the
+ * crafted segments with their own checksums - is adapted from Shroudly's
  * (core/src/raw_windows.c, https://github.com/umutxyp/Shroudly), together
  * with the helpers in src/engine/core/:
  *
@@ -40,7 +37,6 @@
  */
 #define WIN32_LEAN_AND_MEAN
 #include <winsock2.h>
-#include <ws2tcpip.h>
 #include <windows.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -48,67 +44,70 @@
 #include <stdint.h>
 #include "windivert.h"
 #include "core/proto.h"
-#include "core/tcpdpi.h"
-#include "core/udpdpi.h"
-#include "core/rawscope.h"
-#include "core/raw_desync.h"
 #include "dns.h"
 #include "exclude.h"
 #include "policy.h"
 #include "desync.h"
+#include "decide.h"
+#include "engine_args.h"
+#include "filtercase.h"
 #include "engine.h"
 #include "version.h"
 
 int engine_report_stats = 0;
 
-/* ---------- configuration ---------- */
-static raw_config cfg;
-static int no_decoy;                        /* only the cut, never a decoy */
-static int split_pos;                       /* >0: cut the request at this byte, not at the name */
-static int dns4, dns6;                       /* redirect DNS to the clean resolver */
-static uint32_t dns4_addr;                   /* network order */
-static uint16_t dns4_port;
-static uint32_t dns6_addr[4];
-static uint16_t dns6_port;
-static char dns4_text[64], dns6_text[64];
-
+static engine_args args;
+static decide_ctx dctx;
+static desync_out dout;        /* the loop is single-threaded: one output buffer */
 static HANDLE wd = INVALID_HANDLE_VALUE;
-static uint16_t ipid = 0x1000;              /* IP id of our crafted IPv4 segments */
-static udp_flow_table flows;
 
 /* ---------- counters for the app ---------- */
-/* maxpay: the largest TCP payload of an outbound ClientHello segment seen
- * (larger than one MSS means the stack hands segments over before NIC
- * segmentation offload). It is appended at the END of the STATS line: the
- * app's sscanf reads the first five fields and ignores what follows. */
-static struct { volatile LONG packets, https, http, excluded, dns, maxpay; } stats;
+/* After the five fields the app reads (its sscanf ignores what follows):
+ *   maxpay   the largest TCP payload of an outbound ClientHello segment seen
+ *            (larger than one MSS: the stack hands segments over before NIC
+ *            segmentation offload);
+ *   in       inbound packets the filter diverted (packets counts both ways);
+ *   dropped  packets swallowed (forged resets, QUIC Initials, DNS answers
+ *            the hybrid race refused);
+ *   lenmis   outbound TCP packets whose IP length field is not their
+ *            captured length (what large-send segments look like here);
+ *   held     clean NXDOMAIN answers held for the asked resolver (dns.h,
+ *            "Holding");
+ *   heldsent of those, delivered later (the others lost to that resolver's
+ *            own answer). dns counts a held answer when it is delivered;
+ *   xfull    ClientHellos not record-split because the tlsrec translation
+ *            table was full of live connections. */
+static struct { volatile LONG packets, https, http, excluded, dns, maxpay, in, dropped, lenmis, held, heldsent, xfull; } stats;
+#define NSTATS 12
+static CRITICAL_SECTION stats_cs;   /* one STATS line at a time; none after the final one */
+static int stats_final;
+
+static void stats_print(int final) {
+    LONG now[NSTATS] = { stats.packets, stats.https, stats.http, stats.excluded, stats.dns, stats.maxpay,
+                         stats.in, stats.dropped, stats.lenmis, stats.held, stats.heldsent, stats.xfull };
+    static LONG last[NSTATS] = { -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1 };
+    EnterCriticalSection(&stats_cs);
+    if (!stats_final && (final || memcmp(now, last, sizeof(now)))) {
+        memcpy(last, now, sizeof(now));
+        printf("STATS packets=%ld https=%ld http=%ld excluded=%ld dns=%ld maxpay=%ld in=%ld dropped=%ld lenmis=%ld "
+               "held=%ld heldsent=%ld xfull=%ld\n",
+               now[0], now[1], now[2], now[3], now[4], now[5], now[6], now[7], now[8], now[9], now[10], now[11]);
+        fflush(stdout);
+    }
+    if (final) stats_final = 1;
+    LeaveCriticalSection(&stats_cs);
+}
 
 static DWORD WINAPI stats_reporter(LPVOID unused) {
-    LONG last[6] = { -1, -1, -1, -1, -1, -1 };
     (void)unused;
     for (;;) {
-        LONG now[6] = { stats.packets, stats.https, stats.http, stats.excluded, stats.dns, stats.maxpay };
-        if (memcmp(now, last, sizeof(now))) {
-            memcpy(last, now, sizeof(now));
-            printf("STATS packets=%ld https=%ld http=%ld excluded=%ld dns=%ld maxpay=%ld\n",
-                   now[0], now[1], now[2], now[3], now[4], now[5]);
-            fflush(stdout);
-        }
+        stats_print(0);
         Sleep(2000);
     }
     return 0;
 }
 
-/* ---------- small helpers ---------- */
-static uint64_t now_ms(void) { return GetTickCount64(); }
-static uint32_t rd32be(const uint8_t *p) {
-    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];
-}
-static void wr32be(uint8_t *p, uint32_t v) {
-    p[0] = (uint8_t)(v >> 24); p[1] = (uint8_t)(v >> 16); p[2] = (uint8_t)(v >> 8); p[3] = (uint8_t)v;
-}
-static uint16_t rd16be(const uint8_t *p) { return (uint16_t)((p[0] << 8) | p[1]); }
-
+/* ---------- sending ---------- */
 static void pass(const uint8_t *pkt, UINT len, const WINDIVERT_ADDRESS *a) {
     WinDivertSend(wd, pkt, len, NULL, a);
 }
@@ -123,15 +122,6 @@ static void send_crafted(const uint8_t *seg, int len, const WINDIVERT_ADDRESS *b
     a.IPChecksum = 1;
     a.TCPChecksum = 1;
     WinDivertSend(wd, seg, (UINT)len, NULL, &a);
-}
-
-/* What is sent for one first request is composed by desync.c (pure, unit
- * tested); the loop is single-threaded, so one output buffer serves. */
-static desync_cfg dcfg;
-static desync_out dout;
-
-static void send_out(const WINDIVERT_ADDRESS *addr, int v6) {
-    for (int i = 0; i < dout.n; i++) send_crafted(dout.pkt[i], dout.len[i], addr, v6);
 }
 
 /* A first request larger than one wire packet (segmentation offload) gets a
@@ -155,104 +145,113 @@ static void note_large(int plen, int v6, const desync_out *o, int excluded) {
                o->n > 0 ? " after a decoy" : "");
 }
 
-/* ================= IPv4 (adapted from Shroudly raw_windows.c) ============= */
-static int decoy_ttl4(uint32_t daddr) {
-    if (cfg.autottl) {
-        int hops = tcpdpi_hops_get(daddr, now_ms());
-        if (hops > 0) return tcpdpi_decoy_ttl(hops, cfg.autottl_margin, cfg.autottl_min);
-    }
-    return cfg.fake_ttl;
-}
-
-struct grow_ctx { uint32_t sa, da; uint16_t sp, dp; uint32_t at; };
-static int grow4(void *v) {
-    const struct grow_ctx *g = (const struct grow_ctx *)v;
-    return tcpdpi_xlate_begin(g->sa, g->da, g->sp, g->dp, g->at, TCPDPI_TLSREC_GROWTH, now_ms());
-}
-
-/* 1 when the original was replaced by what was sent. */
-static int desync4(const uint8_t *pkt, int len, int ihl, int tcphl, int poff,
-                   const proto_info *pi, int decoy, const WINDIVERT_ADDRESS *addr) {
-    struct grow_ctx g;
-    uint32_t daddr = rd32be(pkt + 16);
-    g.sa = rd32be(pkt + 12); g.da = daddr;
-    g.sp = rd16be(pkt + ihl); g.dp = rd16be(pkt + ihl + 2);
-    g.at = rd32be(pkt + ihl + 4) + (uint32_t)(len - poff);
-    desync_compose4(&dout, &dcfg, pkt, len, ihl, tcphl, pi, decoy, decoy ? decoy_ttl4(daddr) : cfg.fake_ttl,
-                    &ipid, grow4, &g);
-    send_out(addr, 0);
-    return dout.replaced;
-}
-
-static void send_udp_decoys4(const uint8_t *pkt, int ihl, int plen, const WINDIVERT_ADDRESS *addr) {
-    uint8_t buf[1600];
-    uint32_t saddr, daddr, tick = (uint32_t)GetTickCount();
-    uint16_t sport, dport;
-    int ttl;
-    if (plen <= 0 || plen > 1400) return;
-    memcpy(&saddr, pkt + 12, 4);
-    memcpy(&daddr, pkt + 16, 4);
-    memcpy(&sport, pkt + ihl, 2);
-    memcpy(&dport, pkt + ihl + 2, 2);
-    if (!udp_flow_note(&flows, saddr, sport, daddr, dport, tick)) return;
-    ttl = decoy_ttl4(ntohl(daddr));
-    for (int i = 0; i < cfg.fake_repeats; i++) {
-        uint32_t seed = saddr ^ (daddr << 1) ^ ((uint32_t)sport << 3) ^ ((uint32_t)dport << 5) ^
-                        (uint32_t)i * 2654435761u ^ tick;
-        int n = udp_build_decoy(buf, (int)sizeof(buf), saddr, daddr, sport, dport, plen, ttl,
-                                (uint16_t)(tick + (uint32_t)i * 7u + 1u), seed);
-        if (n <= 0) break;
-        WinDivertSend(wd, buf, (UINT)n, NULL, addr);
-    }
-}
-
-/* ================= IPv6 (TurkishDPI) ================= */
-/* IPv6 TCP segments like the captured one, with another sequence number,
- * hop limit and payload, are built by tcpdpi_build_segment6/_piece6 (the TCP
- * checksum computed there; a decoy's is spoiled on purpose). Only packets
- * without extension headers come here (next header 6 at the fixed header). */
-
-/* The hop table is keyed by 32 bits: an IPv6 address goes in hashed. A
- * collision with another address only gives a decoy that one's distance. */
-static uint32_t key6(const uint8_t a[16]) {
-    uint32_t h = 2166136261u;
-    for (int i = 0; i < 16; i++) h = (h ^ a[i]) * 16777619u;
-    return h | 1u;                     /* never 0 */
-}
-
-static int decoy_ttl6(const uint8_t daddr[16]) {
-    if (cfg.autottl) {
-        int hops = tcpdpi_hops_get(key6(daddr), now_ms());
-        if (hops > 0) return tcpdpi_decoy_ttl(hops, cfg.autottl_margin, cfg.autottl_min);
-    }
-    return cfg.fake_ttl;
-}
-
-static int desync6(const uint8_t *pkt, int len, int tcphl, const proto_info *pi, int decoy,
-                   const WINDIVERT_ADDRESS *addr) {
-    desync_compose6(&dout, &dcfg, pkt, len, tcphl, pi, decoy, decoy ? decoy_ttl6(pkt + 24) : cfg.fake_ttl);
-    send_out(addr, 1);
-    return dout.replaced;
+/* An outbound TCP packet whose IP length field is not its captured length:
+ * the first LENMIS_NOTES per run get a line (the app copies every line but
+ * STATS into its log), so a real run shows what Windows hands over for
+ * large-send segments. IPv6: the field is 40 + the payload length field. */
+#define LENMIS_NOTES 5
+static void note_lenmis(int captured, int field, int port, int v6) {
+    static int notes;
+    if (notes >= LENMIS_NOTES) return;
+    notes++;
+    printf("Length field differs: captured %d, IP field %d, port %d (IPv%d)\n", captured, field, port, v6 ? 6 : 4);
 }
 
 /* ================= DNS ================= */
+/* dns.c is called from the loop and, for held answers (the hybrid race, see
+ * dns.h "Holding"), from hold_releaser: dns_cs serialises every call into it.
+ * A held answer is sent while dns_cs is held, so once hold_release_all has
+ * set hold_stop under dns_cs no thread sends one any more. The loop itself
+ * sends, right away, held answers that a packet made due (the asked
+ * resolver's forged answer, a replaced question); hold_releaser sends those
+ * whose window ended, also when no further packet arrives. */
+static CRITICAL_SECTION dns_cs;
+static HANDLE hold_wake;               /* set when a new answer is held */
+static int hold_stop;                  /* under dns_cs: no more sending */
+
+/* Sends every held answer due at now (UINT64_MAX: all). Called with dns_cs held. */
+static void hold_send_due(uint64_t now) {
+    static uint8_t buf[DNS_HOLD_PKT];
+    WINDIVERT_ADDRESS a;
+    unsigned len, mlen;
+    while (dns_hold_take_due(now, buf, sizeof(buf), &len, &a, sizeof(a), &mlen)) {
+        if (len == 0 || mlen != sizeof(a)) continue;
+        pass(buf, len, &a);
+        InterlockedIncrement(&stats.heldsent);
+        InterlockedIncrement(&stats.dns);
+    }
+}
+
+static DWORD WINAPI hold_releaser(LPVOID unused) {
+    (void)unused;
+    for (;;) {
+        uint64_t now, next;
+        DWORD wait;
+        EnterCriticalSection(&dns_cs);
+        if (hold_stop) {
+            LeaveCriticalSection(&dns_cs);
+            return 0;
+        }
+        now = GetTickCount64();
+        hold_send_due(now);
+        next = dns_hold_next_due();
+        LeaveCriticalSection(&dns_cs);
+        wait = next == UINT64_MAX ? INFINITE : next - now > 1000 ? 1000 : (DWORD)(next - now);
+        WaitForSingleObject(hold_wake, wait);
+    }
+}
+
+/* Holding needs hold_releaser: without it a clean NXDOMAIN is
+ * delivered at once, as before. */
+static void start_hold_releaser(void) {
+    HANDLE t;
+    hold_wake = CreateEventW(NULL, FALSE, FALSE, NULL);
+    if (!hold_wake) return;
+    t = CreateThread(NULL, 64 * 1024, hold_releaser, NULL, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
+    if (!t) return;
+    CloseHandle(t);
+    EnterCriticalSection(&dns_cs);
+    dns_set_hold(1);
+    LeaveCriticalSection(&dns_cs);
+}
+
+/* The loop ended (graceful stop, the handle gone): every held answer is
+ * delivered now, none later. Nothing here relies on how the engine is
+ * stopped; when it is terminated instead (TerminateProcess, the app's job
+ * object), the NXDOMAINs held at that moment - at most DNS_HOLD_SLOTS, each
+ * at most one window old - are lost and those programs ask again after
+ * their resolver timeout (about 1 s for Windows' DNS client). */
+static void hold_release_all(void) {
+    EnterCriticalSection(&dns_cs);
+    hold_stop = 1;
+    dns_set_hold(0);
+    hold_send_due(UINT64_MAX);
+    LeaveCriticalSection(&dns_cs);
+    if (hold_wake) SetEvent(hold_wake);
+}
+
 /* 1 when the packet was consumed (sent changed, or dropped). */
 static int dns_outbound(uint8_t *pkt, UINT len, int v6, int l4, WINDIVERT_ADDRESS *addr) {
     uint32_t src[4] = { 0 }, dst[4] = { 0 };
     uint16_t sport, dport;
     const char *data = (const char *)pkt + l4 + 8;
     unsigned dlen = len - (UINT)l4 - 8;
-    int redirect = v6 ? dns6 : dns4;
+    int redirect = v6 ? args.dns6 : args.dns4, tracked;
+    uint64_t now = GetTickCount64();
     memcpy(src, pkt + (v6 ? 8 : 12), v6 ? 16 : 4);
     memcpy(dst, pkt + (v6 ? 24 : 16), v6 ? 16 : 4);
     memcpy(&sport, pkt + l4, 2);
     memcpy(&dport, pkt + l4 + 2, 2);
-    if (!dns_handle_outgoing(src, sport, dst, dport, data, dlen, (uint8_t)v6)) return 0;
+    EnterCriticalSection(&dns_cs);
+    tracked = dns_handle_outgoing(src, sport, dst, dport, data, dlen, (uint8_t)v6, now);
+    hold_send_due(now);                           /* the held answer of a question this one replaced */
+    LeaveCriticalSection(&dns_cs);
+    if (!tracked) return 0;
     if (!redirect) return 0;                      /* only remembered (payment learning) */
     if (dns_hybrid_enabled()) pass(pkt, len, addr); /* the network's resolver asked too */
-    if (v6) memcpy(pkt + 24, dns6_addr, 16);
-    else memcpy(pkt + 16, &dns4_addr, 4);
-    memcpy(pkt + l4 + 2, v6 ? &dns6_port : &dns4_port, 2);
+    if (v6) memcpy(pkt + 24, args.dns6_addr, 16);
+    else memcpy(pkt + 16, &args.dns4_addr, 4);
+    memcpy(pkt + l4 + 2, v6 ? &args.dns6_port : &args.dns4_port, 2);
     WinDivertHelperCalcChecksums(pkt, len, addr, 0);
     pass(pkt, len, addr);
     if (!dns_hybrid_enabled()) InterlockedIncrement(&stats.dns);
@@ -265,25 +264,33 @@ static int dns_inbound(uint8_t *pkt, UINT len, int v6, int l4, WINDIVERT_ADDRESS
     const char *data = (const char *)pkt + l4 + 8;
     unsigned dlen = len - (UINT)l4 - 8;
     conntrack_info_t ci;
-    int trusted = 0, rewrite = 0, redirect = v6 ? dns6 : dns4;
+    int trusted = 0, rewrite = 0, held = 0, redirect = v6 ? args.dns6 : args.dns4;
+    uint64_t now = GetTickCount64();
     memcpy(remote, pkt + (v6 ? 8 : 12), v6 ? 16 : 4);
     memcpy(local, pkt + (v6 ? 24 : 16), v6 ? 16 : 4);
     memcpy(&rport, pkt + l4, 2);
     memcpy(&lport, pkt + l4 + 2, 2);
+    EnterCriticalSection(&dns_cs);
     if (redirect && dns_hybrid_enabled()) {
-        int v = dns_handle_incoming_hybrid(local, lport, remote, rport, data, dlen, &ci, (uint8_t)v6);
-        if (v == DNS_IN_DROP) return 1;
-        rewrite = v == DNS_IN_REWRITE;
+        int v = dns_handle_incoming_hybrid(local, lport, remote, rport, data, dlen, &ci, (uint8_t)v6, now);
+        if (v == DNS_IN_DROP) {
+            hold_send_due(now);                   /* a held answer this one made due */
+            LeaveCriticalSection(&dns_cs);
+            InterlockedIncrement(&stats.dropped);
+            return 1;
+        }
+        held = v == DNS_IN_HOLD;
+        rewrite = held || v == DNS_IN_REWRITE;
         trusted = rewrite || v == DNS_IN_PASS;
     } else if (redirect) {
-        int from_clean = v6 ? (rport == dns6_port && !memcmp(remote, dns6_addr, 16))
-                            : (rport == dns4_port && remote[0] == dns4_addr);
-        if (from_clean && dns_handle_incoming(local, lport, data, dlen, &ci, (uint8_t)v6)) {
+        int from_clean = v6 ? (rport == args.dns6_port && !memcmp(remote, args.dns6_addr, 16))
+                            : (rport == args.dns4_port && remote[0] == args.dns4_addr);
+        if (from_clean && dns_handle_incoming(local, lport, data, dlen, &ci, (uint8_t)v6, now)) {
             rewrite = 1;
             trusted = 1;
         }
     } else {
-        trusted = dns_answer_matches(local, lport, remote, rport, data, dlen, (uint8_t)v6);
+        trusted = dns_answer_matches(local, lport, remote, rport, data, dlen, (uint8_t)v6, now);
     }
     if (rewrite) {
         /* looks like the answer of the resolver the program asked */
@@ -291,8 +298,19 @@ static int dns_inbound(uint8_t *pkt, UINT len, int v6, int l4, WINDIVERT_ADDRESS
         memcpy(pkt + l4, &ci.dstport, 2);
         memcpy(pkt + l4 + 2, &ci.srcport, 2);
         WinDivertHelperCalcChecksums(pkt, len, addr, 0);
+        /* held: sent later by hold_send_due, exactly as it would be now; an
+         * NXDOMAIN teaches payment learning nothing (exclude.c skips
+         * error rcodes), so nothing is lost by skipping it.
+         * When it cannot be held it goes out now like any rewrite. */
+        if (held && dns_hold_put(pkt, len, addr, sizeof(*addr))) {
+            LeaveCriticalSection(&dns_cs);
+            InterlockedIncrement(&stats.held);
+            SetEvent(hold_wake);
+            return 1;
+        }
         if (dns_hybrid_enabled()) InterlockedIncrement(&stats.dns);
     }
+    LeaveCriticalSection(&dns_cs);
     /* payment learning: only answers to our questions from the server asked
      * (or the clean one), and never one that looks forged */
     if (trusted && exclude_enabled() && !dns_answer_is_forged(data, dlen)) exclude_learn_dns(data, dlen);
@@ -300,55 +318,11 @@ static int dns_inbound(uint8_t *pkt, UINT len, int v6, int l4, WINDIVERT_ADDRESS
     return 1;
 }
 
-/* ================= the filter ================= */
-/* The filter text (policy_build_filter, unit tested); -1 when it does not
- * fit the buffer - the engine then refuses to start. */
-static int build_filter(char *f, size_t cap, int alert_watch) {
-    policy_filter_opts o;
-    memset(&o, 0, sizeof(o));
-    o.tlsrec = cfg.tlsrec;
-    o.quic_block = cfg.quic_block;
-    o.udp_fake = cfg.udp_fake;
-    o.drop_rst = cfg.drop_rst;
-    o.autottl = cfg.autottl;
-    o.alert_watch = alert_watch;
-    o.dns4 = dns4;
-    o.dns6 = dns6;
-    o.dns_hybrid = dns_hybrid_enabled();
-    o.exclude = exclude_enabled();
-    o.dns4_addr = dns4_text;
-    o.dns6_addr = dns6_text;
-    o.dns4_port = ntohs(dns4_port);
-    o.dns6_port = ntohs(dns6_port);
-    return policy_build_filter(f, cap, &o);
-}
-
 /* ================= the loop ================= */
-/* Payment protection (policy_excluded): the name in the segment decides;
- * the addresses learned for payment domains only when there is no name or
- * the name is an ECH public name (cloudflare-ech.com). */
-static int excluded_conn(const uint8_t *pay, const proto_info *pi, const uint8_t *daddr, int v6) {
-    int named = pi->host_off >= 0 && pi->host_len > 0;
-    return policy_excluded(exclude_enabled(), named ? (const char *)pay + pi->host_off : NULL,
-                           named ? (size_t)pi->host_len : 0, daddr, v6,
-                           exclude_check_hostname, exclude_check_ip);
-}
-
-static void note_maxpay(const proto_info *pi, int plen) {
-    if (pi->kind == PROTO_TLS && plen > stats.maxpay) InterlockedExchange(&stats.maxpay, plen);
-}
-
-static void count_kind(const proto_info *pi) {
-    InterlockedIncrement(pi->kind == PROTO_TLS ? &stats.https : &stats.http);
-}
-
-/* SYN, FIN or RST on a segment with data (TCP Fast Open, data + FIN): never
- * desynced - every crafted part would carry the flag. */
-#define TCP_CTL(flags) ((flags) & 0x07)
-
 static int run_loop(void) {
     static uint8_t pkt[65535];
     WINDIVERT_ADDRESS addr;
+    decide_result r;
     UINT len;
     int errors = 0;
     for (;;) {
@@ -365,177 +339,155 @@ static int run_loop(void) {
         }
         errors = 0;
         InterlockedIncrement(&stats.packets);
-        if (len < 28) { pass(pkt, len, &addr); continue; }
-
-        if (addr.IPv6) {
-            /* ---------- IPv6 (no extension headers) ---------- */
-            int nh = pkt[6];
-            if (len < 40 + 8 || (nh != 6 && nh != 17)) { pass(pkt, len, &addr); continue; }
-            if (nh == 17) {
-                uint16_t sp = rd16be(pkt + 40), dp = rd16be(pkt + 42);
-                if (addr.Outbound && dp == 53) { if (!dns_outbound(pkt, len, 1, 40, &addr)) pass(pkt, len, &addr); continue; }
-                if (!addr.Outbound && (sp == 53 || (dns6 && sp == ntohs(dns6_port)))) { dns_inbound(pkt, len, 1, 40, &addr); continue; }
-                if (addr.Outbound && dp == 443 && cfg.quic_block && quic_is_initial(pkt + 48, (int)len - 48) &&
-                    !rawscope_local6(pkt + 24)) continue;          /* QUIC Initial: dropped */
-                pass(pkt, len, &addr);
-                continue;
+        if (!addr.Outbound) InterlockedIncrement(&stats.in);
+        switch (decide_packet_ck(&dctx, &dout, pkt, (int)len, addr.IPv6, addr.Outbound,
+                                 GetTickCount64(), (uint32_t)GetTickCount(), addr.TCPChecksum ? DECIDE_CK_TCP : 0, &r)) {
+        case DECIDE_DROP:
+            InterlockedIncrement(&stats.dropped);
+            break;
+        case DECIDE_DNS_OUT:
+            if (!dns_outbound(pkt, len, addr.IPv6, r.l4, &addr)) pass(pkt, len, &addr);
+            break;
+        case DECIDE_DNS_IN:
+            dns_inbound(pkt, len, addr.IPv6, r.l4, &addr);
+            break;
+        case DECIDE_REWRITE:           /* translated; checksum flag 0: the driver recomputes it (decide.h) */
+            if (r.recompute) addr.TCPChecksum = 0;
+            pass(pkt, len, &addr);
+            break;
+        case DECIDE_SEND:
+            for (int i = 0; i < dout.n; i++) {
+                if (r.crafted) send_crafted(dout.pkt[i], dout.len[i], &addr, addr.IPv6);
+                else WinDivertSend(wd, dout.pkt[i], (UINT)dout.len[i], NULL, &addr);
             }
-            if ((int)len < 40 + 20) { pass(pkt, len, &addr); continue; }
-            {
-                int tcphl = ((pkt[40 + 12] >> 4) & 0x0f) * 4, poff = 40 + tcphl, handled = 0;
-                if (tcphl < 20 || poff > (int)len) { pass(pkt, len, &addr); continue; }
-                int flags = pkt[40 + 13], plen = (int)len - poff;
-                if (!addr.Outbound) {
-                    if (cfg.drop_rst && (flags & 0x04) && tcpdpi_is_injected_rst6(pkt, (int)len) &&
-                        rawscope_touched(pkt + 8, 16, now_ms()))
-                        continue;                                   /* forged reset: dropped */
-                    if (cfg.autottl && (flags & 0x02) && (flags & 0x10)) {   /* SYN-ACK: hop distance */
-                        int hops = tcpdpi_hops_from_ttl(pkt[7]);
-                        if (hops > 0) tcpdpi_hops_put(key6(pkt + 8), hops, now_ms());
-                    }
-                    if (rd16be(pkt + 40) == 443 && plen > 0 &&
-                        rawscope_tls_kind(pkt + poff, plen) != RAWSCOPE_TLS_OTHER)
-                        rawscope_decoy_hurt_in(pkt + 8, 16, 443, rd16be(pkt + 42), pkt + poff, plen, now_ms());
-                    pass(pkt, len, &addr);
-                    continue;
-                }
-                if (plen > 0 && !TCP_CTL(flags)) {
-                    uint64_t now = now_ms();
-                    uint16_t sport = rd16be(pkt + 40), dport = rd16be(pkt + 42);
-                    uint32_t seq = rd32be(pkt + 44);
-                    proto_info pi;
-                    if (dport == 443) rawscope_decoy_hurt_out(pkt + 24, 16, dport, sport, seq, pkt + poff, plen, now);
-                    proto_inspect(pkt + poff, (size_t)plen, &pi);
-                    note_maxpay(&pi, plen);
-                    if (pi.kind != PROTO_UNKNOWN && !rawscope_local6(pkt + 24)) {
-                        if (excluded_conn(pkt + poff, &pi, pkt + 24, 1)) {
-                            InterlockedIncrement(&stats.excluded);
-                            if (len > TCPDPI_WIRE_MAX && pi.kind == PROTO_TLS) note_large(plen, 1, &dout, 1);
-                        } else {
-                            int decoy = !no_decoy && !rawscope_nodecoy(pkt + 24, 16, now);
-                            rawscope_touch(pkt + 24, 16, now);
-                            if (decoy && pi.kind == PROTO_TLS)
-                                rawscope_decoy_sent(pkt + 24, 16, dport, sport,
-                                                    rawscope_tls_next_seq(seq, pkt + poff, plen), now);
-                            count_kind(&pi);
-                            handled = desync6(pkt, (int)len, tcphl, &pi, decoy, &addr);
-                            if (len > TCPDPI_WIRE_MAX && pi.kind == PROTO_TLS) note_large(plen, 1, &dout, 0);
-                        }
-                    }
-                }
-                if (!handled) pass(pkt, len, &addr);
-            }
-            continue;
+            if (!dout.replaced) pass(pkt, len, &addr);
+            break;
+        default:
+            pass(pkt, len, &addr);
+            break;
         }
+        if (r.tls_plen > stats.maxpay) InterlockedExchange(&stats.maxpay, r.tls_plen);
+        if (r.excluded) InterlockedIncrement(&stats.excluded);
+        else if (r.kind) InterlockedIncrement(r.kind == PROTO_TLS ? &stats.https : &stats.http);
+        if (r.large) note_large(r.tls_plen, addr.IPv6, &dout, r.excluded);
+        if (r.lenmis) {
+            InterlockedIncrement(&stats.lenmis);
+            note_lenmis((int)len, r.ipfield, r.dport, addr.IPv6);
+        }
+        if (r.xfull && InterlockedIncrement(&stats.xfull) == 1)
+            printf("Translation table full: new connections are not record-split\n");
+    }
+}
 
-        /* ---------- IPv4 ---------- */
-        {
-            int ihl = (pkt[0] & 0x0f) * 4, proto = pkt[9];
-            if (ihl < 20 || (int)len < ihl + 8) { pass(pkt, len, &addr); continue; }
 
-            if (proto == 17) {
-                const uint8_t *up = pkt + ihl + 8;
-                int plen = (int)len - ihl - 8;
-                uint16_t sp = rd16be(pkt + ihl), dp = rd16be(pkt + ihl + 2);
-                if (addr.Outbound && dp == 53) { if (!dns_outbound(pkt, len, 0, ihl, &addr)) pass(pkt, len, &addr); continue; }
-                if (!addr.Outbound && (sp == 53 || (dns4 && sp == ntohs(dns4_port)))) { dns_inbound(pkt, len, 0, ihl, &addr); continue; }
-                if (addr.Outbound && cfg.quic_block && dp == 443 && plen > 0 && quic_is_initial(up, plen) &&
-                    !rawscope_local4(pkt + 16))
-                    continue;                                       /* QUIC Initial: dropped */
-                if (addr.Outbound && cfg.udp_fake && discord_voice_port(dp) && plen > 0 &&
-                    udp_is_discord_voice(up, plen) && !rawscope_local4(pkt + 16))
-                    send_udp_decoys4(pkt, ihl, plen, &addr);
-                pass(pkt, len, &addr);
-                continue;
-            }
-            if (proto != 6 || (int)len < ihl + 20) { pass(pkt, len, &addr); continue; }
-            {
-                const uint8_t *tcp = pkt + ihl;
-                int tcphl = ((tcp[12] >> 4) & 0x0f) * 4, poff = ihl + tcphl, plen, handled = 0;
-                if (tcphl < 20 || poff > (int)len) { pass(pkt, len, &addr); continue; }
-                plen = (int)len - poff;
-
-                if (!addr.Outbound) {
-                    if (cfg.drop_rst && (tcp[13] & 0x04) && tcpdpi_is_injected_rst4(pkt, (int)len) &&
-                        rawscope_touched(pkt + 12, 4, now_ms()))
-                        continue;                                   /* forged reset: dropped */
-                    if (cfg.autottl && (tcp[13] & 0x02) && (tcp[13] & 0x10)) {
-                        int hops = tcpdpi_hops_from_ttl(pkt[8]);
-                        if (hops > 0) tcpdpi_hops_put(rd32be(pkt + 12), hops, now_ms());
-                    }
-                    /* a TLS alert from as far away as the server's own SYN-ACK:
-                     * a decoy that reached it (one injected on the way has
-                     * another hop count and must not switch decoys off) */
-                    if (rd16be(tcp) == 443 && plen > 0 &&
-                        rawscope_tls_kind(pkt + poff, plen) != RAWSCOPE_TLS_OTHER) {
-                        int known = tcpdpi_hops_get(rd32be(pkt + 12), now_ms()), h = tcpdpi_hops_from_ttl(pkt[8]);
-                        if (known <= 0 || h <= 0 || (h - known <= 1 && known - h <= 1))
-                            rawscope_decoy_hurt_in(pkt + 12, 4, 443, rd16be(tcp + 2), pkt + poff, plen, now_ms());
-                    }
-                    if (cfg.tlsrec) {
-                        /* the server acknowledges grown bytes: take the growth
-                         * back off. The translation goes on through the close
-                         * (FIN and its ACK carry shifted numbers too); only a
-                         * reset ends it at once. */
-                        uint32_t sa = rd32be(pkt + 12), da = rd32be(pkt + 16), ack = rd32be(pkt + ihl + 8);
-                        uint16_t sp = rd16be(tcp), dp = rd16be(tcp + 2);
-                        int changed = (tcp[13] & 0x10) && tcpdpi_xlate_in(sa, da, sp, dp, &ack, now_ms());
-                        if (tcp[13] & 0x04) tcpdpi_xlate_end(da, sa, dp, sp);
-                        else if (tcp[13] & 0x01) tcpdpi_xlate_fin(da, sa, dp, sp, 1, now_ms());
-                        if (changed) {
-                            wr32be(pkt + ihl + 8, ack);
-                            WinDivertHelperCalcChecksums(pkt, len, &addr, 0);
-                        }
-                    }
-                    pass(pkt, len, &addr);
-                    continue;
-                }
-
-                if (cfg.tlsrec) {
-                    uint32_t sa = rd32be(pkt + 12), da = rd32be(pkt + 16), s = rd32be(pkt + ihl + 4);
-                    uint16_t sp = rd16be(tcp), dp = rd16be(tcp + 2);
-                    int changed;
-                    /* a new connection on a four-tuple seen before: the old
-                     * translation must not touch it */
-                    if ((tcp[13] & 0x02) && !(tcp[13] & 0x10)) tcpdpi_xlate_end(sa, da, sp, dp);
-                    changed = tcpdpi_xlate_out(sa, da, sp, dp, &s, now_ms());
-                    if (tcp[13] & 0x04) tcpdpi_xlate_end(sa, da, sp, dp);
-                    else if (tcp[13] & 0x01) tcpdpi_xlate_fin(sa, da, sp, dp, 0, now_ms());
-                    if (changed) {
-                        wr32be(pkt + ihl + 4, s);
-                        WinDivertHelperCalcChecksums(pkt, len, &addr, 0);
-                        pass(pkt, len, &addr);
-                        continue;
-                    }
-                }
-                if (plen > 0 && !TCP_CTL(tcp[13])) {
-                    uint64_t now = now_ms();
-                    uint16_t sport = rd16be(tcp), dport = rd16be(tcp + 2);
-                    uint32_t seq = rd32be(pkt + ihl + 4);
-                    proto_info pi;
-                    if (dport == 443) rawscope_decoy_hurt_out(pkt + 16, 4, dport, sport, seq, pkt + poff, plen, now);
-                    proto_inspect(pkt + poff, (size_t)plen, &pi);
-                    note_maxpay(&pi, plen);
-                    if (pi.kind != PROTO_UNKNOWN && !rawscope_local4(pkt + 16)) {
-                        if (excluded_conn(pkt + poff, &pi, pkt + 16, 0)) {
-                            InterlockedIncrement(&stats.excluded);
-                            if (len > TCPDPI_WIRE_MAX && pi.kind == PROTO_TLS) note_large(plen, 0, &dout, 1);
-                        } else {
-                            int decoy = !no_decoy && !rawscope_nodecoy(pkt + 16, 4, now);
-                            rawscope_touch(pkt + 16, 4, now);
-                            if (decoy && pi.kind == PROTO_TLS)
-                                rawscope_decoy_sent(pkt + 16, 4, dport, sport,
-                                                    rawscope_tls_next_seq(seq, pkt + poff, plen), now);
-                            count_kind(&pi);
-                            handled = desync4(pkt, (int)len, ihl, tcphl, poff, &pi, decoy, &addr);
-                            if (len > TCPDPI_WIRE_MAX && pi.kind == PROTO_TLS) note_large(plen, 0, &dout, 0);
-                        }
-                    }
-                }
-                if (!handled) pass(pkt, len, &addr);
-            }
+/* ================= --check-args ================= */
+/* The filter for these arguments, checked with WinDivert.dll's own compiler
+ * and evaluator - no driver, no administrator rights: the text compiles, and
+ * every synthetic packet of filtercase.c is diverted exactly when a feature
+ * that is on reads it. Exit 0 when both hold. */
+static int check_filter(const char *filter, const policy_filter_opts *fo) {
+    static uint8_t pkt[1600];
+    char diverted[4096];
+    size_t dl = 0;
+    const char *err = NULL;
+    UINT pos = 0;
+    int wrong = 0, cases = 0;
+    filtercase_env env;
+    printf("Filter: %s\n", filter);
+    if (!WinDivertHelperCompileFilter(filter, WINDIVERT_LAYER_NETWORK, NULL, 0, &err, &pos)) {
+        DWORD e = GetLastError();
+        if (err) {
+            printf("Filter check: FAILED, invalid at byte %u: %s\n", pos, err);
+            return 3;
+        }
+        printf("Filter check: FAILED, WinDivert.dll not usable (error %lu)\n", (unsigned long)e);
+        return 4;
+    }
+    memset(&env, 0, sizeof(env));
+    env.dns4 = args.dns4;
+    env.dns6 = args.dns6;
+    memcpy(env.dns4_addr, &args.dns4_addr, 4);
+    memcpy(env.dns6_addr, args.dns6_addr, 16);
+    env.dns4_port = fo->dns4_port;
+    env.dns6_port = fo->dns6_port;
+    diverted[0] = 0;
+    for (int i = 0; i < filtercase_count(); i++) {
+        filtercase_info info;
+        WINDIVERT_ADDRESS a;
+        int len = filtercase_build(i, &env, pkt, (int)sizeof(pkt), &info), want, got;
+        if (len <= 0) continue;
+        memset(&a, 0, sizeof(a));
+        a.Layer = WINDIVERT_LAYER_NETWORK;
+        a.Outbound = info.outbound ? 1 : 0;
+        a.IPv6 = info.v6 ? 1 : 0;
+        want = filtercase_expected(pkt, len, &info, fo);
+        got = WinDivertHelperEvalFilter(filter, pkt, (UINT)len, &a) ? 1 : 0;
+        cases++;
+        if (want != FILTERCASE_EITHER && got != want) {
+            printf("Filter check: %s is %s, but must %sbe\n", info.name, got ? "diverted" : "not diverted",
+                   want ? "" : "not ");
+            wrong++;
+        }
+        if (got || want == FILTERCASE_EITHER) {
+            int n = snprintf(diverted + dl, sizeof(diverted) - dl, "%s%s%s", dl ? ", " : "", info.name,
+                             want == FILTERCASE_EITHER ? (got ? " [either: yes]" : " [either: no]") : "");
+            if (n > 0 && (size_t)n < sizeof(diverted) - dl) dl += (size_t)n;
         }
     }
+    printf("Diverted: %s\n", diverted);
+    printf("Filter check: %s (%u bytes, %d packet cases, %d wrong)\n", wrong ? "FAILED" : "ok",
+           (unsigned)strlen(filter), cases, wrong);
+    return wrong ? 5 : 0;
+}
+
+/* ================= graceful stop ================= */
+/* --stop-on-stdin-eof: the app gives the engine the read end of an anonymous
+ * pipe as stdin and keeps the only write end. Closing it - on purpose or
+ * because the app died - is end-of-file here: receiving stops
+ * (WinDivertShutdown), what WinDivert already queued is still decided and
+ * re-injected, a final STATS line is printed and the engine exits with 0.
+ * Bytes on the pipe are read and ignored. Nothing is named: no other process
+ * can open the pipe or make it reach end-of-file. Without the option, or
+ * when stdin is not a pipe, nothing changes (the app's job object and
+ * TerminateProcess still end the engine). */
+#define STOP_DRAIN_MS 5000
+static HANDLE loop_done;
+static volatile LONG stopping;
+
+static DWORD WINAPI stdin_watch(LPVOID p) {
+    HANDLE in = (HANDLE)p;
+    char b[256];
+    DWORD n;
+    while (ReadFile(in, b, sizeof(b), &n, NULL) && n > 0) { }
+    InterlockedExchange(&stopping, 1);
+    printf("Engine stopping: stdin closed\n");
+    WinDivertShutdown(wd, WINDIVERT_SHUTDOWN_RECV);
+    if (WaitForSingleObject(loop_done, STOP_DRAIN_MS) != WAIT_OBJECT_0) {
+        printf("Engine stopping: the queue did not drain in %d ms\n", STOP_DRAIN_MS);
+        ExitProcess(1);
+    }
+    return 0;
+}
+
+static void start_stdin_watch(void) {
+    HANDLE in = GetStdHandle(STD_INPUT_HANDLE), t;
+    if (!in || in == INVALID_HANDLE_VALUE || GetFileType(in) != FILE_TYPE_PIPE) {
+        printf("Engine note: --stop-on-stdin-eof ignored, stdin is not a pipe\n");
+        return;
+    }
+    loop_done = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (!loop_done) {
+        printf("Engine note: --stop-on-stdin-eof unavailable (no event: %lu)\n", (unsigned long)GetLastError());
+        return;
+    }
+    t = CreateThread(NULL, 64 * 1024, stdin_watch, in, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
+    if (!t) {
+        printf("Engine note: --stop-on-stdin-eof unavailable (no thread: %lu)\n", (unsigned long)GetLastError());
+        return;
+    }
+    CloseHandle(t);
+    /* before "Filter activated": the app decides at activation */
+    printf("Engine: stdin watch active\n");
 }
 
 /* ================= command line ================= */
@@ -557,153 +509,111 @@ static void usage(void) {
            "  --dns-hybrid            ask both; the first trustworthy answer wins\n"
            "  --dns-block-ip IP       a block-page address answers are checked against\n"
            "  --exclude FILE          never touch these domains (one per line)\n"
-           "  --no-payment-exclude    also touch banks and payment systems (not recommended)\n",
+           "  --no-payment-exclude    also touch banks and payment systems (not recommended)\n"
+           "  --check-args            only check these options and their filter (needs\n"
+           "                          WinDivert.dll, never the driver); exit 0 when valid\n"
+           "  --stop-on-stdin-eof     stop cleanly when stdin (a pipe) reaches end-of-file\n",
            TURKISHDPI_VERSION_A);
-}
-
-static int parse_port(const char *s, uint16_t *out) {
-    char *end = NULL;
-    long v = strtol(s, &end, 10);
-    if (!end || end == s || *end || v <= 0 || v > 65535) return 0;
-    *out = htons((uint16_t)v);
-    return 1;
 }
 
 int engine_main(int argc, char *argv[]) {
     char filter[POLICY_FILTER_CAP];
-    int payment = 1, dns_hybrid = 0, alert_watch, nxfiles = 0;
-    const char *bad = NULL;
-    const char **xfiles = (const char **)calloc((size_t)(argc > 0 ? argc : 1), sizeof(*xfiles));
+    policy_filter_opts fo;
+    const char **slots = (const char **)calloc((size_t)(argc > 0 ? 2 * argc : 2), sizeof(*slots));
     WSADATA w;
+    int pr;
 
     WSAStartup(MAKEWORD(2, 2), &w);
     setvbuf(stdout, NULL, _IONBF, 0);
-    memset(&cfg, 0, sizeof(cfg));
-    raw_config_defaults(&cfg, 4);
-    cfg.udp_fake = 0;
-    dns4_port = dns6_port = htons(53);
-
-    for (int i = 1; i < argc && !bad; i++) {
-        const char *a = argv[i], *v = i + 1 < argc ? argv[i + 1] : NULL;
-        /* a missing value ends the parse (break leaves the for loop) */
-#define NEED() if (!v) { bad = a; break; } i++
-        if (!strcmp(a, "--fake-ttl")) { NEED(); cfg.fake_ttl = atoi(v); if (cfg.fake_ttl < 1 || cfg.fake_ttl > 255) bad = a; }
-        else if (!strcmp(a, "--autottl")) { NEED(); cfg.autottl = atoi(v) ? 1 : 0; }
-        else if (!strcmp(a, "--drop-rst")) { NEED(); cfg.drop_rst = atoi(v) ? 1 : 0; }
-        else if (!strcmp(a, "--split")) {
-            NEED();
-            if (!strcmp(v, "off")) cfg.split = RAW_SPLIT_OFF;
-            else if (!strcmp(v, "on")) cfg.split = RAW_SPLIT_ON;
-            else if (!strcmp(v, "disorder")) cfg.split = RAW_SPLIT_DISORDER;
-            else bad = a;
-        }
-        else if (!strcmp(a, "--desync")) {
-            NEED();
-            no_decoy = 0;
-            if (!strcmp(v, "fake")) cfg.desync_mode = RAW_DESYNC_FAKE;
-            else if (!strcmp(v, "fakedsplit")) cfg.desync_mode = RAW_DESYNC_FAKEDSPLIT;
-            else if (!strcmp(v, "fakeddisorder")) cfg.desync_mode = RAW_DESYNC_FAKEDDISORDER;
-            else if (!strcmp(v, "none")) { cfg.desync_mode = RAW_DESYNC_FAKE; no_decoy = 1; }
-            else bad = a;
-        }
-        else if (!strcmp(a, "--split-pos")) { NEED(); split_pos = atoi(v); if (split_pos < 1 || split_pos > 1000) bad = a; }
-        else if (!strcmp(a, "--seqovl")) { NEED(); cfg.seqovl = atoi(v); if (cfg.seqovl < 0 || cfg.seqovl > 1000) bad = a; }
-        else if (!strcmp(a, "--tlsrec")) { NEED(); cfg.tlsrec = atoi(v) ? 1 : 0; }
-        else if (!strcmp(a, "--decoy-name")) { NEED(); if (proto_decoy_name_add(v) != 0) bad = a; }
-        else if (!strcmp(a, "--udp-fake")) { NEED(); cfg.udp_fake = atoi(v) ? 1 : 0; }
-        else if (!strcmp(a, "--no-quic-block")) cfg.quic_block = 0;
-        else if (!strcmp(a, "--dns-addr")) {
-            NEED();
-            if (inet_pton(AF_INET, v, &dns4_addr) != 1) bad = a;
-            else { dns4 = 1; snprintf(dns4_text, sizeof(dns4_text), "%s", v); }
-        }
-        else if (!strcmp(a, "--dns-port")) { NEED(); if (!parse_port(v, &dns4_port)) bad = a; }
-        else if (!strcmp(a, "--dnsv6-addr")) {
-            NEED();
-            if (inet_pton(AF_INET6, v, dns6_addr) != 1) bad = a;
-            else { dns6 = 1; snprintf(dns6_text, sizeof(dns6_text), "%s", v); }
-        }
-        else if (!strcmp(a, "--dnsv6-port")) { NEED(); if (!parse_port(v, &dns6_port)) bad = a; }
-        else if (!strcmp(a, "--dns-hybrid")) dns_hybrid = 1;
-        else if (!strcmp(a, "--dns-block-ip")) { NEED(); if (!dns_add_block_ip(v)) bad = a; }
-        else if (!strcmp(a, "--exclude")) { NEED(); if (xfiles) xfiles[nxfiles++] = v; else bad = a; }
-        else if (!strcmp(a, "--no-payment-exclude")) payment = 0;
-        else if (!strcmp(a, "-h") || !strcmp(a, "--help")) { usage(); free(xfiles); return 0; }
-        else bad = a;
-#undef NEED
-    }
-    if (bad) {
-        printf("Unknown or invalid option: %s\n", bad);
-        usage();
-        free(xfiles);
+    InitializeCriticalSection(&stats_cs);
+    InitializeCriticalSection(&dns_cs);
+    if (!slots) {
+        printf("Unknown or invalid option: out of memory\n");
         return 2;
     }
-    if (cfg.fake_repeats <= 0 || cfg.fake_repeats > 64) cfg.fake_repeats = 6;
+    pr = engine_args_parse(&args, argc, argv, slots);
+    if (pr == 1) { usage(); free(slots); return 0; }
+    if (pr == 2) {
+        printf("Unknown or invalid option: %s\n", args.bad);
+        usage();
+        free(slots);
+        return 2;
+    }
+    /* hybrid first: it adds the built-in block page, which must never be
+     * the address a full list leaves out. A full list is reported, not
+     * refused: the engine still protects, and the app passes at most 8
+     * learned addresses (g_block_ips), 9 with the built-in one, of
+     * DNS_BLOCK_MAX per family. */
+    if (engine_args_hybrid(&args)) dns_set_hybrid(1);
+    for (int i = 0; i < args.nblock; i++)
+        if (dns_add_block_ip(args.block_ips[i]) < 0)
+            printf("DNS block list full: %s ignored (at most %d per address family)\n", args.block_ips[i],
+                   DNS_BLOCK_MAX);
     /* the user's lists after the built-in one: until it is loaded, room is
      * reserved for it; without payment protection it is never loaded and the
      * user's lists may use the whole set */
-    if (payment) exclude_load_builtin();
+    if (args.payment) exclude_load_builtin();
     else exclude_skip_builtin();
     /* an unreadable --exclude file is therefore reported only after the
      * whole command line was parsed (same message, usage and exit code 2) */
-    for (int i = 0; i < nxfiles; i++) {
-        if (exclude_load_list(xfiles[i]) < 0) {
-            printf("Unknown or invalid option: --exclude %s\n", xfiles[i]);
+    for (int i = 0; i < args.nxfiles; i++) {
+        if (exclude_load_list(args.xfiles[i]) < 0) {
+            printf("Unknown or invalid option: --exclude %s\n", args.xfiles[i]);
             usage();
-            free(xfiles);
+            free(slots);
             return 2;
         }
     }
-    free(xfiles);
-    dcfg.split = cfg.split;
-    dcfg.desync_mode = cfg.desync_mode;
-    dcfg.split_pos = split_pos;
-    dcfg.seqovl = cfg.seqovl;
-    dcfg.seqovl_pattern = cfg.seqovl_pattern;
-    dcfg.fake_pattern = cfg.fake_pattern;
-    dcfg.tlsrec = cfg.tlsrec;
-    if (dns_hybrid && (dns4 || dns6)) dns_set_hybrid(1);
-    dns_set_clean(dns4_addr, dns4_port, dns6_addr, dns6_port);
-    udp_flow_init(&flows);
-    tcpdpi_hops_reset();
-    tcpdpi_xlate_reset();
-    rawscope_touch_reset();
-    rawscope_nodecoy_reset();
+    free(slots);                 /* the pointers into argv are not used any more */
+    args.xfiles = args.block_ips = NULL;
+    dns_set_clean(args.dns4_addr, args.dns4_port, args.dns6_addr, args.dns6_port);
+    engine_args_decide(&args, exclude_enabled(), &dctx);
+    dctx.name_listed = exclude_check_hostname;
+    dctx.ip_learned = exclude_check_ip;
+    decide_reset(&dctx);
 
     printf("TurkishDPI engine %s\n", TURKISHDPI_VERSION_A);
     printf("decoy=%s ttl=%d autottl=%d split=%s split_pos=%d drop_rst=%d seqovl=%d tlsrec=%d quic_block=%d "
            "dns=%s payment_exclude=%d\n",
-           no_decoy ? "none" : cfg.desync_mode == RAW_DESYNC_FAKEDSPLIT ? "fakedsplit"
-                             : cfg.desync_mode == RAW_DESYNC_FAKEDDISORDER ? "fakeddisorder" : "fake",
-           cfg.fake_ttl, cfg.autottl,
-           cfg.split == RAW_SPLIT_OFF ? "off" : cfg.split == RAW_SPLIT_DISORDER ? "disorder" : "on",
-           split_pos, cfg.drop_rst, cfg.seqovl, cfg.tlsrec, cfg.quic_block,
-           dns4 || dns6 ? (dns_hybrid_enabled() ? "hybrid" : "redirect") : "system", payment);
+           args.no_decoy ? "none" : args.cfg.desync_mode == RAW_DESYNC_FAKEDSPLIT ? "fakedsplit"
+                         : args.cfg.desync_mode == RAW_DESYNC_FAKEDDISORDER ? "fakeddisorder" : "fake",
+           args.cfg.fake_ttl, args.cfg.autottl,
+           args.cfg.split == RAW_SPLIT_OFF ? "off" : args.cfg.split == RAW_SPLIT_DISORDER ? "disorder" : "on",
+           args.split_pos, args.cfg.drop_rst, args.cfg.seqovl, args.cfg.tlsrec, args.cfg.quic_block,
+           args.dns4 || args.dns6 ? (dns_hybrid_enabled() ? "hybrid" : "redirect") : "system", args.payment);
 
-    /* A filter the driver refuses (87) is retried without the TLS-alert
-     * watch; any other error is the driver's or the files' and is final. */
-    for (alert_watch = 1; alert_watch >= 0; alert_watch--) {
-        if (build_filter(filter, sizeof(filter), alert_watch) < 0) {
-            printf("Engine filter does not fit its %u-byte buffer: not started\n", (unsigned)sizeof(filter));
-            printf("Error opening filter: %lu\n", (unsigned long)ERROR_BUFFER_OVERFLOW);
-            return 1;
-        }
-        wd = WinDivertOpen(filter, WINDIVERT_LAYER_NETWORK, 0, 0);
-        if (wd != INVALID_HANDLE_VALUE || GetLastError() != ERROR_INVALID_PARAMETER) break;
+    engine_args_filter(&args, exclude_enabled(), &fo);
+    if (policy_build_filter(filter, sizeof(filter), &fo) < 0) {
+        printf("Engine filter does not fit its %u-byte buffer: not started\n", (unsigned)sizeof(filter));
+        if (args.check_only) return 1;
+        printf("Error opening filter: %lu\n", (unsigned long)ERROR_BUFFER_OVERFLOW);
+        return 1;
     }
+    if (args.check_only) return check_filter(filter, &fo);
+    wd = WinDivertOpen(filter, WINDIVERT_LAYER_NETWORK, 0, 0);
     if (wd == INVALID_HANDLE_VALUE) {
         DWORD e = GetLastError();
         printf("Error opening filter: %lu\n", (unsigned long)e);
         return 1;
     }
-    if (dns4 || dns6) flush_dns_cache();
+    if (args.dns4 || args.dns6) flush_dns_cache();
+    /* the watcher (it needs wd) and its confirmation line come before
+     * "Filter activated", so the app has both when activation arrives */
+    if (args.stop_on_eof) start_stdin_watch();
     printf("Filter activated\n");
     if (engine_report_stats) {
         HANDLE t = CreateThread(NULL, 64 * 1024, stats_reporter, NULL, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
         if (t) CloseHandle(t);
     }
+    if (dns_hybrid_enabled()) start_hold_releaser();
     {
         int rc = run_loop();
+        hold_release_all();
+        if (stopping && rc == 0) {
+            if (engine_report_stats) stats_print(1);
+            printf("Engine stopped\n");
+        }
+        if (loop_done) SetEvent(loop_done);
         WinDivertClose(wd);
         return rc;
     }

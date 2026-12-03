@@ -319,7 +319,11 @@ static void test_learn(void) {
     learn(&m);
     EXPECT(!has4(198, 51, 100, 47));
 
-    /* header fields: QDCOUNT != 1, ANCOUNT 0, rcode, response bit */
+    /* header fields: QDCOUNT != 1, ANCOUNT 0, rcode, response bit.
+     * rcode 3 (NXDOMAIN, with or without records) is the only answer dns.c may
+     * hold in the hybrid race (dns.h, "Holding"); it teaches
+     * nothing, so engine.c skips learning for a held answer and learning sees
+     * the same whether it is later delivered or thrown away. */
     ip[3] = 50; hdr(&m, RESP, 0, 1); question(&m, "www.paypal.com"); rr(&m, 1, ip, 4); learn(&m);
     EXPECT(!has4(198, 51, 100, 50));
     ip[3] = 51; hdr(&m, RESP, 2, 1); question(&m, "www.paypal.com"); question(&m, "www.paypal.com"); rr(&m, 1, ip, 4); learn(&m);

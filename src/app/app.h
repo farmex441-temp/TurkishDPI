@@ -1,5 +1,10 @@
 /*
- * TurkishDPI - shared state between the controller thread and the UI.
+ * TurkishDPI - shared state between the controller thread and the UI: the
+ * UI <-> controller contract (g_ui, commands, tickets). What the app's own
+ * modules share with each other (engine process, log, config, autostart,
+ * update, selftest) is in app_int.h. Where the declarations below are
+ * defined: app.c (controller, state, exit, post_cmd), autostart.c, update.c,
+ * ui.c, smart.c.
  */
 #ifndef TURKISHDPI_APP_H
 #define TURKISHDPI_APP_H
@@ -8,7 +13,12 @@
 
 #define WM_TRAY    (WM_APP + 1)
 #define WM_STATUS  (WM_APP + 2)
-#define WM_UPDATE_DONE (WM_APP + 3)   /* controller -> UI: wParam 1 restart, 2 broken */
+/* controller -> UI after an update: wParam UPD_DONE_*, lParam 1 = show the
+ * window again (UPD_DONE_RESTORE after a click) */
+#define WM_UPDATE_DONE (WM_APP + 3)
+enum { UPD_DONE_EXIT = 1,      /* the new version confirmed its start: exit      */
+       UPD_DONE_BROKEN = 2,    /* the old files could not be put back: tell, exit */
+       UPD_DONE_RESTORE = 3 }; /* rolled back: tray icon (and window) back        */
 /* Registered message a second (elevated) start posts to bring the running
  * window forward. Never added to the UIPI allow-list: only processes at our
  * integrity level or above can post it, unlike WM_TRAY. */
@@ -24,7 +34,23 @@ typedef enum {
  * quick clicks can no longer pause and then start a full rescan. */
 enum { CMD_NONE, CMD_RESCAN, CMD_SELECT, CMD_AUTO, CMD_PAUSE, CMD_RESUME,
        CMD_TESTSITE, CMD_AUTOSTART, CMD_UPDATE,
-       CMD_PAYMENT /* arg: 1 on, 0 off */ };
+       CMD_PAYMENT /* arg: 1 on, 0 off */,
+       CMD_CONFLICT_DONE /* internal: quiet start's conflicting-service question answered */,
+       CMD_UPDATE_CHECK  /* ask GitHub now; arg UPD_CHECK_* */,
+       CMD_AUTOUPDATE    /* arg: 1 on, 0 off ("Otomatik güncelle") */ };
+/* CMD_UPDATE_CHECK's arg: the schedule / the tray's "Güncellemeleri denetle"
+ * (only checks) / the banner's "Yeniden dene" after a failure (in one-click
+ * mode downloads and installs again) */
+enum { UPD_CHECK_AUTO = 0, UPD_CHECK_USER = 1, UPD_CHECK_RETRY = 2 };
+/* CMD_UPDATE's arg */
+enum { UPD_CMD_AUTO = 0,       /* the update thread found a quiet moment           */
+       UPD_CMD_USER = 1,       /* "Güncelle" / "Şimdi kur" clicked                  */
+       UPD_CMD_STAGED = 2 };   /* internal: staged after a click: install it now   */
+/* g_ui.update_state */
+enum { UPD_UI_OFFER = 0,       /* one-click mode: "Yeni sürüm hazır" + "Güncelle"   */
+       UPD_UI_BUSY = 1,        /* downloading after a click, checking, installing  */
+       UPD_UI_FAILED = 2,      /* update_why says why; "Yeniden dene"              */
+       UPD_UI_STAGED = 3 };    /* automatic: waits for a quiet moment; "Şimdi kur" */
 
 typedef struct {
     state_kind_t kind;
@@ -43,6 +69,8 @@ typedef struct {
     int hybrid;                 /* hybrid DNS on                      */
     int n_block_ips;            /* learned block-page addresses       */
     long driver_err;            /* last WinDivert error code, 0 = none */
+    int app_err;                /* the app's own engine start error: 0 none,
+                                 * 1 a retry can help, 2 it cannot          */
     wchar_t reason[64];         /* why the running preset was chosen   */
     int autostart;              /* Windows logon task present (-1 unknown) */
     int learned;                /* presets with history on this net */
@@ -53,20 +81,48 @@ typedef struct {
     /* notices shown as a banner */
     wchar_t rival[48];          /* another bypass/VPN tool running     */
     int proxy_broken;           /* system proxy points at nothing      */
-    wchar_t update_tag[32];     /* newer release available             */
-    int update_state;           /* 0 offered, 1 installing, 2 failed   */
+    wchar_t update_tag[32];     /* newer release available ("" none)   */
+    int update_state;           /* UPD_UI_* (with update_tag)          */
+    wchar_t update_why[64];     /* UPD_UI_FAILED: one short line       */
+    wchar_t updated_from[16];   /* this run was started by an update from that version */
+    long long update_checked;   /* last answer from GitHub (Unix seconds), 0 never */
+    /* Ticket of the last command the controller has finished handling
+     * (post_cmd / post_site_test return the tickets). Written under g_lock
+     * after the command's visible effects (state first, ticket second) and
+     * followed by ui_refresh(), whatever the outcome: done, failed, ignored,
+     * refused while paused or held. Never for work the controller starts by
+     * itself (a scan it finishes after the command is the controller's own).
+     * Commands are handled in queue order, so a ticket t is finished once
+     * cmd_done has reached t (compare as (int)(cmd_done - t) >= 0). 0 until
+     * the first command is done. A site test that a later command
+     * interrupted is repeated after that command (unless it was pause,
+     * another site test, rescan, auto or select); until the test really
+     * ends, cmd_done stays below its ticket, so the commands finished
+     * meanwhile are reported together with it. */
+    unsigned cmd_done;
 } ui_state_t;
 
-/* app.c */
+/* app.c (autostart_enabled/autostart_set: autostart.c, app_update_done: update.c;
+ * autostart_enabled() is 1 (task exists), 0 (not) or -1 (not known yet): test == 1) */
 extern CRITICAL_SECTION g_lock;
 extern ui_state_t g_ui;
 extern int g_auto, g_preset, g_paused, g_payment_protect;
+/* "Otomatik güncelle" (ini AutoUpdate, default 1); written by the controller
+ * (CMD_AUTOUPDATE), read by the UI and the update thread. */
+extern volatile int g_auto_update;
 /* Payment protection as the UI shows it (UI thread only): changed at once by
  * a click, while g_payment_protect belongs to the controller (CMD_PAYMENT). */
 extern int g_payment_shown;
 extern wchar_t g_log[MAX_PATH], g_ini[MAX_PATH];
-int  post_cmd(LONG cmd, LONG arg);   /* 0 if dropped (queue full) */
-void post_site_test(const wchar_t *host);
+/* Queue a command for the controller. Returns 0 when it was dropped (queue
+ * full, exiting), otherwise the TICKET of the queue entry that will carry it
+ * out: tickets start at 1 and increase by 1 for every entry put in the queue
+ * (assigned under g_lock; after 0xFFFFFFFF comes 1, never 0). A CMD_RESCAN
+ * merged into a rescan still waiting in the queue returns that entry's
+ * ticket. The command also interrupts whatever the controller is doing
+ * (its probes are cancelled), so it is served within about a second. */
+unsigned post_cmd(LONG cmd, LONG arg);
+unsigned post_site_test(const wchar_t *host);   /* the same, for CMD_TESTSITE */
 int  autostart_enabled(void);
 void autostart_set(int on);
 void app_exit(void);
@@ -76,15 +132,22 @@ void app_open_url(const wchar_t *url);   /* in the user's (non-elevated) shell *
 void app_open_file(const wchar_t *path); /* Notepad from System32 */
 void app_repair_proxy(void);
 void app_uninstall(void);
-void app_update_done(int how);           /* UI thread: WM_UPDATE_DONE */
+void app_update_done(int how, int show); /* UI thread: WM_UPDATE_DONE (update.c) */
 
 /* ui.c */
 int  ui_init(HINSTANCE inst);
 void ui_show(void);
 void ui_toggle(void);
 void ui_refresh(void);
+void ui_set_unattended(int on);   /* no message box if the window cannot be created (--selftest) */
 HWND ui_hwnd(void);
 void ui_tray_menu(HWND owner);
+/* Any thread: our window is open, not minimized and in the foreground (the
+ * user is in it). */
+int  ui_window_in_use(void);
+/* UI thread: after a rolled-back update the tray icon comes back (and the
+ * window, show = 1, when the user had it open for the click). */
+void ui_restore_after_update(int show);
 extern int g_payment_domains;
 extern int g_ui_preview;                     /* --ui-preview: mock state, no actions */
 int  ui_preview_main(int argc, char **argv); /* developer UI preview / screenshots */

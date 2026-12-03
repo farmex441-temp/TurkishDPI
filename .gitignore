@@ -13,3 +13,7 @@ third_party/WinDivert/x86/
 /WinDivert-LICENSE.txt
 .worktrees/
 .claude/worktrees/
+# work folders of unit tests run from the repo root (removed by the tests
+# themselves; left behind only when a run is interrupted or fails)
+/engproc_test.dir/
+/upd_swap_test/

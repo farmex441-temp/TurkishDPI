@@ -481,102 +481,357 @@ int tcpdpi_build_tlsrec_pair(tcpdpi_seg segs[2], int *nsegs,
 }
 
 /* ───────────────────────── sequence-number translation ───────────────────────── */
+/* TurkishDPI: 40 bytes. Times are the low 32 bits of the millisecond clock,
+ * compared as differences (right for spans up to 24 days; an entry silent for
+ * 49 days can look fresh again - it is then kept until reused or reset). */
 typedef struct {
   uint32_t sa, da; uint16_t sp, dp;   /* the outbound four-tuple (network order) */
-  uint32_t from;                      /* outbound sequence where the growth began */
-  int      growth;                    /* bytes added at/after `from` */
-  uint64_t t;                         /* last touched */
-  int      used;
-  int      fins;                      /* TurkishDPI: FIN seen, bit 0 out, bit 1 in */
-  uint64_t dead_at;                   /* TurkishDPI: both FINs seen: retire after this */
+  uint32_t start, ins;                /* TurkishDPI: tcpdpi_xlate_split */
+  uint32_t t;                         /* last touched */
+  uint32_t retire;                    /* TurkishDPI: closed: retire after this (XL_RETIRE set) */
+  uint16_t len1;
+  uint8_t  growth, known;
+  uint8_t  st;                        /* TurkishDPI: XL_* below */
+  uint8_t  bytes[TCPDPI_TLSREC_GROWTH];
 } xl_ent;
+#define XL_FIN_OUT 1                  /* a FIN went out */
+#define XL_FIN_IN  2                  /* a FIN came in */
+#define XL_RETIRE  4                  /* retire is set */
+#define XL_BY_RST  8                  /* ... by a reset (the client going on clears it) */
+static int xl_older(uint64_t now_ms, uint32_t t, uint32_t span) { return (uint32_t)now_ms - t > span; }
+/* TurkishDPI: the entries are kept dense in g_xl[0, g_xl_n) and found through
+ * a hash index (open addressing, linear probing): g_xi holds entry index + 1,
+ * 0 for an empty slot. Twice as many slots as entries keep the probe runs
+ * short; an insertion that finds no empty slot within XI_PROBE_MAX slots of
+ * its home is refused like a full table (the caller then does not grow the
+ * connection), so no lookup ever probes further. Deletion shifts the run
+ * after the freed slot back (no tombstones), which keeps every entry
+ * reachable and never moves one further from its home. The index and the
+ * entries' hashes take 32 KB. */
+#define XI_SIZE      (2 * TCPDPI_XLATE_CAP)
+#define XI_MASK      (XI_SIZE - 1)
+#define XI_PROBE_MAX 64
 static xl_ent g_xl[TCPDPI_XLATE_CAP];
-/* TurkishDPI: slots [0, g_xl_hi) may be used and g_xl_n are, so a lookup in
- * the per-packet path scans only what is there (nothing at all, usually). */
-static int g_xl_hi, g_xl_n;
+static uint16_t g_xi[XI_SIZE];
+static uint32_t g_xh[TCPDPI_XLATE_CAP];       /* each entry's hash (its home slot) */
+static int g_xl_n;
+static unsigned long g_xl_refused, g_xl_evicted;   /* TurkishDPI: tcpdpi_xlate_refused / _evicted */
+typedef char xl_index_fits[(TCPDPI_XLATE_CAP < 65536 && (XI_SIZE & XI_MASK) == 0) ? 1 : -1];
 
-static void xl_free(xl_ent *e) {
-  if (!e->used) return;
-  e->used = 0;
+/* The four-tuple mixed into 32 bits (the 64-bit finaliser of MurmurHash3). */
+static uint32_t xl_hash(uint32_t sa, uint32_t da, uint16_t sp, uint16_t dp) {
+  uint64_t k = ((uint64_t)(sa ^ (da * 0x9e3779b1u)) << 32) | ((uint32_t)sp << 16) | dp;
+  k ^= k >> 33; k *= 0xff51afd7ed558ccdull;
+  k ^= k >> 33; k *= 0xc4ceb9fe1a85ec53ull;
+  k ^= k >> 33;
+  return (uint32_t)k;
+}
+
+/* The index slot that refers to entry i. */
+static int xl_slot_of(int i) {
+  uint32_t pos = g_xh[i] & XI_MASK;
+  for (int k = 0; k < XI_PROBE_MAX; k++, pos = (pos + 1) & XI_MASK)
+    if (g_xi[pos] == (uint16_t)(i + 1)) return (int)pos;
+  return -1;                                    /* never: every entry is indexed */
+}
+
+/* Removes entry i: its index slot is emptied and the run after it shifted
+ * back; the last entry moves into its place. */
+static void xl_free_at(int i) {
+  int pos = xl_slot_of(i), last = g_xl_n - 1;
+  if (pos < 0) return;
+  g_xi[pos] = 0;
+  for (uint32_t j = ((uint32_t)pos + 1) & XI_MASK; g_xi[j]; j = (j + 1) & XI_MASK) {
+    uint32_t home = g_xh[g_xi[j] - 1] & XI_MASK;
+    /* move j into the hole unless its home lies cyclically in (hole, j] */
+    int stays = pos <= (int)j ? (home > (uint32_t)pos && home <= j) : (home > (uint32_t)pos || home <= j);
+    if (stays) continue;
+    g_xi[pos] = g_xi[j];
+    g_xi[j] = 0;
+    pos = (int)j;
+  }
+  if (i != last) {                              /* keep the entries dense */
+    int lp = xl_slot_of(last);
+    g_xl[i] = g_xl[last];
+    g_xh[i] = g_xh[last];
+    if (lp >= 0) g_xi[lp] = (uint16_t)(i + 1);
+  }
+  memset(&g_xl[last], 0, sizeof(g_xl[last]));
   g_xl_n--;
-  while (g_xl_hi > 0 && !g_xl[g_xl_hi - 1].used) g_xl_hi--;
 }
 
 /* Serial-number comparison (RFC 1982): a is at or after b. */
 static int seq_ge(uint32_t a, uint32_t b) { return (int32_t)(a - b) >= 0; }
+static uint32_t rd32(const uint8_t *p) {
+  return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];
+}
 
-void tcpdpi_xlate_reset(void) { memset(g_xl, 0, sizeof(g_xl)); g_xl_hi = g_xl_n = 0; }
+void tcpdpi_xlate_reset(void) {
+  memset(g_xl, 0, sizeof(g_xl));
+  memset(g_xi, 0, sizeof(g_xi));
+  memset(g_xh, 0, sizeof(g_xh));
+  g_xl_n = 0;
+  g_xl_refused = g_xl_evicted = 0;
+}
+
+unsigned long tcpdpi_xlate_refused(void) { return g_xl_refused; }
+unsigned long tcpdpi_xlate_evicted(void) { return g_xl_evicted; }
 
 static xl_ent *xl_find(uint32_t sa, uint32_t da, uint16_t sp, uint16_t dp) {
   if (!g_xl_n) return NULL;
-  for (int i = 0; i < g_xl_hi; i++)
-    if (g_xl[i].used && g_xl[i].sa == sa && g_xl[i].da == da && g_xl[i].sp == sp && g_xl[i].dp == dp)
-      return &g_xl[i];
+  uint32_t pos = xl_hash(sa, da, sp, dp) & XI_MASK;
+  for (int k = 0; k < XI_PROBE_MAX; k++, pos = (pos + 1) & XI_MASK) {
+    uint16_t v = g_xi[pos];
+    if (!v) return NULL;
+    xl_ent *e = &g_xl[v - 1];
+    if (e->sa == sa && e->da == da && e->sp == sp && e->dp == dp) return e;
+  }
   return NULL;
+}
+
+/* TurkishDPI: an entry whose connection is closed: both FINs seen, or a reset
+ * passed, and the grace period after that is over. */
+static int xl_closed(const xl_ent *e, uint64_t now_ms) {
+  return (e->st & XL_RETIRE) && (int32_t)((uint32_t)now_ms - e->retire) > 0;
+}
+
+/* TurkishDPI: exactly one FIN seen (one side has closed) */
+static int xl_half(const xl_ent *e) {
+  int f = e->st & (XL_FIN_IN | XL_FIN_OUT);
+  return f == XL_FIN_IN || f == XL_FIN_OUT;
+}
+
+static void xl_store(xl_ent *e, const tcpdpi_xlate_split *sp, uint64_t now_ms) {
+  e->start = sp->start; e->ins = sp->ins; e->len1 = sp->len1;
+  e->growth = (uint8_t)sp->growth; e->known = sp->known ? 1 : 0;
+  memcpy(e->bytes, sp->bytes, sizeof(e->bytes));
+  e->t = (uint32_t)now_ms; e->st = 0; e->retire = 0;
+}
+
+int tcpdpi_xlate_begin_split(uint32_t saddr, uint32_t daddr, uint16_t sport, uint16_t dport,
+                             const tcpdpi_xlate_split *sp, uint64_t now_ms) {
+  if (!sp || sp->growth <= 0 || sp->growth > TCPDPI_TLSREC_GROWTH) return 0;
+  xl_ent *e = xl_find(saddr, daddr, sport, dport);
+  if (e) { xl_store(e, sp, now_ms); return 1; }   /* refresh */
+  /* TurkishDPI: every closed connection's entry goes; one that has been
+   * silent longer than TCPDPI_XLATE_TTL_MS only when room is needed (the
+   * table is full, or no index slot is free near the new one's hash) - an
+   * idle connection keeps its translation as long as possible, since losing
+   * it breaks the connection. If the table is still full, the one entry
+   * silent longest goes, provided it has been silent longer than
+   * TCPDPI_XLATE_EVICT_MS (tcpdpi.h says why). Otherwise the new connection
+   * is refused (counted: tcpdpi_xlate_refused). */
+  uint32_t h = xl_hash(saddr, daddr, sport, dport), pos = 0;
+  for (int pass = 0; pass < 3; pass++) {
+    int k = 0;
+    if (pass < 2) {
+      for (int i = 0; i < g_xl_n;) {
+        if (xl_closed(&g_xl[i], now_ms) || (pass && xl_older(now_ms, g_xl[i].t, TCPDPI_XLATE_TTL_MS))) xl_free_at(i);
+        else i++;
+      }
+    } else if (g_xl_n >= TCPDPI_XLATE_CAP) {
+      int old = -1;
+      /* a half-closed one (exactly one FIN seen) first, then the one silent longest */
+      for (int i = 0; i < g_xl_n; i++) {
+        int half = xl_half(&g_xl[i]);
+        if (!xl_older(now_ms, g_xl[i].t, TCPDPI_XLATE_EVICT_MS)) continue;
+        if (old < 0 || half > xl_half(&g_xl[old]) ||
+            (half == xl_half(&g_xl[old]) && (uint32_t)now_ms - g_xl[i].t > (uint32_t)now_ms - g_xl[old].t)) old = i;
+      }
+      if (old >= 0) { xl_free_at(old); g_xl_evicted++; }
+    }
+    pos = h & XI_MASK;
+    while (k < XI_PROBE_MAX && g_xi[pos]) { k++; pos = (pos + 1) & XI_MASK; }
+    if (g_xl_n < TCPDPI_XLATE_CAP && k < XI_PROBE_MAX) break;
+    if (pass == 2) { g_xl_refused++; return 0; }   /* full of live connections: do not grow */
+  }
+  xl_ent *s = &g_xl[g_xl_n];
+  memset(s, 0, sizeof(*s));
+  s->sa = saddr; s->da = daddr; s->sp = sport; s->dp = dport;
+  xl_store(s, sp, now_ms);
+  g_xh[g_xl_n] = h;
+  g_xi[pos] = (uint16_t)(g_xl_n + 1);
+  g_xl_n++;
+  return 1;
 }
 
 int tcpdpi_xlate_begin(uint32_t saddr, uint32_t daddr, uint16_t sport, uint16_t dport,
                        uint32_t at_seq, int growth, uint64_t now_ms) {
-  if (growth <= 0) return 0;
+  tcpdpi_xlate_split s;
+  memset(&s, 0, sizeof(s));
+  s.start = s.ins = at_seq;                 /* inserted at at_seq, bytes unknown */
+  s.growth = growth;
+  return tcpdpi_xlate_begin_split(saddr, daddr, sport, dport, &s, now_ms);
+}
+
+int tcpdpi_xlate_get(uint32_t saddr, uint32_t daddr, uint16_t sport, uint16_t dport,
+                     tcpdpi_xlate_split *s, uint64_t now_ms) {
   xl_ent *e = xl_find(saddr, daddr, sport, dport);
-  if (e) { e->from = at_seq; e->growth = growth; e->t = now_ms; e->fins = 0; e->dead_at = 0; return 1; } /* refresh */
-  int free_slot = -1;
-  for (int i = 0; i < TCPDPI_XLATE_CAP; i++) {
-    if (!g_xl[i].used) { if (free_slot < 0) free_slot = i; continue; }
-    if (now_ms - g_xl[i].t > TCPDPI_XLATE_TTL_MS ||
-        (g_xl[i].dead_at && now_ms > g_xl[i].dead_at)) {
-      xl_free(&g_xl[i]);
-      if (free_slot < 0 || i < free_slot) free_slot = i;
-    }
+  if (!e) return 0;
+  e->t = (uint32_t)now_ms;
+  s->start = e->start; s->ins = e->ins; s->growth = e->growth;
+  memcpy(s->bytes, e->bytes, sizeof(s->bytes));
+  s->len1 = e->len1; s->known = e->known;
+  s->rst_pending = (e->st & XL_BY_RST) != 0;
+  return 1;
+}
+
+uint32_t tcpdpi_xlate_map_out(const tcpdpi_xlate_split *s, uint32_t c) {
+  return seq_ge(c, s->ins) ? c + (uint32_t)s->growth : c;
+}
+
+uint32_t tcpdpi_xlate_map_in(const tcpdpi_xlate_split *s, uint32_t w) {
+  int32_t d = (int32_t)(w - s->ins);
+  if (d <= 0) return w;                     /* up to the inserted bytes: the same */
+  if (d < s->growth) return s->ins;         /* inside them: the client's bytes up to ins */
+  return w - (uint32_t)s->growth;
+}
+
+/* TurkishDPI: RFC 1624 (eqn. 3) with the bytes' positions: a byte at an even
+ * offset from the start of the checksummed data is the high half of its
+ * 16-bit word. A result of 0xffff is written as 0x0000: the same value in
+ * one's complement, and what a full computation gives (it never gives 0xffff:
+ * the pseudo-header's protocol field makes the sum nonzero). */
+static uint32_t fold16(uint32_t s) {
+  while (s >> 16) s = (s & 0xffff) + (s >> 16);
+  return s;
+}
+uint16_t tcpdpi_csum_update(uint16_t ck, int off, const uint8_t *oldb, const uint8_t *newb, int n) {
+  uint32_t so = 0, sn = 0, sum;
+  uint16_t r;
+  for (int i = 0; i < n; i++) {
+    int sh = ((off + i) & 1) ? 0 : 8;
+    so += (uint32_t)oldb[i] << sh;
+    sn += (uint32_t)newb[i] << sh;
   }
-  if (free_slot < 0) return 0;              /* full of live connections: do not grow */
-  xl_ent *s = &g_xl[free_slot];
-  memset(s, 0, sizeof(*s));
-  s->sa = saddr; s->da = daddr; s->sp = sport; s->dp = dport;
-  s->from = at_seq; s->growth = growth; s->t = now_ms; s->used = 1;
-  g_xl_n++;
-  if (free_slot >= g_xl_hi) g_xl_hi = free_slot + 1;
+  sum = (uint32_t)(uint16_t)~ck + (uint32_t)(uint16_t)~fold16(so) + fold16(sn);
+  r = (uint16_t)~fold16(sum);
+  return r == 0xffff ? 0 : r;
+}
+
+int tcpdpi_xlate_seq_hdr(const tcpdpi_xlate_split *s, uint8_t *tcp, int csum) {
+  uint8_t old[4];
+  uint32_t c = rd32(tcp + 4), w = tcpdpi_xlate_map_out(s, c);
+  if (w == c) return 0;
+  memcpy(old, tcp + 4, 4);
+  wr32(tcp + 4, w);
+  if (csum) wr16(tcp + 16, tcpdpi_csum_update(rd16(tcp + 16), 4, old, tcp + 4, 4));
+  return 1;
+}
+
+int tcpdpi_xlate_ack_hdr(const tcpdpi_xlate_split *s, uint8_t *tcp, int tcphl, int csum) {
+  uint8_t old[60];
+  int lo = 60, hi = 0;
+  if (tcphl < 20 || tcphl > 60 || !(tcp[13] & TCPF_ACK)) return 0;
+  memcpy(old, tcp, (size_t)tcphl);
+  {
+    uint32_t w = rd32(tcp + 8), c = tcpdpi_xlate_map_in(s, w);
+    if (c != w) { wr32(tcp + 8, c); lo = 8; hi = 12; }
+  }
+  /* SACK blocks (RFC 2018): their edges are in the same numbering as the
+   * acknowledgement. Options are walked as a receiver does; at a malformed
+   * one (length below 2 or past the header) the walk stops, and a SACK option
+   * whose length is not 2 + 8n is left alone. A block that maps to nothing
+   * (it covered only inserted bytes) is removed: the blocks after it move up,
+   * the option shrinks and NOPs fill the rest of its old length (no block
+   * left: the whole option becomes NOPs). */
+  for (int i = 20; i < tcphl;) {
+    int kind = tcp[i], ol;
+    if (kind == 0) break;                   /* end of options */
+    if (kind == 1) { i++; continue; }       /* NOP */
+    if (i + 1 >= tcphl) break;
+    ol = tcp[i + 1];
+    if (ol < 2 || i + ol > tcphl) break;
+    if (kind == 5 && ol >= 10 && (ol - 2) % 8 == 0) {
+      int nb = (ol - 2) / 8, kept = 0, any = 0;
+      for (int b = 0; b < nb; b++) {
+        const uint8_t *ob = old + i + 2 + 8 * b;
+        uint32_t l = rd32(ob), r = rd32(ob + 4);
+        uint32_t l2 = tcpdpi_xlate_map_in(s, l), r2 = tcpdpi_xlate_map_in(s, r);
+        if (l2 != l || r2 != r) any = 1;
+        if (l2 == r2 && l != r) { any = 1; continue; }   /* covered only inserted bytes */
+        wr32(tcp + i + 2 + 8 * kept, l2);
+        wr32(tcp + i + 6 + 8 * kept, r2);
+        kept++;
+      }
+      if (kept == 0) {
+        memset(tcp + i, 1, (size_t)ol);
+      } else if (kept < nb) {
+        tcp[i + 1] = (uint8_t)(2 + 8 * kept);
+        memset(tcp + i + 2 + 8 * kept, 1, (size_t)(8 * (nb - kept)));
+      }
+      if (any) {
+        if (i < lo) lo = i;
+        if (i + ol > hi) hi = i + ol;
+      }
+    }
+    i += ol;
+  }
+  if (hi <= lo) return 0;
+  if (csum) wr16(tcp + 16, tcpdpi_csum_update(rd16(tcp + 16), lo, old + lo, tcp + lo, hi - lo));
   return 1;
 }
 
 int tcpdpi_xlate_out(uint32_t saddr, uint32_t daddr, uint16_t sport, uint16_t dport,
                      uint32_t *seq, uint64_t now_ms) {
-  xl_ent *e = xl_find(saddr, daddr, sport, dport);
-  if (!e) return 0;
-  e->t = now_ms;
-  if (!seq_ge(*seq, e->from)) return 0;     /* before the growth: unchanged */
-  *seq += (uint32_t)e->growth;
+  tcpdpi_xlate_split s;
+  uint32_t w;
+  if (!tcpdpi_xlate_get(saddr, daddr, sport, dport, &s, now_ms)) return 0;
+  w = tcpdpi_xlate_map_out(&s, *seq);
+  if (w == *seq) return 0;                  /* before the growth: unchanged */
+  *seq = w;
   return 1;
 }
 
 int tcpdpi_xlate_in(uint32_t saddr, uint32_t daddr, uint16_t sport, uint16_t dport,
                     uint32_t *ack, uint64_t now_ms) {
+  tcpdpi_xlate_split s;
+  uint32_t c;
   /* inbound server->client: match the stored outbound tuple reversed */
-  xl_ent *e = xl_find(daddr, saddr, dport, sport);
-  if (!e) return 0;
-  e->t = now_ms;
-  /* The server acknowledges grown bytes once it has taken anything past `from`. */
-  if (!seq_ge(*ack, e->from + (uint32_t)e->growth)) return 0;
-  *ack -= (uint32_t)e->growth;
+  if (!tcpdpi_xlate_get(daddr, saddr, dport, sport, &s, now_ms)) return 0;
+  c = tcpdpi_xlate_map_in(&s, *ack);
+  if (c == *ack) return 0;
+  *ack = c;
   return 1;
 }
 
 void tcpdpi_xlate_end(uint32_t saddr, uint32_t daddr, uint16_t sport, uint16_t dport) {
   xl_ent *e = xl_find(saddr, daddr, sport, dport);
-  if (e) xl_free(e);
+  if (e) xl_free_at((int)(e - g_xl));
 }
 
 void tcpdpi_xlate_fin(uint32_t saddr, uint32_t daddr, uint16_t sport, uint16_t dport,
                       int inbound, uint64_t now_ms) {
   xl_ent *e = xl_find(saddr, daddr, sport, dport);
   if (!e) return;
-  e->fins |= inbound ? 2 : 1;
-  if (e->fins == 3 && !e->dead_at) e->dead_at = now_ms + TCPDPI_XLATE_CLOSE_MS;
+  e->st |= inbound ? XL_FIN_IN : XL_FIN_OUT;
+  if ((e->st & (XL_FIN_IN | XL_FIN_OUT)) == (XL_FIN_IN | XL_FIN_OUT) && !(e->st & XL_RETIRE)) {
+    e->st |= XL_RETIRE;
+    e->retire = (uint32_t)now_ms + TCPDPI_XLATE_CLOSE_MS;
+  }
+}
+
+void tcpdpi_xlate_flags(uint32_t saddr, uint32_t daddr, uint16_t sport, uint16_t dport,
+                        int inbound, uint8_t flags, uint64_t now_ms) {
+  xl_ent *e = xl_find(saddr, daddr, sport, dport);
+  if (!e) return;
+  if (flags & TCPF_RST) {
+    if (!(e->st & XL_RETIRE)) {
+      e->st |= XL_RETIRE | XL_BY_RST;
+      e->retire = (uint32_t)now_ms + TCPDPI_XLATE_RST_MS;
+    }
+    return;
+  }
+  if (!inbound && (e->st & XL_BY_RST))      /* the client goes on: the reset did not end it */
+    e->st &= (uint8_t)~(XL_RETIRE | XL_BY_RST);
+  if (flags & TCPF_FIN) tcpdpi_xlate_fin(saddr, daddr, sport, dport, inbound, now_ms);
+  else if ((e->st & (XL_FIN_IN | XL_FIN_OUT)) == (XL_FIN_IN | XL_FIN_OUT) && !(e->st & XL_RETIRE))
+    tcpdpi_xlate_fin(saddr, daddr, sport, dport, inbound, now_ms);   /* both FINs seen before the reset */
 }
 
 int tcpdpi_xlate_live(uint64_t now_ms) {
   int n = 0;
-  for (int i = 0; i < TCPDPI_XLATE_CAP; i++)
-    if (g_xl[i].used && now_ms - g_xl[i].t <= TCPDPI_XLATE_TTL_MS) n++;
+  for (int i = 0; i < g_xl_n; i++)
+    if (!xl_older(now_ms, g_xl[i].t, TCPDPI_XLATE_TTL_MS) && !xl_closed(&g_xl[i], now_ms)) n++;
   return n;
 }

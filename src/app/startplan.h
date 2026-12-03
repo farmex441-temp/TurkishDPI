@@ -1,0 +1,89 @@
+/*
+ * TurkishDPI - start decisions of the controller (fast start on a known
+ * network), kept pure so they can be unit tested (tests/startplan_test.c).
+ * No Win32 here: the controller (app.c) gathers the inputs and acts.
+ *
+ * Copyright 2026 TurkishDPI contributors. Apache License 2.0.
+ */
+#ifndef TURKISHDPI_STARTPLAN_H
+#define TURKISHDPI_STARTPLAN_H
+
+/* What the controller knows when it is about to (re)start protection. */
+typedef struct {
+    int auto_mode;        /* automatic preset choice on (manual mode: never fast) */
+    int selftest;         /* --selftest always runs the full scan                 */
+    int best;             /* smart_best(): best preset with a success, -1 none    */
+    int learned;          /* smart_learned_count(): presets with history here     */
+    int preset_count;
+    int stored_dns;       /* smart_get_dns(-1): this network's DNS choice, -1 none */
+    int dns_count;
+    int hybrid;           /* hybrid DNS on: the engine needs block-page addresses */
+    int block_stale;      /* block-page addresses due for re-learning (hybrid only) */
+    int network_change;   /* triggered by a network change after a failed check   */
+    int running_preset;   /* what runs now (-1 none); only used with network_change */
+    int running_dns;
+} startplan_in_t;
+
+typedef struct {
+    int fast;             /* 1: start `preset` with `dns` at once, verify with one round */
+    int preset, dns;
+    int relearn;          /* learn the block-page addresses first (engine off anyway) */
+    const char *why;      /* short log code: why fast, or why the full scan */
+} startplan_t;
+
+void startplan_decide(const startplan_in_t *in, startplan_t *out);
+
+/* Verdict of the one verification round (targets and control sites probed
+ * together, through the freshly started engine). */
+typedef enum {
+    VERIFY_OK,            /* every target opened: keep it                         */
+    VERIFY_PRESET_FAILED, /* the link works, the preset did not: full scan        */
+    VERIFY_LINK_SUSPECT   /* control sites failed too: link down or engine broke
+                             everything - stop the engine, let the scan tell     */
+} verify_t;
+
+verify_t startplan_verdict(int score, int ntargets, int ctl_ok, int ctl_probed);
+
+/* Deferred DNS measurement after a fast start: 1 when the engine must be
+ * restarted with the new server (pick_dns already applied its 20% rule).
+ * Only the preset the fast path started is restarted, and only when the
+ * choice actually changed: a measurement that confirms the running server
+ * never touches the engine. */
+int startplan_dns_restart(int old_dns, int new_dns, int running_preset, int fast_preset);
+
+/* Reuse of the last control-site result instead of a new probe round: only
+ * when there is one (valid), it was taken with the same engine process
+ * (engine ids equal; 0 = no engine) and less than fresh_ms ago (tick counts,
+ * wrap-around safe; a "now" before "then" is never fresh). */
+int startplan_ctl_reuse(int valid, unsigned long then_tick, unsigned long now_tick,
+                        unsigned long then_engine, unsigned long now_engine, unsigned long fresh_ms);
+
+/* The ticket after t for the command queue: t + 1, skipping 0 (0 means
+ * "dropped" to post_cmd's callers), so after 0xFFFFFFFF comes 1. */
+unsigned startplan_next_ticket(unsigned t);
+
+/*
+ * Finishing a start that a command interrupted (finish_interrupted_scan).
+ * kind: what was interrupted -
+ *   STARTPLAN_ABORT_FULL     a scan or a manual start (also the default),
+ *   STARTPLAN_ABORT_FAST     a fast start before it fell back to the scan,
+ *   STARTPLAN_ABORT_RESTART  the restart of one decided preset (a setting
+ *                            changed, the deferred DNS switch, a scan's winner,
+ *                            the restore after a site test) - restart_preset.
+ * Returns how to finish it: the full scan (in manual mode that re-checks the
+ * user's preset), the fast start again (automatic mode only), or the restart
+ * of that preset again (any mode, a valid preset only).
+ */
+#define STARTPLAN_ABORT_FULL    1
+#define STARTPLAN_ABORT_FAST    2
+#define STARTPLAN_ABORT_RESTART 3
+typedef enum { FINISH_SCAN, FINISH_FAST, FINISH_RESTART } finish_t;
+finish_t startplan_finish(int kind, int auto_mode, int restart_preset, int preset_count);
+
+/* The redone restart was verified with score of ntargets: 1 keep it
+ * (announce), 0 fall back to the full scan. Every target open keeps it; in
+ * manual mode the user's preset is kept whatever it scores (as a manual start
+ * does). A start that failed or a cancelled check never gets here. */
+int startplan_restart_kept(int score, int ntargets, int auto_mode);
+
+#endif

@@ -17,14 +17,19 @@ Sürüm 2.0'dan itibaren **kendi paket motorunu** kullanır: motorun IPv4 paket 
 ## Öne çıkanlar
 
 - **Kendi arayüzü:** Koyu temalı, tek pencerelik sade uygulama – büyük aç/kapa düğmesi, canlı durum, gecikme, test siteleri ve tepsi simgesi (yeşil: aktif, mavi: taranıyor, gri: duraklatıldı / beklemede / bağlantı yok, turuncu "!": kısmen çalışıyor, kırmızı "x": hata).
-- **Akıllı motor:** Her ağı (modem/Wi-Fi) ayrı tanır ve o ağda hangi profilin ne kadar başarılı ve hızlı olduğunu **öğrenir**. Bilinen bir ağa bağlandığınızda doğru profili ilk denemede seçer; yeni bir ağda en hızlı çalışanı ölçerek bulur. ISS engeli değiştirirse eski bilgiyi yavaşça unutup yeniden öğrenir.
+- **Akıllı motor:** Her ağı (modem/Wi-Fi) ayrı tanır ve o ağda hangi profilin ne kadar başarılı ve hızlı olduğunu **öğrenir**. Bilinen bir ağa bağlandığınızda doğru profili ilk denemede seçer; yeni bir ağda en hızlı çalışanı ölçerek bulur. ISS engeli değiştirirse eski bilgiyi yavaşça unutup yeniden öğrenir (sonuçların ağırlığı 14 günde yarıya iner; bir profil denenmişse hiçbir zaman "hiç denenmedi" sayılmaz). Birbirine yakın iki profil arasında gürültüyle sık sık değişmez: çalışan profilin yerini yalnızca belirgin biçimde (%20'den fazla) daha hızlı ya da belirgin biçimde daha güvenilir olan alır.
+- **Hızlı başlangıç (2.1.0):** Öğrenmenin oturduğu bilinen bir ağda (başarılı bir profil, birden çok denenmiş profil, o ağın DNS tercihi) tarama yapılmaz: öğrenilmiş profil ve DNS hemen başlatılır, tek bir bağlantı turuyla doğrulanır. DNS ölçümü ve başlangıç görevi denetimi koruma açıldıktan sonra yapılır. Doğrulama başarısız olursa her zamanki tam tarama çalışır. Yeni ağda, elle (Otomatik kapalı) seçimde ve `--selftest`'te tam tarama yapılır. Başlangıç süresi 2.1.0 için henüz ölçülmedi.
+- **Anında yanıt (2.1.0):** Duraklat, çıkış, yeniden tara ve site kontrolü, taramanın ortasında bile yaklaşık bir saniye içinde yanıtlanır: sürmekte olan bağlantı testleri iptal edilir ve iptal edilen bir test hiçbir şey öğretmez. Bir düğmeye bastığınızda işlem bitene kadar pencere bekleme geri bildirimi gösterir.
 - **Site testi ve onarımı:** Açılmayan bir siteyi yazın; TurkishDPI önce engelin türünü ayırır (DNS engeli, SNI/TLS engeli, IP engeli ya da sunucu kapalı, alan adı yok). DPI ile aşılabilen bir engelse o siteyi açan profili kendisi bulur ve siteyi izleme listesine ekler; aşılamıyorsa bunu açıkça söyler.
 - **Ödeme koruması:** 100'den fazla banka, kart, 3D Secure ve ödeme sistemi alan adının (Garanti, İş Bankası, Akbank, Ziraat, Papara, iyzico, PayTR, PayPal, Stripe, Visa, Mastercard…) trafiğine **hiç dokunulmaz**. Böylece ödeme ve 3D Secure adımları etkilenmez. Karar, bağlantıda görünen sunucu adına göre verilir; DNS cevaplarından öğrenilen bir adres, yalnızca pakette sunucu adı yoksa ya da ad bilinen bir ECH genel adıysa (`cloudflare-ech.com`) belirleyicidir. Böylece ödeme sitesiyle aynı CDN adresini paylaşan engelli bir site (eskiden 2 saate kadar) dokunulmadan kalmaz. Motoru elle çalıştırırsanız (`TurkishDPI.exe --engine --exclude dosya.txt`; dosyada her satırda bir alan adı, `#` ile başlayan kısım yorumdur; satır sonu LF, CRLF ya da CR, başta UTF-8 BOM olabilir; NUL içeren ya da çok uzun satırlar atlanır) kendi listenizi de ekleyebilirsiniz; liste yerleşik listeden sonra yüklenir; uygulamanın kendisi bu seçeneği kullanmaz.
-- **Tüm siteler:** Motor, yalnızca belirli siteleri değil 80/443 portundaki tüm HTTP/HTTPS bağlantılarını işler. Tüm profillerde QUIC/HTTP3 engellenir, böylece YouTube/Google gibi QUIC kullanan siteler de TCP'ye düşüp atlatmadan geçer.
+- **Tüm siteler:** Motor, yalnızca belirli siteleri değil 80/443 portundaki tüm HTTP/HTTPS bağlantılarının ilk isteğini işler. Tüm profillerde QUIC/HTTP3 engellenir, böylece YouTube/Google gibi QUIC kullanan siteler de TCP'ye düşüp atlatmadan geçer.
+- **Dar süzgeç (2.1.0):** Motor yalnızca açık olan bir özelliğin işine yarayan paketleri yakalar: ilk istek (TLS ClientHello ya da HTTP isteği), sahte görünen RST paketleri, QUIC başlangıçları ve DNS. Önerilen profil (0) sahte paket kullanmadığı için SYN-ACK ya da TLS uyarısı paketlerini hiç yakalamaz; yakalanan her paket iki bağlam geçişi demektir. Her profilin süzgeci CI'da `TurkishDPI.exe --engine --check-args <seçenekler>` ile WinDivert.dll'in kendi süzgeç derleyicisinden ve değerlendiricisinden geçirilir (sürücü açılmaz, yönetici izni gerekmez).
 - **Sahte DNS filtresi:** Engel sayfasına, sinkhole'a veya geçersiz adreslere (`0.0.0.0`, loopback, çok noktaya yayın) yönlendiren sahte DNS cevapları ve ISS'nin döndürdüğü hata cevapları (NXDOMAIN, SERVFAIL, REFUSED) elenir; ilk güvenilir cevap kullanılır. Soru, kendisi yerel olan bir DNS'e (modem, VPN, bu bilgisayar) gittiyse o sunucunun verdiği özel ağ adresleri (`10.x`, `172.16–31.x`, `192.168.x`, `169.254.x`) kabul edilir; böylece modem sayfası, NAS, şirket içi adlar çalışır. Operatörün CGNAT aralığındaki (`100.64.0.0/10`) bir DNS bu istisnadan yararlanmaz. Sınırlama: ev modemi ISS'nin cevaplarını olduğu gibi ilettiğinden, bir ISS özel bir adresle sahte cevap verirse ve o adres engel listesinde (yerleşik, `--dns-block-ip` ya da ağda öğrenilen) değilse geçer; Türkiye'deki engel sayfaları genel adreslerdir.
-- **Canlı istatistik:** İşlenen paket, HTTPS/HTTP/DNS işlemleri ve atlanan ödeme bağlantıları pencerede anlık görünür.
+- **VPN ve şirket içi adlar (2.1.0):** Temiz DNS'in "bu ad yok" (NXDOMAIN) cevabı, sorulan DNS sustuğu sürece hemen iletilmez, kısa bir süre (en çok 1 saniye; sorulan DNS'in ölçülen cevap süresine göre 250 ms–1000 ms) tutulur. Sorulan DNS (VPN, şirket, modem) bu sürede geçerli bir cevap verirse o cevap kazanır; böylece yalnızca o DNS'in bildiği adlar çözülür. Yalnızca NXDOMAIN tutulur. Sorulan DNS üst üste üç kez hiç cevap vermezse onun için tutma durur ve 30 saniye sonra bir kez denenir. **Yan etkiler:** (1) Var olmayan bir adı kendisi bir adresle yanıtlayan (sahte "adres bulundu" sayfası gösteren) bir ISS'te, o cevap engel listesinde değilse kazanabilir ve tarayıcı hata yerine o sayfayı gösterir. (2) Sorulan DNS hiç cevap vermiyorsa var olmayan adların hata cevabı 250 ms–1 s gecikir (üç denemeden sonra tutma durur). Tutulan cevaplar motor kapanırken hemen iletilir.
+- **Canlı istatistik:** Motorun yakaladığı paket, HTTPS/HTTP/DNS işlemleri ve atlanan ödeme bağlantıları pencerede anlık görünür. "Paket" sayısı süzgecin motora ilettiği paketlerdir; 2.1.0'da süzgeç çok daralmıştır (yukarıya bakın), bu yüzden bu sayı 2.0.2'dekinden çok küçüktür ve sürümler arasında karşılaştırılamaz.
 - **Otopilot kontrolleri (Shroudly'den):** Aynı anda çalışan başka bir DPI/VPN aracı (GoodbyeDPI, zapret, ByeDPI, Shroudly, WARP, v2rayN…) varsa uyarır; Windows proxy ayarı kapanmış bir programı gösteriyorsa (eski ByeDPI/proxy araçlarından kalan) tek tıkla onarır.
-- **Tek tıkla güncelleme (2.0.1+):** Yeni sürüm çıktığında pencerede "Yeni sürüm hazır" yazar. **Güncelle →** düğmesine basınca TurkishDPI yeni sürümü GitHub'dan indirir, sürümle birlikte yayımlanan `SHA256SUMS.txt` ile karşılaştırır, kendini bulunduğu klasörde değiştirir ve yeni sürümle yeniden açılır. İndirilen exe'nin sürümü etiketle aynı ve çalışandan yeni olmalıdır. Ayarlar ve öğrenilen bilgiler korunur. Güncelleme yapılamazsa bkz. [Güncelleme çalışmazsa](#güncelleme-çalışmazsa).
+- **Otomatik güncelleme (2.1.0; tek tıkla güncelleme 2.0.1'den beri):** TurkishDPI yeni sürümü arka planda denetler (açılıştan yaklaşık 2 dakika sonra, sonra 6 saatte bir; hata olursa sessizce 1, 6, 24 saat bekler), GitHub'dan `SHA256SUMS.txt` ve zip'i indirir, zip özetini, exe'nin işlemci türünü ve sürüm numarasını (etiketle aynı ve çalışandan yeni) doğrular ve `C:\ProgramData\TurkishDPI\update\` klasörüne hazırlar; yayından kaldırılan bir sürüm hazırlıktan çıkarılır. Kurulum, siz bir şey yapmadan yalnızca uygun bir anda olur: uygulama açılırken (motor başlamadan önce) ya da ekran, ekran koruyucu veya kullanıcı değişimi yüzünden oturum 60 saniye kilitli kaldığında; hiç kilitlenmeyen bir bilgisayarda hazır paket en az 7 gündür bekliyor, 60 dakikadır klavye/fare kullanılmamış ve masaüstü ya da görev çubuğu öndeyse. Tam ekran uygulama ya da oyun, meşgul denetleyici, çakışan hizmet sorusu ve kullandığınız pencere varken kurulmaz. Pencerede "vX hazır: uygun anda kurulacak" ve **Şimdi kur →** düğmesi görünür; düğme hemen kurar. Yeni sürüm 90 saniye içinde çalıştığını bildirmezse sonlandırılır, eski dosyalar geri konur ve koruma yeniden başlar; yavaş açılış bir kez, erken çıkış ya da reddedilen paket hemen, iki başarısızlıkta o sürüm daha yenisi çıkana ya da siz **Yeniden dene →**'ye basana kadar denenmez. Hiçbir güncelleme yolu tarayıcı açmaz. *Ayarlar → Otomatik güncelle* anahtarı (varsayılan açık; ini'de `AutoUpdate=0`) kapatılırsa 2.0.2 gibi çalışır: yalnızca **Güncelle →** düğmesine basınca indirir ve kurar. Tepsi menüsünde *Güncellemeleri denetle*, Ayarlar sayfasında "Son denetim" satırı vardır. 2.0.1/2.0.2 kullanıcıları 2.1.0'a bir kez **Güncelle →**'ye basarak geçer; sonrası otomatiktir. **Dürüst not:** dosyalar kod imzalı değildir; bu zincir bozuk ya da yolda değiştirilmiş indirmeyi yakalar, GitHub hesabının ele geçirilmesine karşı koruma sağlamaz; otomatik güncelleme açıkken (varsayılan) öyle bir sürüm tık beklemeden kurulurdu. "Onaylandı", yeni sürümün denetleyicisinin çalıştığı demektir, motorunun çalıştığı değil. Bu akış 2.1.0 yayınlanmadan gerçek bir sistemde denenmedi (yalnızca birim testleri ve yapay süreçler). Güncelleme yapılamazsa bkz. [Güncelleme çalışmazsa](#güncelleme-çalışmazsa).
+- **Kayıt ve doğrulama:** `reproducible` CI işi aynı kaynaktan iki ayrı klasörde derlenen exe'lerin birebir aynı olup olmadığını denetler (yalnızca exe'ler; zip dosyaları aynı baytlarda olmaz). Yayın etiketi için CI, iki zip'e ve `SHA256SUMS.txt`'ye imzalı bir derleme kanıtı (GitHub attestation) üretmeyi dener; üretilirse `gh attestation verify TurkishDPI-vX.Y.Z-x64.zip --repo farmex441-temp/TurkishDPI` ile denetlenir. Dosyalar kod imzalı değildir.
 - **Temiz kaldırma:** *Ayarlar → Kaldır ve temizle…* başlangıç görevini, Program Files kopyasını, ayarları, günlüğü ve WinDivert sürücü hizmetini siler (indirdiğiniz `TurkishDPI.exe` ve zip'ten çıkan dosyalar kalır, onları kendiniz silebilirsiniz). Program açılmıyorsa aynısını elle yapmak için bkz. [Elle kaldırma](#elle-kaldırma).
 - **Açıklanabilir kararlar:** Pencerede profil adının yanında neden seçildiği yazar (açılış, ağ değişimi, bekçi, uykudan dönüş…). Tek seferlik bir aksaklık yeniden tarama başlatmaz; aynı profil devam ediyorsa bağlantılar kesilmez. Bildirim yalnızca durum gerçekten değişince gelir.
 - **Kendi kendine test:** `TurkishDPI.exe --selftest` tarar, ödeme sitelerinin dokunulmadan geçtiğini doğrular, sonucu günlüğe yazıp kapanır.
@@ -35,10 +40,21 @@ Sürüm 2.0'dan itibaren **kendi paket motorunu** kullanır: motorun IPv4 paket 
 
 - **Windows 7 SP1, 8.1, 10, 11** – 64 bit (`x64` zip) ve 32 bit (`x86` zip). Windows 7'de WinDivert sürücüsünün imzası için KB4474419 (SHA-2), bağlantı testleri için KB3140245 (TLS 1.2) güncellemeleri gerekir; KB2533623 olmadan da çalışır.
 - **ARM işlemcili Windows desteklenmez:** WinDivert'in ARM64 sürücüsü yoktur. Program bu durumda belirsiz bir sürücü hatası yerine bunu açıkça söyler.
-- **Ekran okuyucu:** Tüm düğmeler, durum bilgisi, Ayrıntılar satırları, test siteleri ve site kutusu Ekran Okuyucusu/NVDA tarafından okunur (UI Automation ile doğrulandı); her şey Tab, Boşluk ve Enter ile kullanılabilir.
+- **Ekran okuyucu ve klavye:** Tüm düğmeler, durum bilgisi, Ayrıntılar satırları, test siteleri, site kutusu ve bildirim şeridi Ekran Okuyucusu/NVDA tarafından okunur; anahtarlar gerçek onay kutusu (açık/kapalı), sayfa sekmeleri gerçek seçenek düğmesi olarak görünür. Her şey Tab, Boşluk ve Enter ile kullanılabilir; sekmeler arasında ok tuşlarıyla geçilir; Esc pencereyi tepsiye kapatır (site kutusunda sekmeye döner). Yüksek karşıtlık temasında sistem renkleri kullanılır. Tepsi simgesine klavyeyle de ulaşılır (Windows+B, ok tuşları, Enter ya da Boşluk pencereyi açar; menü yalnızca ok tuşları ve Enter ile kullanılır, harf tuşları menüde bir şey yapmaz). Bunlar UI Automation ve birim testleriyle denendi; 2.1.0'daki son arayüz düzeltmelerinin pencereli denemesi henüz yapılmadı.
+- **Windows 7:** Windows 7'de (iç içe iş nesnesi yoktur) uygulamanın kendisi başka bir iş nesnesinin içinde çalışıyorsa motor nadiren iş nesnesinin dışında başlatılır; bu durumda motor yalnızca kendi "stdin izleme" onayını verirse (uygulama kapanınca kendiliğinden durması bununla sağlanır) çalıştırılır, vermezse sonlandırılır ve pencere "Motor başlatılamadı (JOB)" der (aşağıdaki tabloya bakın). Windows 7/8.1 bu sürümde gerçek makinede denenmedi.
 - **Discord:** Web sitesi, uygulama, ağ geçidi, CDN ve **güncelleyici** (`updates.discord.com`) engelli; TurkishDPI açıkken hepsi açılıyor (ölçüldü). Sesli görüşme sunucuları (`*.discord.media`) Türkiye'de şu an engelli değil, ses de çalışıyor.
 - **Windows hizmeti:** TurkishDPI hizmet olarak değil, oturum açılınca Görev Zamanlayıcı ile başlar (tepside simgesiyle).
 - **Linux/macOS:** Desteklenmez (WinDivert yalnızca Windows'ta vardır). Linux için [zapret](https://github.com/bol-van/zapret) kullanılabilir.
+
+### Bilinen sınırlar
+
+- IP adresinden engellenen siteler (ve Türkiye'ye hizmet vermeyen siteler) VPN olmadan açılamaz; site kontrolü bunu söyler.
+- **IPv6**, bu sürümde yalnızca yapay paketlerle (birim testleri, fuzz, `--check-args`) denendi; gerçek bir IPv6 hattında denenmedi. TLS kaydı bölme yalnızca IPv4'te çalışır.
+- Pencere ve günlükteki **paket sayısı** 2.1.0'da süzgeç daraldığı için 2.0.2'dekiyle karşılaştırılamaz.
+- Hibrit DNS'in NXDOMAIN tutma davranışının yan etkileri yukarıda ("VPN ve şirket içi adlar") anlatılmıştır.
+- Tarayıcı DoH kullanıyorsa ve ClientHello iki pakete bölünüyorsa ödeme koruması uygulanmayabilir (ölçülmedi).
+- Dosyalar kod imzalı değildir; Windows SmartScreen uyarı gösterebilir. Güncelleme denetimleri bozuk ya da yolda değiştirilmiş indirmeyi yakalar, GitHub hesabının ele geçirilmesine karşı koruma sağlamaz.
+- Windows 7/8.1 ve Türk Telekom dışındaki operatörler gerçek hatta denenmedi. ARM işlemcili Windows desteklenmez.
 
 ## Neden TurkishDPI?
 
@@ -52,8 +68,8 @@ Sürüm 2.0'dan itibaren **kendi paket motorunu** kullanır: motorun IPv4 paket 
 | IPv6 | — | Windows paket arka ucu IPv6'ya dokunmaz | **IPv6 için de bölme ve sahte paket** (uzantı başlıkları olmadan) |
 | Windows hizmeti | Hizmet olarak çalışabilir | — | Hizmet değil; oturum açılışında görev olarak başlar |
 | Bozulunca | — | — | **Otomatik** – ağ değişince, uyandıktan sonra ve her 10 dk'da kontrol |
-| Bellek | ölçülmedi | ölçülmedi | **Boşta:** uygulama ~16 MB bellek (7 MB'ı özel), motor ~3 MB (2 MB'ı özel); v2.0.1, 14 Kasım 2026 ölçümü |
-| Boyut | ölçülmedi | ölçülmedi | **Exe yaklaşık 2,2 MB** (v2.0.1: 2,16 MB; 2.0.2 derlemesinde hata ayıklama bilgisi atıldığı için daha küçüktür), **x64 zip'i yaklaşık 0,6 MB** (0,57 MB; WinDivert dahil) |
+| Bellek | ölçülmedi | ölçülmedi | **Boşta:** uygulama ~16 MB bellek (7 MB'ı özel), motor ~3 MB (2 MB'ı özel); v2.0.1, 14 Kasım 2026 ölçümü (2.1.0 için ölçülmedi) |
+| Boyut | ölçülmedi | ölçülmedi | **v2.0.2:** exe 1,84 MB (x64), x64 zip'i 0,39 MB (WinDivert dahil). **2.1.0:** boyut için sürüm sayfasına bakın |
 
 GoodbyeDPI-Turkey ve Shroudly sütunları bu projelerin kaynak kodunun incelenmesine dayanır (14 Kasım 2026); "—" doğrulanmadı demektir, bellek ve boyut ölçülmedi.
 
@@ -65,7 +81,7 @@ GoodbyeDPI-Turkey ve Shroudly sütunları bu projelerin kaynak kodunun incelenme
 - `TurkishDPI-vX.Y.Z-x86.zip` — 32-bit Windows (`WinDivert32.sys` de içindedir).
 - `SHA256SUMS.txt` — iki zip'in SHA-256 özetleri.
 
-Zip'te tek bir klasör ve içinde şu dosyalar vardır: `TurkishDPI.exe`, `WinDivert.dll`, WinDivert sürücüsü (`WinDivert64.sys`; x86 zip'inde ayrıca `WinDivert32.sys`), `LICENSE`, `NOTICE`, `THIRD_PARTY_LICENSES.txt`, `WinDivert-LICENSE.txt` ve `BENIOKU.txt`. x64 zip'inin boyutu yaklaşık 0,6 MB'tır (v2.0.1: 0,57 MB); x86 zip'i biraz daha büyüktür.
+Zip'te tek bir klasör ve içinde şu dosyalar vardır: `TurkishDPI.exe`, `WinDivert.dll`, WinDivert sürücüsü (`WinDivert64.sys`; x86 zip'inde ayrıca `WinDivert32.sys`), `LICENSE`, `NOTICE`, `THIRD_PARTY_LICENSES.txt`, `WinDivert-LICENSE.txt` ve `BENIOKU.txt`. x64 zip'inin boyutu v2.0.2'de 0,39 MB'tı (x86: 0,44 MB); 2.1.0 için boyuta sürüm sayfasından bakın.
 
 > Exe'nin içine sürücü gömülmez, sürücü dosyaları zip'te ayrı durur: v1.0'daki tek dosyalık sürüm, içine gömülü sürücü yüzünden bazı antivirüslerce işaretleniyordu.
 
@@ -85,8 +101,8 @@ certutil -hashfile TurkishDPI-v2.0.1-x64.zip SHA256
 ## Kullanım
 
 1. `TurkishDPI.exe`'yi çalıştırın, yönetici iznini onaylayın.
-2. Saatin yanındaki simgeye yerleşir ve çalışan profili kendisi bulur (bu ağda ilk kez çalışıyorsa bir dakika kadar sürebilir; ilerleme pencerede görünür). Bu belgedeki "profil", pencerede "yöntem" diye geçer. TurkishDPI zaten çalışırken `TurkishDPI.exe`'yi yeniden başlatırsanız çalışan pencere öne gelir.
-3. Pencereyi kapatınca uygulama saatin yanındaki simgede çalışmaya devam eder. Simgeye tıklayınca pencere açılır, sağ tıklayınca hızlı menü gelir.
+2. Saatin yanındaki simgeye yerleşir ve çalışan profili kendisi bulur (bu ağda ilk kez çalışıyorsa bir dakika kadar sürebilir; ilerleme pencerede görünür; öğrenilmiş bir ağda hızlı başlangıç kullanılır). Bu belgedeki "profil", pencerede "yöntem" diye geçer. TurkishDPI zaten çalışırken `TurkishDPI.exe`'yi yeniden başlatırsanız çalışan pencere öne gelir.
+3. Pencereyi kapatınca (ya da Esc'ye basınca) uygulama saatin yanındaki simgede çalışmaya devam eder. Simgeye tıklayınca pencere açılır, sağ tıklayınca hızlı menü gelir.
 4. Pencerenin üç sayfası vardır: **Durum** (büyük Duraklat / Devam et düğmesi, ağ ve hız), **Ayrıntılar** (kullanılan yöntem ve DNS, *Değiştir* ile elle yöntem seçimi, *Yeniden tara*, test siteleri, *Site kontrolü*) ve **Ayarlar**: *Otomatik yöntem seçimi*, *Windows açılışında başlat*, *Ödeme koruması* anahtarları; *Günlüğü aç*, *Gelişmiş ayarlar* (ini dosyasını açar), *Antivirüs yardımı*, *GitHub sayfası* bağlantıları; *Kaldır ve temizle…* ve *Çıkış*. Simgeye sağ tıklayınca menüde *TurkishDPI'ı aç*, *Duraklat / Devam et*, *Yeniden tara* ve *Çıkış* bulunur.
 
 "Windows açılışında başlat" seçeneği, TurkishDPI'ı (exe, WinDivert dosyaları ve lisanslar) korumalı `C:\Program Files\TurkishDPI` klasörüne (32 bit sürüm 64 bit Windows'ta: `C:\Program Files (x86)\TurkishDPI`) kopyalar ve Görev Zamanlayıcı'ya **o kopyayı** çalıştıran yönetici yetkili bir oturum açma görevi ekler; her açılışta UAC sorusu çıkmaz. Görev hiçbir zaman zip'i çıkardığınız klasörü (ör. İndirilenler) çalıştırmaz: o klasöre başka programlar da yazabildiği için bu, onlara UAC'sız yönetici yetkisi verirdi. Yeni bir sürümü çalıştırdığınızda korumalı kopya kendiliğinden güncellenir.
@@ -95,7 +111,7 @@ certutil -hashfile TurkishDPI-v2.0.1-x64.zip SHA256
 
 1. **İnternet kontrolü** – Engelsiz sitelere (Google, Microsoft) erişim yoksa bekler, profil denemesi yapmaz.
 2. **DNS seçimi** – Standart dışı portlardaki temiz DNS sunucularının (Yandex :1253, AdGuard :5353, OpenDNS :5353/:443) hepsini paralel ölçer ve sahte cevap vermeyen en hızlısını seçer. Hibrit modda her sorgu hem ağınızın DNS'ine hem bu temiz sunucuya gider; ilk güvenilir cevap kullanılır. (Gizlilik notu: bu modda DNS sorgularınız seçilen temiz DNS sağlayıcısına da gider; istemezseniz ini'de `DnsHybrid=0`.)
-3. **Profil taraması** – Profilleri bu ağda öğrenilmiş başarı oranına ve hıza göre sıralar, motoru başlatır ve engelli test sitelerine (varsayılan: `discord.com`, `www.roblox.com`, `www.wattpad.com`) **gerçek TLS bağlantısı** kurar. Yeni bir ağda ilk çalışan profilden sonra iki aday daha ölçülür ve en hızlısı seçilir.
+3. **Profil taraması** – Profilleri bu ağda öğrenilmiş başarı oranına ve hıza göre sıralar, motoru başlatır ve engelli test sitelerine (varsayılan: `discord.com`, `www.roblox.com`, `www.wattpad.com`) **gerçek TLS bağlantısı** kurar. Yeni bir ağda ilk çalışan profilden sonra iki aday daha ölçülür ve en hızlısı seçilir. Hibrit DNS açıkken tarama öncesinde (koruma kapalıyken) ağın engel sayfası adresleri öğrenilir: beş örnek siteyi ağın DNS'ine ve temiz DNS'e aynı anda sorar; bir adres yalnızca en az iki site için ağın DNS'inden geldiyse, o sitelerin en az ikisi için temiz DNS'ten de cevap alındıysa ve temiz cevapların hiçbirinde yoksa engel sayfası sayılır. Sonuç ağ başına 24 saat kullanılır. **Hızlı başlangıç:** ağ öğrenilmişse bu tarama atlanır (yukarıya bakın).
 4. **Bekçi** – Ağ değiştiğinde, uykudan uyanınca ve belirli aralıklarla test eder. Bir test başarısız olursa 20 saniye sonra tekrar dener; ancak ikinci kez de başarısız olursa yeniden tarar. Motor çökerse yeniden başlatır.
 
 ### Motor nasıl atlatır?
@@ -129,6 +145,8 @@ Profiller `src/app/presets.h` içindeki sırayla denenir (10 profil; ilk yedisi 
 | 9 | TLS kaydı bölme (DNS yönlendirmesiz) | profil 4'ün DNS'siz hali |
 
 Hepsi `--drop-rst 1` ile sahte RST'leri düşürür ve (motorun varsayılanı olarak) QUIC'i engeller.
+
+TLS kaydı bölme profilleri (4 ve 9) akışı 5 bayt büyütür; motor bağlantı boyunca sıra ve onay numaralarını çevirir (SACK blokları dahil, sağlama toplamı artımlı güncellenir). Böyle bir bağlantıda bölünmüş ClientHello'nun yeniden gönderilen bir kopyası yeniden kurulur ve **yeni bir sahte paket olmadan** gönderilir (ilk gönderimde sahte paket vardı); gerçek bir filtrenin bu yeniden göndermeleri nasıl karşıladığı ölçülmedi. Çeviri tablosu doluysa yeni bağlantı bölünmez (günlükte tek satır) ve o bağlantıda site engelli kalabilir.
 
 **Ölçüm (Türk Telekom hattı, her teknik 5 deneme × 4 site):** İlk isteği 2. bayttan sonra bölüp parçaları ters sırada göndermek her engelli siteyi her seferinde açtı ve gecikme eklemedi (~150 ms; motor kapalıyken engelsiz siteler ~115 ms). Bölmeyi sitenin adının içinden yapmak güvenilmezdi (roblox 1/5); ölçülen TTL'li sahte paketin ardından gerçek verinin gelmesi ~300 ms ekledi (filtre gerçek ilk parçayı düşürüyor, Windows 300 ms sonra yeniden gönderiyor); 1. bayttan sonra bölmek hiç işe yaramadı. Sahte paketli profiller, sahte paket gerektiren ağlar için yedekte durur; otomatik tarama her ağda en hızlı çalışanı seçer.
 
@@ -172,8 +190,15 @@ PaymentProtection=1
 DnsHybrid=1
 ; bekçi aralığı, dakika (1-240; dışındaki değerler bu aralığa çekilir)
 WatchdogMinutes=10
-; 1 = günde bir kez GitHub'da yeni sürüm kontrolü
+; 1 = yaklaşık 6 saatte bir GitHub'da yeni sürüm kontrolü (0 = hiç denetleme)
 CheckUpdates=1
+; 1 = bulunan sürümü kendiliğinden indir ve uygun anda kur (Ayarlar → Otomatik güncelle); 0 = yalnızca Güncelle düğmesiyle
+AutoUpdate=1
+; program yazar, elle düzenlemeyin: son sürüm denetimi (Unix saniyesi) ve başarısız olan sürümün etiketi, hata sayısı, türü
+UpdateLastCheck=
+UpdateFailedTag=
+UpdateFailedCount=
+UpdateFailedKind=
 ; engelli test siteleri; virgül, boşluk veya ; ile ayrılır, en çok 8 site
 Targets=discord.com,www.roblox.com,www.wattpad.com
 ; engelsiz kontrol siteleri (internet var mı?); en çok 8 site
@@ -183,17 +208,25 @@ Control=www.google.com,www.microsoft.com
 [net_<ağ-kimliği>]
 ; ağ bağdaştırıcısının adı (ör. Wi-Fi, Ethernet)
 Name=Wi-Fi
-; profil 0: deneme, başarı, ortalama gecikme (ms)
-e0=12,11,84
+; profil 0: deneme, başarı, gecikme (ms), son sonuç günü (1970'ten beri gün),
+; yaşa göre ağırlıklı deneme ve başarı sayıları (yüzde birlik; 2.1.0; program yazar)
+e0=12,11,84,20500,1200,1100
 ; bu ağın temiz DNS tercihi
 Dns=2
+; ağın en son kullanıldığı gün (1970'ten beri gün); en çok 32 ağ bölümü tutulur,
+; en eski kullanılmayan silinir
+u=20500
+; bu ağda çalıştırılan (öncelikli) profil
+w=0
 ; engel sayfası adreslerinin son öğrenildiği zaman (1601'den beri geçen saniye; program yazar)
 bt=13400000000
 ; bu ağın DNS'inin engelli adlara verdiği engel sayfası adresleri
 b0=195.175.254.2
 ```
 
-Yalnızca boş bırakılan `Targets`/`Control` listesi yerine varsayılan liste kullanılır; yazdığınız alan adları denetlenmez.
+Yalnızca boş bırakılan `Targets`/`Control` listesi yerine varsayılan liste kullanılır. 2.1.0'dan itibaren yazdığınız alan adları açılışta denetlenir ve düzenlenir: büyük harf küçültülür, Türkçe harfli adlar punycode'a çevrilir, `https://` ya da yol/port eki atılır; geçersiz adlar (IP adresi, tek etiketli ad, kötü karakter) ve tekrarlar günlükte not edilerek bırakılır. Dosyanın kendisi site eklenene kadar değişmez.
+
+Eski (2.0.x) `e<N>=deneme,başarı,ms` kayıtları okunur ve ilk yazışta yeni biçimle yeniden yazılır; 2.0.2'ye geri dönülürse yeni kayıtlar da okunur (ilk üç alan aynı anlamdadır).
 
 ### Komut satırı
 
@@ -203,24 +236,26 @@ TurkishDPI.exe --tray                :: sessiz başlat (Windows açılışında 
 TurkishDPI.exe --selftest            :: tara, ödeme korumasını doğrula, günlüğe yaz, çık
 TurkishDPI.exe --help                :: kısa yardım penceresi (-h, /?)
 TurkishDPI.exe --engine --help       :: yalnızca motor ve seçenekleri
+TurkishDPI.exe --engine --check-args --desync none --split disorder --split-pos 2 --drop-rst 1   :: seçenekleri ve süzgeci denetler (sürücü açılmaz, yönetici izni gerekmez; WinDivert.dll yanında olmalı; çıkış kodu 0 = geçerli)
 TurkishDPI.exe --engine --desync fakeddisorder --autottl 1 --dns-addr 208.67.222.222 --dns-port 5353 --dns-hybrid
 ```
 
-`--engine` seçenekleri (`TurkishDPI.exe --engine --help` ile de görülür): `--fake-ttl`, `--autottl`, `--drop-rst`, `--split off|on|disorder`, `--split-pos`, `--desync fake|fakedsplit|fakeddisorder|none`, `--seqovl`, `--tlsrec`, `--decoy-name`, `--udp-fake`, `--no-quic-block`, `--dns-addr`, `--dns-port`, `--dnsv6-addr`, `--dnsv6-port`, `--dns-hybrid`, `--dns-block-ip`, `--exclude DOSYA` (her satırda bir alan adı, `#` yorum), `--no-payment-exclude`. `--ui-preview` gibi geliştirici seçenekleri `--help`'te yer almaz.
+`--engine` seçenekleri (`TurkishDPI.exe --engine --help` ile de görülür): `--fake-ttl`, `--autottl`, `--drop-rst`, `--split off|on|disorder`, `--split-pos`, `--desync fake|fakedsplit|fakeddisorder|none`, `--seqovl`, `--tlsrec`, `--decoy-name`, `--udp-fake`, `--no-quic-block`, `--dns-addr`, `--dns-port`, `--dnsv6-addr`, `--dnsv6-port`, `--dns-hybrid`, `--dns-block-ip`, `--exclude DOSYA` (her satırda bir alan adı, `#` yorum), `--no-payment-exclude`, `--check-args` (yalnızca denetle), `--stop-on-stdin-eof` (standart girdi kapanınca düzgünce dur; uygulama motoru böyle durdurur). `--check-args` çıkış kodları: 0 geçerli, 1 süzgeç çok uzun, 2 geçersiz seçenek, 3 süzgeç reddedildi, 4 WinDivert.dll kullanılamıyor, 5 bir paket sınıfı yanlış yakalanıyor. `--ui-preview` gibi geliştirici seçenekleri `--help`'te yer almaz.
 
 ## Gizlilik ve güvenlik
 
 **Bilgisayarınızdan neler çıkar:**
 - **DNS:** Hibrit DNS açıkken (varsayılan) her DNS sorgusu hem ağınızın DNS'ine hem de seçilen temiz DNS'e (Yandex, AdGuard veya OpenDNS; en hızlısı) gider. Bu sorgular şifresizdir. İsterseniz `DnsHybrid=0` ile yalnızca temiz DNS kullanılır.
 - **Bağlantı testleri:** Profil seçimi ve bekçi için test sitelerine (varsayılan discord.com, roblox.com, wattpad.com) ve kontrol sitelerine (google.com, microsoft.com) yaklaşık 10 dakikada bir HTTPS bağlantısı kurulur; içerik indirilmez.
-- **Güncelleme kontrolü:** Günde bir kez GitHub API'sine sürüm sorusu gider (`CheckUpdates=0` ile kapatılır). Güncellemeyi yalnızca siz **Güncelle →** düğmesine bastığınızda indirir; kendiliğinden hiçbir şey kurmaz.
-- **Güncellemenin güvenliği:** Dosyalar yalnızca HTTPS üzerinden `github.com`'dan (ve GitHub'ın indirmeleri yönlendirdiği `*.githubusercontent.com`'dan) alınır; adresler program tarafından izlenir ve her biri denetlenir; indirme süresi sınırlıdır (özet dosyası için 30 saniye, zip için 3 dakika); zip, aynı sürümdeki `SHA256SUMS.txt` ile tutmazsa ya da içindeki exe'nin dosya sürümü etiketle aynı ve çalışandan yeni değilse kurulmaz. Dosyalar kod imzalı olmadığı için bu kontrol bozuk ya da yolda değiştirilmiş bir indirmeyi yakalar, GitHub hesabının kendisini ele geçiren birine karşı koruma sağlamaz. Exe'nin yanındaki WinDivert dosyaları zip'tekilerle birebir aynı değilse (ya da zip'te yoksa) otomatik güncelleme yapılmaz, indirme sayfası açılır.
+- **Güncelleme kontrolü:** 2.1.0'dan itibaren yaklaşık 6 saatte bir GitHub API'sine sürüm sorusu gider (`CheckUpdates=0` ile kapatılır). **Otomatik güncelle** açıkken (varsayılan) yeni sürüm kendiliğinden indirilir, doğrulanır ve uygun bir anda sizden onay istemeden kurulur (ayrıntı: *Otomatik güncelleme* maddesi). Kapatmak için *Ayarlar → Otomatik güncelle* ya da ini'de `AutoUpdate=0`; bu durumda 2.0.2 gibi yalnızca siz **Güncelle →** düğmesine bastığınızda indirir ve kurar. Dosyalar kod imzalı olmadığı için, GitHub hesabı ele geçirilirse otomatik güncelleme açıkken kötü bir sürüm de kurulabilirdi; bu riski istemeyen anahtarı kapatmalıdır.
+- **Güncellemenin güvenliği:** Dosyalar yalnızca HTTPS üzerinden `github.com`'dan (ve GitHub'ın indirmeleri yönlendirdiği `*.githubusercontent.com`'dan) alınır; adresler program tarafından izlenir ve her biri denetlenir; indirme süresi sınırlıdır (özet dosyası için 30 saniye, zip için 3 dakika); zip, aynı sürümdeki `SHA256SUMS.txt` ile tutmazsa ya da içindeki exe'nin dosya sürümü etiketle aynı ve çalışandan yeni değilse kurulmaz. Dosyalar kod imzalı olmadığı için bu kontrol bozuk ya da yolda değiştirilmiş bir indirmeyi yakalar, GitHub hesabının kendisini ele geçiren birine karşı koruma sağlamaz. Pakette WinDivert.dll ya da bu Windows'un sürücüsü yoksa güncelleme reddedilir; sürümde değişen WinDivert dosyaları exe ile birlikte, hep ya da hiç biçiminde değiştirilir.
 - Bunların dışında hiçbir veri gönderilmez: telemetri, hesap veya analiz yoktur.
 
 **Yerelde ne saklanır:** `C:\ProgramData\TurkishDPI` yalnızca Yöneticiler ve SYSTEM tarafından okunabilir. Ayarlar, öğrenilen ağ bilgisi (ağ geçidi kimliği ve bağdaştırıcı adı) ve günlük burada durur. Günlük, ziyaret ettiğiniz siteleri kaydetmez.
 
 **Yönetici yetkisiyle çalışan bir program olarak alınan önlemler:**
 - WinDivert DLL'i ve sürücüleri derleme anında sabitlenen SHA-256 ile doğrulanır; başka bir dosya yüklenmez veya kopyalanmaz.
+- Motor süreci doğrudan uygulamanın iş nesnesinin içinde, yalnızca kendi iki boru tutamağını miras alarak başlatılır; başlatılan dosyanın çalışan, kilitli TurkishDPI.exe olduğu doğrulanır, değilse motor çalıştırılmaz (hata IMAGE). Uygulama ölse bile boru kapanır ve iş nesnesi motoru sonlandırır.
 - Sistem kitaplıkları (winhttp, iphlpapi, dnsapi, bcrypt, gdiplus) yalnızca System32'den yüklenir; exe'nin klasörüne bırakılan bir DLL yüklenmez.
 - "Windows açılışında başlat" yalnızca yöneticiye ait `C:\Program Files\TurkishDPI` kopyasını (32 bit sürüm 64 bit Windows'ta: Program Files (x86)) çalıştırır; kopyalanamazsa görev hiç oluşturulmaz (ya da eskisi silinir).
 - Veri klasörü yöneticiye aittir; başkasına ait dosya veya bağlantı (junction/symlink) bulunursa kaldırılır, kaldırılamazsa program başlamaz.
@@ -251,19 +286,26 @@ Motor başlayamazsa pencerede başlık "Sürücü başlatılamadı" olur (açık
 | Base Filtering Engine (BFE) hizmeti kapalı. Hizmetler'den açın. | 1753 | `services.msc` içinde BFE'yi başlatın |
 | WinDivert dosyalarına erişilemiyor: antivirüs engellemiş ya da başka bir program kullanıyor olabilir. | 1920 | Antivirüsü ve dosyayı kullanan programı denetleyin |
 
+Bunların yanında uygulamanın kendi güvenlik denetimleri de motoru başlatmayı reddedebilir (2.1.0). Bu durumda başlık sürücü değil genel hata başlığıdır ("Çalışamıyor"), altında "Motor başlatılamadı (JOB)", "(IMAGE)" ya da "(SPAWN)" yazar ve ardından aşağıdaki açıklama gelir. Günlükte `engine start error JOB (0x20000101)`, `IMAGE (0x20000102)` ya da `SPAWN (0x20000103)` olarak geçer; bunlar da sürücü hataları gibi tek denemedir (başka profil denenmez, öğrenilmiş sıra bozulmaz).
+
+| Pencerede görünen açıklama | Ad (günlük) | Ne yapmalı |
+|---|---|---|
+| Motor güvenli biçimde başlatılamadı: Windows iş nesnesi (job) kurulamadı. Bilgisayarı yeniden başlatıp tekrar deneyin; sürerse günlük dosyasına bakın. | JOB (`0x20000101`) | Yeniden başlatın, günlüğe bakın |
+| Motor başlatılmadı: başlatılan dosya çalışan TurkishDPI.exe değildi (güvenlik denetimi). TurkishDPI'ı kapatıp yeniden açın. | IMAGE (`0x20000102`) | Programı kapatıp yeniden açın; sürerse exe'yi resmi zip'ten yeniden çıkarın |
+| Motor işlemi başlatılamadı (Windows hatası N). Antivirüs TurkishDPI.exe'yi engellemiş olabilir. | SPAWN (`0x20000103`) | Antivirüsü denetleyin (*Antivirüs yardımı*); N Windows'un hata numarasıdır |
+
 Listede olmayan bir kodda pencere yine "Sürücü başlatılamadı" der ve altında genel bir metin gösterir: "WinDivert sürücüsü açılamadı (hata <kod>). Başka bir WinDivert aracı (GoodbyeDPI, zapret) çalışıyorsa kapatıp yeniden deneyin." Kod bu metinde yazar. (Hiçbir profil bir test sitesini açamıyor ama siteler motor olmadan açılıyorsa pencere "Engel yok" der ve bekleme modunda kalır; sürücü sorunu olmayıp profiller çalışmıyorsa başlık "Çalışamıyor", metin "Çalışan profil bulunamadı. Günlük dosyasına bakın" olur.)
 
 ### Güncelleme çalışmazsa
 
-Güncelleme akışı: pencerede *Yeni sürüm hazır: vX.Y.Z* çıkar, **Güncelle →**'ye basınca program `SHA256SUMS.txt`'i (en çok 30 saniye) ve zip'i (en çok 3 dakika) `github.com`'dan indirir, zip'in özetini doğrular, zip'teki exe'nin dosya sürümünün etiketle aynı ve çalışan sürümden yeni olduğunu denetler. Sonra çalışan exe'yi `TurkishDPI.exe.<sayı>.old` adıyla kenara alıp yenisini aynı klasöre koyar, ardından lisans ve BENIOKU metinlerini yeniler (metinler yalnızca exe yerleştirildikten sonra değişir) ve yeniden açılır; `.old` dosyası sonraki açılışta silinir. Açılışta yalnızca `TurkishDPI.exe.<sayı>.old` ile paketteki dosya adlarından `<ad>.upd-new` biçimindeki artıklar silinir, başka dosyaya dokunulmaz. İki başarısızlık biçimi vardır:
+Akış: hazır paket (`C:\ProgramData\TurkishDPI\update\`, içinde `staged.txt`) uygun bir anda kurulur; kurulum sırasında motor durdurulur, exe ve (sürüm değiştirdiyse) WinDivert dosyaları ya hep birlikte ya hiç değişmeyecek biçimde yerleştirilir (işlem günlüğü `update\journal.txt`; yarım kalmışsa bir sonraki açılışta, motor başlamadan önce onarılır; yeni dosyalar korumalı erişim izniyle yazılır). Yeni exe `--updated-from X --ready-event 0x… --instance-mutex 0x…` bağımsız değişkenleriyle (yalnızca devredilen tutamaklarla) başlatılır ve 90 saniye içinde çalıştığını bildirmelidir; bildirmezse sonlandırılır, dosyalar geri konur ve koruma yeniden başlar (günlükte neden `update`).
 
-- **Olağan durum:** İndirme, doğrulama ya da yerleştirme başarısız olur, eski exe yerinde kalır (gerekirse geri konur), program çalışmaya devam eder, pencerede *Güncelleme yapılamadı: vX.Y.Z* yazar ve düğme *Sayfa →* olur (sürüm sayfasını açar). Lisans/BENIOKU metinleri exe'den sonra değiştirildiği için bu durumda eski kalır.
-- **Nadir durum:** Yerleştirme sırasında bir şey ters gider (ör. yeni exe yazıldıktan sonra değişir) ve eski exe geri konamaz ya da çalışan exe yeniden kilitlenemezse program "Güncelleme tamamlanamadı. TurkishDPI kapatılıyor." iletisini gösterir, Tamam'a basınca sürümler sayfasını açar ve kapanır; son sürümü oradan indirin (`TurkishDPI.exe` adındaki dosyanın doğrulanmış olduğu varsayılamaz, yeniden açmayın).
-
-- Nedenini günlükteki `update: failed (…)` satırı gösterir. İndirme hataları `download SHA256SUMS.txt: …` ya da `download zip: …` biçimindedir ve ayrıntı olarak `HTTP <kod>`, `error <kod>`, `took longer than N seconds`, `too many redirects`, `redirect refused`, `too large` ya da `out of memory` içerir. Diğer nedenler: `bad tag`, `zip not in SHA256SUMS.txt`, `zip SHA-256 mismatch`, `broken zip`, `no exe in zip`, `exe for another CPU`, `exe version differs from the tag`, `release is not newer than this version`, `open folder`, `exe path`, `write exe`, `self info`, `running exe busy or not found in its folder`, `move running exe aside`, `move new exe in place`, `new exe changed or held open after writing`.
-- Exe'nin yanındaki WinDivert dosyalarının her biri zip'te bulunmalı ve birebir aynı olmalıdır; değilse (`new WinDivert files (manual update needed)`) otomatik güncelleme bilerek yapılmaz ve sürüm sayfası kendiliğinden açılır.
-- **Elle güncelleme:** Sürüm sayfasından zip'i indirip doğrulayın (yukarıdaki *İndirmeyi doğrulama* bölümü), TurkishDPI'ı kapatın (simge → *Çıkış*) ve zip'teki dosyaları eski klasöre kopyalayıp eskilerin üzerine yazın. "Windows açılışında başlat" açıksa yeni exe'yi bir kez çalıştırmanız yeterlidir: Program Files kopyasını kendisi yeniler (daha yeni bir kopyanın üzerine yazmaz).
-- Güncelleme kontrolünü kapatmak için ini'de `CheckUpdates=0`.
+- **Yeniden deneme:** yavaş açılış (zaman aşımı) 1 hata sayılır ve bir sonraki açılışta yeniden denenir; erken çıkış ya da reddedilen paket 2 hata sayılır. 2 hata alan sürüm, daha yenisi çıkana ya da pencerede **Yeniden dene →**'ye basana kadar denenmez (ini: `UpdateFailedTag`, `UpdateFailedCount`, `UpdateFailedKind`). Otomatik modda hata sessizce yeniden denenir; pencere nedeni ancak üst üste 3 hatadan sonra, bastığınız bir düğmede hemen söyler.
+- **Hiçbir güncelleme yolu tarayıcı açmaz.** Her şey geri konamadığında uygulama bir ileti kutusu gösterir ve kapanır; adres yalnızca metin olarak yazılıdır, son sürümü oradan indirin.
+- Nedenini günlükteki `update: …` satırları gösterir (`update: failed (…)`; indirme hatalarında `download SHA256SUMS.txt: …` ya da `download zip: …` ve `HTTP <kod>`, `error <kod>`, `took longer than N seconds`, `too many redirects`, `redirect refused`, `too large`, `out of memory`; ayrıca `bad tag`, `zip not in SHA256SUMS.txt`, `zip SHA-256 mismatch`, `broken zip`, `no exe in zip`, `exe for another CPU`, `exe version differs from the tag`, `release is not newer than this version`). Güncelleme, pakette WinDivert.dll ya da bu Windows'un sürücüsü yoksa reddedilir.
+- Yeni sürüm denetleyicisi çalışıp motoru başlatamazsa güncelleme "onaylanmış" sayılır (çünkü onay denetleyicinin çalıştığını gösterir) ve günlükte `update: this version … cannot start its engine` yazar; Sürücü hataları tablosuna bakın.
+- **Elle güncelleme:** Sürüm sayfasından zip'i indirip doğrulayın (yukarıdaki *İndirmeyi doğrulama* bölümü), TurkishDPI'ı kapatın (simge → *Çıkış*) ve zip'teki dosyaları eski klasöre kopyalayıp eskilerin üzerine yazın. 2.1.0'dan beri güncelleyicinin yazdığı dosyalar (her zaman exe; lisans, beni oku ve WinDivert dosyalarından yalnızca değişenler) korumalı bir izinle yazılır (kullanıcılar okuyup çalıştırabilir, yalnızca yöneticiler değiştirebilir); bu yüzden güncellenmiş bir klasörde zip'i Dosya Gezgini'yle eskilerin üzerine çıkarmak yönetici onayı ister, eski dosyaları önce silmek ise onaysız da olur. "Windows açılışında başlat" açıksa yeni exe'yi bir kez çalıştırmanız yeterlidir: Program Files kopyasını kendisi yeniler (daha yenisinin üzerine yazmaz).
+- Otomatik güncellemeyi kapatmak için *Ayarlar → Otomatik güncelle* ya da ini'de `AutoUpdate=0`; sürüm denetimini tamamen kapatmak için `CheckUpdates=0`.
 
 ### Elle kaldırma
 
@@ -308,7 +350,11 @@ Notlar: "Kaldır ve temizle" tam olarak bu üç hizmet adını (`WinDivert`, `Wi
 make ARCH=x86_64      # 64-bit
 make ARCH=i686        # 32-bit
 # WinDivert.dll ve WinDivert64.sys exe ile aynı klasöre konur
+make ARCH=x86_64 VERSION=1.9.9   # yalnızca deneme: sürüm etiketini değiştirir (güncelleme testi için; sürümlerde kullanılmaz)
+bash .github/scripts/build-tests.sh gcc build/tests   # 26 birim testi (yönetici izni gerekmez)
 ```
+
+Fuzz testleri `tests/fuzz/` altındadır (10 hedef). Yönetici izniyle çalışan uçtan uca betikler ve güvenlik kuralları `tools/README.md` içinde anlatılmıştır; MSVC ile tüm birim testlerini AddressSanitizer altında çalıştırmak için `tools\msvc_check.ps1`. Derleme zaman damgası, ortamda `SOURCE_DATE_EPOCH` varsa ondan alınır (CI'da commit zamanı); amaç, aynı kaynaktan derlenen exe'lerin birebir aynı olmasıdır (CI'daki `reproducible` işi bunu denetler; o iş bu yazı yazılırken henüz hiç çalışmamıştı).
 
 Derleme için `third_party/WinDivert/include/windivert.h` başlığı depodadır; DLL ve sürücü depoda yoktur. Sürüm exe'sinde yalnızca hata ayıklama bilgisi atılır (`-Wl,-S`); sembol tablosu bilerek kalır. Yerel derlemede WinDivert dosyaları `$(WINDIVERT)` içinde yoksa Makefile uyarır ve özet gömmez; böyle bir exe yayımlanmamalıdır. GitHub Actions her `v*` etiketi için x64/x86 sürümlerini (Ubuntu üzerinde MinGW-w64 ile) derleyip Release'e yükler; WinDivert 2.2.2-A arşivi iş akışında SHA-256 ile sabitlenmiştir. Yerelde llvm-mingw ile derlenen exe ucrt'ye, CI'daki MinGW-w64 sürümü msvcrt'ye bağlanır (kod ikisinde de derlenmelidir; bkz. CLAUDE.md). Etiket `src/app/version.h` ile aynı değilse CI derlemeyi durdurur; Release önce taslak olarak oluşturulur, üç dosyası (iki zip ve `SHA256SUMS.txt`) doğrulanınca yayımlanır, yayımlanmış bir sürüm yeniden yazılmaz. CI ayrıca zip'teki exe'leri ve x64/x86 birim testlerini çalıştırır.
 

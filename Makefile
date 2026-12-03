@@ -10,13 +10,51 @@ WINDRES   := $(CPREFIX)windres
 WINDIVERT ?= third_party/WinDivert
 OUT       ?= build/$(ARCH)
 
+# make VERSION=X.Y.Z relabels the build (all five version macros of
+# src/app/version.h, so the exe's file version follows): for the update test
+# (tools/e2e_update.ps1). Without VERSION nothing changes. Releases never use it.
+# Only a command-line VERSION counts (an environment variable of that generic name
+# is ignored) and it must be three numbers, each 0 or without leading zeros
+# (2.010.0 would be octal in C) and at most 65535 (a PE version field).
+ifeq ($(origin VERSION),command line)
+ifneq ($(VERSION),)
+VER_PARTS  := $(subst ., ,$(VERSION))
+VER_NONNUM := $(subst 0,,$(subst 1,,$(subst 2,,$(subst 3,,$(subst 4,,$(subst 5,,$(subst 6,,$(subst 7,,$(subst 8,,$(subst 9,,$(subst .,,$(VERSION))))))))))))
+VER_BAD    := $(strip $(VER_NONNUM) $(filter-out 3,$(words $(VER_PARTS))) $(filter .%,$(VERSION)) $(filter %.,$(VERSION)) $(findstring ..,$(VERSION)) \
+              $(foreach p,$(VER_PARTS),$(if $(filter-out 0,$(p)),$(filter 0%,$(p)))))
+# digits only from here on, so the shell test below cannot be fed anything else
+VER_BIG    := $(if $(VER_BAD),,$(foreach p,$(VER_PARTS),$(if $(filter ok,$(shell test $(p) -le 65535 2>/dev/null && echo ok)),,big)))
+ifneq ($(strip $(VER_BAD) $(VER_BIG)),)
+$(error VERSION must be X.Y.Z: three numbers 0..65535 without leading zeros (got '$(VERSION)'))
+endif
+VER_DEFS := -DTURKISHDPI_VER_MAJOR=$(word 1,$(VER_PARTS)) \
+            -DTURKISHDPI_VER_MINOR=$(word 2,$(VER_PARTS)) \
+            -DTURKISHDPI_VER_PATCH=$(word 3,$(VER_PARTS)) \
+            -DTURKISHDPI_VERSION_TOKEN=$(VERSION)
+endif
+else
+VERSION :=
+endif
+VER_STAMP := $(OUT)/obj/version.stamp
 
 CFLAGS  := -std=gnu11 -O2 -pipe -Wall -Wextra -Wno-unused-parameter \
            -Wno-sign-compare -Wno-missing-field-initializers \
            -DWINDIVERTEXPORT=extern \
            -D_WIN32_WINNT=0x0601 -DWINVER=0x0601 \
            -I$(WINDIVERT)/include -Isrc/engine -Isrc/app \
-           -ffunction-sections -fdata-sections
+           -ffunction-sections \
+           $(VER_DEFS)
+# No -fdata-sections: with GCC/GNU ld on MinGW it puts every large zero-initialised
+# static (the .bss arrays of dns.c, tcpdpi.c, engine.c, system.c ...) into its
+# own ".data$name" input section, so ~0.9 MB of zeros lands in the file's .data
+# section instead of .bss (the CI step "Check that zero-initialised data ..." shows .data).
+# Reproducible exes: the only thing in the exe that depends on when it was
+# built is the PE TimeDateStamp. The linker takes it from SOURCE_DATE_EPOCH
+# when that is set (CI exports the commit time); without the variable a local
+# build keeps the real build time. Deliberately NOT zero (--no-insert-timestamp):
+# a 1970 timestamp is an unusual header value on a binary that malware
+# classifiers look at closely, the commit time is an ordinary one. No part of
+# the build folder is in the exe (sources are compiled by relative path).
 # -S drops only the DWARF debug info that the static MinGW libraries bring
 # in; the symbol table stays on purpose (never -s: see CLAUDE.md, VirusTotal).
 LDFLAGS := -mwindows -static -Wl,--gc-sections -Wl,-S \
@@ -78,7 +116,7 @@ OBJS := $(patsubst src/%.c,$(OUT)/obj/%.o,$(ENGINE_SRC) $(APP_SRC)) $(OUT)/obj/r
 .PHONY: all clean
 all: $(OUT)/TurkishDPI.exe
 
-$(OUT)/obj/%.o: src/%.c $(wildcard src/*/*.h src/*/*/*.h)
+$(OUT)/obj/%.o: src/%.c $(wildcard src/*/*.h src/*/*/*.h) $(VER_STAMP)
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -c $< -o $@
 
@@ -95,10 +133,16 @@ $(WDPIN_STAMP): FORCE
 $(OUT)/obj/engine/windivert_dyn.o: $(WDPIN_STAMP)
 .PHONY: FORCE
 FORCE:
-
-$(OUT)/obj/res.o: src/app/TurkishDPI.rc src/app/TurkishDPI.exe.manifest $(wildcard src/app/res/*.ico) src/app/version.h
+# rewritten only when VERSION changes, so the objects are rebuilt exactly then
+$(VER_STAMP): FORCE
 	@mkdir -p $(dir $@)
-	$(WINDRES) -Isrc/app src/app/TurkishDPI.rc -O coff -o $@
+	@echo "$(VERSION)" > $@.tmp
+	@cmp -s $@.tmp $@ || cp -f $@.tmp $@
+	@rm -f $@.tmp
+
+$(OUT)/obj/res.o: src/app/TurkishDPI.rc src/app/TurkishDPI.exe.manifest $(wildcard src/app/res/*.ico) src/app/version.h $(VER_STAMP)
+	@mkdir -p $(dir $@)
+	$(WINDRES) $(VER_DEFS) -Isrc/app src/app/TurkishDPI.rc -O coff -o $@
 
 $(OUT)/TurkishDPI.exe: $(OBJS)
 	$(CC) $(OBJS) $(LDFLAGS) $(LIBS) -o $@

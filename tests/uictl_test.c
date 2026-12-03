@@ -1,0 +1,63 @@
+/* MSVC: /Isrc/app tests/uictl_test.c */
+/*
+ * The window's control list (src/app/uictl.h), checked without a window:
+ *   - every id from ID_TAB0 to ID_CTL_END-1 is in the list exactly once and
+ *     the dispatcher's test (uictl_known) accepts it; nothing else passes;
+ *   - every control lies inside the 400x520 page; on one page (the tabs
+ *     count on every page) no two controls overlap - except the site-test
+ *     button, which layout() moves at run time;
+ *   - the four switches are switches on the settings page.
+ * Catches the "Otomatik güncelle" bug class: a control created and drawn
+ * whose clicks the dispatcher never let through.
+ */
+#include <stdio.h>
+#include "uictl.h"
+
+typedef struct { int id, page, kind, x, y, w, h; const char *name; } desc_t;
+#define DESC_(id, page, kind, x, y, w, h) { id, page, kind, x, y, w, h, #id },
+static const desc_t D[] = { UICTL_LIST(DESC_) };
+#define N ((int)(sizeof(D) / sizeof(D[0])))
+
+static int fails, checks;
+#define CHECK(c, ...) do { checks++; if (!(c)) { fails++; printf("FAIL: "); printf(__VA_ARGS__); printf("\n"); } } while (0)
+
+static int overlap(const desc_t *a, const desc_t *b) {
+    return a->x < b->x + b->w && b->x < a->x + a->w && a->y < b->y + b->h && b->y < a->y + a->h;
+}
+
+int main(void) {
+    static const int toggles[] = { ID_T_AUTO, ID_T_START, ID_T_PAY, ID_T_UPD };
+    CHECK(N == ID_CTL_END - ID_TAB0, "list has %d controls, ids span %d", N, ID_CTL_END - ID_TAB0);
+    for (int id = ID_TAB0 - 50; id < ID_CTL_END + 50; id++) {
+        int n = 0;
+        for (int i = 0; i < N; i++) n += D[i].id == id;
+        if (id >= ID_TAB0 && id < ID_CTL_END) {
+            CHECK(n == 1, "id %d appears %d times", id, n);
+            CHECK(uictl_known(id), "id %d not dispatched", id);
+        } else {
+            CHECK(n == 0 && !uictl_known(id), "id %d outside the range is dispatched", id);
+        }
+    }
+    for (int i = 0; i < N; i++) {
+        const desc_t *a = &D[i];
+        CHECK(a->x >= 0 && a->y >= 0 && a->w > 0 && a->h >= 32 && a->x + a->w <= UICTL_BASE_W &&
+              a->y + a->h <= UICTL_BASE_H, "%s outside the page or smaller than a 32 px hit area", a->name);
+        for (int j = i + 1; j < N; j++) {
+            const desc_t *b = &D[j];
+            if (a->id == ID_TEST || b->id == ID_TEST) continue;
+            if (a->page != b->page && a->page != PG_ALL && b->page != PG_ALL) continue;
+            CHECK(!overlap(a, b), "%s overlaps %s", a->name, b->name);
+        }
+    }
+    for (int k = 0; k < 4; k++) {
+        int found = 0;
+        for (int i = 0; i < N; i++)
+            if (D[i].id == toggles[k]) {
+                found = 1;
+                CHECK(D[i].kind == K_TOGGLE && D[i].page == PG_SETTINGS, "%s is not a settings switch", D[i].name);
+            }
+        CHECK(found && uictl_known(toggles[k]), "switch %d missing", toggles[k]);
+    }
+    printf("uictl_test: %d checks, %d failures\n", checks, fails);
+    return fails != 0;
+}

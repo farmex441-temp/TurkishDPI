@@ -1,0 +1,201 @@
+# Unit-style check of the helper functions of e2e_common.ps1 (no admin, touches only a temp folder):
+# restore with hash checks, log reading across a rotation, task XML normalisation, process ownership by
+# path, -Out / step-name validation, protected-folder detection, download URL guard. Exit code 1 on a failure.
+#   powershell -NoProfile -ExecutionPolicy Bypass -File tools\e2e_helpers_test.ps1
+param([string]$Tools = $PSScriptRoot)
+. (Join-Path $Tools 'e2e_common.ps1')
+$t = Join-Path $env:TEMP ('e2e-unit-' + [guid]::NewGuid().ToString('N').Substring(0, 6))
+New-Item -ItemType Directory $t | Out-Null
+$fail = 0
+function Is($cond, $what) { if ($cond) { "ok   $what" } else { "FAIL $what"; $script:fail++ } }
+
+# --- Restore-File: hash checked BEFORE the copy, temp name, rename
+$src = Join-Path $t 'backup.bin'; $dst = Join-Path $t 'dest.bin'
+[IO.File]::WriteAllBytes($src, [byte[]](1..200)); $sha = Get-FileSha $src
+[IO.File]::WriteAllBytes($dst, [byte[]](9, 9, 9))
+$r = Restore-File $src $dst $sha
+Is ($r -eq $null -and (Get-FileSha $dst) -eq $sha) ("restore over an existing file: [$r]")
+Remove-Item $dst
+$r = Restore-File $src $dst $sha
+Is ($r -eq $null -and (Get-FileSha $dst) -eq $sha) 'restore to a missing destination'
+[IO.File]::WriteAllBytes($src, [byte[]](5, 5, 5))   # the backup is tampered with
+[IO.File]::WriteAllBytes($dst, [byte[]](9, 9, 9)); $dstSha = Get-FileSha $dst
+$r = Restore-File $src $dst $sha
+Is ($r -match 'does not match' -and (Get-FileSha $dst) -eq $dstSha) ('tampered backup refused, destination untouched: ' + $r)
+Is (@(Get-ChildItem $t -Filter '*.tmp').Count -eq 0) 'no temporary file left'
+$r = Restore-File $src $dst $null
+Is ($r -match 'no recorded hash') 'missing recorded hash refused'
+
+# --- log across a rotation
+$script:LogFile = Join-Path $t 'x.log'
+Set-Content $script:LogFile -Value @('2026-01-01 10:00:00 [app] line1') -Encoding ASCII
+$m = Get-LogMark
+Add-Content $script:LogFile -Value '2026-01-01 10:00:01 [app] before-rotation' -Encoding ASCII
+Is ((Get-LogSince $m).Count -eq 1) 'no rotation: one new line'
+# rotate the way the app does (MoveFileEx to .old), then write into a NEW file
+[IO.File]::Move($script:LogFile, $script:LogFile + '.old')
+Start-Sleep -Milliseconds 50
+Set-Content $script:LogFile -Value @('2026-01-01 10:00:02 [app] after-rotation') -Encoding ASCII
+(Get-Item $script:LogFile).CreationTimeUtc = [datetime]::UtcNow.AddSeconds(5)   # distinct creation time even on coarse clocks
+$l = @(Get-LogSince $m)
+Is ($l.Count -eq 2 -and $l[0] -match 'before-rotation' -and $l[1] -match 'after-rotation') ('rotation: lines before and after both returned: ' + ($l -join ' / '))
+Is ((Select-LogSince $m 'line1').Count -eq 0) 'lines before the mark are not returned'
+# new file grown past the old mark length must still be read from its start
+Add-Content $script:LogFile -Value ('2026-01-01 10:00:03 [app] ' + ('x' * 300)) -Encoding ASCII
+Is ((Get-LogSince $m).Count -eq 3) 'rotation: a new file longer than the mark is read from its start'
+
+# --- task XML normalisation ignores Date / URI only
+$x1 = '<Task xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task"><RegistrationInfo><Date>2026-01-01T00:00:00</Date><URI>\TurkishDPI</URI><Description>TurkishDPI</Description></RegistrationInfo><Actions><Exec><Command>a</Command></Exec></Actions></Task>'
+$x2 = $x1.Replace('2026-01-01T00:00:00', '2027-02-02T00:00:00')
+$x3 = $x1.Replace('<Command>a</Command>', '<Command>b</Command>')
+Is ((Get-TaskNormSha $x1) -eq (Get-TaskNormSha $x2)) 'task XML: a different registration date is the same task'
+Is ((Get-TaskNormSha $x1) -ne (Get-TaskNormSha $x3)) 'task XML: a different command is a different task'
+Is ((Get-TaskNormSha 'not xml') -eq $null) 'task XML: unparsable gives $null'
+
+# --- process ownership by path
+$script:RunRoot = 'C:\Run\folder'
+$script:KnownExes = @('D:\other\TurkishDPI.exe')
+function P($path, $cmd) { New-Object PSObject -Property @{ ExecutablePath = $path; CommandLine = $cmd } }
+Is (Test-OurProc (P $script:PfExe '"x"')) 'ours: the installed exe'
+Is (Test-OurProc (P 'C:\Run\folder\x64\TurkishDPI.exe' 'x')) 'ours: inside the run folder'
+Is (-not (Test-OurProc (P 'C:\Run\folder2\TurkishDPI.exe' 'x'))) 'not ours: a folder with the same prefix'
+Is (-not (Test-OurProc (P 'C:\dev\checkout\build\TurkishDPI.exe' '--engine x'))) 'not ours: another checkout'
+Is (-not (Test-OurProc (P $null 'x'))) 'not ours: path unknown'
+Is (Test-OurProc (P 'D:\other\TurkishDPI.exe' 'x')) 'ours: recorded exe'
+Is (Test-PreviewProc (P 'C:\Run\folder\TurkishDPI.exe' '"x" --ui-preview active')) 'preview windows are recognised'
+
+# --- -Out validation, step names
+foreach ($bad in @('C:\nonexistent-dir\x.txt', (Join-Path $t 'a*b.txt'), $t)) { $e = $null; try { [void](Resolve-OutFile $bad) } catch { $e = $_.Exception.Message }; Is ($e) ("-Out refused: $bad") }
+Is ((Split-Path -Leaf (Resolve-OutFile (Join-Path $t 'ok.txt'))) -eq 'ok.txt') '-Out accepted'
+Is (-not (Test-Selected 'a' @('b') @()) -and (Test-Selected 'ab' @('a*') @()) -and -not (Test-Selected 'ab' @() @('a*'))) 'Test-Selected'
+
+# --- protected folder checks (a plain temp folder must be refused; a junction too)
+Is ((Test-ProtectedDir $t) -match 'owner|inherits|grants') ('a normal temp folder is not protected: ' + (Test-ProtectedDir $t))
+$j = Join-Path $t 'junction'; cmd /c "mklink /J `"$j`" `"$env:SystemRoot`"" | Out-Null
+Is ((Test-ProtectedDir $j) -match 'reparse') 'a junction is refused'
+$e = $null; try { New-ProtectedDir (Join-Path $t 'prot') } catch { $e = $_.Exception.Message }
+"info: New-ProtectedDir without elevation: " + $(if ($e) { "refused ($e)" } else { 'created; ' + (Test-ProtectedDir (Join-Path $t 'prot')) })
+
+# --- Get-LatestRelease URL guard
+$bad = 0
+foreach ($u in 'http://github.com/x', 'https://evil.example/x', 'https://github.com.evil.example/x', 'https://notgithubusercontent.com/x') { try { Assert-GithubUrl $u; $bad++ } catch { } }
+foreach ($u in 'https://github.com/a/b/releases/download/v1/x.zip', 'https://objects.githubusercontent.com/x') { try { Assert-GithubUrl $u } catch { $bad++ } }
+Is ($bad -eq 0) 'download URL guard'
+
+
+# --- N1: no script-scope variable of e2e_common.ps1 may collide with a parameter of the three scripts
+$ast = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $Tools 'e2e_common.ps1'), [ref]$null, [ref]$null)
+$top = @($ast.EndBlock.Statements | Where-Object { $_ -is [System.Management.Automation.Language.AssignmentStatementAst] })
+$anyScript = @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.AssignmentStatementAst] }, $true))
+$assigned = @(($top + $anyScript) | ForEach-Object { $_.Left } | Where-Object { $_ -is [System.Management.Automation.Language.VariableExpressionAst] } |
+    Where-Object { $_.VariablePath.UserPath -like 'script:*' -or $top.Left -contains $_ } |
+    ForEach-Object { $_.VariablePath.UserPath -replace '^script:', '' } | Sort-Object -Unique)
+$params = @()
+foreach ($sn in 'e2e.ps1', 'e2e_update.ps1', 'measure.ps1') {
+    $a = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $Tools $sn), [ref]$null, [ref]$null)
+    $params += @($a.ParamBlock.Parameters | ForEach-Object { $_.Name.VariablePath.UserPath })
+}
+$clash = @($assigned | Where-Object { $params -contains $_ -and $_ -notin @('Only', 'Skip') })
+Is ($clash.Count -eq 0) ('no script-scope variable of the helpers shares a name with a script parameter: ' + ($clash -join ','))
+Is ($assigned -notcontains 'Probe') 'the helpers never assign $Probe (the -Probe parameter)'
+
+# --- N2: task field checks against an export-shaped XML (placeholders only)
+$sid = 'S-1-5-21-1111111111-2222222222-3333333333-1001'; $user = 'TESTHOST\tester'; $exe = 'C:\Program Files\TurkishDPI\TurkishDPI.exe'
+function TaskXml($princ, $trig, $enabledXml, $cmd, $arg) {
+    '<?xml version="1.0" encoding="UTF-16"?><Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task"><RegistrationInfo><Description>TurkishDPI</Description><URI>\TurkishDPI</URI></RegistrationInfo>' +
+    "<Principals><Principal id=`"Author`"><UserId>$princ</UserId><LogonType>InteractiveToken</LogonType><RunLevel>HighestAvailable</RunLevel></Principal></Principals>" +
+    '<Settings><DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries><StopIfGoingOnBatteries>false</StopIfGoingOnBatteries><ExecutionTimeLimit>PT0S</ExecutionTimeLimit><MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy><StartWhenAvailable>true</StartWhenAvailable></Settings>' +
+    "<Triggers><LogonTrigger>$enabledXml<Delay>PT10S</Delay><UserId>$trig</UserId></LogonTrigger></Triggers>" +
+    "<Actions Context=`"Author`"><Exec><Command>$cmd</Command><Arguments>$arg</Arguments></Exec></Actions></Task>"
+}
+$good = TaskXml $sid $user '' $exe '--tray'
+$rs = Get-TaskFieldResults $good $sid $user @($exe)
+Is (@($rs | Where-Object { -not $_.Ok }).Count -eq 0) ('export-shaped task (SID principal, DOMAIN\user trigger, no <Enabled>) passes every field check: ' + (($rs | Where-Object { -not $_.Ok } | ForEach-Object { $_.What }) -join '; '))
+Is (@(Get-TaskFieldResults (TaskXml $user $sid '' $exe '--tray') $sid $user @($exe) | Where-Object { -not $_.Ok }).Count -eq 0) 'either form of the user is accepted'
+Is (@(Get-TaskFieldResults (TaskXml $sid $user '<Enabled>true</Enabled>' $exe '--tray') $sid $user @($exe) | Where-Object { -not $_.Ok }).Count -eq 0) 'explicit <Enabled>true</Enabled> passes'
+Is (@(Get-TaskFieldResults (TaskXml $sid $user '<Enabled>false</Enabled>' $exe '--tray') $sid $user @($exe) | Where-Object { -not $_.Ok }).Count -eq 1) 'a disabled trigger fails exactly one check'
+Is (@(Get-TaskFieldResults (TaskXml $sid $user '' 'C:\x\y.exe' '--tray') $sid $user @($exe) | Where-Object { -not $_.Ok }).Count -eq 1) 'a wrong command fails exactly one check'
+Is (@(Get-TaskFieldResults (TaskXml 'S-1-5-21-9-9-9-9' $user '' $exe '--tray') $sid $user @($exe) | Where-Object { -not $_.Ok }).Count -eq 1) 'a foreign principal fails exactly one check'
+Is (@(Get-TaskFieldResults (TaskXml $sid $user '' ('"' + $exe + '"') '--tray') $sid $user @($exe) | Where-Object { -not $_.Ok }).Count -eq 0) 'a quoted command is accepted'
+Is ((Get-TaskNormSha $good) -eq (Get-TaskNormSha $good.Replace('<RegistrationInfo>', '<RegistrationInfo><Date>2020-01-01T00:00:00</Date>'))) 'normaliser ignores a registration date in an export-shaped XML'
+# the real task of this machine (read-only; skipped when there is none): its own fields must pass the same checks
+$real = Get-TaskXmlText
+if ($real) {
+    $cmdReal = ([string](([xml]$real).Task.Actions.Exec.Command)).Trim('"')
+    $rr = Get-TaskFieldResults $real ([Security.Principal.WindowsIdentity]::GetCurrent().User.Value) ([Security.Principal.WindowsIdentity]::GetCurrent().Name) @($cmdReal)
+    Is (@($rr | Where-Object { -not $_.Ok }).Count -eq 0) ('the real logon task of this machine passes the field checks: ' + (($rr | Where-Object { -not $_.Ok } | ForEach-Object { $_.What }) -join '; '))
+    Is ($null -ne (Get-TaskNormSha $real)) 'the real export is normalised'
+} else { 'info: no TurkishDPI task on this machine, real-export checks skipped' }
+
+# --- N3: the task re-creation chain against the real Task Scheduler with a throwaway limited task
+$cur = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+$fx = '<?xml version="1.0" encoding="UTF-16"?><Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task"><RegistrationInfo><Description>e2e helpers test</Description></RegistrationInfo><Principals><Principal id="Author"><UserId>' + $cur + '</UserId><LogonType>InteractiveToken</LogonType><RunLevel>LeastPrivilege</RunLevel></Principal></Principals><Settings><ExecutionTimeLimit>PT0S</ExecutionTimeLimit><MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy></Settings><Triggers><LogonTrigger><UserId>' + $cur + '</UserId><Delay>PT10S</Delay></LogonTrigger></Triggers><Actions Context="Author"><Exec><Command>C:\Windows\System32\cmd.exe</Command><Arguments>/c exit</Arguments></Exec></Actions></Task>'
+$n0 = 'TurkishDPI-e2e-helpertest-' + [guid]::NewGuid().ToString('N').Substring(0, 6)
+$n1 = $n0 + '-b'
+try {
+    $f0 = Join-Path $t 'fx.xml'; [IO.File]::WriteAllText($f0, $fx, [Text.Encoding]::Unicode)
+    & "$env:SystemRoot\System32\schtasks.exe" /Create /F /TN $n0 /XML $f0 *> $null
+    if ($LASTEXITCODE -eq 0) {
+        $x0 = Get-TaskXmlText $n0; $norm0 = Get-TaskNormSha $x0
+        Is ([bool]$norm0) 'throwaway task created and exported'
+        $r = New-TaskFromXml $n1 $x0 $norm0 $t $null
+        Is ($r.Method) ('task re-created from its own export, method: ' + $r.Method + ' | ' + ($r.Log -join ' | '))
+        $r2 = New-TaskFromXml ($n1 + 'x') $x0 'WRONGHASH' $t $null
+        Is (-not $r2.Method -and $r2.Log.Count -eq 3) 'a mismatching expected hash is reported as failure after all three methods'
+        Is (-not (Get-Item -LiteralPath $t -ErrorAction SilentlyContinue).Name -eq '') 'work folder still there'
+    } else { 'info: could not create a throwaway task here, chain test skipped' }
+} finally {
+    foreach ($n in $n0, $n1, ($n1 + 'x')) { & "$env:SystemRoot\System32\schtasks.exe" /Delete /F /TN $n *> $null }
+}
+Is (-not (Get-ScheduledTask -TaskName $n0 -ErrorAction SilentlyContinue) -and -not (Get-ScheduledTask -TaskName $n1 -ErrorAction SilentlyContinue)) 'throwaway tasks deleted'
+
+# --- N4: a verified temporary copy is never deleted while the destination is missing
+$d4 = Join-Path $t 'x4.bin'; $tmp4 = $d4 + '.e2e-aaaaaaaa.tmp'
+[IO.File]::WriteAllBytes($tmp4, [byte[]](7, 7, 7)); $sha4 = Get-FileSha $tmp4
+$note = Resolve-Temp $tmp4 $d4 $sha4
+Is ((Test-Path $d4) -and -not (Test-Path $tmp4) -and (Get-FileSha $d4) -eq $sha4) ('destination missing: the verified temp file is moved into place ' + $note)
+[IO.File]::WriteAllBytes($tmp4, [byte[]](1));
+$note = Resolve-Temp $tmp4 $d4 $sha4
+Is (-not (Test-Path $tmp4) -and (Test-Path $d4)) 'destination present: the temp file is removed'
+Remove-Item $d4; [IO.File]::WriteAllBytes($tmp4, [byte[]](1, 2))
+$note = Resolve-Temp $tmp4 $d4 $sha4
+Is ((Test-Path $tmp4) -and -not (Test-Path $d4) -and $note -match 'KEPT') 'destination missing and temp hash wrong: temp file KEPT and reported'
+Remove-Item $tmp4
+
+# --- N5: which folders may be deleted after -RestoreFrom
+Is ((Test-DeletableRunFolder $t) -match 'run-\*') 'a folder that is not named run-* is never deleted'
+$rf = Join-Path $t 'run-1'; New-Item -ItemType Directory $rf | Out-Null
+Is ((Test-DeletableRunFolder $rf) -match 'not a protected work folder') 'a run-* folder under an unprotected parent is never deleted'
+
+# --- M3: -Work location rule
+Is ((Test-WorkLocation (Join-Path $env:ProgramData 'TurkishDPI-e2e')) -eq '') 'default work folder location accepted'
+Is ((Test-WorkLocation (Join-Path $env:TEMP 'foo')) -match 'neither') 'a work folder directly in TEMP is refused'
+Is ((Test-WorkLocation 'C:\Users\Public\foo') -match 'neither') 'a work folder in a public folder is refused'
+
+# --- S1: rotation and NTFS tunnelling (re-created file keeps the creation time)
+$script:LogFile = Join-Path $t 'tun.log'
+Set-Content $script:LogFile -Value @('2026-01-01 10:00:00 [app] aaaaaaaaaaaaaaaaaaaa') -Encoding ASCII
+$m = Get-LogMark
+[IO.File]::Move($script:LogFile, $script:LogFile + '.old')
+Add-Content ($script:LogFile + '.old') -Value '2026-01-01 10:00:01 [app] tail-of-old-file' -Encoding ASCII
+Set-Content $script:LogFile -Value @('2026-01-01 10:00:02 [app] bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb', '2026-01-01 10:00:03 [app] second') -Encoding ASCII
+(Get-Item $script:LogFile).CreationTimeUtc = [datetime]::FromFileTimeUtc($m.Created)   # tunnelled: same creation time, longer than the mark
+$l = @(Get-LogSince $m)
+Is ($l.Count -eq 3 -and $l[0] -match 'tail-of-old' -and $l[2] -match 'second') ('tunnelled rotation (same creation time, longer file) is detected: ' + ($l -join ' / '))
+Set-Content $script:LogFile -Value @('x') -Encoding ASCII
+(Get-Item $script:LogFile).CreationTimeUtc = [datetime]::FromFileTimeUtc($m.Created)
+Is (@(Get-LogSince $m).Count -ge 1) 'tunnelled rotation (same creation time, shorter file) is detected'
+
+# --- N7: masking
+Is ((Hide-Sensitive 'x [net_A1B2C3D4E5F6] y 00:1a:2B:3c:4d:5e z') -eq 'x [net_****] y xx:xx:xx:xx:xx:xx z') 'network ids and MAC addresses are masked'
+Is ((Hide-Sensitive 'decision: preset 0 (3/3) reason=startup') -eq 'decision: preset 0 (3/3) reason=startup') 'ordinary log lines are untouched'
+$rf1 = New-ResultFile 'helpertest'
+$rd = Split-Path $rf1
+Is ((Test-Path $rf1) -and (Test-Path ([IO.Path]::ChangeExtension($rf1, '.json')))) ("result files created uniquely under TEMP: $rd")
+Remove-Item $rf1, ([IO.Path]::ChangeExtension($rf1, '.json')) -ErrorAction SilentlyContinue
+
+(Get-Item $t).Attributes = 'Directory'
+cmd /c "rmdir `"$j`"" | Out-Null
+Remove-Item $t -Recurse -Force
+"failures: $fail"
+exit $(if ($fail) { 1 } else { 0 })

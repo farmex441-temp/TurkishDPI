@@ -14,9 +14,11 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <windowsx.h>
+#include <ole2.h>
 #include <shellapi.h>
 #include <commctrl.h>
 #include <math.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -24,6 +26,8 @@
 #include "syslib.h"
 #include "app.h"
 #include "presets.h"
+#include "uictl.h"
+#include "traypolicy.h"
 #include "version.h"
 
 /* ---------- minimal GDI+ flat API ---------- */
@@ -141,6 +145,10 @@ typedef struct {
     COLORREF bg, surface, hover, sunken, border, text, text2, text3, focus;
     COLORREF accent, accent_hover, on_accent, toggle_on;
     COLORREF ok, warn, busy, idle, error;
+    COLORREF link;       /* link and banner-action text */
+    COLORREF on_hover;   /* text and marks on a "hover" fill (high contrast: HighlightText) */
+    COLORREF knob_on;    /* the knob of a switch that is on */
+    COLORREF disabled;   /* text of a control that cannot be used now */
 } palette_t;
 
 static const palette_t PAL_DARK = {
@@ -150,8 +158,85 @@ static const palette_t PAL_DARK = {
     RGB(0xC8, 0x1E, 0x2E), RGB(0xD9, 0x2B, 0x3B), RGB(0xFF, 0xFF, 0xFF), RGB(0x3B, 0x82, 0xF6),
     RGB(0x22, 0xC5, 0x5E), RGB(0xF5, 0xB0, 0x14), RGB(0x60, 0xA5, 0xFA), RGB(0x94, 0xA3, 0xB8),
     RGB(0xF8, 0x71, 0x71),
+    RGB(0x60, 0xA5, 0xFA), RGB(0xEC, 0xEE, 0xF3), RGB(0xFF, 0xFF, 0xFF), RGB(0x83, 0x8B, 0x9D),
 };
+static palette_t g_pal;               /* the colours in use: PAL_DARK or built from system colours */
 static const palette_t *P = &PAL_DARK;
+
+/*
+ * High contrast (Windows "Contrast themes"): every painted colour comes from
+ * the system colours, nothing is tinted or translucent, hover is the system
+ * Highlight with HighlightText on it, focus is a 2 px ring in Highlight (in
+ * HighlightText on a highlighted fill), links use HotLight. Switched live on
+ * WM_SYSCOLORCHANGE / WM_THEMECHANGED / SPI_SETHIGHCONTRAST.
+ * --ui-preview --hc black|white|system forces it for screenshots (black and
+ * white are fixed tables of the Windows 11 "Night sky" / "Desert"-like
+ * defaults, so shots are reproducible; system reads GetSysColor) without
+ * touching the user's theme.
+ */
+static int g_hc;                      /* high contrast in use */
+static int g_force_hc;                /* preview: 0 no, 1 black, 2 white, 3 system colours */
+
+static COLORREF sys_color(int idx) {
+    /*                    WINDOW    WINDOWTEXT HIGHLIGHT HIGHLIGHTTEXT BTNFACE  BTNTEXT  GRAYTEXT HOTLIGHT */
+    static const COLORREF black[] = { RGB(0, 0, 0), RGB(255, 255, 255), RGB(0x1A, 0xEB, 0xFF), RGB(0, 0, 0),
+                                      RGB(0, 0, 0), RGB(255, 255, 255), RGB(0x3F, 0xF2, 0x3F), RGB(255, 255, 0) };
+    static const COLORREF white[] = { RGB(255, 255, 255), RGB(0, 0, 0), RGB(0x37, 0x00, 0x6E), RGB(255, 255, 255),
+                                      RGB(255, 255, 255), RGB(0, 0, 0), RGB(0x60, 0x00, 0x00), RGB(0, 0, 0x9F) };
+    int k;
+    switch (idx) {
+    case COLOR_WINDOW:        k = 0; break;
+    case COLOR_WINDOWTEXT:    k = 1; break;
+    case COLOR_HIGHLIGHT:     k = 2; break;
+    case COLOR_HIGHLIGHTTEXT: k = 3; break;
+    case COLOR_BTNFACE:       k = 4; break;
+    case COLOR_BTNTEXT:       k = 5; break;
+    case COLOR_GRAYTEXT:      k = 6; break;
+    default:                  k = 7; break;   /* COLOR_HOTLIGHT */
+    }
+    if (g_force_hc == 1) return black[k];
+    if (g_force_hc == 2) return white[k];
+    return GetSysColor(idx);
+}
+
+static int high_contrast_on(void) {
+    HIGHCONTRASTW hc;
+    if (g_force_hc) return 1;
+    ZeroMemory(&hc, sizeof(hc));
+    hc.cbSize = sizeof(hc);
+    return SystemParametersInfoW(SPI_GETHIGHCONTRAST, sizeof(hc), &hc, 0) && (hc.dwFlags & HCF_HIGHCONTRASTON);
+}
+
+/* Picks the palette; returns 1 if anything changed. */
+static int palette_refresh(void) {
+    palette_t n;
+    int hc = high_contrast_on();
+    if (!hc) {
+        n = PAL_DARK;
+    } else {
+        COLORREF win = sys_color(COLOR_WINDOW), txt = sys_color(COLOR_WINDOWTEXT);
+        COLORREF hi = sys_color(COLOR_HIGHLIGHT), hitxt = sys_color(COLOR_HIGHLIGHTTEXT);
+        n.bg = n.surface = n.sunken = win;
+        n.hover = hi;
+        n.border = txt;
+        n.text = n.text2 = n.text3 = txt;
+        n.focus = hi;
+        n.accent = sys_color(COLOR_BTNFACE);
+        n.accent_hover = hi;
+        n.on_accent = sys_color(COLOR_BTNTEXT);
+        n.toggle_on = hi;
+        n.ok = n.warn = n.busy = n.idle = n.error = txt;   /* no colour meaning: the glyphs carry it */
+        n.link = sys_color(COLOR_HOTLIGHT);
+        n.on_hover = hitxt;
+        n.knob_on = hitxt;
+        n.disabled = sys_color(COLOR_GRAYTEXT);
+    }
+    if (hc == g_hc && !memcmp(&n, &g_pal, sizeof(n)) && P == &g_pal) return 0;
+    g_hc = hc;
+    g_pal = n;
+    P = &g_pal;
+    return 1;
+}
 
 static DWORD AR(COLORREF c, int a) {
     return ((DWORD)a << 24) | ((DWORD)GetRValue(c) << 16) | ((DWORD)GetGValue(c) << 8) | GetBValue(c);
@@ -177,70 +262,64 @@ static int g_anim = 0, g_hot = 0, g_spinning = 0, g_layout_n = -1;
 static NOTIFYICONDATAW g_nid;
 static WNDPROC g_edit_proc, g_btn_proc;
 int g_payment_domains = 100;
+/* developer counters, counted and read only by --ui-preview --churn */
+static unsigned long g_cnt_status, g_cnt_ctl, g_cnt_paint, g_cnt_item, g_cnt_a11y, g_cnt_tray;
 
 /* --ui-preview: UI only, mock state, no privileged or persistent action */
 int g_ui_preview = 0;
+#define CNT(c) do { if (g_ui_preview) (c)++; } while (0)
 static float g_force_scale = 0.0f;   /* preview --scale; 0 = window DPI */
 static int g_preview_shot = 0;       /* render off-screen, capture, exit */
 static int g_preview_focus = 0;      /* --focus: draw this control as focused */
 static int g_preview_press = 0;      /* --press: draw this control as pressed */
+static int g_force_wa_w, g_force_wa_h;   /* --workarea WxH: pretend this is the work area */
+static UINT g_sim_dpi;               /* --sim-dpi-move: the DPI the "monitor" has */
+static int g_unattended;             /* no message box when the window cannot be created */
+static int g_moving;                 /* between WM_ENTERSIZEMOVE and WM_EXITSIZEMOVE */
+static int g_was_min;                /* the last WM_SIZE was a minimize */
+static HWND g_last_focus;            /* control that had the focus when the window went inactive */
 static void preview_action(const wchar_t *what);
 
-enum { PG_STATUS, PG_DETAILS, PG_SETTINGS, PG_ALL = -1 };
 static int g_page = PG_STATUS;
 
 enum { IDM_AUTO = 1000, IDM_AUTOSTART, IDM_PAYMENT, IDM_LOG, IDM_INI, IDM_GITHUB,
        IDM_EXIT, IDM_SHOW, IDM_PAUSE, IDM_RESCAN, IDM_UNINSTALL, IDM_AVHELP, IDM_PROXY,
-       IDM_UPDATE, IDM_PRESET = 1100 };
+       IDM_DOWNLOAD_PAGE /* wrong WinDivert files (driver error 193/1006): the download page */,
+       IDM_CHECK_UPDATE /* "Güncellemeleri denetle": ask GitHub now (no browser) */,
+       IDM_PRESET = 1100 };
 
-#define BASE_W 400
-#define BASE_H 520
+#define BASE_W UICTL_BASE_W
+#define BASE_H UICTL_BASE_H
 
 static int S(int v) { return (int)(v * g_scale + 0.5f); }
 static float SF(float v) { return v * g_scale; }
 
 /* ---------- controls ---------- */
-enum { K_TAB, K_RING, K_PRIMARY, K_SECONDARY, K_SMALL, K_LINK, K_TOGGLE, K_BANNER, K_DANGER,
-       K_PAYLINE };
-enum { ID_TAB0 = 200, ID_TAB1, ID_TAB2, ID_POWER, ID_ACTION, ID_BANNER, ID_PAYLINE,
-       ID_CHANGE, ID_RESCAN, ID_TEST,
-       ID_T_AUTO, ID_T_START, ID_T_PAY, ID_L_LOG, ID_L_INI, ID_L_AV, ID_L_GH,
-       ID_UNINSTALL, ID_EXIT };
-
+/* the ids, kinds, pages and positions: uictl.h (one list, unit tested) */
 typedef struct {
     int id, page, kind;
     int x, y, w, h;          /* logical px; site-test row is moved by layout() */
     HWND hwnd;
 } ctl_t;
 
-static ctl_t g_ctl[] = {
-    /* hit areas >= 32 px tall; tabs/small buttons draw a smaller shape */
-    { ID_TAB0,      PG_ALL,      K_TAB,       150,  12,  66, 32, NULL },
-    { ID_TAB1,      PG_ALL,      K_TAB,       216,  12,  88, 32, NULL },
-    { ID_TAB2,      PG_ALL,      K_TAB,       304,  12,  70, 32, NULL },
-    { ID_BANNER,    PG_STATUS,   K_BANNER,     24,  60, 352, 36, NULL },
-    { ID_POWER,     PG_STATUS,   K_RING,      128, 104, 144, 144, NULL },
-    { ID_ACTION,    PG_STATUS,   K_SECONDARY,  80, 440, 240, 36, NULL },
-    { ID_PAYLINE,   PG_STATUS,   K_PAYLINE,    24, 484, 352, 32, NULL },
-    { ID_CHANGE,    PG_DETAILS,  K_SMALL,     288,  58,  88, 32, NULL },
-    { ID_RESCAN,    PG_DETAILS,  K_SMALL,     256, 188, 120, 32, NULL },
-    { ID_TEST,      PG_DETAILS,  K_PRIMARY,   288, 300,  88, 32, NULL },
-    { ID_T_AUTO,    PG_SETTINGS, K_TOGGLE,     24,  60, 352, 56, NULL },
-    { ID_T_START,   PG_SETTINGS, K_TOGGLE,     24, 116, 352, 56, NULL },
-    { ID_T_PAY,     PG_SETTINGS, K_TOGGLE,     24, 172, 352, 56, NULL },
-    { ID_L_LOG,     PG_SETTINGS, K_LINK,       24, 248, 172, 32, NULL },
-    { ID_L_INI,     PG_SETTINGS, K_LINK,      204, 248, 172, 32, NULL },
-    { ID_L_AV,      PG_SETTINGS, K_LINK,       24, 282, 172, 32, NULL },
-    { ID_L_GH,      PG_SETTINGS, K_LINK,      204, 282, 172, 32, NULL },
-    { ID_UNINSTALL, PG_SETTINGS, K_DANGER,     24, 452, 180, 36, NULL },
-    { ID_EXIT,      PG_SETTINGS, K_SECONDARY, 276, 452, 100, 36, NULL },
-};
+#define UICTL_CTL_(id, page, kind, x, y, w, h) { id, page, kind, x, y, w, h, NULL },
+static ctl_t g_ctl[] = { UICTL_LIST(UICTL_CTL_) };
 #define NCTL ((int)(sizeof(g_ctl) / sizeof(g_ctl[0])))
+static int g_quiet[NCTL];             /* btn_proc: nesting depth of a quiet call per control */
+static int g_quiet_on[NCTL];          /* btn_proc: redraw was switched off by the outermost call */
+
+static const wchar_t *toggle_title(int id);
+static void update_line(const ui_state_t *st, wchar_t *out, int n);
 
 static ctl_t *ctl(int id) {
     for (int i = 0; i < NCTL; i++)
         if (g_ctl[i].id == id) return &g_ctl[i];
     return NULL;
+}
+
+/* switches and tabs: real check box / radio button, custom-drawn (ctl_style) */
+static int ctl_custom(const ctl_t *c) {
+    return c->kind == K_TOGGLE || c->kind == K_TAB;
 }
 
 static RECT ctl_rect(const ctl_t *c) {
@@ -256,7 +335,9 @@ static RECT ctl_rect(const ctl_t *c) {
  * and takes no clicks (WS_CLIPCHILDREN keeps the parent's drawing), but its
  * bounds are on screen, so screen readers read it in place.
  */
-enum { A_STATUS, A_DETAILS, A_TARGETS, A_SITE_LABEL, A_SITE_RESULT, A_SETTINGS, A_COUNT };
+/* A_BANNER: the notices no enabled banner button carries (an inert notice,
+ * the "+N" others), placed over the banner, right after its button. */
+enum { A_STATUS, A_DETAILS, A_TARGETS, A_SITE_LABEL, A_SITE_RESULT, A_SETTINGS, A_BANNER, A_COUNT };
 static HWND g_a11y[A_COUNT];
 static WNDPROC g_static_proc;
 
@@ -276,11 +357,93 @@ static LRESULT CALLBACK a11y_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     return CallWindowProcW(g_static_proc, h, msg, wp, lp);
 }
 
+/* ---------- clicks whose result arrives later ----------
+ * A click on "Güncelle", "Windows açılışında başlat" or "Otomatik yöntem
+ * seçimi" only posts a command: the controller runs it (a download, schtasks,
+ * a scan that gives way) and the shown state changes seconds later, or never
+ * (the command fails or is ignored). Until the controller has answered, the
+ * view shows the expected result at once and ignores further clicks on that
+ * control. UI thread only.
+ *
+ * "Answered": tickets. post_cmd() (and post_site_test()) return the ticket of
+ * the queue entry that will carry out the request: 0 when the request was
+ * dropped (queue full), otherwise a number that grows by one per queued entry
+ * and may wrap; a request merged into an entry that is still queued (a second
+ * "Yeniden tara") gets that entry's ticket. When the controller has finished
+ * the entry with ticket t - its effects already written to g_ui - it sets
+ * g_ui.cmd_done = t under g_lock and refreshes the window. Entries are
+ * finished in queue order, so a pending item with ticket t is answered as
+ * soon as (int)(cmd_done - t) >= 0; an earlier entry finishing never ends a
+ * later item, and two quick clicks on different toggles are answered one
+ * after the other. The UI numbers nothing itself and guesses no merges. A
+ * post that returned 0 creates no pending item: the click shows no result,
+ * because nothing will happen.
+ *
+ * While cmd_done has never changed since the window was created (a
+ * controller that does not report) the answer cannot be known: the pending
+ * display ends after PEND_MS. Once it has changed, a command may legitimately
+ * take minutes (update download), so only a dead controller is caught, after
+ * PEND_MAX_MS.
+ */
+#define WM_UI_CLICK (WM_APP + 40)   /* a switch / tab click, run after its own message (wndproc) */
+#define PEND_MS 10000
+#define PEND_MAX_MS 300000
+#define TIMER_PEND 3
+#define TIMER_PV 4        /* --ui-preview mock controller */
+typedef struct { int on, want; DWORD since; unsigned ticket; } pend_t;
+static pend_t g_pend_update, g_pend_start, g_pend_auto, g_pend_upd;
+static unsigned g_done0;           /* cmd_done when the window was created */
+static int g_done0_set, g_cmd_moved;
+
+static unsigned cmd_done_now(void) {
+    unsigned d;
+    EnterCriticalSection(&g_lock);
+    d = g_ui.cmd_done;
+    LeaveCriticalSection(&g_lock);
+    if (!g_done0_set) { g_done0 = d; g_done0_set = 1; }
+    else if (d != g_done0) g_cmd_moved = 1;
+    return d;
+}
+
+/* ticket: what the post of this item's command returned (never 0) */
+static void pend_start(pend_t *p, int want, unsigned ticket) {
+    cmd_done_now();
+    p->on = 1;
+    p->want = want;
+    p->since = GetTickCount();
+    p->ticket = ticket;
+    if (g_wnd) SetTimer(g_wnd, TIMER_PEND, 500, NULL);   /* ends it even if no status arrives */
+}
+
+static unsigned pv_post(LONG cmd, LONG arg);   /* --ui-preview: mock controller, below */
+static void pv_tick(void);
+
+/* Every command the UI queues goes through here: the real queue (or the
+ * preview's mock controller). Returns the ticket, 0 = dropped. post_cmd
+ * returns 1/0 until the controller's ticket change is merged; then the cast
+ * is a no-op and the value is the real ticket. */
+static unsigned ui_post(LONG cmd, LONG arg) {
+    return g_ui_preview ? pv_post(cmd, arg) : (unsigned)post_cmd(cmd, arg);
+}
+
+/* the controller has answered this item's command, or has gone silent */
+static int pend_over(const pend_t *p) {
+    unsigned d = cmd_done_now();
+    if (g_cmd_moved && (int)(d - p->ticket) >= 0) return 1;
+    return (DWORD)(GetTickCount() - p->since) > (DWORD)(g_cmd_moved ? PEND_MAX_MS : PEND_MS);
+}
+
 /* ---------- state helpers ---------- */
 static void snapshot(ui_state_t *st) {
     EnterCriticalSection(&g_lock);
     *st = g_ui;
     LeaveCriticalSection(&g_lock);
+    if (g_pend_update.on) {   /* a click on the update banner: "Güncelleniyor" until it is answered */
+        if (st->update_state != g_pend_update.want || !st->update_tag[0] || pend_over(&g_pend_update))
+            g_pend_update.on = 0;
+        else
+            st->update_state = UPD_UI_BUSY;
+    }
 }
 
 static COLORREF state_color(state_kind_t k) {
@@ -327,6 +490,7 @@ static const wchar_t *kind_headline(const ui_state_t *st) {
     case ST_OFFLINE:  return L"İnternet yok";
     default:
         if (st->driver_err == 193 || st->driver_err == 1006) return L"Dosyalar uygun değil";
+        if (st->app_err) return L"Motor başlatılamadı";
         return driver_problem(st) ? L"Sürücü başlatılamadı" : L"Çalışamıyor";
     }
 }
@@ -336,6 +500,10 @@ static const wchar_t *kind_sub(const ui_state_t *st) {
     case ST_ACTIVE:   return L"Engelli siteler açılıyor.";
     case ST_PARTIAL:  return L"Bazı siteler açılmıyor olabilir.";
     case ST_STARTING:
+        /* the only start that carries a detail is the quiet start held by a
+         * conflicting service: tell the user what it waits for */
+        if (st->detail[0]) return st->detail;
+        /* fall through */
     case ST_SCANNING: return st->learned == 0
                              ? L"Bu ağda ilk kez en iyi yöntem aranıyor. Bu bir dakika sürebilir."
                              : L"En uygun yöntem aranıyor.";
@@ -344,7 +512,8 @@ static const wchar_t *kind_sub(const ui_state_t *st) {
     case ST_OFFLINE:  return L"Bağlantı gelince kendiliğinden başlar.";
     default: {        /* errors: the controller's actionable text */
         static wchar_t msg[300];   /* UI thread only */
-        if (driver_problem(st)) return st->detail;
+        /* the headline names it; the detail explains it (never twice) */
+        if (driver_problem(st) || (st->app_err && st->detail[0])) return st->detail;
         if (st->detail[0] && wcscmp(st->detail, st->status) != 0) {
             _snwprintf(msg, 299, L"%ls. %ls", st->status, st->detail);
             msg[299] = 0;
@@ -375,6 +544,9 @@ static int action_for(const ui_state_t *st) {
             st->driver_err == 1920) return A_FIX;
         if (st->driver_err == 193 || st->driver_err == 1006) return A_DOWNLOAD;
         if (st->driver_err == 654 || st->driver_err == 50) return A_NONE;
+        /* no job object / a failed image check: TurkishDPI (or Windows) has
+         * to be restarted, a retry here cannot help */
+        if (st->app_err == 2) return A_NONE;
         return A_RETRY;
     default:         return A_NONE;
     }
@@ -391,18 +563,61 @@ static const wchar_t *action_label(int a) {
     }
 }
 
-/* notice banner: 0 none, 1 update, 2 proxy, 3 rival (priority 2 > 3 > 1) */
+/*
+ * Notice banner: one line at a time, the other notices are counted as "+N".
+ * Kind: 0 none, 1 update (any step), 2 proxy, 3 rival tool.
+ *
+ *   rank  notice                        text                              click
+ *   1     update working                Güncelleniyor: <sürüm>…           none (control disabled)
+ *         (UPD_UI_BUSY: a download after  (Güncellemeler denetleniyor…
+ *         a click, a check asked for,      while only checking)
+ *         the install; or a click the
+ *         controller has not answered)
+ *   2     system proxy broken           Bozuk bir proxy ayarı bulundu     "Onar →": asks, then repairs
+ *   3     rival bypass tool running     <araç> çalışıyor; …               none (nothing to press here;
+ *                                                                          control disabled)
+ *   4     update failed (UPD_UI_FAILED: <the reason, one short line>     "Yeniden dene →": checks and
+ *         at once after a click, after                                    downloads again (no browser)
+ *         3 failures in a row when
+ *         automatic, or a rollback)
+ *   5     update staged (UPD_UI_STAGED, <sürüm> hazır: uygun anda        "Şimdi kur →": installs and
+ *         automatic mode)               kurulacak                         restarts now
+ *   6     update offered (UPD_UI_OFFER, Yeni sürüm hazır: <sürüm>         "Güncelle →": downloads,
+ *         one-click mode)                                                 installs, restarts
+ *
+ * Why: a running operation always stays visible, so the click that started it
+ * is answered and nothing else takes its place mid-way; then what breaks the
+ * connection (proxy, rival) before what is merely available (update). A
+ * banner that has nothing to press is disabled, so it is not clickable by
+ * mouse, Tab, Enter/Space or a screen reader's default action.
+ */
 static int banner_kind(const ui_state_t *st, int *others) {
-    int n = (st->proxy_broken ? 1 : 0) + (st->rival[0] ? 1 : 0) + (st->update_tag[0] ? 1 : 0);
+    int upd = st->update_tag[0] != 0;
+    int n = (st->proxy_broken ? 1 : 0) + (st->rival[0] ? 1 : 0) + (upd ? 1 : 0);
     *others = n > 0 ? n - 1 : 0;
-    return st->proxy_broken ? 2 : st->rival[0] ? 3 : st->update_tag[0] ? 1 : 0;
+    if (upd && st->update_state == UPD_UI_BUSY) return 1;
+    return st->proxy_broken ? 2 : st->rival[0] ? 3 : upd ? 1 : 0;
+}
+
+/* Does the banner of this kind have an action right now? */
+static int banner_enabled(const ui_state_t *st, int bk) {
+    return bk == 2 || (bk == 1 && st->update_state != UPD_UI_BUSY);
+}
+
+/* the tag shown; "-" is the placeholder of a check without a known tag */
+static const wchar_t *shown_tag(const ui_state_t *st) {
+    return wcscmp(st->update_tag, L"-") ? st->update_tag : L"";
 }
 
 static void banner_text(const ui_state_t *st, int kind, wchar_t *buf, int n) {
-    if (kind == 1 && st->update_state == 1)
+    if (kind == 1 && st->update_state == UPD_UI_BUSY && !shown_tag(st)[0])
+        _snwprintf(buf, n - 1, L"%ls", L"Güncellemeler denetleniyor…");
+    else if (kind == 1 && st->update_state == UPD_UI_BUSY)
         _snwprintf(buf, n - 1, L"Güncelleniyor: %ls…", st->update_tag);
-    else if (kind == 1 && st->update_state == 2)
-        _snwprintf(buf, n - 1, L"Güncelleme yapılamadı: %ls", st->update_tag);
+    else if (kind == 1 && st->update_state == UPD_UI_FAILED)
+        _snwprintf(buf, n - 1, L"%ls", st->update_why[0] ? st->update_why : L"Güncelleme yapılamadı");
+    else if (kind == 1 && st->update_state == UPD_UI_STAGED)
+        _snwprintf(buf, n - 1, L"%ls hazır: uygun anda kurulacak", st->update_tag);
     else if (kind == 1)
         _snwprintf(buf, n - 1, L"Yeni sürüm hazır: %ls", st->update_tag);
     else if (kind == 2)
@@ -416,7 +631,63 @@ static void banner_text(const ui_state_t *st, int kind, wchar_t *buf, int n) {
 
 /* what the update banner's button does in each step */
 static const wchar_t *update_action(const ui_state_t *st) {
-    return st->update_state == 1 ? L"" : st->update_state == 2 ? L"Sayfa →" : L"Güncelle →";
+    switch (st->update_state) {
+    case UPD_UI_BUSY:   return L"";
+    case UPD_UI_FAILED: return L"Yeniden dene →";
+    case UPD_UI_STAGED: return L"Şimdi kur →";
+    default:            return L"Güncelle →";
+    }
+}
+
+/* "." unless the text already ends a sentence ("…", ".", "!", "?") */
+static const wchar_t *stop(const wchar_t *s) {
+    size_t n = wcslen(s);
+    wchar_t c = n ? s[n - 1] : 0;
+    return !n || c == L'.' || c == L'…' || c == L'!' || c == L'?' ? L"" : L".";
+}
+
+/* Accessible name of the banner button (only shown while it has an action):
+ * the notice and, in words, what pressing it does - the arrow label alone
+ * ("Güncelle →") does not say it. */
+static void banner_name(const ui_state_t *st, int kind, wchar_t *buf, int n) {
+    wchar_t t[200];
+    const wchar_t *what = kind == 2 ? L"Onar: proxy ayarını kapatmayı sorar"
+                        : kind == 1 && st->update_state == UPD_UI_FAILED
+                              ? L"Yeniden dene: güncellemeyi yeniden denetler ve indirir"
+                        : kind == 1 && st->update_state == UPD_UI_STAGED
+                              ? L"Şimdi kur: güncellemeyi şimdi kurar, TurkishDPI birkaç saniyede yeniden başlar; "
+                                L"basılmazsa bilgisayar kilitliyken ya da sonraki açılışta kurulur"
+                        : kind == 1 && st->update_state == UPD_UI_OFFER
+                              ? L"Güncelle: yeni sürümü indirip kurar, sonra yeniden başlar"
+                        : L"";
+    banner_text(st, kind, t, 200);
+    if (what[0]) _snwprintf(buf, n - 1, L"%ls. %ls", t, what);
+    else _snwprintf(buf, n - 1, L"%ls", t);
+    buf[n - 1] = 0;
+}
+
+/* The notices no enabled banner button carries, in the banner's rank order:
+ * an inert notice (installing, rival tool) and the ones behind "+N". */
+static void banner_rest(const ui_state_t *st, wchar_t *buf, int n) {
+    int others, bk = banner_kind(st, &others), cnt = 0, len;
+    int kinds[4], nk = 0;
+    wchar_t t[200], list[560];
+    list[0] = 0;
+    if (st->update_tag[0] && st->update_state == UPD_UI_BUSY) kinds[nk++] = 1;
+    if (st->proxy_broken) kinds[nk++] = 2;
+    if (st->rival[0]) kinds[nk++] = 3;
+    if (st->update_tag[0] && st->update_state != UPD_UI_BUSY) kinds[nk++] = 1;
+    for (int i = 0; i < nk; i++) {
+        if (kinds[i] == bk && banner_enabled(st, bk)) continue;   /* the button says it */
+        banner_text(st, kinds[i], t, 200);
+        len = (int)wcslen(list);
+        _snwprintf(list + len, 559 - len, L"%ls%ls%ls", cnt ? L" " : L"", t, stop(t));
+        list[559] = 0;
+        cnt++;
+    }
+    if (!cnt) buf[0] = 0;
+    else _snwprintf(buf, n - 1, L"%ls %ls", cnt > 1 ? L"Uyarılar:" : L"Uyarı:", list);
+    buf[n - 1] = 0;
 }
 
 static int ok_count(const ui_state_t *st) {
@@ -426,8 +697,33 @@ static int ok_count(const ui_state_t *st) {
     return c;
 }
 
+/* what the two toggles show: the pending result of a click, else the real value */
+/* 1 on, 0 off, -1 not known yet (the controller has not asked Task Scheduler) */
+static int autostart_real(void) {
+    int v = g_ui_preview ? g_ui.autostart : autostart_enabled();
+    return v < 0 ? -1 : v != 0;
+}
+
 static int ui_autostart(void) {
-    return g_ui_preview ? g_ui.autostart == 1 : autostart_enabled();
+    int real = autostart_real();
+    if (g_pend_start.on && (real == g_pend_start.want || pend_over(&g_pend_start)))
+        g_pend_start.on = 0;
+    return g_pend_start.on ? g_pend_start.want : real;
+}
+
+/* "Otomatik güncelle": the pending result of a click, else the setting */
+static int ui_autoupd(void) {
+    int real = g_auto_update != 0;
+    if (g_pend_upd.on && (real == g_pend_upd.want || pend_over(&g_pend_upd)))
+        g_pend_upd.on = 0;
+    return g_pend_upd.on ? g_pend_upd.want : real;
+}
+
+static int ui_auto(void) {
+    int real = g_auto != 0;
+    if (g_pend_auto.on && (real == g_pend_auto.want || pend_over(&g_pend_auto)))
+        g_pend_auto.on = 0;
+    return g_pend_auto.on ? g_pend_auto.want : real;
 }
 
 /* Details page: y of the "Site kontrolü" section, below the target rows. */
@@ -477,7 +773,14 @@ static void fill_round(HDC dc, RECT r, float rad, COLORREF fill, long border, fl
     GdipDeleteGraphics(g);
 }
 
-static void focus_ring(HDC dc, RECT r, float rad) {
+/* Text / marks on a fill: in high contrast a hovered or selected fill is the
+ * system Highlight, so what is on it must be HighlightText. */
+static COLORREF on_fill(int filled, COLORREF normal) {
+    return g_hc && filled ? P->on_hover : normal;
+}
+
+/* filled: the shape under the ring is a high-contrast Highlight fill */
+static void focus_ring_on(HDC dc, RECT r, float rad, int filled) {
     GpGraphics *g = gp(dc);
     GpPath *p;
     GpPen *pen;
@@ -485,11 +788,15 @@ static void focus_ring(HDC dc, RECT r, float rad) {
     GdipCreatePath(0, &p);
     round_rect_path(p, r.left + w / 2, r.top + w / 2, (r.right - r.left) - w - 1,
                     (r.bottom - r.top) - w - 1, SF(rad));
-    GdipCreatePen1(AR(P->focus, 255), w, 2, &pen);
+    GdipCreatePen1(AR(on_fill(filled, P->focus), 255), w, 2, &pen);
     GdipDrawPath(g, pen, p);
     GdipDeletePen(pen);
     GdipDeletePath(p);
     GdipDeleteGraphics(g);
+}
+
+static void focus_ring(HDC dc, RECT r, float rad) {
+    focus_ring_on(dc, r, rad, 0);
 }
 
 enum { GL_CHECK, GL_BANG, GL_PAUSE, GL_PLAY, GL_CROSS, GL_DASH, GL_SHIELD, GL_NOWIFI, GL_UP };
@@ -671,30 +978,175 @@ static RECT a11y_rect(int i, int sy) {
     case A_TARGETS:     return rc(24, 192, 224, sy - 6 - 192 > 20 ? sy - 6 - 192 : 20);
     case A_SITE_LABEL:  return rc(24, sy, 256, 20);
     case A_SITE_RESULT: return rc(24, sy + 62, 352, 52);
-    default:            return rc(24, 334, 352, 104);
+    case A_BANNER:      return rc(24, 60, 352, 36);
+    default:            return rc(24, 366, 352, 104);
     }
 }
 
 static int a11y_page(int i) {
-    return i == A_STATUS ? PG_STATUS : i == A_SETTINGS ? PG_SETTINGS : PG_DETAILS;
+    return i == A_STATUS || i == A_BANNER ? PG_STATUS : i == A_SETTINGS ? PG_SETTINGS : PG_DETAILS;
 }
 
+/* an empty text hides the element (nothing to read) */
 static void a11y_set(int i, const wchar_t *text) {
     wchar_t cur[600];
     if (!g_a11y[i]) return;
     GetWindowTextW(g_a11y[i], cur, 600);
     if (wcscmp(cur, text)) SetWindowTextW(g_a11y[i], text);   /* raises a name-change event */
-    ShowWindow(g_a11y[i], a11y_page(i) == g_page ? SW_SHOWNA : SW_HIDE);
+    ShowWindow(g_a11y[i], a11y_page(i) == g_page && text[0] ? SW_SHOWNA : SW_HIDE);
+}
+
+/*
+ * One-time announcements ("live region" behaviour) for text that changes
+ * while the window is open and the focus is elsewhere: a notice banner that
+ * appears or changes, the site-check result. Raised as a UI Automation
+ * notification event (UiaRaiseNotificationEvent, Windows 10 1709 and later;
+ * Narrator, NVDA and JAWS speak it) through a minimal provider whose element
+ * is our window. Earlier Windows versions have no such event: there the text
+ * is only in the screen-reader mirror (g_a11y), read when the user moves to
+ * it. UI thread only.
+ *
+ * Nothing is loaded for users without assistive technology: the functions
+ * are taken from uiautomationcore.dll / oleaut32.dll only when they are
+ * already in our process (a UI Automation client has talked to our window),
+ * or - when a screen reader has announced itself (SPI_GETSCREENREADER) -
+ * loaded from System32 (load_system_dll; never a static import). And nothing
+ * is raised when no client listens.
+ *
+ * No UI Automation header is used (older MinGW headers lack the notification
+ * types): the provider interface is declared here with plain ints, the ABI of
+ * the enums it replaces.
+ */
+typedef struct a11y_prov a11y_prov;
+typedef struct {
+    HRESULT (STDMETHODCALLTYPE *QueryInterface)(a11y_prov *, REFIID, void **);
+    ULONG (STDMETHODCALLTYPE *AddRef)(a11y_prov *);
+    ULONG (STDMETHODCALLTYPE *Release)(a11y_prov *);
+    HRESULT (STDMETHODCALLTYPE *get_ProviderOptions)(a11y_prov *, int *);
+    HRESULT (STDMETHODCALLTYPE *GetPatternProvider)(a11y_prov *, int, IUnknown **);
+    HRESULT (STDMETHODCALLTYPE *GetPropertyValue)(a11y_prov *, int, VARIANT *);
+    HRESULT (STDMETHODCALLTYPE *get_HostRawElementProvider)(a11y_prov *, a11y_prov **);
+} a11y_prov_vtbl;               /* IRawElementProviderSimple */
+struct a11y_prov { const a11y_prov_vtbl *lpVtbl; };
+
+#define A11Y_SERVER_SIDE_PROVIDER 2   /* ProviderOptions_ServerSideProvider */
+#define A11Y_KIND_OTHER 4             /* NotificationKind_Other */
+#define A11Y_IMPORTANT_MOST_RECENT 1  /* NotificationProcessing_ImportantMostRecent */
+
+typedef HRESULT (WINAPI *uia_host_fn)(HWND, a11y_prov **);
+typedef HRESULT (WINAPI *uia_note_fn)(a11y_prov *, int, int, BSTR, BSTR);
+typedef BOOL (WINAPI *uia_listening_fn)(void);
+typedef BSTR (WINAPI *sys_alloc_fn)(const OLECHAR *);
+typedef void (WINAPI *sys_free_fn)(BSTR);
+static uia_host_fn p_uia_host;
+static uia_note_fn p_uia_note;
+static uia_listening_fn p_uia_listening;
+static sys_alloc_fn p_sys_alloc;
+static sys_free_fn p_sys_free;
+static int g_uia_state;               /* 0 not resolved yet, 1 usable, -1 no notification event here */
+static unsigned long g_cnt_say;       /* --ui-preview: announcements asked for */
+static unsigned long g_cnt_raised;    /* --ui-preview: ... raised to a listening client */
+static wchar_t g_last_said[200];      /* --ui-preview: the last one */
+
+static const GUID g_iid_unknown = { 0x00000000, 0x0000, 0x0000, { 0xC0, 0, 0, 0, 0, 0, 0, 0x46 } };
+static const GUID g_iid_raw_simple = { 0xd6dd68d1, 0x86fd, 0x4332, { 0x86, 0x66, 0x9a, 0xbe, 0xde, 0xa2, 0xd2, 0x4c } };
+
+static HRESULT STDMETHODCALLTYPE ap_query(a11y_prov *This, REFIID riid, void **ppv) {
+    if (!memcmp(riid, &g_iid_unknown, sizeof(GUID)) || !memcmp(riid, &g_iid_raw_simple, sizeof(GUID))) {
+        *ppv = This;
+        return S_OK;
+    }
+    *ppv = NULL;
+    return E_NOINTERFACE;
+}
+static ULONG STDMETHODCALLTYPE ap_addref(a11y_prov *This) { (void)This; return 2; }   /* static object */
+static ULONG STDMETHODCALLTYPE ap_release(a11y_prov *This) { (void)This; return 1; }
+static HRESULT STDMETHODCALLTYPE ap_options(a11y_prov *This, int *ret) {
+    (void)This;
+    *ret = A11Y_SERVER_SIDE_PROVIDER;
+    return S_OK;
+}
+static HRESULT STDMETHODCALLTYPE ap_pattern(a11y_prov *This, int id, IUnknown **ret) {
+    (void)This; (void)id;
+    *ret = NULL;
+    return S_OK;
+}
+static HRESULT STDMETHODCALLTYPE ap_property(a11y_prov *This, int id, VARIANT *ret) {
+    (void)This; (void)id;
+    ret->vt = VT_EMPTY;   /* everything comes from the window's own (host) provider */
+    return S_OK;
+}
+static HRESULT STDMETHODCALLTYPE ap_host(a11y_prov *This, a11y_prov **ret) {
+    (void)This;
+    *ret = NULL;
+    return p_uia_host && g_wnd ? p_uia_host(g_wnd, ret) : E_FAIL;
+}
+static const a11y_prov_vtbl g_ap_vtbl = {
+    ap_query, ap_addref, ap_release, ap_options, ap_pattern, ap_property, ap_host
+};
+static a11y_prov g_ap = { &g_ap_vtbl };
+
+/* 1 when an announcement can be raised now (see above); loads nothing unless
+ * a client is already in our process or a screen reader runs */
+static int uia_ready(void) {
+    HMODULE u, o;
+    BOOL reader = FALSE;
+    if (g_uia_state) return g_uia_state > 0;
+    u = GetModuleHandleW(L"uiautomationcore.dll");
+    o = GetModuleHandleW(L"oleaut32.dll");
+    if (!u || !o) {
+        if (!SystemParametersInfoW(SPI_GETSCREENREADER, 0, &reader, 0) || !reader) return 0;   /* ask again next time */
+        if (!u) u = load_system_dll(L"uiautomationcore.dll");
+        if (!o) o = load_system_dll(L"oleaut32.dll");
+        if (!u || !o) { g_uia_state = -1; return 0; }
+    }
+    p_uia_host = (uia_host_fn)(void *)GetProcAddress(u, "UiaHostProviderFromHwnd");
+    p_uia_note = (uia_note_fn)(void *)GetProcAddress(u, "UiaRaiseNotificationEvent");
+    p_uia_listening = (uia_listening_fn)(void *)GetProcAddress(u, "UiaClientsAreListening");
+    p_sys_alloc = (sys_alloc_fn)(void *)GetProcAddress(o, "SysAllocString");
+    p_sys_free = (sys_free_fn)(void *)GetProcAddress(o, "SysFreeString");
+    g_uia_state = p_uia_host && p_uia_note && p_uia_listening && p_sys_alloc && p_sys_free ? 1 : -1;
+    return g_uia_state > 0;
+}
+
+static void announce(const wchar_t *text) {
+    BSTR s, act;
+    if (!text[0] || !g_wnd) return;
+    if (g_ui_preview) {
+        g_cnt_say++;
+        _snwprintf(g_last_said, 199, L"%ls", text);
+        g_last_said[199] = 0;
+    }
+    if (!uia_ready() || !p_uia_listening()) return;
+    s = p_sys_alloc(text);
+    act = p_sys_alloc(L"TurkishDPI.Notice");
+    if (s && act && SUCCEEDED(p_uia_note(&g_ap, A11Y_KIND_OTHER, A11Y_IMPORTANT_MOST_RECENT, s, act)) && g_ui_preview)
+        g_cnt_raised++;
+    if (s) p_sys_free(s);
+    if (act) p_sys_free(act);
+}
+
+/* Announces a text when it differs from the one remembered at the last full
+ * view update and the window is visible now. The first update and the one
+ * ui_show() makes just before the window appears only remember: opening the
+ * window is not news (the screen reader reads the window then), and a change
+ * while it was hidden is part of what it shows when opened. */
+static void announce_change(wchar_t *last, int n, int *known, const wchar_t *now, int visible) {
+    if (*known && visible && wcscmp(last, now) && now[0]) announce(now);
+    _snwprintf(last, n - 1, L"%ls", now);
+    last[n - 1] = 0;
+    *known = 1;
 }
 
 /* The same words the paint_* functions draw, as sentences. */
 static void a11y_update(const ui_state_t *st) {
     wchar_t b[600], line[200];
     size_t n;
-    const wchar_t *sub = kind_sub(st);
+    const wchar_t *sub = kind_sub(st), *head = kind_headline(st);
 
+    CNT(g_cnt_a11y);
     /* status page */
-    _snwprintf(b, 599, L"Durum: %ls.%ls%ls", kind_headline(st), sub[0] ? L" " : L"", sub);
+    _snwprintf(b, 599, L"Durum: %ls%ls%ls%ls%ls", head, stop(head), sub[0] ? L" " : L"", sub, stop(sub));
     b[599] = 0;
     if (st->kind == ST_ACTIVE || st->kind == ST_STANDBY || st->kind == ST_PARTIAL ||
         st->kind == ST_SCANNING || st->kind == ST_STARTING) {
@@ -776,9 +1228,44 @@ static void a11y_update(const ui_state_t *st) {
     }
     a11y_set(A_SITE_RESULT, b);
 
-    a11y_set(A_SETTINGS, L"TurkishDPI " TURKISHDPI_VERSION_W L", Apache-2.0, kendi motoru, Shroudly çekirdeğinden. "
-             L"Kaldırma: TurkishDPI durdurulur; başlangıç görevi, ayarlar, öğrenilen bilgiler, günlük ve "
-             L"sürücü bu bilgisayardan silinir.");
+    {
+        wchar_t upd[160];
+        update_line(st, upd, 160);
+        _snwprintf(b, 599, L"TurkishDPI " TURKISHDPI_VERSION_W L", Apache-2.0, kendi motoru, Shroudly çekirdeğinden. "
+                   L"%ls. Kaldırma: TurkishDPI durdurulur; başlangıç görevi, ayarlar, öğrenilen bilgiler, günlük ve "
+                   L"sürücü bu bilgisayardan silinir.", upd);
+        b[599] = 0;
+        a11y_set(A_SETTINGS, b);
+    }
+
+    banner_rest(st, b, 600);
+    a11y_set(A_BANNER, b);
+}
+
+/* Settings page, under the version: when GitHub was last asked and, after an
+ * update, which version this one replaced. */
+static void update_line(const ui_state_t *st, wchar_t *out, int n) {
+    wchar_t when[48];
+    if (st->update_checked > 0) {
+        ULARGE_INTEGER u;
+        FILETIME ft, lft;
+        SYSTEMTIME t;
+        u.QuadPart = ((unsigned long long)st->update_checked + 11644473600ull) * 10000000ull;
+        ft.dwLowDateTime = u.LowPart;
+        ft.dwHighDateTime = u.HighPart;
+        if (FileTimeToLocalFileTime(&ft, &lft) && FileTimeToSystemTime(&lft, &t))
+            _snwprintf(when, 47, L"Son denetim: %02u.%02u.%04u %02u:%02u", t.wDay, t.wMonth, t.wYear, t.wHour, t.wMinute);
+        else
+            wcscpy(when, L"Son denetim: bilinmiyor");
+    } else {
+        wcscpy(when, L"Güncellemeler henüz denetlenmedi");
+    }
+    when[47] = 0;
+    if (st->updated_from[0])
+        _snwprintf(out, n - 1, L"%ls · %ls sürümünden güncellendi", when, st->updated_from);
+    else
+        _snwprintf(out, n - 1, L"%ls", when);
+    out[n - 1] = 0;
 }
 
 static void layout(void) {
@@ -801,15 +1288,72 @@ static void layout(void) {
     RedrawWindow(g_wnd, NULL, NULL, RDW_INVALIDATE | RDW_ALLCHILDREN);
 }
 
-/* Texts, visibility and positions that depend on the state. Cheap; called
- * on every status update while the window is visible and on page change. */
-static void update_controls(void) {
-    ui_state_t st;
-    wchar_t buf[200], cur[200];
-    int others, bk, act;
-    HWND focus = GetFocus();
+/*
+ * What the controls were last set to. The controller reports far more often
+ * than anything visible changes (the engine counters every 2 s, re-checks
+ * that end where they began), so a refresh first compares the view it would
+ * show with this one and does nothing when they are the same. Anything a
+ * refresh reads that can change what is shown belongs in view_t; a new
+ * ui_state_t field is covered automatically (the whole struct is compared).
+ */
+typedef struct {
+    ui_state_t st;                 /* started_tick and the engine counters zeroed */
+    int page, mode_auto, auto_shown, autostart_shown, pay_shown, upd_shown;
+    unsigned long cnt[5];          /* engine counters, compared apart (last member) */
+} view_t;
+#define VIEW_CORE ((int)offsetof(view_t, cnt))
+static view_t g_shown;
+static int g_shown_valid;
 
-    if (!g_wnd) return;
+static void view_make(view_t *v) {
+    memset(v, 0, sizeof(*v));
+    snapshot(&v->st);
+    v->cnt[0] = v->st.st_packets; v->cnt[1] = v->st.st_https; v->cnt[2] = v->st.st_http;
+    v->cnt[3] = v->st.st_excluded; v->cnt[4] = v->st.st_dns;
+    v->st.st_packets = v->st.st_https = v->st.st_http = v->st.st_excluded = v->st.st_dns = 0;
+    v->st.started_tick = 0;        /* shown nowhere */
+    v->st.cmd_done = 0;
+    v->page = g_page;
+    v->mode_auto = g_auto != 0;
+    v->auto_shown = ui_auto();
+    v->autostart_shown = ui_autostart();
+    v->pay_shown = g_payment_shown != 0;
+    v->upd_shown = ui_autoupd();
+}
+
+/* A window nobody can see (tray only, minimized) is not painted or updated;
+ * ui_show() brings it up to date before it appears. */
+static int view_visible(void) {
+    return g_wnd && IsWindowVisible(g_wnd) && !IsIconic(g_wnd);
+}
+
+/* Texts, visibility and positions that depend on the state. Does nothing
+ * while the window is not visible (unless hidden_ok) or when the view is the
+ * same as the last one applied. */
+static void apply_view(int hidden_ok) {
+    view_t cur;
+    ui_state_t st;
+    wchar_t buf[200], cur_txt[200];
+    int others, bk, act;
+    HWND focus;
+
+    if (!g_wnd || (!hidden_ok && !view_visible())) return;
+    view_make(&cur);
+    if (g_shown_valid && !memcmp(&cur, &g_shown, VIEW_CORE)) {
+        if (!memcmp(cur.cnt, g_shown.cnt, sizeof(cur.cnt))) return;   /* nothing new */
+        memcpy(g_shown.cnt, cur.cnt, sizeof(cur.cnt));
+        if (g_page == PG_DETAILS) {   /* only the counters line (and its screen-reader text) */
+            RECT sr = rc(24, 496, 352, 18);
+            snapshot(&st);
+            a11y_update(&st);
+            InvalidateRect(g_wnd, &sr, FALSE);
+        }
+        return;
+    }
+    CNT(g_cnt_ctl);
+    g_shown = cur;
+    g_shown_valid = 1;
+    focus = GetFocus();
     snapshot(&st);
     if (st.ntargets != g_layout_n) { g_layout_n = st.ntargets; layout(); }
     bk = banner_kind(&st, &others);
@@ -817,13 +1361,16 @@ static void update_controls(void) {
 
     for (int i = 0; i < NCTL; i++) {
         ctl_t *c = &g_ctl[i];
-        int show = c->page == PG_ALL || c->page == g_page;
+        int show = c->page == PG_ALL || c->page == g_page, enable = 1;
+        WPARAM check = BST_UNCHECKED;   /* switches and tabs: their check state */
         buf[0] = 0;
         switch (c->id) {
         case ID_TAB0: case ID_TAB1: case ID_TAB2: {
+            /* the selection is the radio button's check state, not a word in the name */
             static const wchar_t *names[] = { L"Durum", L"Ayrıntılar", L"Ayarlar" };
             int p = c->id - ID_TAB0;
-            _snwprintf(buf, 199, p == g_page ? L"%ls (seçili)" : L"%ls", names[p]);
+            wcscpy(buf, names[p]);
+            check = p == g_page ? BST_CHECKED : BST_UNCHECKED;
             break;
         }
         case ID_POWER:
@@ -835,8 +1382,11 @@ static void update_controls(void) {
             show = show && act != A_NONE;
             break;
         case ID_BANNER:
-            banner_text(&st, bk, buf, 200);
-            show = show && bk != 0;
+            /* with an action: a button whose name says what it does; without
+             * one: hidden, painted by the parent, read from g_a11y[A_BANNER] */
+            enable = banner_enabled(&st, bk);
+            show = show && bk != 0 && enable;
+            banner_name(&st, bk, buf, 200);
             break;
         case ID_PAYLINE:
             if (g_payment_shown)
@@ -845,18 +1395,32 @@ static void update_controls(void) {
             else
                 wcscpy(buf, L"Ödeme koruması kapalı");
             break;
-        case ID_CHANGE:    wcscpy(buf, L"Değiştir ▾"); break;
-        case ID_RESCAN:    wcscpy(buf, L"⟳  Yeniden tara"); break;
+        /* names without the glyphs the buttons show (paint_label) */
+        case ID_CHANGE:    wcscpy(buf, L"Yöntemi değiştir"); break;
+        case ID_RESCAN:    wcscpy(buf, L"Yeniden tara"); break;
         case ID_TEST:      wcscpy(buf, L"Kontrol et"); break;
+        /* switches: the name is the setting, on/off is the check state */
         case ID_T_AUTO:
-            wcscpy(buf, g_auto ? L"Otomatik yöntem seçimi: açık" : L"Otomatik yöntem seçimi: kapalı");
+            wcscpy(buf, toggle_title(c->id));
+            check = cur.auto_shown ? BST_CHECKED : BST_UNCHECKED;
             break;
         case ID_T_START:
-            wcscpy(buf, ui_autostart() ? L"Windows açılışında başlat: açık"
-                                       : L"Windows açılışında başlat: kapalı");
+            if (cur.autostart_shown < 0) {          /* not known yet: indeterminate, no click */
+                wcscpy(buf, L"Windows açılışında başlat: denetleniyor…");
+                check = BST_INDETERMINATE;
+                enable = 0;
+            } else {
+                wcscpy(buf, toggle_title(c->id));
+                check = cur.autostart_shown ? BST_CHECKED : BST_UNCHECKED;
+            }
             break;
         case ID_T_PAY:
-            wcscpy(buf, g_payment_shown ? L"Ödeme koruması: açık" : L"Ödeme koruması: kapalı");
+            wcscpy(buf, toggle_title(c->id));
+            check = g_payment_shown ? BST_CHECKED : BST_UNCHECKED;
+            break;
+        case ID_T_UPD:
+            wcscpy(buf, toggle_title(c->id));
+            check = cur.upd_shown ? BST_CHECKED : BST_UNCHECKED;
             break;
         case ID_L_LOG:     wcscpy(buf, L"Günlüğü aç"); break;
         case ID_L_INI:     wcscpy(buf, L"Gelişmiş ayarlar"); break;
@@ -866,25 +1430,63 @@ static void update_controls(void) {
         case ID_EXIT:      wcscpy(buf, L"Çıkış"); break;
         }
         buf[199] = 0;
-        GetWindowTextW(c->hwnd, cur, 200);
-        if (wcscmp(cur, buf)) SetWindowTextW(c->hwnd, buf);   /* also tells screen readers */
+        GetWindowTextW(c->hwnd, cur_txt, 200);
+        if (wcscmp(cur_txt, buf)) SetWindowTextW(c->hwnd, buf);   /* also tells screen readers */
+        if (ctl_custom(c)) {
+            /* the control raises the state-change event itself (EVENT_OBJECT_
+             * STATECHANGE -> UIA ToggleState / IsSelected); a radio button also
+             * takes WS_TABSTOP when checked and drops it when not */
+            if ((WPARAM)SendMessageW(c->hwnd, BM_GETCHECK, 0, 0) != check)
+                SendMessageW(c->hwnd, BM_SETCHECK, check, 0);
+            if (c->kind == K_TAB) {
+                LONG_PTR s = GetWindowLongPtrW(c->hwnd, GWL_STYLE);
+                LONG_PTR want = check == BST_CHECKED ? (s | WS_TABSTOP) : (s & ~(LONG_PTR)WS_TABSTOP);
+                if (want != s) SetWindowLongPtrW(c->hwnd, GWL_STYLE, want);
+            }
+        }
+        if (!show && g_hot == c->id) g_hot = 0;
         if (!show && focus == c->hwnd) focus = NULL;
+        if ((IsWindowEnabled(c->hwnd) != 0) != (enable != 0)) {
+            /* a control that cannot do anything now is disabled: no click, no
+             * Tab stop, no default action for a screen reader */
+            if (!enable && focus == c->hwnd) focus = NULL;
+            if (!enable && g_hot == c->id) g_hot = 0;
+            EnableWindow(c->hwnd, enable);
+        }
         ShowWindow(c->hwnd, show ? SW_SHOWNA : SW_HIDE);
     }
     ShowWindow(g_edit, g_page == PG_DETAILS ? SW_SHOWNA : SW_HIDE);
     a11y_update(&st);
+    {
+        /* said once when it appears or changes while the window is open */
+        static wchar_t said_banner[200], said_site[160];
+        static int known_banner, known_site;
+        int vis = view_visible();
+        banner_text(&st, bk, buf, 200);
+        announce_change(said_banner, 200, &known_banner, buf, vis);
+        announce_change(said_site, 160, &known_site, st.site_result, vis && g_page == PG_DETAILS);
+    }
     if (!focus && GetForegroundWindow() == g_wnd) SetFocus(ctl(ID_TAB0 + g_page)->hwnd);
     RedrawWindow(g_wnd, NULL, NULL, RDW_INVALIDATE | RDW_ALLCHILDREN);
+}
+
+static void update_controls(void) {
+    apply_view(0);
 }
 
 static void spinner_update(void) {
     BOOL anim = TRUE;
     ui_state_t st;
     int want;
-    snapshot(&st);
-    SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &anim, 0);
-    want = anim && !g_preview_shot && IsWindowVisible(g_wnd) && !IsIconic(g_wnd) && g_page == PG_STATUS &&
-           (st.kind == ST_SCANNING || st.kind == ST_STARTING);
+    want = g_wnd && !g_preview_shot && IsWindowVisible(g_wnd) && !IsIconic(g_wnd) && g_page == PG_STATUS;
+    if (want) {
+        snapshot(&st);
+        want = st.kind == ST_SCANNING || st.kind == ST_STARTING;
+    }
+    if (want) {
+        SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &anim, 0);
+        want = anim;
+    }
     if (want && !g_spinning) SetTimer(g_wnd, 1, 50, NULL);
     if (!want && g_spinning) KillTimer(g_wnd, 1);
     g_spinning = want;
@@ -908,10 +1510,32 @@ static void info_row(HDC dc, int y, const wchar_t *label, const wchar_t *value, 
     text(dc, f_body, vcol, rc(116, y, vw, 24), value, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 }
 
+static void draw_banner(HDC mem, RECT r, const ui_state_t *st, int hot);
+
 static void paint_status(HDC dc, const ui_state_t *st) {
     const wchar_t *sub = kind_sub(st);
-    int err = st->kind == ST_ERROR;
+    int err = st->kind == ST_ERROR, others, bk = banner_kind(st, &others);
     wchar_t buf[160];
+
+    if (bk && !banner_enabled(st, bk)) {
+        /* A notice without an action is information, not a control: its
+         * button is hidden (no Tab stop, no "button" for a screen reader, which
+         * reads the text from g_a11y[A_BANNER]) and the same picture is drawn
+         * here, through a bitmap of the button's size like draw_item does. */
+        RECT br = ctl_rect(ctl(ID_BANNER)), lr = { 0, 0, br.right - br.left, br.bottom - br.top };
+        HDC m = CreateCompatibleDC(dc);
+        HBITMAP bmp = CreateCompatibleBitmap(dc, lr.right, lr.bottom);
+        HBITMAP old = (HBITMAP)SelectObject(m, bmp);
+        HBRUSH b = CreateSolidBrush(P->bg);
+        FillRect(m, &lr, b);
+        DeleteObject(b);
+        SetBkMode(m, TRANSPARENT);
+        draw_banner(m, lr, st, 0);
+        BitBlt(dc, br.left, br.top, lr.right, lr.bottom, m, 0, 0, SRCCOPY);
+        SelectObject(m, old);
+        DeleteObject(bmp);
+        DeleteDC(m);
+    }
 
     text(dc, f_display, P->text, rc(24, 258, 352, 34), kind_headline(st),
          DT_CENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
@@ -931,9 +1555,11 @@ static void paint_status(HDC dc, const ui_state_t *st) {
             if (st->scan_total > 0 && st->scan_pos > 0) {
                 RECT track = rc(150, 393, 150, 6), fillr = track;
                 int pos = st->scan_pos > st->scan_total ? st->scan_total : st->scan_pos;
-                fill_round(dc, track, 3, P->border, -1, 0);
+                /* high contrast: an outlined track with a Highlight fill */
+                if (g_hc) fill_round(dc, track, 3, P->bg, (long)P->border, SF(1));
+                else fill_round(dc, track, 3, P->border, -1, 0);
                 fillr.right = fillr.left + (track.right - track.left) * pos / st->scan_total;
-                if (fillr.right - fillr.left >= S(6)) fill_round(dc, fillr, 3, P->busy, -1, 0);
+                if (fillr.right - fillr.left >= S(6)) fill_round(dc, fillr, 3, g_hc ? P->toggle_on : P->busy, -1, 0);
                 _snwprintf(buf, 31, L"%d / %d", pos, st->scan_total);
                 buf[31] = 0;
                 text(dc, f_body, P->text, rc(304, 384, 56, 24), buf, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
@@ -1032,15 +1658,18 @@ static void paint_details(HDC dc, const ui_state_t *st) {
     }
 }
 
-static void paint_settings(HDC dc) {
-    hline(dc, 24, 240, 352);
-    hline(dc, 24, 324, 352);
-    text(dc, f_caption, P->text3, rc(24, 334, 352, 20),
+static void paint_settings(HDC dc, const ui_state_t *st) {
+    wchar_t upd[160];
+    update_line(st, upd, 160);
+    hline(dc, 24, 290, 352);
+    hline(dc, 24, 362, 352);
+    text(dc, f_caption, P->text3, rc(24, 366, 352, 18),
          L"TurkishDPI " TURKISHDPI_VERSION_W L" · Apache-2.0 · Shroudly çekirdeğinden",
          DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-    hline(dc, 24, 364, 352);
-    text(dc, f_label, P->text3, rc(24, 376, 352, 20), L"Kaldırma", DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-    text(dc, f_caption, P->text2, rc(24, 398, 352, 40),
+    text(dc, f_caption, P->text3, rc(24, 384, 352, 18), upd, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    hline(dc, 24, 406, 352);
+    text(dc, f_label, P->text3, rc(24, 412, 352, 20), L"Kaldırma", DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    text(dc, f_caption, P->text2, rc(24, 432, 352, 38),
          L"TurkishDPI durdurulur; başlangıç görevi, ayarlar, öğrenilen bilgiler, günlük ve "
          L"sürücü bu bilgisayardan silinir.", DT_LEFT | DT_WORDBREAK | DT_EDITCONTROL);
 }
@@ -1055,23 +1684,63 @@ static void paint(HDC dc, RECT client) {
     paint_header(dc);
     if (g_page == PG_STATUS) paint_status(dc, &st);
     else if (g_page == PG_DETAILS) paint_details(dc, &st);
-    else paint_settings(dc);
+    else paint_settings(dc, &st);
 }
 
 /* ---------- painting: owner-drawn buttons ---------- */
 static const wchar_t *toggle_title(int id) {
     return id == ID_T_AUTO ? L"Otomatik yöntem seçimi"
-         : id == ID_T_START ? L"Windows açılışında başlat" : L"Ödeme koruması";
+         : id == ID_T_START ? L"Windows açılışında başlat"
+         : id == ID_T_UPD ? L"Otomatik güncelle" : L"Ödeme koruması";
 }
 
 static const wchar_t *toggle_desc(int id) {
     return id == ID_T_AUTO ? L"En iyi yöntemi kendisi bulur (önerilen)."
          : id == ID_T_START ? L"Oturum açınca tepside sessizce başlar."
+         : id == ID_T_UPD ? L"Yeni sürümü kendisi indirir, uygun anda kurar."
          : L"Banka ve ödeme sitelerinin trafiğine hiç dokunulmaz.";
 }
 
-static int toggle_on(int id) {
-    return id == ID_T_AUTO ? g_auto : id == ID_T_START ? ui_autostart() : g_payment_shown;
+/* 1 on, 0 off, -1 not known yet (only "Windows açılışında başlat" right after start) */
+static int toggle_state(int id) {
+    return id == ID_T_AUTO ? ui_auto() : id == ID_T_START ? ui_autostart()
+         : id == ID_T_UPD ? ui_autoupd() : g_payment_shown != 0;
+}
+
+/* The notice banner, drawn into r (local coordinates of a bitmap of the
+ * banner's size): by the banner button when it has an action, by the parent
+ * when it has none (see apply_view), so both look the same. */
+static void draw_banner(HDC mem, RECT r, const ui_state_t *st, int hot) {
+    int others, bk = banner_kind(st, &others);
+    wchar_t label[200];
+    RECT tr = r;
+    COLORREF col = bk == 1 ? P->busy : P->warn;
+    banner_text(st, bk, label, 200);
+    if (g_hc) fill_round(mem, r, 8, hot ? P->hover : P->bg, (long)P->border, SF(1));
+    else fill_round(mem, r, 8, mix(P->bg, col, hot ? 24 : 16), (long)mix(P->bg, col, 40), SF(1));
+    glyph(mem, bk == 1 ? GL_UP : GL_BANG, SF(20), r.bottom / 2.0f, SF(14), SF(1.5f), on_fill(hot, col));
+    tr.left = S(36);
+    tr.right -= S(bk == 3 ? (others ? 40 : 12) : (others ? 96 : 64));
+    text(mem, f_caption, on_fill(hot, P->text), tr, label, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    if (bk != 3 || others) {
+        wchar_t act[24];
+        RECT ar = r;
+        ar.right -= S(12);
+        if (bk == 3) _snwprintf(act, 23, L"+%d", others);
+        else if (others) _snwprintf(act, 23, L"+%d  %ls", others, bk == 1 ? update_action(st) : L"Onar →");
+        else _snwprintf(act, 23, L"%ls", bk == 1 ? update_action(st) : L"Onar →");
+        act[23] = 0;
+        text(mem, f_label, on_fill(hot, bk == 3 ? P->text2 : P->link), ar, act, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+    }
+}
+
+/* What a button shows when that differs from its accessible name (the
+ * window text): glyphs a screen reader would read out literally. */
+static void paint_label(int id, wchar_t *label, int n) {
+    if (id == ID_CHANGE) _snwprintf(label, n - 1, L"%ls", L"Değiştir ▾");
+    else if (id == ID_RESCAN) _snwprintf(label, n - 1, L"%ls", L"⟳  Yeniden tara");
+    else return;
+    label[n - 1] = 0;
 }
 
 static void draw_ring(HDC dc, RECT r, const ui_state_t *st, int hot, int focus, int pressed) {
@@ -1085,13 +1754,15 @@ static void draw_ring(HDC dc, RECT r, const ui_state_t *st, int hot, int focus, 
     int spin = st->kind == ST_SCANNING || st->kind == ST_STARTING;
     int gl;
 
-    GdipCreateSolidFill(AR(col, 26), &b);
-    GdipFillEllipse(g, b, cx - halo, cy - halo, halo * 2, halo * 2);
-    GdipDeleteBrush(b);
+    if (!g_hc) {                                   /* no translucent tint in high contrast */
+        GdipCreateSolidFill(AR(col, 26), &b);
+        GdipFillEllipse(g, b, cx - halo, cy - halo, halo * 2, halo * 2);
+        GdipDeleteBrush(b);
+    }
     GdipCreateSolidFill(AR(hot ? P->hover : P->surface, 255), &b);
     GdipFillEllipse(g, b, cx - rad, cy - rad, rad * 2, rad * 2);
     GdipDeleteBrush(b);
-    GdipCreatePen1(AR(col, 255), SF(4), 2, &pen);
+    GdipCreatePen1(AR(on_fill(hot, col), 255), SF(4), 2, &pen);
     GdipSetPenStartCap(pen, 2);
     GdipSetPenEndCap(pen, 2);
     if (spin) {
@@ -1113,7 +1784,7 @@ static void draw_ring(HDC dc, RECT r, const ui_state_t *st, int hot, int focus, 
     /* hover shows what a click does; otherwise the state glyph */
     gl = hot ? (st->kind == ST_PAUSED ? GL_PLAY : GL_PAUSE) : state_glyph(st->kind);
     if (gl >= 0) {
-        glyph(dc, gl, cx, cy, SF(40) * k, SF(5), hot ? P->text : col);
+        glyph(dc, gl, cx, cy, SF(40) * k, SF(5), hot ? on_fill(1, P->text) : col);
     } else if (st->scan_total > 0 && st->scan_pos > 0) {
         wchar_t buf[16];
         RECT tr = { (LONG)(cx - SF(50)), (LONG)(cy - SF(14)), (LONG)(cx + SF(50)), (LONG)(cy + SF(14)) };
@@ -1134,11 +1805,13 @@ static void draw_item(const DRAWITEMSTRUCT *d) {
     COLORREF under_col;
 
     if (!c) return;
-    hot = g_hot == c->id;
+    CNT(g_cnt_item);
+    hot = g_hot == c->id && IsWindowEnabled(d->hwndItem);
     pressed = (d->itemState & ODS_SELECTED) != 0 || c->id == g_preview_press;
     focus = ((d->itemState & ODS_FOCUS) && !(d->itemState & ODS_NOFOCUSRECT)) ||
             c->id == g_preview_focus;
     GetWindowTextW(d->hwndItem, label, 200);
+    paint_label(c->id, label, 200);
 
     mem = CreateCompatibleDC(d->hDC);
     bmp = CreateCompatibleBitmap(d->hDC, r.right, r.bottom);
@@ -1162,10 +1835,16 @@ static void draw_item(const DRAWITEMSTRUCT *d) {
     case K_TAB: {
         static const wchar_t *names[] = { L"Durum", L"Ayrıntılar", L"Ayarlar" };
         int sel = c->id - ID_TAB0 == g_page;
-        if (sel || hot) fill_round(mem, v, 6, sel ? P->hover : mix(P->surface, P->hover, 50), -1, 0);
-        text(mem, sel ? f_label : f_body, sel ? P->text : P->text2, v, names[c->id - ID_TAB0],
+        if (g_hc) {
+            /* selected: Highlight fill; hovered: Highlight outline */
+            if (sel) fill_round(mem, v, 6, P->hover, -1, 0);
+            else if (hot) fill_round(mem, v, 6, P->bg, (long)P->hover, SF(1));
+        } else if (sel || hot) {
+            fill_round(mem, v, 6, sel ? P->hover : mix(P->surface, P->hover, 50), -1, 0);
+        }
+        text(mem, sel ? f_label : f_body, sel ? on_fill(1, P->text) : P->text2, v, names[c->id - ID_TAB0],
              DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-        if (focus) focus_ring(mem, v, 6);
+        if (focus) focus_ring_on(mem, v, 6, sel);
         break;
     }
     case K_RING: {
@@ -1175,28 +1854,29 @@ static void draw_item(const DRAWITEMSTRUCT *d) {
         break;
     }
     case K_PRIMARY:
-        fill_round(mem, v, 8, hot ? P->accent_hover : P->accent, -1, 0);
-        text(mem, f_button, P->on_accent, v, label, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-        if (focus) focus_ring(mem, v, 8);
+        /* high contrast: a ButtonFace button with a ButtonText border */
+        fill_round(mem, v, 8, hot ? P->accent_hover : P->accent, g_hc ? (long)P->on_accent : -1, g_hc ? SF(1) : 0);
+        text(mem, f_button, on_fill(hot, P->on_accent), v, label, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        if (focus) focus_ring_on(mem, v, 8, hot);
         break;
     case K_SECONDARY:
     case K_SMALL:
     case K_DANGER:
-        fill_round(mem, v, c->kind == K_SMALL ? 6 : 8, hot ? P->hover : P->surface, (long)P->border, SF(1));
-        text(mem, c->kind == K_SMALL ? f_caption : f_body, c->kind == K_DANGER ? P->error : P->text,
+        fill_round(mem, v, c->kind == K_SMALL ? 6.0f : 8.0f, hot ? P->hover : P->surface, (long)P->border, SF(1));
+        text(mem, c->kind == K_SMALL ? f_caption : f_body, on_fill(hot, c->kind == K_DANGER ? P->error : P->text),
              v, label, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-        if (focus) focus_ring(mem, v, c->kind == K_SMALL ? 6 : 8);
+        if (focus) focus_ring_on(mem, v, c->kind == K_SMALL ? 6.0f : 8.0f, hot);
         break;
     case K_LINK: {
         RECT tr = r;
         SIZE sz;
         tr.left += S(4);
-        text(mem, f_body, P->focus, tr, label, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        text(mem, f_body, P->link, tr, label, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
         SelectObject(mem, f_body);
         GetTextExtentPoint32W(mem, label, (int)wcslen(label), &sz);
         if (hot) {
             RECT ul = { tr.left, (r.bottom + sz.cy) / 2, tr.left + sz.cx, (r.bottom + sz.cy) / 2 + S(1) };
-            HBRUSH b = CreateSolidBrush(P->focus);
+            HBRUSH b = CreateSolidBrush(P->link);
             FillRect(mem, &ul, b);
             DeleteObject(b);
         }
@@ -1204,52 +1884,39 @@ static void draw_item(const DRAWITEMSTRUCT *d) {
         break;
     }
     case K_TOGGLE: {
-        int on = toggle_on(c->id);
+        int state = toggle_state(c->id);   /* 1 on, 0 off, -1 not known yet */
+        int on = state == 1;
         RECT tr = { S(0), S(8), r.right - S(64), S(30) };
         RECT dr = { S(0), S(30), r.right - S(64), r.bottom - S(4) };
         RECT track = { r.right - S(48), (r.bottom - S(24)) / 2, r.right - S(4), (r.bottom - S(24)) / 2 + S(24) };
         float kx, ky = (track.top + track.bottom) / 2.0f, kr = SF(8);
         GpGraphics *g;
         GpBrush *b;
-        if (hot) fill_round(mem, r, 8, mix(P->bg, P->surface, 60), -1, 0);
+        if (hot) fill_round(mem, r, 8, g_hc ? P->hover : mix(P->bg, P->surface, 60), -1, 0);
         tr.left = dr.left = S(8);
-        text(mem, f_body, P->text, tr, toggle_title(c->id), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-        text(mem, f_caption, P->text2, dr, toggle_desc(c->id), DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS);
-        if (on) fill_round(mem, track, 12, P->toggle_on, -1, 0);
-        else fill_round(mem, track, 12, P->bg, (long)P->text3, SF(1.5f));
-        kx = on ? track.right - SF(12) : track.left + SF(12);
+        text(mem, f_body, on_fill(hot, P->text), tr, toggle_title(c->id), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        text(mem, f_caption, on_fill(hot, P->text2), dr, state < 0 ? L"Durumu denetleniyor…" : toggle_desc(c->id),
+             DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS);
+        if (state < 0)          /* unknown: an empty track, the knob in the middle, both dimmed */
+            fill_round(mem, track, 12, P->bg, (long)P->disabled, SF(1.5f));
+        else if (on)
+            fill_round(mem, track, 12, P->toggle_on, g_hc && hot ? (long)P->on_hover : -1, g_hc && hot ? SF(1.5f) : 0);
+        else
+            fill_round(mem, track, 12, P->bg, (long)P->text3, SF(1.5f));
+        kx = state < 0 ? (track.left + track.right) / 2.0f : on ? track.right - SF(12) : track.left + SF(12);
         g = gp(mem);
-        GdipCreateSolidFill(AR(on ? RGB(0xFF, 0xFF, 0xFF) : P->text2, 255), &b);
+        GdipCreateSolidFill(AR(state < 0 ? P->disabled : on ? P->knob_on : P->text2, 255), &b);
         GdipFillEllipse(g, b, kx - kr, ky - kr, kr * 2, kr * 2);
         GdipDeleteBrush(b);
         GdipDeleteGraphics(g);
-        if (focus) focus_ring(mem, r, 8);
+        if (focus) focus_ring_on(mem, r, 8, hot);
         break;
     }
     case K_BANNER: {
         ui_state_t st;
-        int others, bk;
-        RECT tr = r;
-        COLORREF col;
         snapshot(&st);
-        bk = banner_kind(&st, &others);
-        col = bk == 1 ? P->busy : P->warn;
-        fill_round(mem, r, 8, mix(P->bg, col, hot ? 24 : 16), (long)mix(P->bg, col, 40), SF(1));
-        glyph(mem, bk == 1 ? GL_UP : GL_BANG, SF(20), r.bottom / 2.0f, SF(14), SF(1.5f), col);
-        tr.left = S(36);
-        tr.right -= S(bk == 3 ? (others ? 40 : 12) : (others ? 96 : 64));
-        text(mem, f_caption, P->text, tr, label, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-        if (bk != 3 || others) {
-            wchar_t act[24];
-            RECT ar = r;
-            ar.right -= S(12);
-            if (bk == 3) _snwprintf(act, 23, L"+%d", others);
-            else if (others) _snwprintf(act, 23, L"+%d  %ls", others, bk == 1 ? update_action(&st) : L"Onar →");
-            else _snwprintf(act, 23, L"%ls", bk == 1 ? update_action(&st) : L"Onar →");
-            act[23] = 0;
-            text(mem, f_label, bk == 3 ? P->text2 : P->focus, ar, act, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
-        }
-        if (focus) focus_ring(mem, r, 8);
+        draw_banner(mem, r, &st, hot);
+        if (focus) focus_ring_on(mem, r, 8, hot);
         break;
     }
     case K_PAYLINE: {
@@ -1271,35 +1938,89 @@ static void draw_item(const DRAWITEMSTRUCT *d) {
 }
 
 /* ---------- tray ---------- */
+/* What the shell shows now (icon and tooltip of our last successful NIM_ADD /
+ * NIM_MODIFY); tray_update() sends nothing when it would be the same. */
+static int g_tray_known;
+static HICON g_tray_sent_icon;
+static wchar_t g_tray_sent_tip[128];
+
 static void tray_update(void) {
     ui_state_t st;
-    if (g_ui_preview) return;
+    HICON icon;
+    wchar_t tip[128];
     snapshot(&st);
-    g_nid.uFlags = NIF_TIP | NIF_ICON | NIF_MESSAGE;
-    g_nid.hIcon = g_tray_icons[tray_icon_index(st.kind)];
+    icon = g_tray_icons[tray_icon_index(st.kind)];
     if (st.network[0] && st.kind != ST_OFFLINE)
-        _snwprintf(g_nid.szTip, 127, L"TurkishDPI · %ls · %ls", kind_headline(&st), st.network);
+        _snwprintf(tip, 127, L"TurkishDPI · %ls · %ls", kind_headline(&st), st.network);
     else
-        _snwprintf(g_nid.szTip, 127, L"TurkishDPI · %ls", kind_headline(&st));
-    g_nid.szTip[127] = 0;
-    Shell_NotifyIconW(NIM_MODIFY, &g_nid);
+        _snwprintf(tip, 127, L"TurkishDPI · %ls", kind_headline(&st));
+    tip[127] = 0;
+    if (g_tray_known && icon == g_tray_sent_icon && !wcscmp(tip, g_tray_sent_tip)) return;
+    g_nid.uFlags = NIF_TIP | NIF_ICON | NIF_MESSAGE | NIF_SHOWTIP;   /* version 4 hides the tip without NIF_SHOWTIP */
+    g_nid.hIcon = icon;
+    wcscpy(g_nid.szTip, tip);
+    CNT(g_cnt_tray);
+    if (!g_ui_preview && !Shell_NotifyIconW(NIM_MODIFY, &g_nid)) {
+        g_tray_known = 0;   /* the shell may not have the icon: try again next time */
+        return;
+    }
+    g_tray_known = 1;
+    g_tray_sent_icon = icon;
+    wcscpy(g_tray_sent_tip, tip);
 }
 
-/* 1 if the mouse pointer is on our tray icon (or the shell cannot tell). */
-static int tray_click_genuine(void) {
+/* The facts tray_decide() (traypolicy.h) needs about a WM_TRAY callback. */
+static int g_tray_menu_open;          /* our tray menu is showing */
+static DWORD g_tray_key_menu_at;      /* when the last keyboard menu opened ... */
+static int g_tray_key_menu_valid;     /* ... if any */
+
+/* Is the keyboard in the shell's notification area? The foreground window
+ * must belong to the shell's own process (the process of the shell window
+ * and of the taskbar) and have a taskbar / overflow class. */
+static int shell_has_keyboard(void) {
+    HWND fg = GetForegroundWindow(), shell = GetShellWindow(), bar = FindWindowW(L"Shell_TrayWnd", NULL);
+    DWORD pf = 0, ps = 0, pb = 0;
+    wchar_t cls[64];
+    if (!fg || !shell || !bar) return 0;
+    GetWindowThreadProcessId(fg, &pf);
+    GetWindowThreadProcessId(shell, &ps);
+    GetWindowThreadProcessId(bar, &pb);
+    if (!pf || pf != ps || pf != pb) return 0;
+    if (!GetClassNameW(fg, cls, 64)) return 0;
+    return tray_shell_class(cls);
+}
+
+static int g_tray_v4;                 /* the shell took NIM_SETVERSION 4 for our icon */
+
+/* Fills in the facts; returns 0 (and gathers nothing costly) for an event
+ * that cannot lead to an action. */
+static int tray_facts(WPARAM wp, LPARAM lp, tray_input_t *in) {
     typedef HRESULT (WINAPI *rect_fn)(const NOTIFYICONIDENTIFIER *, RECT *);
-    rect_fn f = (rect_fn)(void *)GetProcAddress(GetModuleHandleW(L"shell32.dll"), "Shell_NotifyIconGetRect");
+    rect_fn f;
     NOTIFYICONIDENTIFIER id;
     RECT r;
     POINT pt;
-    if (!f) return 1;
+    ZeroMemory(in, sizeof(*in));
+    tray_decode(g_tray_v4, (unsigned long long)wp, (unsigned long long)lp, in);
+    if (!tray_event_relevant(in->event) || in->icon_id != 1u) return 0;
+    f = (rect_fn)(void *)GetProcAddress(GetModuleHandleW(L"shell32.dll"), "Shell_NotifyIconGetRect");
     ZeroMemory(&id, sizeof(id));
     id.cbSize = sizeof(id);
     id.hWnd = g_wnd;
     id.uID = 1;
-    if (FAILED(f(&id, &r)) || !GetCursorPos(&pt)) return 1;   /* e.g. icon hidden in the overflow */
-    InflateRect(&r, 4, 4);
-    return PtInRect(&r, pt);
+    if (f && SUCCEEDED(f(&id, &r))) {
+        in->have_rect = 1;
+        in->rl = r.left; in->rt = r.top; in->rr = r.right; in->rb = r.bottom;
+    }
+    if (GetCursorPos(&pt)) { in->have_cursor = 1; in->cx = pt.x; in->cy = pt.y; }
+    /* only the keyboard events need the foreground's class and process */
+    if (in->event == TRAY_EV_KEYSELECT || in->event == TRAY_EV_CONTEXTMENU)
+        in->shell_has_keyboard = shell_has_keyboard();
+    in->menu_open = g_tray_menu_open;
+    in->now_ms = GetTickCount();
+    in->last_key_ms = g_tray_key_menu_at;
+    in->last_key_valid = g_tray_key_menu_valid;
+    return 1;
 }
 
 /* NIM_ADD fails while Explorer is still starting (logon task) or busy; the
@@ -1309,11 +2030,12 @@ static int tray_click_genuine(void) {
 static int g_tray_tries;
 
 static void tray_add(void) {
+    g_tray_known = 0;
     ZeroMemory(&g_nid, sizeof(g_nid));
     g_nid.cbSize = sizeof(g_nid);
     g_nid.hWnd = g_wnd;
     g_nid.uID = 1;
-    g_nid.uFlags = NIF_ICON | NIF_TIP | NIF_MESSAGE;
+    g_nid.uFlags = NIF_ICON | NIF_TIP | NIF_MESSAGE | NIF_SHOWTIP;
     g_nid.uCallbackMessage = WM_TRAY;
     g_nid.hIcon = g_tray_icons[2];
     wcscpy(g_nid.szTip, L"TurkishDPI");
@@ -1327,15 +2049,43 @@ static void tray_add(void) {
     }
     KillTimer(g_wnd, TIMER_TRAY);
     g_tray_tries = 0;
-    g_nid.uVersion = NOTIFYICON_VERSION;
-    Shell_NotifyIconW(NIM_SETVERSION, &g_nid);
+    /* version 4 (Vista and later): the event in LOWORD(lParam), the icon id in
+     * HIWORD, the anchor point in wParam - so keyboard activation
+     * (NIN_KEYSELECT, Shift+F10 / Menu key as WM_CONTEXTMENU) can be told
+     * from the mouse and checked against our icon (tray_decide) */
+    /* If the shell refuses it (every shell since Vista knows version 4; only
+     * a replacement shell or a broken Explorer could), the callbacks keep the
+     * version-3 layout and tray_decode() reads them that way: mouse clicks and
+     * the menu work as before, keyboard activation has no anchor and is not
+     * taken. Asked again whenever the icon is added (TaskbarCreated). */
+    g_nid.uVersion = NOTIFYICON_VERSION_4;
+    g_tray_v4 = Shell_NotifyIconW(NIM_SETVERSION, &g_nid) != FALSE;
 }
 
 /* ---------- menus ---------- */
+/* --- begin pure helper (tests extract this block) --- */
+/* uxtheme ordinal 135 is SetPreferredAppMode(enum) from Windows 10 1903
+ * (build 18362) on. In 1809 the same ordinal is AllowDarkModeForApp(BOOL) and
+ * on Windows 7/8/8.1 and earlier Windows 10 builds it is something else or
+ * missing: never call it there. */
+static int dark_menu_supported(unsigned long major, unsigned long build) {
+    return major > 10 || (major == 10 && build >= 18362);
+}
+/* --- end pure helper --- */
+
 static void dark_menus(void) {
-    /* Undocumented but stable since Win10 1903: uxtheme #135 SetPreferredAppMode. */
+    /* Undocumented but stable since Win10 1903: uxtheme #135 SetPreferredAppMode.
+     * Anywhere else the menus stay the standard (light) ones. */
     typedef int (WINAPI *set_mode_fn)(int);
-    HMODULE ux = load_system_dll(L"uxtheme.dll");
+    typedef LONG (WINAPI *rtl_version_fn)(OSVERSIONINFOW *);
+    HMODULE nt = GetModuleHandleW(L"ntdll.dll");
+    rtl_version_fn ver = nt ? (rtl_version_fn)(void *)GetProcAddress(nt, "RtlGetVersion") : NULL;
+    OSVERSIONINFOW v;
+    HMODULE ux;
+    ZeroMemory(&v, sizeof(v));
+    v.dwOSVersionInfoSize = sizeof(v);
+    if (!ver || ver(&v) != 0 || !dark_menu_supported(v.dwMajorVersion, v.dwBuildNumber)) return;
+    ux = load_system_dll(L"uxtheme.dll");
     if (ux) {
         set_mode_fn f = (set_mode_fn)(void *)GetProcAddress(ux, MAKEINTRESOURCEA(135));
         if (f) f(2);
@@ -1367,14 +2117,34 @@ static void profile_menu(void) {
 static int g_menu_resume;   /* tray menu showed "Devam et" */
 
 static void post_pause_or_resume(int resume) {
-    post_cmd(resume ? CMD_RESUME : CMD_PAUSE, 0);
+    ui_post(resume ? CMD_RESUME : CMD_PAUSE, 0);
 }
 
-void ui_tray_menu(HWND owner) {
+/* Letter keys are inert in the tray menu. In a popup menu without mnemonics
+ * a typed letter selects AND runs the first item starting with it ("ç" =
+ * Çıkış, "d" = Duraklat), so a menu that a forged WM_TRAY put in front of
+ * the user would turn typing meant for another program into a command. This
+ * thread-local message filter (WH_MSGFILTER, only while TrackPopupMenu runs)
+ * drops WM_CHAR / WM_SYSCHAR inside the menu loop; arrows, Enter, Esc and
+ * the mouse work as usual. No item is selected when the menu opens, so a
+ * stray Enter selects nothing. */
+static HHOOK g_menu_hook;
+static int g_pv_menu_nofilter;        /* --sim-menu: the control run without the filter (preview only) */
+static int g_pv_menu_record, g_pv_menu_cmd;   /* --sim-menu: record the command instead of running it */
+static LRESULT CALLBACK menu_letter_filter(int code, WPARAM wp, LPARAM lp) {
+    if (code == MSGF_MENU && lp) {
+        const MSG *m = (const MSG *)lp;
+        if (m->message == WM_CHAR || m->message == WM_SYSCHAR) return 1;   /* handled: the menu never sees it */
+    }
+    return CallNextHookEx(g_menu_hook, code, wp, lp);
+}
+
+/* The tray menu at (x, y): the pointer, or for the keyboard the anchor on our
+ * icon. g_tray_menu_open keeps a WM_TRAY that arrives meanwhile (the shell's
+ * own second message, or a forged one) from opening another. */
+static void tray_menu_at(long x, long y) {
     HMENU m = CreatePopupMenu();
-    POINT p;
     ui_state_t st;
-    (void)owner;
     snapshot(&st);
     AppendMenuW(m, MF_STRING | MF_GRAYED, 0, kind_headline(&st));
     AppendMenuW(m, MF_SEPARATOR, 0, NULL);
@@ -1383,13 +2153,31 @@ void ui_tray_menu(HWND owner) {
     g_menu_resume = st.kind == ST_PAUSED;
     AppendMenuW(m, MF_STRING, IDM_PAUSE, g_menu_resume ? L"Devam et" : L"Duraklat");
     AppendMenuW(m, MF_STRING, IDM_RESCAN, L"Yeniden tara");
+    AppendMenuW(m, MF_STRING, IDM_CHECK_UPDATE, L"Güncellemeleri denetle");
     AppendMenuW(m, MF_SEPARATOR, 0, NULL);
     AppendMenuW(m, MF_STRING, IDM_EXIT, L"Çıkış");
-    GetCursorPos(&p);
-    SetForegroundWindow(g_wnd);
-    TrackPopupMenu(m, TPM_RIGHTBUTTON | TPM_BOTTOMALIGN, p.x, p.y, 0, g_wnd, NULL);
-    PostMessageW(g_wnd, WM_NULL, 0, 0);
+    g_tray_menu_open = 1;
+    g_menu_hook = SetWindowsHookExW(WH_MSGFILTER, menu_letter_filter, NULL, GetCurrentThreadId());
+    if (g_ui_preview && g_pv_menu_nofilter && g_menu_hook) {   /* --sim-menu control run only */
+        UnhookWindowsHookEx(g_menu_hook);
+        g_menu_hook = (HHOOK)(INT_PTR)1;
+    }
+    if (g_menu_hook) {   /* without the filter the menu is not shown at all */
+        SetForegroundWindow(g_wnd);
+        TrackPopupMenu(m, TPM_RIGHTBUTTON | TPM_BOTTOMALIGN, (int)x, (int)y, 0, g_wnd, NULL);
+        PostMessageW(g_wnd, WM_NULL, 0, 0);
+        if (g_menu_hook != (HHOOK)(INT_PTR)1) UnhookWindowsHookEx(g_menu_hook);
+        g_menu_hook = NULL;
+    }
+    g_tray_menu_open = 0;
     DestroyMenu(m);
+}
+
+void ui_tray_menu(HWND owner) {
+    POINT p;
+    (void)owner;
+    if (g_tray_menu_open || !GetCursorPos(&p)) return;
+    tray_menu_at(p.x, p.y);
 }
 
 /* ---------- input ---------- */
@@ -1398,18 +2186,125 @@ static void do_site_test(void) {
     GetWindowTextW(g_edit, buf, 256);
     if (!buf[0]) return;
     if (g_ui_preview) { preview_action(L"Site testi"); return; }
-    post_site_test(buf);
+    /* the site test has no pending item: its result line answers it, so the
+     * ticket post_site_test returns is not needed */
+    (void)post_site_test(buf);
 }
 
 static LRESULT CALLBACK edit_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
-    if (msg == WM_KEYDOWN && wp == VK_RETURN) { do_site_test(); return 0; }
+    if (msg == WM_GETDLGCODE && lp) {
+        /* an auto-repeated Enter comes here (and is dropped) instead of
+         * becoming the dialog manager's IDOK */
+        const MSG *m = (const MSG *)lp;
+        if (m->message == WM_KEYDOWN && m->wParam == VK_RETURN && (m->lParam & 0x40000000))
+            return CallWindowProcW(g_edit_proc, h, msg, wp, lp) | DLGC_WANTMESSAGE;
+    }
+    if (msg == WM_KEYDOWN && wp == VK_RETURN) {
+        if (!(lp & 0x40000000)) do_site_test();   /* not on auto-repeat */
+        return 0;
+    }
     if (msg == WM_CHAR && (wp == L'\r' || wp == L'\n')) return 0;
     if (msg == WM_SETFOCUS || msg == WM_KILLFOCUS) InvalidateRect(g_wnd, NULL, FALSE);  /* focus border */
     return CallWindowProcW(g_edit_proc, h, msg, wp, lp);
 }
 
-/* hover tracking and hand cursor for the owner-drawn buttons */
+/*
+ * Switches and tabs paint themselves through draw_item, in every theme state.
+ * comctl32 v6 sends NM_CUSTOMDRAW for check boxes / radio buttons only while
+ * visual styles are on; without them (Windows 7 Classic and Windows 7 High
+ * Contrast, or --sim-unthemed) the button would draw the system look. So for
+ * these controls btn_proc answers WM_PAINT / WM_PRINTCLIENT itself, and every
+ * message on which the classic button draws directly through GetDC (state,
+ * focus, mouse, keyboard, text, enable, UI state, theme) runs with an empty
+ * window region: anything drawn then is clipped away, nothing of the system
+ * look reaches the screen. The control stays visible and keeps its size, so
+ * its behaviour (check state, BN_CLICKED, focus) and the events it raises for
+ * screen readers (state change -> UIA ToggleState / IsSelected, name, focus)
+ * are the button's own and unchanged. (WM_SETREDRAW FALSE would also hide the
+ * drawing, but it clears WS_VISIBLE and the button then raises no state-change
+ * event: the switch's new state would not be announced.) Afterwards the
+ * region is removed and the control invalidated if what it shows may have
+ * changed.
+ */
+static void paint_custom(HWND h, HDC dc) {
+    DRAWITEMSTRUCT d;
+    LRESULT st = SendMessageW(h, BM_GETSTATE, 0, 0);
+    ZeroMemory(&d, sizeof(d));
+    d.CtlType = ODT_BUTTON;
+    d.CtlID = (UINT)GetDlgCtrlID(h);
+    d.itemAction = ODA_DRAWENTIRE;
+    if (st & BST_PUSHED) d.itemState |= ODS_SELECTED;
+    if (st & BST_FOCUS) d.itemState |= ODS_FOCUS;
+    if (SendMessageW(h, WM_QUERYUISTATE, 0, 0) & UISF_HIDEFOCUS) d.itemState |= ODS_NOFOCUSRECT;
+    if (!IsWindowEnabled(h)) d.itemState |= ODS_DISABLED;
+    d.hwndItem = h;
+    d.hDC = dc;
+    GetClientRect(h, &d.rcItem);
+    draw_item(&d);
+}
+
+/* messages on which a classic button may draw directly */
+static int draws_directly(UINT msg) {
+    switch (msg) {
+    case BM_SETCHECK: case BM_SETSTATE: case BM_SETSTYLE: case BM_CLICK:
+    case WM_SETFOCUS: case WM_KILLFOCUS: case WM_ENABLE: case WM_SETTEXT: case WM_SETFONT:
+    case WM_UPDATEUISTATE: case WM_CHANGEUISTATE: case WM_THEMECHANGED: case WM_SYSCOLORCHANGE:
+    case WM_STYLECHANGED: case WM_TIMER:
+    case WM_LBUTTONDOWN: case WM_LBUTTONUP: case WM_LBUTTONDBLCLK: case WM_MOUSEMOVE:
+    case WM_MOUSELEAVE: case WM_CAPTURECHANGED:
+    case WM_KEYDOWN: case WM_KEYUP: case WM_SYSKEYDOWN: case WM_SYSKEYUP: case WM_CHAR:
+        return 1;
+    }
+    return 0;
+}
+
+static LRESULT btn_proc_inner(HWND h, UINT msg, WPARAM wp, LPARAM lp);
+
 static LRESULT CALLBACK btn_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
+    ctl_t *c = ctl(GetDlgCtrlID(h));
+    int i;
+    LRESULT r, before, after;
+    if (!c || !ctl_custom(c) || c->hwnd != h) return btn_proc_inner(h, msg, wp, lp);
+    switch (msg) {
+    case WM_PAINT: {
+        PAINTSTRUCT ps;
+        HDC dc = BeginPaint(h, &ps);
+        paint_custom(h, dc);
+        EndPaint(h, &ps);
+        return 0;
+    }
+    case WM_PRINTCLIENT:
+        paint_custom(h, (HDC)wp);
+        return 0;
+    }
+    /* a mouse move draws only while the button holds the capture (pressed and
+     * dragged in / out); the other moves stay cheap (no region change) */
+    if (!draws_directly(msg) || (msg == WM_MOUSEMOVE && GetCapture() != h)) return btn_proc_inner(h, msg, wp, lp);
+    i = (int)(c - g_ctl);
+    if (g_quiet[i]++ == 0) {
+        HRGN none = CreateRectRgn(0, 0, 0, 0);
+        g_quiet_on[i] = none && SetWindowRgn(h, none, FALSE);   /* the system owns the region now */
+        if (none && !g_quiet_on[i]) DeleteObject(none);
+    }
+    before = SendMessageW(h, BM_GETSTATE, 0, 0) | (IsWindowEnabled(h) ? 0x10000 : 0);
+    r = btn_proc_inner(h, msg, wp, lp);
+    after = SendMessageW(h, BM_GETSTATE, 0, 0) | (IsWindowEnabled(h) ? 0x10000 : 0);
+    if (--g_quiet[i] == 0 && g_quiet_on[i]) {
+        g_quiet_on[i] = 0;
+        SetWindowRgn(h, NULL, FALSE);
+        /* a click (mouse up, Space up, BM_CLICK) always repaints: its effect
+         * on what the switch shows comes later (WM_UI_CLICK), and the press
+         * state the user saw must not stay behind */
+        if (before != after || msg == WM_SETTEXT || msg == WM_UPDATEUISTATE || msg == WM_CHANGEUISTATE ||
+            msg == WM_THEMECHANGED || msg == WM_SYSCOLORCHANGE || msg == WM_SETFONT ||
+            msg == WM_LBUTTONUP || msg == WM_KEYUP || msg == BM_CLICK)
+            InvalidateRect(h, NULL, FALSE);
+    }
+    return r;
+}
+
+/* hover tracking and hand cursor for the buttons, keys */
+static LRESULT btn_proc_inner(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     int id = GetDlgCtrlID(h);
     switch (msg) {
     case WM_MOUSEMOVE:
@@ -1426,15 +2321,60 @@ static LRESULT CALLBACK btn_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         if (g_hot == id) { g_hot = 0; InvalidateRect(h, NULL, FALSE); }
         break;
     case WM_SETCURSOR:
+        if (!IsWindowEnabled(h)) break;   /* nothing to press: plain arrow */
         SetCursor(LoadCursor(NULL, IDC_HAND));
         return TRUE;
     case WM_ERASEBKGND:
         return 1;
+    case WM_GETDLGCODE:
+        /* The arrow keys come here instead of the dialog manager, which
+         * would move the focus to the next window in the group - also onto
+         * the invisible screen-reader texts, where the focus disappears. On
+         * the tabs they switch the page (below); elsewhere they do nothing. */
+    {
+        LRESULT code = CallWindowProcW(g_btn_proc, h, msg, wp, lp) | DLGC_WANTARROWS;
+        const MSG *m = (const MSG *)lp;
+        /* an auto-repeated Enter (lParam bit 30: the key was already down)
+         * comes here instead of the dialog manager's IDOK, and is dropped
+         * below: a key held down in another program when our window
+         * appeared must not activate a control */
+        if (m && m->message == WM_KEYDOWN && m->wParam == VK_RETURN && (m->lParam & 0x40000000)) code |= DLGC_WANTMESSAGE;
+        return code;
+    }
+    case WM_KEYDOWN:
+        /* auto-repeat of Enter / Space never activates a button (Space only
+         * clicks on its key-up after a key-down the button saw) */
+        if ((wp == VK_RETURN || wp == VK_SPACE) && (lp & 0x40000000)) return 0;
+        if (wp == VK_LEFT || wp == VK_RIGHT || wp == VK_UP || wp == VK_DOWN) {
+            if (id >= ID_TAB0 && id <= ID_TAB2) {
+                /* tab row: the next / previous tab, wrapping, selected at once
+                 * (checked before it takes the focus, so it reports no click) */
+                int p = id - ID_TAB0, n = (wp == VK_LEFT || wp == VK_UP) ? (p + 2) % 3 : (p + 1) % 3;
+                show_page(n);
+                SetFocus(ctl(ID_TAB0 + n)->hwnd);
+            }
+            return 0;
+        }
+        break;
     }
     return CallWindowProcW(g_btn_proc, h, msg, wp, lp);
 }
 
+/* Switches and tabs are painted here (NM_CUSTOMDRAW, see ctl_style) with the
+ * same draw_item as the owner-drawn buttons: the state the owner-draw path
+ * gets in DRAWITEMSTRUCT is read from the control. Everything is drawn at the
+ * first stage and the control's own drawing is skipped. */
+static LRESULT custom_draw(const NMCUSTOMDRAW *cd) {
+    /* Normally unused: btn_proc paints these controls. Kept so that a
+     * themed drawing that still reaches the button shows our picture. */
+    if (cd->dwDrawStage != CDDS_PREERASE && cd->dwDrawStage != CDDS_PREPAINT) return CDRF_DODEFAULT;
+    paint_custom(cd->hdr.hwndFrom, cd->hdc);
+    return CDRF_SKIPDEFAULT;
+}
+
 static void command(int id);
+
+static int g_pv_paygate;              /* --sim-paygate: the preview asks before payment protection goes off */
 
 static void do_click(int id) {
     ui_state_t st;
@@ -1452,11 +2392,66 @@ static void do_click(int id) {
         }
         break;
     }
+    /* The three clicks that are answered later behave the same in the real app
+     * and in the preview (whose mock controller answers): the result is shown
+     * at once, with the accessible name, and repeat clicks wait. */
+    switch (id) {
+    case ID_BANNER: {
+        int others, bk = banner_kind(&st, &others);
+        if (bk == 1 && st.update_state != UPD_UI_BUSY) {
+            /* offered / staged: install (one-click mode downloads first);
+             * failed: check and download again - never a browser. want =
+             * the state the click starts from: the item ends when it changes */
+            unsigned t = st.update_state == UPD_UI_FAILED ? ui_post(CMD_UPDATE_CHECK, UPD_CHECK_RETRY)
+                                                          : ui_post(CMD_UPDATE, UPD_CMD_USER);
+            if (t) { pend_start(&g_pend_update, st.update_state, t); update_controls(); }
+            return;
+        }
+        break;
+    }
+    case ID_T_AUTO: {
+        /* off = stay on the current method (manual), on = automatic scan */
+        int was = g_auto != 0;
+        unsigned t;
+        if (g_pend_auto.on) return;       /* the last click is still being carried out */
+        t = ui_post(was ? CMD_SELECT : CMD_AUTO, was ? g_preset : 0);
+        if (t) { pend_start(&g_pend_auto, !was, t); update_controls(); }
+        return;
+    }
+    case ID_T_UPD: {
+        int was = g_auto_update != 0;
+        unsigned t;
+        if (g_pend_upd.on) return;        /* the last click is still being carried out */
+        t = ui_post(CMD_AUTOUPDATE, !was);
+        if (t) { pend_start(&g_pend_upd, !was, t); update_controls(); }
+        return;
+    }
+    case ID_T_START: {
+        int was = autostart_real();
+        unsigned t;
+        /* still being carried out, or not known yet: a toggle from an unknown
+         * state could only guess what the user wants (the switch is disabled
+         * then; this also covers Enter, a screen reader and the preview) */
+        if (g_pend_start.on || was < 0) return;
+        t = ui_post(CMD_AUTOSTART, !was);
+        if (t) { pend_start(&g_pend_start, !was, t); update_controls(); }
+        return;
+    }
+    }
     if (g_ui_preview) {
-        /* flip local mock values so toggles can be reviewed; nothing is saved */
-        if (id == ID_T_AUTO) g_auto = !g_auto;
-        else if (id == ID_T_START) g_ui.autostart = !g_ui.autostart;
-        else if (id == ID_T_PAY) g_payment_shown = !g_payment_shown;
+        /* nothing else runs in the preview; the payment switch flips locally */
+        if (id == ID_T_PAY) {
+            /* --sim-paygate: the real app's confirmation box before turning
+             * payment protection off (command IDM_PAYMENT), so the sim can see
+             * the switch while a modal loop runs */
+            if (g_pv_paygate && g_payment_shown &&
+                MessageBoxW(g_wnd, L"Önizleme: ödeme koruması kapatılsın mı?", L"TurkishDPI",
+                            MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES) {
+                update_controls();
+                return;
+            }
+            g_payment_shown = !g_payment_shown;
+        }
         else if (id == ID_EXIT) { PostMessageW(g_wnd, WM_CLOSE, 0, 0); return; }
         else { wchar_t n[200]; GetWindowTextW(ctl(id)->hwnd, n, 200); preview_action(n); return; }
         update_controls();
@@ -1466,26 +2461,19 @@ static void do_click(int id) {
     case ID_POWER:  post_pause_or_resume(st.kind == ST_PAUSED); break;
     case ID_ACTION:
         switch (action_for(&st)) {
-        case A_RETRY:  post_cmd(CMD_RESCAN, 0); break;
+        case A_RETRY:  ui_post(CMD_RESCAN, 0); break;
         case A_FIX:    command(IDM_AVHELP); break;
         case A_RESUME: post_pause_or_resume(1); break;
-        case A_DOWNLOAD: command(IDM_UPDATE); break;
+        case A_DOWNLOAD: command(IDM_DOWNLOAD_PAGE); break;
         }
         break;
     case ID_BANNER: {
         int others, bk = banner_kind(&st, &others);
-        if (bk == 1 && st.update_state == 0) post_cmd(CMD_UPDATE, 0);   /* one-click update */
-        else if (bk == 1 && st.update_state == 2) command(IDM_UPDATE);  /* failed: release page */
-        else if (bk == 2) command(IDM_PROXY);
+        if (bk == 2) command(IDM_PROXY);
         break;
     }
-    case ID_RESCAN:    post_cmd(CMD_RESCAN, 0); break;
+    case ID_RESCAN:    ui_post(CMD_RESCAN, 0); break;
     case ID_TEST:      do_site_test(); break;
-    case ID_T_AUTO:
-        /* off = stay on the current method (manual), on = automatic scan */
-        if (g_auto) post_cmd(CMD_SELECT, g_preset); else post_cmd(CMD_AUTO, 0);
-        break;
-    case ID_T_START:   command(IDM_AUTOSTART); break;
     case ID_T_PAY:     command(IDM_PAYMENT); break;
     case ID_L_LOG:     command(IDM_LOG); break;
     case ID_L_INI:     command(IDM_INI); break;
@@ -1500,17 +2488,22 @@ static void command(int id) {
     if (g_ui_preview) {
         /* Single gate: no menu or banner action runs in preview, including
          * ones added later (ini writes, schtasks, uninstall, URLs, exit). */
+        if (g_pv_menu_record) { g_pv_menu_cmd = id; return; }
         if (id == IDM_EXIT) { PostMessageW(g_wnd, WM_CLOSE, 0, 0); return; }
         if (id) preview_action(L"Menü komutu");
         return;
     }
     if (id >= IDM_PRESET && id < IDM_PRESET + PRESET_COUNT) {
-        post_cmd(CMD_SELECT, id - IDM_PRESET);
+        ui_post(CMD_SELECT, id - IDM_PRESET);
         return;
     }
     switch (id) {
-    case IDM_AUTO:      post_cmd(CMD_AUTO, 0); break;
-    case IDM_AUTOSTART: post_cmd(CMD_AUTOSTART, !autostart_enabled()); break;
+    case IDM_AUTO:      ui_post(CMD_AUTO, 0); break;
+    case IDM_AUTOSTART: {
+        int was = autostart_enabled();
+        if (was >= 0) ui_post(CMD_AUTOSTART, !was);   /* never from an unknown state */
+        break;
+    }
     case IDM_PAYMENT:
         if (g_payment_shown &&
             MessageBoxW(g_wnd, L"Ödeme koruması kapatılırsa banka ve ödeme sitelerinin trafiği de "
@@ -1518,14 +2511,17 @@ static void command(int id) {
                                L"Yine de kapatılsın mı?", L"TurkishDPI",
                         MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES)
             break;
-        set_payment_protect(!g_payment_shown);
+        set_payment_protect(!g_payment_shown);   /* shown at once; no pending item, no ticket needed */
         update_controls();
         break;
     case IDM_LOG:       app_open_file(g_log); break;
     case IDM_INI:       app_open_file(g_ini); break;
     case IDM_GITHUB:    app_open_url(TURKISHDPI_URL); break;
     case IDM_EXIT:      app_exit(); break;
-    case IDM_UPDATE:    app_open_url(TURKISHDPI_RELEASES_URL); break;
+    /* only for files the user has to replace by hand (wrong WinDivert
+     * files); updates themselves never open a browser */
+    case IDM_DOWNLOAD_PAGE: app_open_url(TURKISHDPI_RELEASES_URL); break;
+    case IDM_CHECK_UPDATE:  ui_post(CMD_UPDATE_CHECK, UPD_CHECK_USER); break;   /* only checks */
     case IDM_PROXY:
         if (MessageBoxW(g_wnd, L"Windows'un proxy ayarı bu bilgisayarda artık çalışmayan bir programı "
                                L"gösteriyor (eski bir DPI/proxy aracı). Bu yüzden bazı programlar internete "
@@ -1556,7 +2552,7 @@ static void command(int id) {
         break;
     case IDM_SHOW:      ui_show(); break;
     case IDM_PAUSE:     post_pause_or_resume(g_menu_resume); break;
-    case IDM_RESCAN:    post_cmd(CMD_RESCAN, 0); break;
+    case IDM_RESCAN:    ui_post(CMD_RESCAN, 0); break;
     }
 }
 
@@ -1566,8 +2562,10 @@ static void load_logo(void) {
     g_logo = (HICON)LoadImageW(g_inst, MAKEINTRESOURCEW(1), IMAGE_ICON, S(24), S(24), 0);
 }
 
-static void apply_dpi(UINT dpi) {
-    g_scale = g_force_scale > 0 ? g_force_scale : dpi / 96.0f;
+/* g_scale decides every size, font and position: set it in one place */
+static void apply_scale(float sc) {
+    g_scale = sc;
+    g_shown_valid = 0;   /* the controls are re-laid out below: apply the view again */
     fonts_create();
     load_logo();
     layout();
@@ -1575,6 +2573,7 @@ static void apply_dpi(UINT dpi) {
 
 static UINT window_dpi(HWND h) {
     typedef UINT (WINAPI *dpi_fn)(HWND);
+    if (g_sim_dpi) return g_sim_dpi;
     dpi_fn f = (dpi_fn)(void *)GetProcAddress(GetModuleHandleW(L"user32.dll"), "GetDpiForWindow");
     if (f) return f(h);
     {
@@ -1585,18 +2584,164 @@ static UINT window_dpi(HWND h) {
     }
 }
 
-static void fit_window(void) {
+/* --- begin pure helpers (tests extract this block; no Win32 calls) --- */
+/*
+ * The window is a fixed BASE_W x BASE_H client area times the scale. On a
+ * small screen or a high DPI setting (1366x768 at 150 %) that is taller than
+ * the work area, so the scale is lowered until frame + client fit; below
+ * 0.01 steps it is rounded down so that rounding in S() never overshoots. A
+ * scale that already fits is returned unchanged.
+ */
+static float fit_scale_for(float want, int work_w, int work_h, int frame_w, int frame_h) {
+    float mw = (float)(work_w - frame_w) / BASE_W;
+    float mh = (float)(work_h - frame_h) / BASE_H;
+    float s = want;
+    if (mw < s) s = mw;
+    if (mh < s) s = mh;
+    if (s >= want) return want;
+    s = floorf(s * 100.0f) / 100.0f;
+    return s < 0.5f ? 0.5f : s;
+}
+
+/* Can the user still grab the window? The caption strip (cap_h high) of a
+ * window at (left, top) of width w must overlap this work area by at least
+ * 100 px (or its whole width) horizontally and 10 px vertically. A window
+ * dragged half off a screen edge passes; one whose monitor was unplugged does
+ * not. */
+static int caption_reachable_in(int left, int top, int w, int cap_h, int wl, int wt, int wr, int wb) {
+    int ol = left > wl ? left : wl, or_ = left + w < wr ? left + w : wr;
+    int ot = top > wt ? top : wt, ob = top + cap_h < wb ? top + cap_h : wb;
+    int need = w < 100 ? w : 100;
+    return or_ - ol >= need && ob - ot >= (cap_h < 10 ? cap_h : 10);
+}
+
+/* Position of a window of this size on one axis, kept inside [lo, hi];
+ * if it is larger than the range, its start edge wins. */
+static int fit_axis(int pos, int size, int lo, int hi) {
+    if (pos + size > hi) pos = hi - size;
+    if (pos < lo) pos = lo;
+    return pos;
+}
+/* --- end pure helpers --- */
+
+/* work area of the monitor nearest to r (the primary one if that cannot be asked) */
+static RECT work_area_near(const RECT *r) {
+    RECT wa = { 0, 0, g_force_wa_w, g_force_wa_h };
+    HMONITOR m;
+    MONITORINFO mi;
+    if (g_force_wa_w > 0) return wa;               /* --ui-preview --workarea WxH */
+    m = MonitorFromRect(r, MONITOR_DEFAULTTONEAREST);
+    ZeroMemory(&mi, sizeof(mi));
+    mi.cbSize = sizeof(mi);
+    if (m && GetMonitorInfoW(m, &mi)) return mi.rcWork;
+    SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
+    return wa;
+}
+
+typedef struct { int left, top, w, cap_h, ok; } reach_t;
+
+static BOOL CALLBACK reach_cb(HMONITOR m, HDC dc, LPRECT r, LPARAM lp) {
+    reach_t *q = (reach_t *)lp;
+    MONITORINFO mi;
+    (void)dc; (void)r;
+    ZeroMemory(&mi, sizeof(mi));
+    mi.cbSize = sizeof(mi);
+    if (GetMonitorInfoW(m, &mi) &&
+        caption_reachable_in(q->left, q->top, q->w, q->cap_h, mi.rcWork.left, mi.rcWork.top,
+                             mi.rcWork.right, mi.rcWork.bottom))
+        q->ok = 1;
+    return TRUE;
+}
+
+/* Is the caption of a window at (x, y) of width w on some work area? */
+static int window_reachable(int x, int y, int w) {
+    reach_t q;
+    q.left = x; q.top = y; q.w = w; q.cap_h = S(24); q.ok = 0;
+    if (g_force_wa_w > 0)
+        return caption_reachable_in(x, y, w, q.cap_h, 0, 0, g_force_wa_w, g_force_wa_h);
+    EnumDisplayMonitors(NULL, NULL, reach_cb, (LPARAM)&q);
+    return q.ok;
+}
+
+/* non-client size of the window at this DPI */
+static void frame_size(UINT dpi, int *fw, int *fh) {
     typedef BOOL (WINAPI *adj_fn)(LPRECT, DWORD, BOOL, DWORD, UINT);
-    RECT r = { 0, 0, S(BASE_W), S(BASE_H) };
+    RECT r = { 0, 0, BASE_W, BASE_H };
     DWORD style = (DWORD)GetWindowLongW(g_wnd, GWL_STYLE);
     /* per-monitor DPI: the frame must be sized for this window's DPI,
      * not the system DPI (Windows 10 1607+; older systems fall back) */
     adj_fn adj = (adj_fn)(void *)GetProcAddress(GetModuleHandleW(L"user32.dll"),
                                                 "AdjustWindowRectExForDpi");
-    if (!adj || !adj(&r, style, FALSE, 0, window_dpi(g_wnd)))
-        AdjustWindowRect(&r, style, FALSE);
-    SetWindowPos(g_wnd, NULL, 0, 0, r.right - r.left, r.bottom - r.top,
-                 SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+    if (!adj || !adj(&r, style, FALSE, 0, dpi)) AdjustWindowRect(&r, style, FALSE);
+    *fw = (r.right - r.left) - BASE_W;
+    *fh = (r.bottom - r.top) - BASE_H;
+}
+
+/*
+ * Sizes the window for its DPI (dpi 0: ask the window) and lowers the scale
+ * if the work area of its monitor is too small; the scale is worked out anew
+ * every time, so it also goes back up on a bigger screen. The window is moved
+ * only when it has to be:
+ *   - center: first placement (middle of the work area), or
+ *   - its caption is on no work area any more, or
+ *   - it no longer fits the monitor it is on: it is not inside the work area
+ *     now and either its size changed since the last fit (new DPI / scale),
+ *     or the work area changed (resolution lowered, taskbar grew) while it
+ *     was inside at the last fit and the user did not just move it: the
+ *     whole window is pulled inside.
+ * A window the user placed partly off-screen, or dropped across two monitors
+ * of the same DPI (user_move: WM_EXITSIZEMOVE), stays where it is, also when
+ * it is hidden and shown again or the work area changes (taskbar auto-hide).
+ * Called at creation, on DPI change, after a move, on display / work area
+ * changes, when restored from minimized and when shown. The preview's
+ * screenshot mode keeps its exact scale unless --workarea asks for the clamp.
+ */
+static float g_fit_scale;            /* the scale of the last fit */
+static int g_fit_inside;             /* the window was inside its work area after the last fit */
+static RECT g_fit_wa;                /* the work area of the last fit */
+
+static int rect_inside(int x, int y, int w, int h, const RECT *wa) {
+    return x >= wa->left && y >= wa->top && x + w <= wa->right && y + h <= wa->bottom;
+}
+
+static void refit_window(int center, UINT dpi, int user_move) {
+    RECT wr, wa = { 0, 0, 0, 0 };
+    int fw, fh, w, h, x, y, clamp = !g_preview_shot || g_force_wa_w > 0, resized;
+    float sc;
+    if (!g_wnd || IsIconic(g_wnd)) return;
+    if (!dpi) dpi = window_dpi(g_wnd);
+    GetWindowRect(g_wnd, &wr);
+    frame_size(dpi, &fw, &fh);
+    sc = g_force_scale > 0 ? g_force_scale : dpi / 96.0f;
+    if (clamp) {
+        wa = work_area_near(&wr);
+        sc = fit_scale_for(sc, wa.right - wa.left, wa.bottom - wa.top, fw, fh);
+    }
+    resized = fabsf(sc - g_fit_scale) > 0.0001f;
+    if (fabsf(sc - g_scale) > 0.0001f) apply_scale(sc);
+    w = S(BASE_W) + fw;
+    h = S(BASE_H) + fh;
+    x = wr.left;
+    y = wr.top;
+    if (clamp) {
+        int pull;
+        if (center) {
+            x = wa.left + ((wa.right - wa.left) - w) / 2;
+            y = wa.top + ((wa.bottom - wa.top) - h) / 2;
+        }
+        pull = center || !window_reachable(x, y, w) ||
+               (!rect_inside(x, y, w, h, &wa) &&
+                (resized || (!user_move && g_fit_inside && !EqualRect(&wa, &g_fit_wa))));
+        if (pull) {
+            x = fit_axis(x, w, wa.left, wa.right);
+            y = fit_axis(y, h, wa.top, wa.bottom);
+        }
+        g_fit_inside = rect_inside(x, y, w, h, &wa);
+    }
+    g_fit_scale = sc;
+    g_fit_wa = wa;
+    if (x != wr.left || y != wr.top || w != wr.right - wr.left || h != wr.bottom - wr.top)
+        SetWindowPos(g_wnd, NULL, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
 }
 
 static void dark_titlebar(HWND h) {
@@ -1604,8 +2749,8 @@ static void dark_titlebar(HWND h) {
     HMODULE m = load_system_dll(L"dwmapi.dll");
     if (m) {
         dwm_fn f = (dwm_fn)(void *)GetProcAddress(m, "DwmSetWindowAttribute");
-        BOOL on = TRUE;
-        COLORREF cap = P->bg;
+        BOOL on = !g_hc;                    /* high contrast: the system's own caption */
+        COLORREF cap = g_hc ? (COLORREF)0xFFFFFFFF /* DWMWA_COLOR_DEFAULT */ : P->bg;
         if (f) {
             f(h, 20, &on, sizeof(on));      /* DWMWA_USE_IMMERSIVE_DARK_MODE */
             f(h, 35, &cap, sizeof(cap));    /* DWMWA_CAPTION_COLOR (Win11)   */
@@ -1613,11 +2758,45 @@ static void dark_titlebar(HWND h) {
     }
 }
 
+/* High contrast switched on or off, or system colours changed: new palette,
+ * brushes, caption; everything redrawn and the view applied again. */
+static void theme_changed(void) {
+    if (!palette_refresh()) return;
+    if (g_sunken_brush) DeleteObject(g_sunken_brush);
+    g_sunken_brush = CreateSolidBrush(P->sunken);
+    if (g_wnd) {
+        dark_titlebar(g_wnd);
+        g_shown_valid = 0;
+        apply_view(1);
+        RedrawWindow(g_wnd, NULL, NULL, RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN);
+    }
+}
+
+/*
+ * Button styles. Push buttons are BS_OWNERDRAW. The switches are BS_3STATE
+ * and the page tabs BS_RADIOBUTTON, painted through NM_CUSTOMDRAW (the same
+ * draw_item): a real check box / radio button keeps its check state
+ * (BM_SETCHECK), so UI Automation sees a CheckBox with the Toggle pattern
+ * (On / Off / Indeterminate) and the tabs as RadioButtons with SelectionItem,
+ * MSAA sees "checked", and the control itself raises the state-change event a
+ * screen reader announces. Neither style changes its state by itself (not
+ * AUTO): apply_view sets it from what is shown, a click only posts.
+ * Only the selected tab is a Tab stop and the arrow keys move between the
+ * tabs (btn_proc): an unchecked radio button that gets the focus reports a
+ * click, so Tab must never land on one.
+ */
+static DWORD ctl_style(const ctl_t *c) {
+    if (c->kind == K_TOGGLE) return BS_3STATE;
+    if (c->kind == K_TAB) return BS_RADIOBUTTON;
+    return BS_OWNERDRAW;
+}
+
 static void create_controls(HWND h) {
     for (int i = 0; i < NCTL; i++) {
         RECT r = ctl_rect(&g_ctl[i]);
+        int tabstop = g_ctl[i].kind != K_TAB || g_ctl[i].id - ID_TAB0 == g_page;
         g_ctl[i].hwnd = CreateWindowExW(0, L"BUTTON", L"",
-                                        WS_CHILD | WS_TABSTOP | BS_OWNERDRAW,
+                                        WS_CHILD | (tabstop ? WS_TABSTOP : 0) | ctl_style(&g_ctl[i]),
                                         r.left, r.top, r.right - r.left, r.bottom - r.top,
                                         h, (HMENU)(INT_PTR)g_ctl[i].id, g_inst, NULL);
         g_btn_proc = (WNDPROC)SetWindowLongPtrW(g_ctl[i].hwnd, GWLP_WNDPROC, (LONG_PTR)btn_proc);
@@ -1635,7 +2814,7 @@ static void create_controls(HWND h) {
      * control that precedes it on screen; the label right before the edit
      * also becomes the edit's accessible name */
     {
-        static const int after[A_COUNT] = { ID_POWER, ID_TAB2, ID_RESCAN, 0, ID_TEST, ID_L_GH };
+        static const int after[A_COUNT] = { ID_POWER, ID_TAB2, ID_RESCAN, 0, ID_TEST, ID_L_GH, ID_BANNER };
         for (int i = 0; i < A_COUNT; i++) {
             g_a11y[i] = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | SS_LEFT | SS_NOPREFIX,
                                         0, 0, 10, 10, h, NULL, g_inst, NULL);
@@ -1659,7 +2838,8 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
     case WM_CREATE:
         g_wnd = h;
-        g_scale = g_force_scale > 0 ? g_force_scale : window_dpi(h) / 96.0f;
+        g_scale = g_force_scale > 0 ? g_force_scale : window_dpi(h) / 96.0f;   /* refit_window() clamps it */
+        cmd_done_now();   /* the controller's counter as it is before any click */
         fonts_create();
         load_logo();
         create_controls(h);
@@ -1669,13 +2849,35 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_DPICHANGED: {
         RECT *r = (RECT *)lp;
         if (g_force_scale > 0) return 0;   /* preview pins the scale */
-        apply_dpi(HIWORD(wp));
         SetWindowPos(h, NULL, r->left, r->top, r->right - r->left, r->bottom - r->top,
                      SWP_NOZORDER | SWP_NOACTIVATE);
-        fit_window();
+        if (g_moving) {
+            /* While the user drags the window across monitors, Windows chooses
+             * the rectangle and the cursor keeps it under the pointer: take the
+             * new scale and that rectangle and nothing more (a clamp here would
+             * be undone by the move loop and start a jitter). The fit comes
+             * at WM_EXITSIZEMOVE. */
+            apply_scale(HIWORD(wp) / 96.0f);
+        } else {
+            refit_window(0, HIWORD(wp), 0);   /* scale for the new DPI, inside the new work area */
+        }
         InvalidateRect(h, NULL, FALSE);
         return 0;
     }
+    case WM_ENTERSIZEMOVE:
+        g_moving = 1;
+        return 0;
+    case WM_EXITSIZEMOVE:
+        g_moving = 0;
+        refit_window(0, 0, 1);            /* the scale may go up or down; moved only if it must be */
+        return 0;
+    case WM_DISPLAYCHANGE:
+        if (IsWindowVisible(h) && !g_moving) refit_window(0, 0, 0);   /* hidden / minimized: ui_show / restore */
+        break;
+    case WM_SETTINGCHANGE:
+        if (wp == SPI_SETWORKAREA && IsWindowVisible(h) && !g_moving) refit_window(0, 0, 0);
+        if (wp == SPI_SETHIGHCONTRAST) theme_changed();
+        break;
     case WM_ERASEBKGND:
         return 1;
     case WM_PAINT: {
@@ -1683,6 +2885,7 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         RECT cr;
         HDC dc = BeginPaint(h, &ps), mem;
         HBITMAP bmp, old;
+        CNT(g_cnt_paint);
         GetClientRect(h, &cr);
         mem = CreateCompatibleDC(dc);
         bmp = CreateCompatibleBitmap(dc, cr.right, cr.bottom);
@@ -1704,15 +2907,39 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_DRAWITEM:
         draw_item((const DRAWITEMSTRUCT *)lp);
         return TRUE;
+    case WM_NOTIFY: {
+        /* only from our own switch / tab buttons (WM_NOTIFY is not let
+         * through UIPI; the sender is checked anyway) */
+        const NMHDR *nh = (const NMHDR *)lp;
+        ctl_t *c = nh->code == NM_CUSTOMDRAW ? ctl((int)nh->idFrom) : NULL;
+        if (c && ctl_custom(c) && c->hwnd == nh->hwndFrom) return custom_draw((const NMCUSTOMDRAW *)lp);
+        break;
+    }
+    case WM_SYSCOLORCHANGE:
+    case WM_THEMECHANGED:
+        theme_changed();
+        break;
     case WM_ACTIVATE: {
         /* like a dialog: remember the focused control, restore it (or the
-         * current tab) on activation so the keyboard always has a target */
-        static HWND last;
+         * current tab) on activation so the keyboard always has a target. A
+         * control that was disabled or hidden meanwhile (a banner that went
+         * "Güncelleniyor") cannot take the focus: the tab gets it instead.
+         * Only a visible window that is merely re-activated (Alt+Tab, a
+         * click) gets its last focus back: a window that was hidden or
+         * minimized, or is shown by ui_show (tray, second start - which a
+         * forged WM_TRAY can cause), starts on the selected tab, whose
+         * activation is harmless, never on "Çıkış", "Duraklat" or a switch
+         * (traypolicy.h). */
         if (LOWORD(wp) == WA_INACTIVE) {
             HWND f = GetFocus();
-            if (f && GetParent(f) == h) last = f;
+            if (IsWindowVisible(h) && !IsIconic(h)) {
+                if (f && GetParent(f) == h) g_last_focus = f;
+            } else {
+                g_last_focus = NULL;
+            }
         } else if (!g_preview_shot) {
-            HWND f = last && IsWindowVisible(last) ? last : ctl(ID_TAB0 + g_page)->hwnd;
+            HWND f = g_last_focus && IsWindowVisible(g_last_focus) && IsWindowEnabled(g_last_focus)
+                         ? g_last_focus : ctl(ID_TAB0 + g_page)->hwnd;
             SetFocus(f);
         }
         return 0;
@@ -1723,51 +2950,107 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         return (LRESULT)g_sunken_brush;
     case WM_COMMAND: {
         int id = LOWORD(wp), code = HIWORD(wp);
-        if (id == IDOK) {                  /* Enter (IsDialogMessage) */
+        if (id == IDCANCEL) {              /* Esc (IsDialogMessage) */
+            /* in the site box: back to the tab; anywhere else: the same as the
+             * close button (to the tray). An open menu or message box takes
+             * Esc itself before it gets here. */
+            if (GetFocus() == g_edit) SetFocus(ctl(ID_TAB0 + g_page)->hwnd);
+            else SendMessageW(h, WM_CLOSE, 0, 0);
+        } else if (id == IDOK) {           /* Enter (IsDialogMessage) */
             HWND f = GetFocus();
             int fid = f ? GetDlgCtrlID(f) : 0;
             if (f == g_edit) do_site_test();
-            else if (fid >= ID_TAB0 && fid <= ID_EXIT && GetParent(f) == h) do_click(fid);
-        } else if (id >= ID_TAB0 && id <= ID_EXIT) {
-            if (code == BN_CLICKED || code == BN_DOUBLECLICKED) do_click(id);
+            else if (uictl_known(fid) && GetParent(f) == h) do_click(fid);
+        } else if (uictl_known(id)) {
+            ctl_t *c = ctl(id);
+            if (code == BN_CLICKED || code == BN_DOUBLECLICKED) {
+                /* A switch or tab reports its click from inside one of its own
+                 * messages (mouse up, Space up, BM_CLICK, double click, focus
+                 * on an unchecked tab), which btn_proc runs with an empty
+                 * window region. do_click may open a message box (payment
+                 * switch) - a nested message loop that must not run while the
+                 * switch is invisible and not hit-testable - so it runs later,
+                 * from WM_UI_CLICK, once that message has returned and the
+                 * region is back. One BN_CLICKED = one post = one do_click.
+                 * The owner-drawn buttons are not wrapped: direct. */
+                if (c && ctl_custom(c) && (HWND)lp == c->hwnd) PostMessageW(h, WM_UI_CLICK, (WPARAM)id, lp);
+                else do_click(id);
+            }
         } else if (id >= 1000) {
             command(id);
         }
         return 0;
     }
-    case WM_SIZE:            /* minimize/restore: start or stop the spinner */
+    case WM_UI_CLICK: {
+        /* Posted by WM_COMMAND above, by this thread only. A private WM_APP
+         * message, never registered and never let through UIPI: like
+         * WM_COMMAND, a lower-integrity program cannot post it to this
+         * elevated window, so it adds nothing for an unprivileged sender.
+         * Checked anyway: only a switch or tab id with its own window. */
+        ctl_t *c = ctl((int)wp);
+        if (c && ctl_custom(c) && (HWND)lp == c->hwnd) do_click(c->id);
+        return 0;
+    }
+    case WM_SIZE:            /* minimize/restore: start or stop the spinner, catch up */
         spinner_update();
+        if (wp == SIZE_MINIMIZED) { g_was_min = 1; g_last_focus = NULL; return 0; }
+        if (g_was_min && !g_moving) {
+            /* the DPI or the work area may have changed while minimized (refit
+             * returns at once for an iconic window): refit if they differ from
+             * what the scale was fitted for */
+            g_was_min = 0;
+            refit_window(0, 0, 0);
+        }
+        update_controls();
         return 0;
     case WM_TIMER:
         if (wp == TIMER_TRAY) { tray_add(); tray_update(); return 0; }
+        if (wp == TIMER_PV) { pv_tick(); return 0; }
+        if (wp == TIMER_PEND) {
+            view_t v;
+            view_make(&v);   /* lets answered or expired clicks drop out */
+            update_controls();
+            if (!g_pend_update.on && !g_pend_start.on && !g_pend_auto.on && !g_pend_upd.on) KillTimer(h, TIMER_PEND);
+            return 0;
+        }
         g_anim = (g_anim + 9) % 360;
         InvalidateRect(ctl(ID_POWER)->hwnd, NULL, FALSE);
         return 0;
     case WM_TRAY: {
-        /* WM_TRAY is let through UIPI, so any program could post it: act
-         * only when the pointer really is on our icon, and never open a
-         * second menu while one is showing. */
-        static int in_menu = 0;
-        if (!tray_click_genuine() || in_menu) return 0;
-        if (lp == WM_LBUTTONUP || lp == WM_LBUTTONDBLCLK) ui_toggle();
-        else if (lp == WM_RBUTTONUP || lp == WM_CONTEXTMENU) {
-            in_menu = 1;
-            ui_tray_menu(h);
-            in_menu = 0;
+        /* WM_TRAY is let through UIPI, so any program could post it: what it
+         * can make us do is bounded by tray_decide() (traypolicy.h: our own
+         * window shown, or our own menu at the icon / the pointer, only when
+         * the pointer is on our icon or the notification area has the
+         * keyboard and the anchor is on our icon; never during a menu). */
+        tray_input_t in;
+        if (!tray_facts(wp, lp, &in)) return 0;
+        switch (tray_decide(&in)) {
+        case TRAY_TOGGLE: ui_toggle(); break;
+        case TRAY_SHOW:   ui_show(); break;
+        case TRAY_MENU_AT_CURSOR:
+            tray_menu_at(in.cx, in.cy);
+            break;
+        case TRAY_MENU_AT_ANCHOR:
+            tray_menu_at(in.anchor_x, in.anchor_y);
+            g_tray_key_menu_at = GetTickCount();   /* the gap counts from the menu's end */
+            g_tray_key_menu_valid = 1;
+            break;
         }
         return 0;
     }
     case WM_STATUS:
+        CNT(g_cnt_status);
         tray_update();
-        if (IsWindowVisible(h)) update_controls();
+        update_controls();   /* nothing if hidden, minimized or unchanged */
         spinner_update();
         return 0;
     case WM_UPDATE_DONE:   /* posted by our own controller thread only */
-        if (!g_ui_preview) app_update_done((int)wp);
+        if (!g_ui_preview) app_update_done((int)wp, (int)lp);
         return 0;
     case WM_CLOSE:
         if (g_ui_preview) { DestroyWindow(h); PostQuitMessage(0); return 0; }
         ShowWindow(h, SW_HIDE);
+        g_last_focus = NULL;    /* shown again: starts on the selected tab */
         spinner_update();
         SetProcessWorkingSetSize(GetCurrentProcess(), (SIZE_T)-1, (SIZE_T)-1);
         return 0;
@@ -1781,6 +3064,21 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     return DefWindowProcW(h, msg, wp, lp);
 }
 
+/* A start that cannot show its window must say so: the exe has no console and
+ * nothing else is on screen, so a silent exit looks like a crash. */
+#define UI_FAIL_WINDOW L"TurkishDPI penceresi açılamadı.\n\nBilgisayarı yeniden başlatıp tekrar deneyin."
+static int ui_fail(const wchar_t *why) {
+    if (!g_ui_preview && !g_unattended)
+        MessageBoxW(NULL, why, L"TurkishDPI", MB_OK | MB_ICONERROR | MB_SETFOREGROUND);
+    return 0;
+}
+
+/* --selftest and other unattended runs: nobody can click the box away, so it
+ * is not shown (ui_init still returns 0 and the caller exits). */
+void ui_set_unattended(int on) {
+    g_unattended = on;
+}
+
 int ui_init(HINSTANCE inst) {
     WNDCLASSEXW wc;
     GpStartupInput gi = { 1, NULL, FALSE, TRUE };
@@ -1788,9 +3086,11 @@ int ui_init(HINSTANCE inst) {
 
     g_inst = inst;
     InitCommonControlsEx(&icc);
-    if (!gdiplus_load()) return 0;
-    GdiplusStartup(&g_gdip, &gi, NULL);
+    if (!gdiplus_load() || GdiplusStartup(&g_gdip, &gi, NULL) != 0)
+        return ui_fail(L"TurkishDPI açılamadı: çizim kitaplığı (gdiplus.dll) yüklenemedi.\n\n"
+                       L"Windows'u güncelleyip bilgisayarı yeniden başlatın, sonra tekrar deneyin.");
     dark_menus();
+    palette_refresh();
     g_sunken_brush = CreateSolidBrush(P->sunken);
     for (int i = 0; i < 6; i++)
         g_tray_icons[i] = (HICON)LoadImageW(inst, MAKEINTRESOURCEW(i == 0 ? 1 : 10 + i), IMAGE_ICON,
@@ -1806,27 +3106,18 @@ int ui_init(HINSTANCE inst) {
     wc.hCursor = LoadCursor(NULL, IDC_ARROW);
     /* the preview must not be found by the real app's FindWindowW() */
     wc.lpszClassName = g_ui_preview ? L"TurkishDPI_preview" : L"TurkishDPI_main";
-    if (!RegisterClassExW(&wc)) return 0;
+    if (!RegisterClassExW(&wc)) return ui_fail(UI_FAIL_WINDOW);
 
     g_wnd = CreateWindowExW((g_preview_shot ? WS_EX_TOOLWINDOW : 0) | WS_EX_CONTROLPARENT,
                             wc.lpszClassName,
                             g_ui_preview ? L"TurkishDPI (önizleme)" : L"TurkishDPI",
                             WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN,
                             CW_USEDEFAULT, CW_USEDEFAULT, 100, 100, NULL, NULL, inst, NULL);
-    if (!g_wnd) return 0;
+    if (!g_wnd) return ui_fail(UI_FAIL_WINDOW);
     dark_titlebar(g_wnd);
-    fit_window();
-    if (g_preview_shot) {
+    refit_window(1, 0, 0);   /* size for the DPI, centred in the work area, inside it */
+    if (g_preview_shot)
         SetWindowPos(g_wnd, NULL, -32000, -32000, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
-    } else {
-        /* centre on the work area */
-        RECT wr, wa;
-        GetWindowRect(g_wnd, &wr);
-        SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
-        SetWindowPos(g_wnd, NULL, wa.left + ((wa.right - wa.left) - (wr.right - wr.left)) / 2,
-                     wa.top + ((wa.bottom - wa.top) - (wr.bottom - wr.top)) / 2, 0, 0,
-                     SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
-    }
     if (g_ui_preview) return 1;   /* no tray icon, no UIPI changes */
     g_taskbar_created = RegisterWindowMessageW(L"TaskbarCreated");
     g_show_msg = RegisterWindowMessageW(TURKISHDPI_SHOW_MSG);   /* deliberately not allowed below */
@@ -1851,10 +3142,20 @@ int ui_init(HINSTANCE inst) {
     return 1;
 }
 
+/* Shows the window (tray, second start, menu "aç"). Whatever had the focus
+ * before, it starts on the selected tab (see WM_ACTIVATE): ui_show can be
+ * caused by a forged WM_TRAY. */
 void ui_show(void) {
+    apply_view(1);                       /* texts first: no empty buttons in the first frame */
+    g_last_focus = NULL;
+    if (!IsIconic(g_wnd)) refit_window(0, 0, 0);
     ShowWindow(g_wnd, SW_SHOW);
-    if (IsIconic(g_wnd)) ShowWindow(g_wnd, SW_RESTORE);
+    if (IsIconic(g_wnd)) {
+        ShowWindow(g_wnd, SW_RESTORE);
+        refit_window(0, 0, 0);
+    }
     SetForegroundWindow(g_wnd);
+    if (GetForegroundWindow() == g_wnd) SetFocus(ctl(ID_TAB0 + g_page)->hwnd);   /* already active: no WM_ACTIVATE */
     PostMessageW(g_wnd, WM_STATUS, 0, 0);
 }
 
@@ -1873,12 +3174,66 @@ HWND ui_hwnd(void) {
     return g_wnd;
 }
 
+int ui_window_in_use(void) {
+    HWND w = g_wnd;
+    return w && IsWindowVisible(w) && !IsIconic(w) && GetForegroundWindow() == w;
+}
+
+void ui_restore_after_update(int show) {
+    if (g_ui_preview || !g_wnd) return;
+    g_tray_tries = 0;
+    tray_add();
+    tray_update();
+    if (show) ui_show();      /* the user had the window open for the click */
+}
+
 /* ---------- --ui-preview ---------- */
 /* Developer tool: shows the window with mock state so the design can be
  * reviewed and screenshotted without administrator rights. Nothing here
  * touches the data folder, the registry, the network, the engine or the
  * tray; every action is stopped by the gates in do_click(), do_site_test()
- * and command(). */
+ * and command().
+ *
+ *   TurkishDPI.exe --ui-preview <scenario> [options]
+ *     --scale F            pin the scale (0.5 .. 4)
+ *     --page status|details|settings
+ *     --shot out.bmp       render off-screen, write the client area, exit
+ *     --focus N / --press N  draw control N as focused / pressed
+ *     --workarea WxH       pretend the monitor's work area is W x H (tests the
+ *                          fit and clamp of the window, also with --shot)
+ *     --pv-answer MS       the mock controller (see pv_tick) finishes a queued
+ *                          command after MS ms (default 600; -1: never, so the
+ *                          counter never moves); --pv-first MS: the first one
+ *                          takes MS instead; --pv-fail: finished but without
+ *                          effect (a failed toggle)
+ *     --churn N out.txt [--churn-hidden]
+ *                          N status refreshes with only the engine counters
+ *                          changing; writes how many control updates, paints
+ *                          and tray calls they cost (what an idle minute costs)
+ *     --sim-dpi-move out.txt  scripted WM_ENTERSIZEMOVE / WM_DPICHANGED /
+ *                          WM_EXITSIZEMOVE / WM_DISPLAYCHANGE / minimize /
+ *                          show sequence (use with --workarea); rects to out.txt
+ *     --sim-focus out.txt  focus restore with a banner disabled while inactive
+ *     --hc black|white|system  force the high-contrast palette (fixed tables or
+ *                          GetSysColor); the user's theme is not touched
+ *     --sim-hc prefix      capture normal, then high contrast switched on live,
+ *                          then off again: prefix-0/-1/-2.bmp (with --hc colours)
+ *     --sim-keys K,K out.txt  key presses through IsDialogMessage (TAB STAB SPACE
+ *                          ENTER ESC LEFT RIGHT UP DOWN, P0-P2 page jumps), focus log
+ *     --sim-pend out.txt   the pending feedback against the mock controller:
+ *                          never answered, answered, failed, two clicks, repeat,
+ *                          dropped, merged rescan
+ *     --sim-paygate out.txt  the payment switch clicked (mouse, BM_CLICK) with a modal
+ *                          confirmation box open: region, hit test, repaint
+ *     --sim-menu out.txt   the tray menu opened from the preview, keys typed into
+ *                          it (letters must do nothing; arrows + Enter work)
+ *     --sim-unthemed       visual styles off for the preview process only (the
+ *                          common controls draw as on Windows 7 Classic / HC)
+ *     --pv-drop            the mock controller drops every post (ticket 0)
+ *     --pv-ticket0 N       first ticket N+1, cmd_done N (try 4294967294: wrap)
+ * Sim outputs are UTF-8.
+ * Nothing but --shot and the sims exits by itself; the other windows run until
+ * closed. The real app never reads any of this. */
 static void preview_action(const wchar_t *what) {
     EnterCriticalSection(&g_lock);
     _snwprintf(g_ui.site_result, 159, L"Önizleme: \"%ls\" çalıştırılmadı.", what);
@@ -1988,6 +3343,14 @@ static int preview_fill(const char *name) {
         g_ui.st_packets = 0;
         pv_state(ST_ERROR, L"Sürücü başlatılamadı (1275)",
                  L"Sürücü bir güvenlik yazılımı tarafından engellendi (ör. Kaspersky).");
+    } else if (!strcmp(name, "error-engine")) {
+        /* an app-defined start error (ENGINE_ERR_IMAGE): no retry offered */
+        pv_targets(3, t3, unk, NULL);
+        g_ui.preset = -1; g_ui.app_err = 2;
+        g_ui.st_packets = 0;
+        pv_state(ST_ERROR, L"Motor başlatılamadı",
+                 L"Motor başlatılmadı: başlatılan dosya çalışan TurkishDPI.exe değildi (güvenlik "
+                 L"denetimi). TurkishDPI'ı kapatıp yeniden açın.");
     } else if (!strcmp(name, "error-noprofile")) {
         pv_targets(3, t3, none, NULL);
         g_ui.preset = -1;
@@ -2000,7 +3363,26 @@ static int preview_fill(const char *name) {
         g_ui.update_state = 1;
     } else if (!strcmp(name, "banner-update-failed")) {
         wcscpy(g_ui.update_tag, L"v2.0.2");
-        g_ui.update_state = 2;
+        g_ui.update_state = UPD_UI_FAILED;
+        wcscpy(g_ui.update_why, L"Güncelleme indirilemedi");
+    } else if (!strcmp(name, "banner-update-rolledback")) {
+        wcscpy(g_ui.update_tag, L"v2.1.1");
+        g_ui.update_state = UPD_UI_FAILED;
+        wcscpy(g_ui.update_why, L"v2.1.1 açılmadı; eski sürüme dönüldü");
+    } else if (!strcmp(name, "banner-update-staged")) {
+        wcscpy(g_ui.update_tag, L"v2.1.1");
+        g_ui.update_state = UPD_UI_STAGED;
+    } else if (!strcmp(name, "banner-update-checking")) {
+        wcscpy(g_ui.update_tag, L"-");
+        g_ui.update_state = UPD_UI_BUSY;
+    } else if (!strcmp(name, "updated")) {
+        /* after an automatic update: the settings line says so */
+        wcscpy(g_ui.updated_from, L"2.0.2");
+        g_ui.update_checked = 1796220000;   /* 2026-12-02 (a fixed time: reproducible shots) */
+    } else if (!strcmp(name, "autoupdate-off")) {
+        g_auto_update = 0;
+        wcscpy(g_ui.update_tag, L"v2.1.1");
+        g_ui.update_state = UPD_UI_OFFER;
     } else if (!strcmp(name, "banner-proxy")) {
         g_ui.proxy_broken = 1;
     } else if (!strcmp(name, "banner-rival")) {
@@ -2014,6 +3396,16 @@ static int preview_fill(const char *name) {
         pv_state(ST_ACTIVE, L"Koruma aktif", L"Superonline (-9)");
     } else if (!strcmp(name, "payment-off")) {
         g_payment_shown = 0;
+    } else if (!strcmp(name, "conflict")) {
+        /* quiet start held by a conflicting service: the texts app.c sets
+         * (CONFLICT_STATUS / CONFLICT_DETAIL) while its question is open */
+        pv_targets(3, t3, unk, NULL);
+        g_ui.preset = -1;
+        g_ui.st_packets = 0;
+        g_ui.scan_total = 0;
+        pv_state(ST_STARTING, L"Çakışan hizmet bulundu", L"Açılan soruyu yanıtlayın; koruma ondan sonra başlar");
+    } else if (!strcmp(name, "autostart-unknown")) {
+        g_ui.autostart = -1;   /* the controller has not asked Task Scheduler yet */
     } else {
         return 0;
     }
@@ -2072,11 +3464,621 @@ static int preview_capture(HWND h, const char *path) {
     return ok;
 }
 
-/* TurkishDPI.exe --ui-preview <scenario> [--scale F] [--page P] [--shot out.bmp]
- * Exit codes: 0 ok, 2 bad arguments/scenario, 3 window failed, 4 capture failed. */
+/* ---- mock controller: what the real controller thread does for the clicks that
+ * are answered later (commands popped in order, an effect, cmd_done bumped) ---- */
+static int g_pv_answer = 600, g_pv_first = -2, g_pv_fail, g_pv_drop;
+typedef struct { LONG cmd, arg; DWORD at; unsigned ticket; } pv_cmd_t;
+static pv_cmd_t g_pv_q[16];
+static int g_pv_n, g_pv_done_n;
+static DWORD g_pv_last;
+static unsigned g_pv_ticket;   /* the last ticket issued; --pv-ticket0 starts it near the wrap */
+
+/* Issues tickets the way the controller's queue does: 0 when dropped (full
+ * queue, or --pv-drop), +1 per queued entry (0 is skipped on wrap), and a
+ * rescan merged into a rescan that is still queued gets that entry's ticket. */
+static unsigned pv_post(LONG cmd, LONG arg) {
+    if (g_pv_drop || g_pv_n >= 16) return 0;
+    if (cmd == CMD_RESCAN && g_pv_n > 0 && g_pv_q[g_pv_n - 1].cmd == CMD_RESCAN)
+        return g_pv_q[g_pv_n - 1].ticket;
+    if (++g_pv_ticket == 0) g_pv_ticket = 1;
+    g_pv_q[g_pv_n].cmd = cmd;
+    g_pv_q[g_pv_n].arg = arg;
+    g_pv_q[g_pv_n].at = GetTickCount();
+    g_pv_q[g_pv_n].ticket = g_pv_ticket;
+    g_pv_n++;
+    return g_pv_ticket;
+}
+
+static void pv_tick(void) {
+    DWORD now = GetTickCount(), from;
+    int need = g_pv_done_n == 0 && g_pv_first != -2 ? g_pv_first : g_pv_answer;
+    pv_cmd_t c;
+    if (need < 0 || g_pv_n == 0) return;
+    from = g_pv_q[0].at > g_pv_last ? g_pv_q[0].at : g_pv_last;
+    if ((int)(now - from) < need) return;
+    c = g_pv_q[0];
+    memmove(&g_pv_q[0], &g_pv_q[1], sizeof(g_pv_q[0]) * (size_t)(--g_pv_n));
+    g_pv_last = now;
+    g_pv_done_n++;
+    if (!g_pv_fail) {
+        if (c.cmd == CMD_AUTO) g_auto = 1;
+        else if (c.cmd == CMD_SELECT) g_auto = 0;
+    }
+    EnterCriticalSection(&g_lock);
+    if (!g_pv_fail) {
+        if (c.cmd == CMD_AUTOSTART) g_ui.autostart = c.arg != 0;
+        else if (c.cmd == CMD_UPDATE || c.cmd == CMD_UPDATE_CHECK) g_ui.update_state = UPD_UI_BUSY;
+        else if (c.cmd == CMD_AUTOUPDATE) g_auto_update = c.arg != 0;
+    } else if (c.cmd == CMD_UPDATE || c.cmd == CMD_UPDATE_CHECK) {
+        g_ui.update_state = UPD_UI_FAILED;
+        wcscpy(g_ui.update_why, L"Güncelleme indirilemedi");
+    }
+    g_ui.cmd_done = c.ticket;      /* finished, effects written first */
+    LeaveCriticalSection(&g_lock);
+    ui_refresh();
+}
+
+/* --churn N: what does an idle minute cost? Sends N status refreshes the way
+ * the controller does (the engine counters change, nothing shown changes
+ * except them), lets every paint run, writes the counters to <out>. With
+ * "hidden" the window is hidden first (tray only). */
+static void pump(void) {
+    MSG m;
+    while (PeekMessageW(&m, NULL, 0, 0, PM_REMOVE)) {
+        TranslateMessage(&m);
+        DispatchMessageW(&m);
+    }
+}
+
+static int preview_churn(int n, int hidden, const char *out) {
+    FILE *f;
+    ShowWindow(g_wnd, SW_SHOWNOACTIVATE);
+    pump();
+    if (hidden) ShowWindow(g_wnd, SW_HIDE);
+    pump();
+    g_cnt_status = g_cnt_ctl = g_cnt_paint = g_cnt_item = g_cnt_a11y = g_cnt_tray = 0;
+    for (int i = 0; i < n; i++) {
+        EnterCriticalSection(&g_lock);
+        g_ui.st_packets += 7;
+        g_ui.st_https += 1;
+        LeaveCriticalSection(&g_lock);
+        ui_refresh();
+        pump();
+    }
+    f = fopen(out, "wb");
+    if (!f) return 4;
+    fprintf(f, "refreshes=%d status_msgs=%lu update_controls=%lu a11y_update=%lu parent_paints=%lu "
+               "button_draws=%lu tray_modify=%lu\n",
+            n, g_cnt_status, g_cnt_ctl, g_cnt_a11y, g_cnt_paint, g_cnt_item, g_cnt_tray);
+    return fclose(f) == 0 ? 0 : 4;
+}
+
+static void sim_rect(FILE *f, const char *tag) {
+    RECT r;
+    GetWindowRect(g_wnd, &r);
+    fprintf(f, "%-44s rect %5ld,%-5ld %4ldx%-4ld scale %.2f\n", tag, r.left, r.top, r.right - r.left,
+            r.bottom - r.top, g_scale);
+}
+
+/* --sim-dpi-move: the messages a drag from a 96-dpi monitor to a 144-dpi one
+ * produces, in the order Windows sends them, then what the other fit triggers
+ * do. Run with --workarea; the "monitor" has that work area and g_sim_dpi. */
+static int preview_sim_dpi(const char *out) {
+    FILE *f = fopen(out, "wb");
+    RECT sug;
+    int fw, fh, w, h;
+    if (!f) return 4;
+    ui_show();
+    pump();
+    sim_rect(f, "start (96 dpi)");
+    SendMessageW(g_wnd, WM_ENTERSIZEMOVE, 0, 0);
+    g_sim_dpi = 144;
+    frame_size(144, &fw, &fh);
+    w = 600 + fw;
+    h = 780 + fh;
+    sug.left = g_force_wa_w - 150;      /* half off the right edge, where the cursor put it */
+    sug.top = 300;
+    sug.right = sug.left + w;
+    sug.bottom = sug.top + h;
+    fprintf(f, "suggested by Windows (144 dpi)               rect %5ld,%-5ld %4ldx%-4ld\n", sug.left, sug.top,
+            sug.right - sug.left, sug.bottom - sug.top);
+    SendMessageW(g_wnd, WM_DPICHANGED, MAKEWPARAM(144, 144), (LPARAM)&sug);
+    pump();
+    sim_rect(f, "during the drag, after WM_DPICHANGED");
+    SendMessageW(g_wnd, WM_EXITSIZEMOVE, 0, 0);
+    pump();
+    sim_rect(f, "after WM_EXITSIZEMOVE (fit, clamp)");
+    g_force_wa_w = 1920;
+    g_force_wa_h = 1080;
+    SendMessageW(g_wnd, WM_DISPLAYCHANGE, 0, 0);
+    pump();
+    sim_rect(f, "work area 1920x1080 (scale goes up)");
+    SetWindowPos(g_wnd, NULL, 1750, 300, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    ShowWindow(g_wnd, SW_HIDE);
+    pump();
+    ui_show();
+    pump();
+    sim_rect(f, "placed half off-screen, hidden, shown");
+    SetWindowPos(g_wnd, NULL, 5000, 300, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    ShowWindow(g_wnd, SW_HIDE);
+    pump();
+    ui_show();
+    pump();
+    sim_rect(f, "caption on no screen, hidden, shown");
+    ShowWindow(g_wnd, SW_MINIMIZE);
+    pump();
+    g_force_wa_w = 1366;
+    g_force_wa_h = 708;
+    ShowWindow(g_wnd, SW_RESTORE);
+    pump();
+    sim_rect(f, "work area 1366x708 while minimized, restored");
+    /* the user drops the window half across the right edge (onto a second
+     * monitor of the same DPI): it stays where it was dropped */
+    g_force_wa_w = 1920;
+    g_force_wa_h = 1080;
+    SendMessageW(g_wnd, WM_DISPLAYCHANGE, 0, 0);
+    pump();
+    sim_rect(f, "work area 1920x1080");
+    SendMessageW(g_wnd, WM_ENTERSIZEMOVE, 0, 0);
+    SetWindowPos(g_wnd, NULL, 1700, 200, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    SendMessageW(g_wnd, WM_EXITSIZEMOVE, 0, 0);
+    pump();
+    sim_rect(f, "dropped across the edge, same dpi (stays)");
+    g_force_wa_h = 1040;                /* taskbar shown again (auto-hide) */
+    SendMessageW(g_wnd, WM_SETTINGCHANGE, SPI_SETWORKAREA, 0);
+    pump();
+    sim_rect(f, "work area 1920x1040, was not inside (stays)");
+    SendMessageW(g_wnd, WM_ENTERSIZEMOVE, 0, 0);
+    SetWindowPos(g_wnd, NULL, 600, 1040 - 20 - (S(BASE_H) + 60), 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    SendMessageW(g_wnd, WM_EXITSIZEMOVE, 0, 0);
+    pump();
+    sim_rect(f, "moved fully inside near the bottom");
+    g_force_wa_h = 960;                 /* the taskbar grows: the window no longer fits */
+    SendMessageW(g_wnd, WM_SETTINGCHANGE, SPI_SETWORKAREA, 0);
+    pump();
+    sim_rect(f, "work area 1920x960, was inside (pulled in)");
+    return fclose(f) == 0 ? 0 : 4;
+}
+
+/* The sim outputs are UTF-8: fprintf("%ls") converts through the C locale,
+ * which cuts every non-ASCII character. */
+static const char *u8(const wchar_t *w, char *buf, int n) {
+    if (WideCharToMultiByte(CP_UTF8, 0, w, -1, buf, n, NULL, NULL) <= 0) buf[0] = 0;
+    buf[n - 1] = 0;
+    return buf;
+}
+
+/* --sim-focus: the focus was on the update banner when the window went
+ * inactive; the click that took its action away came meanwhile (the banner
+ * button is hidden now, the notice is painted); the window is activated
+ * again. */
+static int preview_sim_focus(const char *out) {
+    FILE *f = fopen(out, "wb");
+    wchar_t t[200];
+    char a[600];
+    HWND fh;
+    if (!f) return 4;
+    ui_show();
+    pump();
+    SetFocus(ctl(ID_BANNER)->hwnd);
+    fh = GetFocus();
+    GetWindowTextW(fh, t, 200);
+    fprintf(f, "focus before: '%s' enabled=%d\n", u8(t, a, 600), IsWindowEnabled(fh) != 0);
+    SendMessageW(g_wnd, WM_ACTIVATE, WA_INACTIVE, 0);
+    SetFocus(NULL);
+    do_click(ID_BANNER);
+    pump();
+    SetFocus(NULL);                       /* inactive window: nothing has the focus */
+    fprintf(f, "banner now enabled=%d visible=%d, focus=%p\n", IsWindowEnabled(ctl(ID_BANNER)->hwnd) != 0,
+            IsWindowVisible(ctl(ID_BANNER)->hwnd) != 0, (void *)GetFocus());
+    GetWindowTextW(g_a11y[A_BANNER], t, 200);
+    fprintf(f, "notice text for screen readers: '%s'\n", u8(t, a, 600));
+    SendMessageW(g_wnd, WM_ACTIVATE, WA_ACTIVE, 0);
+    fh = GetFocus();
+    t[0] = 0;
+    if (fh) GetWindowTextW(fh, t, 200);
+    fprintf(f, "focus after activation: %p '%s'\n", (void *)fh, u8(t, a, 600));
+    fprintf(f, "announcements: %lu asked, %lu raised to a listening client, last '%s'\n", g_cnt_say, g_cnt_raised,
+            u8(g_last_said, a, 600));
+    {
+        BOOL reader = FALSE;
+        SystemParametersInfoW(SPI_GETSCREENREADER, 0, &reader, 0);
+        fprintf(f, "screen reader flag=%d, uiautomationcore.dll loaded=%d, oleaut32.dll loaded=%d\n", reader != 0,
+                GetModuleHandleW(L"uiautomationcore.dll") != NULL, GetModuleHandleW(L"oleaut32.dll") != NULL);
+    }
+    /* the focus rule (traypolicy.h): re-activation keeps the last focus, a
+     * window shown by ui_show (tray, second start) or after being hidden
+     * starts on the selected tab */
+    {
+        static const struct { const char *how; int hide; } cases[] = {
+            { "re-activated (Alt+Tab)", 0 }, { "hidden, then ui_show", 1 }, { "visible, ui_show (tray)", 2 },
+        };
+        for (int i = 0; i < 3; i++) {
+            SetFocus(ctl(ID_POWER)->hwnd);   /* "Duraklat" */
+            SendMessageW(g_wnd, WM_ACTIVATE, WA_INACTIVE, 0);
+            if (cases[i].hide == 1) ShowWindow(g_wnd, SW_HIDE);
+            SetFocus(NULL);
+            if (cases[i].hide == 0) SendMessageW(g_wnd, WM_ACTIVATE, WA_ACTIVE, 0);
+            else { ui_show(); SendMessageW(g_wnd, WM_ACTIVATE, WA_ACTIVE, 0); }
+            pump();
+            fh = GetFocus();
+            t[0] = 0;
+            if (fh) GetWindowTextW(fh, t, 200);
+            fprintf(f, "focus on 'Duraklat', %-24s -> '%s'\n", cases[i].how, u8(t, a, 600));
+        }
+    }
+    return fclose(f) == 0 ? 0 : 4;
+}
+
+/* message pump that routes keys like the real loop (IsDialogMessage) */
+static void pump_dlg(void) {
+    MSG m;
+    while (PeekMessageW(&m, NULL, 0, 0, PM_REMOVE)) {
+        if (!g_wnd || !IsDialogMessageW(g_wnd, &m)) {
+            TranslateMessage(&m);
+            DispatchMessageW(&m);
+        }
+    }
+}
+
+static void sim_wait(DWORD ms) {
+    DWORD t0 = GetTickCount();
+    while (GetTickCount() - t0 < ms) {
+        MsgWaitForMultipleObjects(0, NULL, FALSE, 20, QS_ALLINPUT);
+        pump_dlg();
+    }
+}
+
+/* one line: which control has the focus and what the controls say */
+static void sim_focus_line(FILE *f, const char *key) {
+    HWND fh = GetFocus();
+    wchar_t t[200], cls[32];
+    char a[600];
+    int id = fh ? GetDlgCtrlID(fh) : 0;
+    t[0] = cls[0] = 0;
+    if (fh) { GetWindowTextW(fh, t, 200); GetClassNameW(fh, cls, 32); }
+    if (fh == g_edit) wcscpy(t, L"(site box)");
+    fprintf(f, "%-6s page=%d focus id=%-4d %-7s visible=%d check=%d '%s'\n", key, g_page, id,
+            cls[0] == L'B' ? "button" : cls[0] == L'E' ? "edit" : cls[0] ? "other" : "none",
+            fh ? IsWindowVisible(fh) != 0 : 0, fh && cls[0] == L'B' ? (int)SendMessageW(fh, BM_GETCHECK, 0, 0) : -1,
+            u8(t, a, 600));
+}
+
+/* --sim-keys K1,K2,... out.txt: presses keys in the window the way the user
+ * would (WM_KEYDOWN / WM_KEYUP to the focused control, through
+ * IsDialogMessage; Shift via the thread's keyboard state) and logs where the
+ * focus is after each. Keys: TAB STAB SPACE ENTER ESC LEFT RIGHT UP DOWN, or
+ * a page jump P0/P1/P2 (no key: show_page, for walking each page). */
+static int preview_sim_keys(const char *keys, const char *out) {
+    FILE *f = fopen(out, "wb");
+    char list[1000], *k, *next;
+    if (!f) return 4;
+    ui_show();
+    pump_dlg();
+    SetFocus(ctl(ID_TAB0 + g_page)->hwnd);
+    pump_dlg();
+    sim_focus_line(f, "start");
+    _snprintf(list, 999, "%s", keys);
+    list[999] = 0;
+    for (k = list; k && *k; k = next) {
+        UINT vk = 0;
+        int shift = 0, rep = 0;
+        BYTE ks[256];
+        HWND to;
+        wchar_t before[160];
+        next = strchr(k, ',');
+        if (next) *next++ = 0;
+        if (!strcmp(k, "HOVER")) {
+            /* 30 mouse moves over the focused control: what do they cost? */
+            HWND fc = GetFocus();
+            unsigned long p0 = g_cnt_paint, i0 = g_cnt_item;
+            for (int m = 0; m < 30 && fc; m++) {
+                PostMessageW(fc, WM_MOUSEMOVE, 0, MAKELPARAM(10 + m, 10));
+                pump_dlg();
+            }
+            UpdateWindow(g_wnd);
+            fprintf(f, "%-6s parent paints %lu, control draws %lu\n", k, g_cnt_paint - p0, g_cnt_item - i0);
+            continue;
+        }
+        if (k[0] == 'P' && k[1] >= '0' && k[1] <= '2') {
+            show_page(k[1] - '0');
+            SetFocus(ctl(ID_TAB0 + g_page)->hwnd);
+            pump_dlg();
+            sim_focus_line(f, k);
+            continue;
+        }
+        if (!strcmp(k, "TAB")) vk = VK_TAB;
+        else if (!strcmp(k, "STAB")) { vk = VK_TAB; shift = 1; }
+        else if (!strcmp(k, "SPACE")) vk = VK_SPACE;
+        else if (!strcmp(k, "ENTER")) vk = VK_RETURN;
+        else if (!strcmp(k, "ESC")) vk = VK_ESCAPE;
+        else if (!strcmp(k, "LEFT")) vk = VK_LEFT;
+        else if (!strcmp(k, "RIGHT")) vk = VK_RIGHT;
+        else if (!strcmp(k, "UP")) vk = VK_UP;
+        else if (!strcmp(k, "DOWN")) vk = VK_DOWN;
+        else if (!strcmp(k, "RENTER")) { vk = VK_RETURN; rep = 1; }   /* auto-repeat only: the key went */
+        else if (!strcmp(k, "RSPACE")) { vk = VK_SPACE; rep = 1; }    /* down in another program */
+        else { fclose(f); return 2; }
+        GetKeyboardState(ks);
+        ks[VK_SHIFT] = shift ? 0x80 : 0;
+        SetKeyboardState(ks);
+        to = GetFocus() ? GetFocus() : g_wnd;
+        EnterCriticalSection(&g_lock);
+        _snwprintf(before, 159, L"%ls", g_ui.site_result);
+        LeaveCriticalSection(&g_lock);
+        before[159] = 0;
+        if (rep) {
+            /* three repeats (lParam bit 30 set), then the key-up */
+            for (int r = 0; r < 3; r++) {
+                PostMessageW(to, WM_KEYDOWN, vk, 0x40000001);
+                PostMessageW(to, WM_CHAR, vk == VK_SPACE ? L' ' : L'\r', 0x40000001);
+            }
+        } else {
+            PostMessageW(to, WM_KEYDOWN, vk, 1);
+            if (vk == VK_SPACE) PostMessageW(to, WM_CHAR, L' ', 1);
+            if (vk == VK_RETURN) PostMessageW(to, WM_CHAR, L'\r', 1);
+            if (vk == VK_ESCAPE) PostMessageW(to, WM_CHAR, 27, 1);
+        }
+        PostMessageW(to, WM_KEYUP, vk, 0xC0000001);
+        pump_dlg();
+        ks[VK_SHIFT] = 0;
+        SetKeyboardState(ks);
+        if (!IsWindow(g_wnd) || !IsWindowVisible(g_wnd)) { fprintf(f, "%-6s window closed\n", k); break; }
+        sim_focus_line(f, k);
+        EnterCriticalSection(&g_lock);
+        if (wcscmp(before, g_ui.site_result)) {   /* preview_action: a control was activated */
+            char a[600];
+            fprintf(f, "       activated: %s\n", u8(g_ui.site_result, a, 600));
+        }
+        LeaveCriticalSection(&g_lock);
+    }
+    return fclose(f) == 0 ? 0 : 4;
+}
+
+/* --sim-pend out.txt: the clicks answered later, against the mock controller
+ * (tickets): never answered, answered, failed, two quick clicks on two
+ * switches, a repeat click while pending, a dropped post, a merged rescan.
+ * Logs what the switches show, whether they are pending, cmd_done. */
+static void sim_pend_line(FILE *f, const char *what) {
+    ui_state_t st;
+    snapshot(&st);
+    fprintf(f, "%-34s start: shown=%d check=%d pend=%d(t%u) real=%d | auto: shown=%d check=%d pend=%d(t%u) real=%d"
+               " | cmd_done=%u issued=%u queued=%d\n", what,
+            ui_autostart(), (int)SendMessageW(ctl(ID_T_START)->hwnd, BM_GETCHECK, 0, 0), g_pend_start.on,
+            g_pend_start.ticket, autostart_real(),
+            ui_auto(), (int)SendMessageW(ctl(ID_T_AUTO)->hwnd, BM_GETCHECK, 0, 0), g_pend_auto.on,
+            g_pend_auto.ticket, g_auto != 0, st.cmd_done, g_pv_ticket, g_pv_n);
+}
+
+static int preview_sim_pend(const char *out) {
+    FILE *f = fopen(out, "wb");
+    unsigned t1, t2;
+    if (!f) return 4;
+    SetTimer(g_wnd, TIMER_PV, 100, NULL);
+    ui_show();
+    sim_wait(200);
+    sim_pend_line(f, "start");
+    /* 1. never answered, counter never moved: shown until PEND_MS */
+    g_pv_answer = -1;
+    do_click(ID_T_START);
+    sim_pend_line(f, "1 never answered: click");
+    sim_wait(PEND_MS - 1000);
+    sim_pend_line(f, "1 ... after 9 s");
+    sim_wait(1800);
+    sim_pend_line(f, "1 ... after 10.8 s (fallback)");
+    /* the mock now answers the queued command (the counter moves) */
+    g_pv_answer = 600;
+    sim_wait(900);
+    sim_pend_line(f, "1 late answer arrives");
+    /* 2. answered */
+    do_click(ID_T_START);
+    sim_pend_line(f, "2 answered: click");
+    do_click(ID_T_START);
+    sim_pend_line(f, "2 repeat click while pending");
+    sim_wait(900);
+    sim_pend_line(f, "2 after 0.9 s");
+    /* 3. failed: finished without effect */
+    g_pv_fail = 1;
+    do_click(ID_T_START);
+    sim_pend_line(f, "3 failed: click");
+    sim_wait(900);
+    sim_pend_line(f, "3 after 0.9 s (back to real)");
+    g_pv_fail = 0;
+    /* 4. two quick clicks on two switches: answered one after the other */
+    do_click(ID_T_START);
+    do_click(ID_T_AUTO);
+    sim_pend_line(f, "4 two clicks");
+    sim_wait(800);
+    sim_pend_line(f, "4 after 0.8 s (first answered)");
+    sim_wait(700);
+    sim_pend_line(f, "4 after 1.5 s (both answered)");
+    /* 5. dropped post: no pending item */
+    g_pv_drop = 1;
+    do_click(ID_T_START);
+    sim_pend_line(f, "5 dropped: click");
+    g_pv_drop = 0;
+    /* 6. merged rescan gets the queued entry's ticket */
+    g_pv_answer = -1;
+    t1 = ui_post(CMD_RESCAN, 0);
+    t2 = ui_post(CMD_RESCAN, 0);
+    fprintf(f, "6 two rescans: tickets %u and %u (%s)\n", t1, t2, t1 == t2 ? "merged" : "NOT merged");
+    return fclose(f) == 0 ? 0 : 4;
+}
+
+/* --sim-menu out.txt: opens the tray menu from the preview window (the same
+ * tray_menu_at) and types into it from a thread timer that runs inside the
+ * menu loop: keys go to the menu window like typed keys. Each run logs the
+ * command the menu sent (none = 0) and whether the menu was still open after
+ * the keys (then it is closed with EndMenu). One run without the letter
+ * filter shows what the filter prevents. */
+static const char *g_sm_keys;         /* comma separated: d, c (ç), ENTER, DOWN, ESC */
+static int g_sm_still_open;
+
+static BOOL CALLBACK sm_find_menu(HWND w, LPARAM lp) {
+    wchar_t cls[16];
+    if (GetClassNameW(w, cls, 16) && !wcscmp(cls, L"#32768") && IsWindowVisible(w)) { *(HWND *)lp = w; return FALSE; }
+    return TRUE;
+}
+
+static void CALLBACK sm_timer(HWND h, UINT msg, UINT_PTR id, DWORD t) {
+    HWND pop = NULL;
+    char key[16];
+    const char *e;
+    size_t n;
+    (void)h; (void)msg; (void)t;
+    EnumThreadWindows(GetCurrentThreadId(), sm_find_menu, (LPARAM)&pop);
+    if (!g_sm_keys) { KillTimer(NULL, id); return; }
+    if (!*g_sm_keys) {                  /* all keys typed: close what is left */
+        if (pop) { g_sm_still_open = 1; EndMenu(); }
+        g_sm_keys = NULL;
+        KillTimer(NULL, id);
+        return;
+    }
+    if (!pop) return;                   /* not open (yet) */
+    e = strchr(g_sm_keys, ',');
+    n = e ? (size_t)(e - g_sm_keys) : strlen(g_sm_keys);
+    if (n > 15) n = 15;
+    memcpy(key, g_sm_keys, n);
+    key[n] = 0;
+    g_sm_keys += n + (e ? 1 : 0);
+    if (!strcmp(key, "ENTER")) { PostMessageW(pop, WM_KEYDOWN, VK_RETURN, 1); PostMessageW(pop, WM_KEYUP, VK_RETURN, 0xC0000001); }
+    else if (!strcmp(key, "DOWN")) { PostMessageW(pop, WM_KEYDOWN, VK_DOWN, 1); PostMessageW(pop, WM_KEYUP, VK_DOWN, 0xC0000001); }
+    else if (!strcmp(key, "ESC")) { PostMessageW(pop, WM_KEYDOWN, VK_ESCAPE, 1); PostMessageW(pop, WM_KEYUP, VK_ESCAPE, 0xC0000001); }
+    else if (!strcmp(key, "c")) PostMessageW(pop, WM_CHAR, 0x00E7, 1);   /* ç */
+    else PostMessageW(pop, WM_CHAR, (WPARAM)(unsigned char)key[0], 1);
+}
+
+static int preview_sim_menu(const char *out) {
+    static const struct { const char *keys; int nofilter; } runs[] = {
+        { "d", 0 }, { "c", 0 }, { "y", 0 }, { "ENTER", 0 }, { "d,c,ENTER", 0 },
+        { "DOWN,ENTER", 0 }, { "DOWN,DOWN,ENTER", 0 }, { "DOWN,DOWN,DOWN,ENTER", 0 },
+        { "c", 1 }, { "d", 1 },
+    };
+    FILE *f = fopen(out, "wb");
+    RECT r;
+    if (!f) return 4;
+    ui_show();
+    pump();
+    GetWindowRect(g_wnd, &r);
+    g_pv_menu_record = 1;
+    for (size_t i = 0; i < sizeof(runs) / sizeof(runs[0]); i++) {
+        g_pv_menu_cmd = 0;
+        g_sm_still_open = 0;
+        g_sm_keys = runs[i].keys;
+        g_pv_menu_nofilter = runs[i].nofilter;
+        SetTimer(NULL, 0, 150, sm_timer);
+        tray_menu_at(r.left + 60, r.top + 300);   /* returns when the menu closes */
+        pump();
+        fprintf(f, "%-26s filter=%-3s command=%-5d%-14s menu still open after the keys=%d\n", runs[i].keys,
+                runs[i].nofilter ? "off" : "on", g_pv_menu_cmd,
+                g_pv_menu_cmd == IDM_EXIT ? " (Çıkış)" : g_pv_menu_cmd == IDM_PAUSE ? " (Duraklat)" :
+                g_pv_menu_cmd == IDM_RESCAN ? " (Yeniden)" : g_pv_menu_cmd == IDM_SHOW ? " (aç)" : "",
+                g_sm_still_open);
+    }
+    g_pv_menu_nofilter = 0;
+    g_pv_menu_record = 0;
+    return fclose(f) == 0 ? 0 : 4;
+}
+
+/* --sim-paygate out.txt: the payment switch is clicked (mouse down/up, then
+ * BM_CLICK as UI Automation's Invoke/Toggle does) while protection is on, so
+ * a modal confirmation box opens. While the box is open a thread timer looks
+ * at the switch - window region, hit test at its centre, visible - and
+ * answers "Hayır"; afterwards: region, pending repaint, a paint. */
+static int g_pg_seen, g_pg_rgn, g_pg_hit, g_pg_vis;
+
+static BOOL CALLBACK pg_find_box(HWND w, LPARAM lp) {
+    wchar_t cls[16];
+    if (GetClassNameW(w, cls, 16) && !wcscmp(cls, L"#32770") && IsWindowVisible(w)) { *(HWND *)lp = w; return FALSE; }
+    return TRUE;
+}
+
+static void CALLBACK pg_timer(HWND h, UINT msg, UINT_PTR id, DWORD t) {
+    HWND box = NULL, sw = ctl(ID_T_PAY)->hwnd;
+    RECT r;
+    POINT pt;
+    HRGN rg = CreateRectRgn(0, 0, 0, 0);
+    (void)h; (void)msg; (void)t;
+    EnumThreadWindows(GetCurrentThreadId(), pg_find_box, (LPARAM)&box);
+    if (!box) { DeleteObject(rg); return; }
+    g_pg_seen = 1;
+    g_pg_rgn = rg ? GetWindowRgn(sw, rg) : -1;      /* ERROR (0) = no region set */
+    GetClientRect(sw, &r);
+    pt.x = r.right / 2; pt.y = r.bottom / 2;
+    MapWindowPoints(sw, g_wnd, &pt, 1);
+    g_pg_hit = ChildWindowFromPointEx(g_wnd, pt, CWP_SKIPINVISIBLE) == sw;
+    g_pg_vis = IsWindowVisible(sw) != 0;
+    if (rg) DeleteObject(rg);
+    KillTimer(NULL, id);
+    PostMessageW(box, WM_COMMAND, IDNO, 0);           /* "Hayır" */
+}
+
+static int preview_sim_paygate(const char *out) {
+    static const char *how[] = { "mouse click", "BM_CLICK (UIA Invoke/Toggle)" };
+    FILE *f = fopen(out, "wb");
+    HWND sw;
+    if (!f) return 4;
+    g_pv_paygate = 1;
+    show_page(PG_SETTINGS);
+    ui_show();
+    pump();
+    sw = ctl(ID_T_PAY)->hwnd;
+    for (int i = 0; i < 2; i++) {
+        RECT ur, r;
+        unsigned long d0;
+        HRGN rg = CreateRectRgn(0, 0, 0, 0);
+        int rgn_after, pending;
+        g_pg_seen = g_pg_rgn = g_pg_hit = g_pg_vis = 0;
+        SetTimer(NULL, 0, 200, pg_timer);
+        GetClientRect(sw, &r);
+        if (i == 0) {
+            PostMessageW(sw, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(r.right / 2, r.bottom / 2));
+            PostMessageW(sw, WM_LBUTTONUP, 0, MAKELPARAM(r.right / 2, r.bottom / 2));
+        } else {
+            SendMessageW(sw, BM_CLICK, 0, 0);
+        }
+        sim_wait(1500);                               /* the posted click, the box, the timer's answer */
+        rgn_after = rg ? GetWindowRgn(sw, rg) : -1;
+        if (rg) DeleteObject(rg);
+        pending = GetUpdateRect(sw, &ur, FALSE) != 0;
+        d0 = g_cnt_item;
+        UpdateWindow(sw);
+        fprintf(f, "%-30s box seen=%d | while open: region=%s hit test on switch=%d visible=%d | after: region=%s "
+                   "repaint pending=%d painted=%lu switch=%d\n", how[i], g_pg_seen,
+                g_pg_rgn == NULLREGION ? "EMPTY" : g_pg_rgn == 0 ? "none" : "set", g_pg_hit, g_pg_vis,
+                rgn_after == NULLREGION ? "EMPTY" : rgn_after == 0 ? "none" : "set", pending, g_cnt_item - d0,
+                (int)SendMessageW(sw, BM_GETCHECK, 0, 0));
+    }
+    g_pv_paygate = 0;
+    return fclose(f) == 0 ? 0 : 4;
+}
+
+/* --sim-hc prefix: normal -> high contrast switched on (WM_SYSCOLORCHANGE)
+ * -> off (WM_THEMECHANGED), one capture each: <prefix>-0.bmp, -1, -2. Uses
+ * the --hc colours given (default black) for the "on" step. */
+static int preview_sim_hc(const char *prefix, int hc) {
+    char p[MAX_PATH];
+    int ok = 1;
+    ShowWindow(g_wnd, SW_SHOWNOACTIVATE);
+    update_controls();
+    UpdateWindow(g_wnd);
+    for (int i = 0; i < 3; i++) {
+        if (i == 1) { g_force_hc = hc ? hc : 1; SendMessageW(g_wnd, WM_SYSCOLORCHANGE, 0, 0); }
+        if (i == 2) { g_force_hc = 0; SendMessageW(g_wnd, WM_THEMECHANGED, 0, 0); }
+        pump();
+        UpdateWindow(g_wnd);
+        _snprintf(p, MAX_PATH - 1, "%s-%d.bmp", prefix, i);
+        p[MAX_PATH - 1] = 0;
+        ok = preview_capture(g_wnd, p) && ok;
+    }
+    return ok ? 0 : 4;
+}
+
+/* Exit codes: 0 ok, 2 bad arguments/scenario, 3 window failed, 4 capture failed. */
 int ui_preview_main(int argc, char **argv) {
-    const char *scenario, *shot = NULL;
-    int page = PG_STATUS;
+    const char *scenario, *shot = NULL, *churn_out = NULL, *sim_dpi = NULL, *sim_focus = NULL;
+    const char *sim_keys = NULL, *sim_keys_out = NULL, *sim_pend = NULL, *sim_hc = NULL, *sim_menu = NULL, *sim_paygate = NULL;
+    int page = PG_STATUS, churn = 0, churn_hidden = 0, hc_arg = 0, unthemed = 0;
     MSG m;
 
     if (argc < 3 || argv[2][0] == '-') return 2;
@@ -2094,26 +4096,86 @@ int ui_preview_main(int argc, char **argv) {
         } else if (!strcmp(argv[i], "--focus") && i + 1 < argc) {
             g_preview_focus = ID_TAB0 + atoi(argv[++i]);   /* index into g_ctl ids */
             if (!ctl(g_preview_focus)) return 2;
+        } else if (!strcmp(argv[i], "--churn") && i + 2 < argc) {
+            churn = atoi(argv[++i]);
+            churn_out = argv[++i];
+        } else if (!strcmp(argv[i], "--workarea") && i + 1 < argc) {
+            if (sscanf(argv[++i], "%dx%d", &g_force_wa_w, &g_force_wa_h) != 2 || g_force_wa_w < 200 ||
+                g_force_wa_h < 200) return 2;
+        } else if (!strcmp(argv[i], "--pv-answer") && i + 1 < argc) {
+            g_pv_answer = atoi(argv[++i]);
+        } else if (!strcmp(argv[i], "--pv-first") && i + 1 < argc) {
+            g_pv_first = atoi(argv[++i]);
+        } else if (!strcmp(argv[i], "--pv-fail")) {
+            g_pv_fail = 1;
+        } else if (!strcmp(argv[i], "--sim-dpi-move") && i + 1 < argc) {
+            sim_dpi = argv[++i];
+        } else if (!strcmp(argv[i], "--sim-focus") && i + 1 < argc) {
+            sim_focus = argv[++i];
+        } else if (!strcmp(argv[i], "--churn-hidden")) {
+            churn_hidden = 1;
         } else if (!strcmp(argv[i], "--press") && i + 1 < argc) {
             g_preview_press = ID_TAB0 + atoi(argv[++i]);
             if (!ctl(g_preview_press)) return 2;
+        } else if (!strcmp(argv[i], "--hc") && i + 1 < argc) {
+            const char *v = argv[++i];
+            hc_arg = !strcmp(v, "black") ? 1 : !strcmp(v, "white") ? 2 : !strcmp(v, "system") ? 3 : 0;
+            if (!hc_arg) return 2;
+        } else if (!strcmp(argv[i], "--sim-menu") && i + 1 < argc) {
+            sim_menu = argv[++i];
+        } else if (!strcmp(argv[i], "--sim-paygate") && i + 1 < argc) {
+            sim_paygate = argv[++i];
+        } else if (!strcmp(argv[i], "--sim-unthemed")) {
+            unthemed = 1;
+        } else if (!strcmp(argv[i], "--pv-drop")) {
+            g_pv_drop = 1;
+        } else if (!strcmp(argv[i], "--pv-ticket0") && i + 1 < argc) {
+            /* tickets start here, cmd_done too (e.g. 4294967294 to cross the wrap) */
+            g_pv_ticket = (unsigned)strtoul(argv[++i], NULL, 10);
+        } else if (!strcmp(argv[i], "--sim-keys") && i + 2 < argc) {
+            sim_keys = argv[++i];
+            sim_keys_out = argv[++i];
+        } else if (!strcmp(argv[i], "--sim-pend") && i + 1 < argc) {
+            sim_pend = argv[++i];
+        } else if (!strcmp(argv[i], "--sim-hc") && i + 1 < argc) {
+            sim_hc = argv[++i];
         } else {
             return 2;
         }
     }
     g_ui_preview = 1;
-    g_preview_shot = shot != NULL;
+    g_preview_shot = shot != NULL || sim_hc != NULL;
+    if (!sim_hc) g_force_hc = hc_arg;
     InitializeCriticalSection(&g_lock);
     if (!preview_fill(scenario)) return 2;
+    g_ui.cmd_done = g_pv_ticket;   /* nothing finished yet */
     g_anim = 40;   /* fixed spinner angle: screenshots are reproducible */
+    if (unthemed) {
+        /* visual styles off for this process only (Windows 7 Classic / High
+         * Contrast look of the common controls); no system setting changes */
+        typedef void (WINAPI *stap_fn)(DWORD);
+        HMODULE ux = load_system_dll(L"uxtheme.dll");
+        stap_fn f = ux ? (stap_fn)(void *)GetProcAddress(ux, "SetThemeAppProperties") : NULL;
+        if (!f) return 2;
+        f(0);
+    }
     if (!ui_init(GetModuleHandleW(NULL))) return 3;
     show_page(page);
+    if (churn > 0) return preview_churn(churn, churn_hidden, churn_out);
+    if (sim_dpi) return preview_sim_dpi(sim_dpi);
+    if (sim_focus) return preview_sim_focus(sim_focus);
+    if (sim_keys) return preview_sim_keys(sim_keys, sim_keys_out);
+    if (sim_pend) return preview_sim_pend(sim_pend);
+    if (sim_hc) return preview_sim_hc(sim_hc, hc_arg);
+    if (sim_menu) return preview_sim_menu(sim_menu);
+    if (sim_paygate) return preview_sim_paygate(sim_paygate);
     if (shot) {
         ShowWindow(g_wnd, SW_SHOWNOACTIVATE);
         update_controls();
         UpdateWindow(g_wnd);
         return preview_capture(g_wnd, shot) ? 0 : 4;
     }
+    SetTimer(g_wnd, TIMER_PV, 100, NULL);   /* the mock controller */
     ui_show();
     while (GetMessageW(&m, NULL, 0, 0) > 0) {
         if (!IsDialogMessageW(g_wnd, &m)) {
