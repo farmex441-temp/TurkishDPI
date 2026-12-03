@@ -217,10 +217,10 @@ try {
 
     # ---------- selftest ----------
     foreach ($a in 'x64', 'x86') {
-        $arch = $a
-        Invoke-Step "selftest-$arch" {
-            if (-not $pkg.ContainsKey($arch)) { Skip-Step "no $arch package in -Dist" }
-            $r = Invoke-Selftest (Join-Path $pkg[$arch] 'TurkishDPI.exe') 180
+        $stArch = $a   # not $arch: that is the -Arch parameter (a string[]), assigning to it made every lookup miss
+        Invoke-Step "selftest-$stArch" {
+            if (-not $pkg.ContainsKey($stArch)) { Skip-Step "no $stArch package in -Dist" }
+            $r = Invoke-Selftest (Join-Path $pkg[$stArch] 'TurkishDPI.exe') 180
             Chk ($r.Exit -eq 0) "exit code 0 (was $($r.Exit))"
             $r.Lines | Where-Object { $_ -match 'SELFTEST|starting$|decision|driver error|engine did not' } | ForEach-Object { Ev "log: $_" }
             Chk (@($r.Lines | Where-Object { $_ -match 'SELFTEST PASS' }).Count -eq 1) 'log has "SELFTEST PASS"'

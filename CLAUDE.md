@@ -978,8 +978,9 @@ likewise first ran in CI only.
   in 0 ms; the self-test takes the full-scan path (decided t=2237 ms), the fast
   start was not measured. `tools/e2e.ps1 -Only task-roundtrip` PASS; its
   `selftest-x64` step skipped with "no x64 package in -Dist" although the
-  package was found (script bug, open). Not run: x86 self-test, the other e2e
-  steps, e2e_update.ps1, measure.ps1.
+  package was found (the loop variable `$arch` was the script's `-Arch`
+  parameter, a string[]; fixed after the release). Not run: x86 self-test, the
+  other e2e steps, e2e_update.ps1, measure.ps1.
   Open after the last review (not a blocker, for the next version): a
   journal kept for another folder can be acted on up to 14 days later, after
   that folder was changed by something else (the logon-task copy refreshed, a
@@ -1001,6 +1002,28 @@ likewise first ran in CI only.
   the real line); Windows 7/8.1; other ISPs; "confirmed" after an update only
   means the new controller runs, not its engine. Known issue carried: `packets`
   in STATS/UI is not comparable with 2.0.2 (narrower filter).
+  Released 2026-12-03 (PR 6 merged as 15ea836, tag v2.1.0; the tag run built,
+  drafted, verified the three assets, published and attested). Release exe
+  (GNU ld, msvcrt): x64 1,158,531 bytes, x86 1,152,795 (v2.0.2 x64:
+  1,842,861); zips 481,701 (x64) and 530,665 (x86) bytes. Assets match
+  SHA256SUMS.txt, WinDivert files identical to the pinned ones.
+  Verified with the PUBLISHED files on the developer's machine, elevated,
+  2026-12-03: `--selftest` of the release x64 exe PASS (3/3, 144 ms, payment
+  excluded=3, latency with/without engine 81/85 ms, controller up t=56 ms,
+  decided t=1776 ms on the full-scan path). The installed v2.0.2 (Program
+  Files copy) then updated itself to v2.1.0 with its own one-click update in
+  about 2 s: exe byte-identical to the release exe, texts replaced, no
+  leftover file, logon task intact; the new version took the fast start
+  (engine up t=567 ms, verified t=1054 ms, decision reason=known_network
+  t=1063 ms, autostart and DNS re-measured afterwards by t=1331 ms) and a
+  blocked site opened. A v2.0.2 started after 2.1.0 had written the ini ran
+  normally (start to decision 2 s), so the 3-minute start seen earlier under
+  test load was not reproduced.
+  Still NOT run on a real system: the automatic (no click) update path of
+  2.1.0 itself - staging, install at start / while locked, hand-over with
+  confirmation, rollback (tools/e2e_update.ps1 with builds labelled 1.9.9 and
+  9.9.9 can do it now that a release >= 2.1.0 exists); x86 on a real system;
+  VirusTotal and a Defender scan of the 2.1.0 files.
 - Size and memory of the released v2.0.1 (measured 2026-11-14, idle): exe
   2.16 MB, x64 zip about 0.57 MB; app process 16 MB working set / 7 MB private,
   engine process 3 MB / 2 MB (README quotes these; do not quote older figures).

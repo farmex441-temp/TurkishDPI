@@ -85,7 +85,8 @@ Yönetici izniyle, geliştiricinin makinesinde (Windows 11, Türk Telekom, Ether
 - `--selftest` geçti: engelli hedefler 3/3, ortalama 176 ms; ödeme bağlantıları dokunulmadan geçti (`excluded=3`); denetim sitelerinde gecikme motorla 84 ms, motorsuz 88 ms. Motor iş nesnesinin içinde oluşturuldu, `stdin` izlemesi etkindi, durdurma 0 çıkış koduyla bitti. Bu deneme tam tarama yolunu kullanır (karar 2,2 saniyede); hızlı başlangıç yolu ölçülmedi.
 - `tools/e2e.ps1` ile başlangıç görevinin kurulup kaldırılması geçti.
 - Bu derleme, CI'ın ilk koşusundaki düzeltmelerden ve güncelleme kodunun ikinci incelemesindeki üç düzeltmeden önceki commit'tendir; o düzeltmelerden sonra yalnızca birim testleri (x64, x86, MSVC ASan) ve CI çalıştı.
-- Yapılmayanlar: x86 `--selftest`, `e2e.ps1`'in diğer adımları (`selftest-x64` adımı betikteki bir hata yüzünden atlandı), `e2e_update.ps1`, `measure.ps1`. 2.1.0 için ölçülmüş başlangıç süresi, bellek ya da 2.0.2 ile karşılaştırma yoktur.
+- Yayımlanan dosyalarla (3 Aralık 2026, aynı makine): yayımlanan x64 exe'nin `--selftest`'i geçti (3/3, ortalama 144 ms, `excluded=3`, gecikme motorla 81 ms, motorsuz 85 ms). Kurulu 2.0.2 kendi **Güncelle** düğmesiyle yaklaşık 2 saniyede 2.1.0'a geçti: exe yayımlanan dosyayla birebir aynı, metinler yenilendi, başlangıç görevi yerinde; yeni sürüm hızlı başlangıcı kullandı (motor 0,6 saniyede açıldı, karar 1,1 saniyede verildi) ve engelli site açıldı. Tek ölçümdür, bir ölçüm dizisi değildir.
+- Yapılmayanlar: x86 `--selftest`, `e2e.ps1`'in diğer adımları (`selftest-x64` adımı betikteki bir hata yüzünden atlandı; hata yayından sonra düzeltildi), `e2e_update.ps1`, `measure.ps1`. 2.1.0 için ölçülmüş başlangıç süresi, bellek ya da 2.0.2 ile karşılaştırma yoktur.
 
 ### Bilinen sınırlamalar / doğrulanmayanlar
 
