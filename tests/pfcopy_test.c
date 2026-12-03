@@ -50,8 +50,10 @@ int windivert_handle_ok(HANDLE f, const wchar_t *name) {
     char want[64], got[64];
     DWORD n = 0;
     LARGE_INTEGER zero;
+    int wl;
     zero.QuadPart = 0;
-    snprintf(want, sizeof(want), "PIN:%ls", name);
+    wl = snprintf(want, sizeof(want), "PIN:%ls", name);
+    if (wl < 0 || (size_t)wl >= sizeof(want)) return 0;   /* a name that long is never pinned */
     SetFilePointerEx(f, zero, NULL, FILE_BEGIN);
     if (!ReadFile(f, got, sizeof(got) - 1, &n, NULL)) return 0;
     got[n] = 0;
@@ -149,7 +151,10 @@ static int crude_protected(const char *doc, size_t len, const wchar_t *exe) {
         lo[o++] = (char)tolower((unsigned char)doc[i]);
     }
     lo[o] = 0;
-    snprintf(want, sizeof(want), "%ls", exe);
+    {
+        int wl = snprintf(want, sizeof(want), "%ls", exe);
+        if (wl < 0 || (size_t)wl >= sizeof(want)) return 0;   /* never compare a cut path */
+    }
     for (i = 0; want[i]; i++) want[i] = (char)tolower((unsigned char)want[i]);
     if (strstr(lo, "<!")) return 0;
     s = lo;

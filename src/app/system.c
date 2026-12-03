@@ -2768,7 +2768,10 @@ int sys_update_repair(const wchar_t *stage_dir, const wchar_t *running_exe, cons
     while (ok && line_next(&p, end, line, sizeof(line))) {
         char a[MAX_PATH * 3], b[MAX_PATH * 3];
         if (!strncmp(line, "tag ", 4)) {
-            snprintf(tag, sizeof(tag), "%s", line + 4);
+            /* a tag that does not fit is a broken journal, never a cut one */
+            size_t tn = strlen(line + 4);
+            if (tn >= sizeof(tag)) { ok = 0; break; }
+            memcpy(tag, line + 4, tn + 1);
         } else if (!strncmp(line, "dir ", 4)) {
             ok = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, line + 4, -1, jdir, MAX_PATH * 2) > 0;
         } else if (!strncmp(line, "exe ", 4)) {
@@ -2776,10 +2779,14 @@ int sys_update_repair(const wchar_t *stage_dir, const wchar_t *running_exe, cons
         } else if (!strncmp(line, "wd ", 3)) {
             char *sp = strchr(line + 3, ' ');
             int idx;
-            if (!sp || nwd >= 8 || (size_t)(sp - (line + 3)) >= sizeof(a)) { ok = 0; break; }
+            size_t bn = 0;
+            if (!sp || nwd >= 8 || (size_t)(sp - (line + 3)) >= sizeof(a) || (bn = strlen(sp + 1)) >= sizeof(b)) {
+                ok = 0;
+                break;
+            }
             memcpy(a, line + 3, (size_t)(sp - (line + 3)));
             a[sp - (line + 3)] = 0;
-            snprintf(b, sizeof(b), "%s", sp + 1);
+            memcpy(b, sp + 1, bn + 1);
             idx = updplan_item_index(a);
             /* only our own WinDivert names; an aside "<name>.<n>.old" or "-" */
             ok = idx >= 0 && UPD_ITEMS[idx].kind == UPDPLAN_WINDIVERT &&
@@ -2789,6 +2796,9 @@ int sys_update_repair(const wchar_t *stage_dir, const wchar_t *running_exe, cons
             nwd++;
         }   /* exeaside: nothing to do - the exe that runs is under the name */
     }
+    /* a line too long for the buffer (or no final newline) ends the loop
+     * early: never act on a journal that was only read in part */
+    if (ok && p != end) ok = 0;
     free(txt);
     /* the journal must describe the folder this exe runs from */
     if (ok && GetLongPathNameW(running_exe, longp, MAX_PATH) && (base = wcsrchr(longp, L'\\')) != NULL &&

@@ -495,10 +495,18 @@ static void case_paths(void) {
     }
     /* g_exe through a directory junction */
     {
-        char cmdline[MAX_PATH * 3];
-        _snwprintf(p, MAX_PATH - 1, L"%ls\\engproc_test.dir\\jn", g_dir);
-        snprintf(cmdline, sizeof(cmdline), "cmd /c mklink /J \"%ls\" \"%ls\" >NUL", p, dir);
-        if (system(cmdline) == 0) {
+        /* wide all the way (no ANSI conversion of the paths); a line that
+         * does not fit skips the case instead of running a cut command */
+        wchar_t cmdline[MAX_PATH * 2 + 64];
+        int pn, cn;
+        pn = _snwprintf(p, MAX_PATH - 1, L"%ls\\engproc_test.dir\\jn", g_dir);
+        p[MAX_PATH - 1] = 0;
+        cn = (pn < 0 || pn >= MAX_PATH - 1) ? -1
+             : _snwprintf(cmdline, MAX_PATH * 2 + 63, L"cmd /c mklink /J \"%ls\" \"%ls\" >NUL", p, dir);
+        cmdline[MAX_PATH * 2 + 63] = 0;
+        if (cn < 0 || cn >= MAX_PATH * 2 + 63) {
+            printf("note: junction command line too long, case skipped\n");
+        } else if (_wsystem(cmdline) == 0) {
             _snwprintf(g_exe, MAX_PATH - 1, L"%ls%ls", p, saved + wcslen(dir));
             log_clear();
             CHECK(engine_start(0, 0) == ENGINE_START_OK, "junction path");
