@@ -980,6 +980,15 @@ likewise first ran in CI only.
   `selftest-x64` step skipped with "no x64 package in -Dist" although the
   package was found (script bug, open). Not run: x86 self-test, the other e2e
   steps, e2e_update.ps1, measure.ps1.
+  Open after the last review (not a blocker, for the next version): a
+  journal kept for another folder can be acted on up to 14 days later, after
+  that folder was changed by something else (the logon-task copy refreshed, a
+  different zip extracted); the repair decides "old or new" only by comparing
+  the tag with its own version. Harmless while every release pins the same
+  WinDivert files. Planned fix: a `from <version>` line in the journal, repair
+  only when the running version is `from` or the tag, otherwise drop it. Also:
+  when the stage is gone and the tag equals the running version, every start
+  logs rc -1 and keeps the journal until a new release is staged.
   Test scripts: after killing the app wait until no TurkishDPI process is left
   (plus a few seconds) before starting another copy; 3 s after the kill the
   instance mutex still existed and `--selftest` exited with 3 without a log
