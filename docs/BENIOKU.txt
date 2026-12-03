@@ -142,6 +142,12 @@ GÜNCELLEME OLMAZSA
   indirin.
   Elle güncelleme: zip'i indirin, TurkishDPI'ı kapatın (simge > Çıkış) ve
   zip'teki dosyaları eski klasöre kopyalayıp eskilerin üzerine yazın.
+  2.1.0'dan beri güncelleyicinin yazdığı dosyalar (her zaman exe; lisans,
+  beni oku ve WinDivert dosyalarından yalnızca değişenler) korumalı bir
+  izinle yazılır (kullanıcılar okuyup çalıştırabilir, yalnızca yöneticiler
+  değiştirebilir); bu yüzden güncellenmiş bir klasörde zip'i Dosya
+  Gezgini'yle eskilerin üzerine çıkarmak yönetici onayı ister, eski
+  dosyaları önce silmek ise onaysız da olur.
   Otomatik güncellemeyi kapatmak: Ayarlar > "Otomatik güncelle" (ini:
   AutoUpdate=0).
 
