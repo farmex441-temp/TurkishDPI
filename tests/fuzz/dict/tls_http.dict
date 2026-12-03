@@ -1,4 +1,5 @@
 # libFuzzer dictionary: TLS ClientHello and HTTP request pieces
+# (libFuzzer knows only the escapes \\, \" and \xHH: CR LF are \x0d\x0a)
 tls_rec="\x16\x03\x01"
 tls_rec3="\x16\x03\x03"
 hello_type="\x01"
@@ -6,9 +7,9 @@ sni_ext="\x00\x00"
 sni_host="\x00"
 alert="\x15\x03\x03\x00\x02"
 ccs="\x14\x03\x03\x00\x01\x01"
-get="GET / HTTP/1.1\r\n"
+get="GET / HTTP/1.1\x0d\x0a"
 post="POST "
-host="\r\nHost: "
-crlf2="\r\n\r\n"
+host="\x0d\x0aHost: "
+crlf2="\x0d\x0a\x0d\x0a"
 name1=".com"
 name2="discord.com"
