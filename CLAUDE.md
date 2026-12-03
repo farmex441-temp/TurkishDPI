@@ -938,7 +938,7 @@ likewise first ran in CI only.
   S2 automatic updates (staged download, install at start or while locked,
   confirmed hand-over with rollback, no browser) merged last. The new version is
   2.1.0 (`version.h`).
-  How it was verified (no elevated run before the release): unit tests (26) on x64 and x86
+  How it was verified: unit tests (26) on x64 and x86
   and under Linux ASan/UBSan, MSVC ASan runs of the Windows-only tests; each
   package was reviewed by an independent agent (several twice or three times);
   the E5 engine was compared with the 2.0.2 engine by a differential test with
@@ -947,18 +947,51 @@ likewise first ran in CI only.
   under ASan); the hybrid-DNS model, the tlsrec header translation and the
   other parsers by the fuzz harnesses. Window-based checks of the last UI fixes
   (posted clicks of switches/tabs) were desk-checked only, the "long
-  differential sweep" for tlsrec was deferred, the CI workflows (fuzz, CodeQL,
-  cppcheck, reproducible, attest) had never run when this was written, and the
-  elevated scripts had not been run elevated.
+  differential sweep" for tlsrec was deferred.
+  After those packages: `wp/c2-ci-fixes` and `wp/c3-swap-test` (first CI runs of
+  the branch, see below), `wp/t3-probe-test` (the fake DNS server of
+  probe_loop_test lost queries under load: `select()` instead of SO_RCVTIMEO)
+  and `wp/s3-update-fixes` (second review of S2: the failure counter was reset
+  before staging, the journal repair also ran in the handed-over child and in
+  `--selftest`, a journal of another folder is now kept for 14 days for the
+  copy it names).
+  First CI runs (2026-12-03): GCC `-Wformat-truncation` in system.c's journal
+  reader (now: a tag or path that does not fit, or a line longer than the
+  buffer, makes the journal invalid) and in engproc_test; a libFuzzer
+  dictionary that used CR/LF escapes (libFuzzer knows only the backslash, the
+  quote and the hex-byte escape); bare `#` lines in the cppcheck suppression
+  file (read as a suppression without id);
+  cppcheck `memleak` for the reader context that engine_start hands to the
+  reader thread (file-scoped suppression with the reason); CodeQL
+  `cpp/path-injection` and `cpp/world-writable-file-creation` (command line of
+  an elevated program, POSIX mode bits: excluded in
+  `.github/codeql/codeql-config.yml` with the residual risk stated);
+  upd_swap_test expected "the same user cannot write a placed file", which is
+  false for the elevated runner account (the write attempt now runs under a
+  restricted token with Administrators deny-only). `sudo apt-get install` in a
+  workflow failed once with "Unable to locate package" (re-run fixed it).
+  Elevated, 2026-12-03, developer's machine (Windows 11, Türk Telekom,
+  Ethernet), local pinned x64 build of 64e4931 (before the four fix branches
+  above): `--selftest` PASS, blocked targets 3/3, average 176 ms, payment
+  pass-through excluded=3, latency with/without engine 84/88 ms, "engine: pid
+  N, created in the job", "Engine: stdin watch active", stop with exit code 0
+  in 0 ms; the self-test takes the full-scan path (decided t=2237 ms), the fast
+  start was not measured. `tools/e2e.ps1 -Only task-roundtrip` PASS; its
+  `selftest-x64` step skipped with "no x64 package in -Dist" although the
+  package was found (script bug, open). Not run: x86 self-test, the other e2e
+  steps, e2e_update.ps1, measure.ps1.
+  Test scripts: after killing the app wait until no TurkishDPI process is left
+  (plus a few seconds) before starting another copy; 3 s after the kill the
+  instance mutex still existed and `--selftest` exited with 3 without a log
+  line. Seen once, cause unknown: the installed 2.0.2, restarted through its
+  logon task right after such a run while the machine was under heavy test
+  load, logged "starting" and started its engine only 3 minutes later.
   NOT verified: the automatic-update flow on a real system (unit tests -
   updplan, upd_stage, handover, upd_swap - and stand-in processes only); IPv6 on
   a real line; the large-send path (segments over 1500 bytes were never seen on
   the real line); Windows 7/8.1; other ISPs; "confirmed" after an update only
   means the new controller runs, not its engine. Known issue carried: `packets`
   in STATS/UI is not comparable with 2.0.2 (narrower filter).
-  Elevated checks for 2.1.0 (tools/e2e.ps1, e2e_update.ps1, measure.ps1, CI
-  results, release exe sizes) are recorded here after the release is verified;
-  no 2.1.0 number is quoted anywhere before then.
 - Size and memory of the released v2.0.1 (measured 2026-11-14, idle): exe
   2.16 MB, x64 zip about 0.57 MB; app process 16 MB working set / 7 MB private,
   engine process 3 MB / 2 MB (README quotes these; do not quote older figures).

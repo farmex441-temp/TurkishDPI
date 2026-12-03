@@ -351,7 +351,7 @@ make ARCH=x86_64      # 64-bit
 make ARCH=i686        # 32-bit
 # WinDivert.dll ve WinDivert64.sys exe ile aynı klasöre konur
 make ARCH=x86_64 VERSION=1.9.9   # yalnızca deneme: sürüm etiketini değiştirir (güncelleme testi için; sürümlerde kullanılmaz)
-bash .github/scripts/build-tests.sh gcc build/tests   # 22 birim testi (yönetici izni gerekmez)
+bash .github/scripts/build-tests.sh gcc build/tests   # 26 birim testi (yönetici izni gerekmez)
 ```
 
 Fuzz testleri `tests/fuzz/` altındadır (10 hedef). Yönetici izniyle çalışan uçtan uca betikler ve güvenlik kuralları `tools/README.md` içinde anlatılmıştır; MSVC ile tüm birim testlerini AddressSanitizer altında çalıştırmak için `tools\msvc_check.ps1`. Derleme zaman damgası, ortamda `SOURCE_DATE_EPOCH` varsa ondan alınır (CI'da commit zamanı); amaç, aynı kaynaktan derlenen exe'lerin birebir aynı olmasıdır (CI'daki `reproducible` işi bunu denetler; o iş bu yazı yazılırken henüz hiç çalışmamıştı).

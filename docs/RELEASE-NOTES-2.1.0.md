@@ -64,7 +64,7 @@ Bu sürüm hız ve sağlamlık sürümüdür: bilinen ağda çok daha hızlı ba
 - Tek tıkla güncellemenin indirme/doğrulama kuralları (30 sn / 3 dk süre sınırı, yönlendirme denetimi, sürüm kuralı) 2.0.2'dekiyle aynıdır.
 
 **Derleme, test ve CI**
-- 22 birim testi (2.0.2'de 13), hepsi x64 ve x86'da; Linux ASan/UBSan ve MSVC ASan altında Windows'a özgü olanlar (dns, exclude, probe_loop, engproc, pfcopy) çalıştırılır; `tools/msvc_check.ps1` aynısını yerelde yapar.
+- 26 birim testi (2.0.2'de 13), hepsi x64 ve x86'da; Linux ASan/UBSan ve MSVC ASan altında Windows'a özgü olanlar (dns, exclude, probe_loop, engproc, pfcopy) çalıştırılır; `tools/msvc_check.ps1` aynısını yerelde yapar.
 - Fuzz: 10 hedef (`tests/fuzz/`), Linux'ta clang libFuzzer ve Windows'ta MSVC libFuzzer; CodeQL (`security-extended`), cppcheck (hata düzeyi başarısız eder).
 - `reproducible` işi: aynı commit iki ayrı klasörde ve 3 saniye arayla iki kez derlenir, exe'ler birebir aynı olmalıdır (PE zaman damgası `SOURCE_DATE_EPOCH` = commit zamanı; sürümü etiketin yayınını engellemez). `attest` işi: yayın yayımlandıktan sonra iki zip ve `SHA256SUMS.txt` için GitHub derleme kanıtı üretir. `-fdata-sections` kaldırıldı (exe'de ~0,9 MB sıfır dolu veri vardı).
 - `make VERSION=X.Y.Z` yalnızca deneme için exe'yi başka sürüm etiketiyle derler. `tools/e2e.ps1`, `e2e_update.ps1`, `measure.ps1` yönetici izniyle gerçek makinede çalışan, her şeyi geri koyan betiklerdir (`tools/README.md`); eski `uia_e2e.ps1` onlara katıldı.
@@ -73,21 +73,26 @@ Bu sürüm hız ve sağlamlık sürümüdür: bilinen ağda çok daha hızlı ba
 
 Bu belge yazılırken yapılmış olanlar (gerçek hatta yönetici izniyle yapılan denemeler hariç):
 
-- 22 birim testi x64 ve x86'da, Linux ASan/UBSan altında ve MSVC ASan altında geçti.
+- 26 birim testi x64 ve x86'da geçti; Linux ASan/UBSan ve MSVC ASan altında çalışanlar da geçti.
 - Her paket, yazandan farklı bağımsız bir ajan tarafından (bir kısmı iki ya da üç kez) incelendi; bulgular düzeltildi.
 - Yeni motor çekirdeği, 2.0.2 motoruyla farklılık testine sokuldu: bildirilmemiş fark yok.
 - TLS kaydı bölme yolu, kayıp ve sıra bozulması içeren uçtan uca bir modelle denendi: başarısızlık yok. Uzun farklılık taraması ertelendi.
 - Yoklama kodu, 40.000 düşmanca eşzamansız WinHTTP turuyla (yarısı ASan altında) denendi.
 - Hibrit DNS modeli, TLS kaydı başlık çevirisi ve diğer ayrıştırıcılar fuzz harness'leriyle denendi.
 
-2.1.0 için yönetici izniyle yapılan denemeler (`tools/e2e.ps1`, `e2e_update.ps1`, `measure.ps1`), CI sonuçları ve boyutlar, sürüm doğrulandıktan sonra buraya eklenecektir. Şimdilik ölçülmüş bir 2.1.0 sayısı yoktur.
+Yönetici izniyle, geliştiricinin makinesinde (Windows 11, Türk Telekom, Ethernet; 3 Aralık 2026), birleştirilmiş dalın sabitlenmiş WinDivert dosyalarıyla yapılmış yerel x64 derlemesiyle:
+
+- `--selftest` geçti: engelli hedefler 3/3, ortalama 176 ms; ödeme bağlantıları dokunulmadan geçti (`excluded=3`); denetim sitelerinde gecikme motorla 84 ms, motorsuz 88 ms. Motor iş nesnesinin içinde oluşturuldu, `stdin` izlemesi etkindi, durdurma 0 çıkış koduyla bitti. Bu deneme tam tarama yolunu kullanır (karar 2,2 saniyede); hızlı başlangıç yolu ölçülmedi.
+- `tools/e2e.ps1` ile başlangıç görevinin kurulup kaldırılması geçti.
+- Bu derleme, CI'ın ilk koşusundaki düzeltmelerden ve güncelleme kodunun ikinci incelemesindeki üç düzeltmeden önceki commit'tendir; o düzeltmelerden sonra yalnızca birim testleri (x64, x86, MSVC ASan) ve CI çalıştı.
+- Yapılmayanlar: x86 `--selftest`, `e2e.ps1`'in diğer adımları (`selftest-x64` adımı betikteki bir hata yüzünden atlandı), `e2e_update.ps1`, `measure.ps1`. 2.1.0 için ölçülmüş başlangıç süresi, bellek ya da 2.0.2 ile karşılaştırma yoktur.
 
 ### Bilinen sınırlamalar / doğrulanmayanlar
 
 - **Otomatik güncelleme akışı** gerçek bir sistemde hiç çalıştırılmadan yayımlandı (yalnızca birim testleri ve yapay süreçlerle denendi: kurulum anı kararları, hazırlama/bildirim dosyası, işlem günlüğü ve geri alma, devir). "Onaylandı", yeni sürümün denetleyicisinin çalıştığı demektir; motorunun çalıştığı anlamına gelmez. Otomatik güncelleme açıkken kod imzası olmayan bir sürüm tık beklemeden kurulur; kapatmak için `AutoUpdate=0`.
 - **Yalnızca sahte girdilerle sınananlar:** IPv6 (yapay paketler, fuzz, `--check-args`; gerçek IPv6 hattında denenmedi), 1500 baytı aşan büyük ilk segmentler (gerçek hatta görülmedi, 2.0.2'deki ölçümde en büyük 1412 bayttı), tlsrec'in kayıplı/sırası bozuk hatlardaki davranışı (model ve birim testleri), `Length field differs` durumu (gerçek bir çalışmada ne sıklıkla görüldüğü bilinmiyor).
 - **Pencereli denemesi yapılmayanlar:** anahtar ve sekme tıklamalarının gönderilmesine (modal kutu açılırken denetimin boş bölgesi sorunu) ilişkin son düzeltme yalnızca derleme ve kod incelemesiyle doğrulandı; pencereli denemeleri ertelendi.
-- **CI iş akışları** (fuzz, CodeQL, cppcheck, reproducible, attest) bu belge yazılırken hiç çalıştırılmamıştı; sonuçları belirsizdir. Bağlayıcının `SOURCE_DATE_EPOCH`'u dikkate alıp almadığı CI'da görülecektir.
+- **CI iş akışları** (fuzz, CodeQL, cppcheck, reproducible) ilk kez bu sürümde çalıştı. İlk koşu GCC'ye özgü uyarılar, bir fuzz sözlüğü satırı, cppcheck bastırma dosyasının biçimi ve yönetici olarak koşan bir test yüzünden başarısız oldu; düzeltildikten sonra geçti (`reproducible` dahil: iki derleme birebir aynı). Gerekçesiyle kapatılanlar: CodeQL'in iki sorgusu (`cpp/path-injection`, `cpp/world-writable-file-creation`: yönetici olarak çalışan programın kendi komut satırı ve Windows'ta olmayan dosya kipleri; `.github/codeql/codeql-config.yml`) ve cppcheck'in bir dosyadaki bellek sızıntısı bildirimi (bellek okuyucu iş parçacığına devredilir; `.github/cppcheck-suppressions.txt`). Kapatılan bir sorgu, ileride aynı türden gerçek bir hatayı da gizler. `attest` işi yalnızca yayından sonra çalışır.
 - **İlk açılışta sıra değişebilir:** 2.0.2'de öğrenilmiş ağlarda `w=` (çalışan profil) yoktur; 2.1.0 bu ağlarda çalışan profil olmadan sıralar. İki profilden biri belirgin biçimde daha hızlıysa ilk açılışta sıra değişebilir (sonra çalışan profil sabit kalır).
 - **Hibrit DNS yan etkisi:** var olmayan adı kendisi bir adresle yanıtlayan bir ISS'te, o adres engel listesinde değilse sorulan DNS'in cevabı kazanır ve tarayıcı hata yerine ISS'in sayfasını gösterebilir; sorulan DNS hiç cevap vermiyorsa var olmayan adların hata cevabı 250 ms–1 s gecikir. `DnsHybrid=0` bunu kapatır (ama bu durumda ağın DNS'i hiç sorulmaz).
 - **TLS kaydı bölme profillerinde yeniden gönderme:** bölünmüş ClientHello'nun yeniden gönderilen kopyası yeniden kurulur ve yeni bir sahte paket olmadan gönderilir; gerçek bir filtrenin bunu nasıl karşıladığı ölçülmedi (Superonline için tasarlanan bu profiller diğer hatlarda denenmedi).
