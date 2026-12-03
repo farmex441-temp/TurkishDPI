@@ -421,6 +421,58 @@ int main(void) {
         rm_tree(g_dir);
         (void)keep;
     }
+    g_case = "a journal with a value that does not fit is dropped, never cut";
+    for (int kind = 0; kind < 3; kind++) {
+        static char j[8192], k[8192];
+        HANDLE self = exe_folder("journal-long"), h;
+        upd_txn_t *txn = NULL;
+        int busy = 0;
+        const char *why = "", *what = "";
+        wchar_t jp[MAX_PATH];
+        DWORD got = 0;
+        char *tl, *nl;
+        size_t pre, rest, filler;
+        EXPECT(stage("v9.9.9"), "staged");
+        EXPECT(sys_update_install_staged(g_stage, (void **)&self, g_exe, &txn, &busy, &why) == 1, why);
+        txn_free(txn);                                  /* "killed" */
+        path_join(jp, MAX_PATH, g_stage, L"journal.txt");
+        h = CreateFileW(jp, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+        EXPECT(h != INVALID_HANDLE_VALUE, "journal readable");
+        if (h != INVALID_HANDLE_VALUE) { ReadFile(h, j, sizeof(j) - 1, &got, NULL); CloseHandle(h); }
+        j[got] = 0;
+        tl = strstr(j, "\ntag v9.9.9\n");
+        EXPECT(tl != NULL, "journal has the tag line");
+        if (!tl) { sys_update_unstage(g_stage); rm_tree(g_dir); continue; }
+        nl = tl + strlen("\ntag v9.9.9");                /* the tag line's newline */
+        pre = (size_t)(nl - j);
+        rest = strlen(nl);
+        /* k = j[0..pre) + filler + j[pre..]; kind 0 puts the filler into the
+         * tag (40 characters, the buffer holds 31), the others add a line */
+        filler = kind == 0 ? 34 : kind == 1 ? 17 + 900 + 1 : 1500 + 1;
+        if (pre + filler + rest >= sizeof(k)) { EXPECT(0, "journal size"); break; }
+        memcpy(k, j, pre);
+        if (kind == 0) {
+            memset(k + pre, '9', filler);
+            memcpy(k + pre + filler, nl, rest + 1);
+        } else {
+            memcpy(k + pre, nl, rest);
+            if (kind == 1) {        /* a WinDivert aside longer than any file name */
+                memcpy(k + pre + rest, "wd WinDivert.dll ", 17);
+                memset(k + pre + rest + 17, 'a', 900);
+            } else {                /* a line longer than the line buffer: not read in part */
+                memset(k + pre + rest, 'z', 1500);
+            }
+            k[pre + rest + filler - 1] = '\n';
+            k[pre + rest + filler] = 0;
+        }
+        write_at(g_stage, L"journal.txt", k, strlen(k));
+        EXPECT(holds(g_dir, L"WinDivert.dll", g_data[1], g_len[1]), "the new DLL is in place: a mixed set");
+        EXPECT(sys_update_repair(g_stage, g_exe, &what) == 3, what);
+        EXPECT(holds(g_dir, L"WinDivert.dll", g_data[1], g_len[1]), "nothing was acted on");
+        EXPECT(GetFileAttributesW(jp) == INVALID_FILE_ATTRIBUTES, "journal dropped");
+        sys_update_unstage(g_stage);
+        rm_tree(g_dir);
+    }
     g_case = "commit and rollback close the journal";
     for (int rb = 0; rb < 2; rb++) {
         HANDLE self = exe_folder(rb ? "journal-rb" : "journal-commit"), back = INVALID_HANDLE_VALUE;

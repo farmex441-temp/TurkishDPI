@@ -49,16 +49,22 @@ static void build_args(int preset, int dns, int hybrid, int payment, char *out, 
     const char *src = PRESETS[preset].args, *tag = strstr(src, APP_PLACEHOLDER);
     const dns_server_t *d = &DNS_SERVERS[dns];
     char dnsargs[512];
-    snprintf(dnsargs, sizeof(dnsargs), APP_DNS_FMT, d->v4, d->port, d->v6, d->port, hybrid ? APP_HYBRID : "");
+    int w;
+    /* every piece must fit: a cut command line would test something else */
+    w = snprintf(dnsargs, sizeof(dnsargs), APP_DNS_FMT, d->v4, d->port, d->v6, d->port, hybrid ? APP_HYBRID : "");
+    CHECK(w > 0 && (size_t)w < sizeof(dnsargs));
     if (hybrid) {
         size_t l = strlen(dnsargs);
-        snprintf(dnsargs + l, sizeof(dnsargs) - l, APP_BLOCK_FMT, "195.175.254.2");
+        w = snprintf(dnsargs + l, sizeof(dnsargs) - l, APP_BLOCK_FMT, "195.175.254.2");
+        CHECK(w > 0 && (size_t)w < sizeof(dnsargs) - l);
     }
-    if (tag) snprintf(out, cap, "%.*s%s%s", (int)(tag - src), src, dnsargs, tag + strlen(APP_PLACEHOLDER));
-    else snprintf(out, cap, "%s", src);
+    if (tag) w = snprintf(out, cap, "%.*s%s%s", (int)(tag - src), src, dnsargs, tag + strlen(APP_PLACEHOLDER));
+    else w = snprintf(out, cap, "%s", src);
+    CHECK(w >= 0 && (size_t)w < cap);
     if (!payment) {
         size_t n = strlen(out);
-        snprintf(out + n, cap - n, "%s", APP_NO_PAYMENT);
+        w = snprintf(out + n, cap - n, "%s", APP_NO_PAYMENT);
+        CHECK(w > 0 && (size_t)w < cap - n);
     }
 }
 
@@ -305,9 +311,12 @@ static int text_mismatches(const char *f, const policy_filter_opts *o, const eng
 
 static void replace(char *f, size_t cap, const char *from, const char *to) {
     char *at = strstr(f, from), tmp[POLICY_FILTER_CAP];
+    int w;
     if (!at) return;
-    snprintf(tmp, sizeof(tmp), "%.*s%s%s", (int)(at - f), f, to, at + strlen(from));
-    snprintf(f, cap, "%s", tmp);
+    w = snprintf(tmp, sizeof(tmp), "%.*s%s%s", (int)(at - f), f, to, at + strlen(from));
+    CHECK(w >= 0 && (size_t)w < sizeof(tmp));
+    if (w < 0 || (size_t)w >= sizeof(tmp) || (size_t)w >= cap) return;   /* f stays as it was */
+    memcpy(f, tmp, (size_t)w + 1);
 }
 
 static void test_filter_text(void) {
