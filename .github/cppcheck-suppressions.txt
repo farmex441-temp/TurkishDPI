@@ -8,6 +8,14 @@
 # messages about cppcheck's own set-up, not about the code.
 missingIncludeSystem
 missingInclude
+# engine_start (src/app/engine_proc.c): the reader context is handed to the
+# engine_reader thread with CreateThread; that thread owns it and frees it
+# (HeapFree at its end), and every path where the thread was not created
+# frees it in place. cppcheck does not follow ownership through
+# CreateThread and reports "Memory leak: ctx" at every later return.
+# Reviewed 2026-12-03. Cost: a real leak added to this file later would
+# be hidden too (the ASan test jobs still see leaks in tested code).
+memleak:src/app/engine_proc.c
 # Add a line here only for a reviewed false positive, with the reason, never to
 # silence a real finding. Single lines in the code can use
 #   // cppcheck-suppress <id>   (--inline-suppr is on)
