@@ -504,8 +504,10 @@ static void start_refused(long code) {
  */
 int engine_start(int preset, int dns) {
     char args[1024];
-    wchar_t wargs[1024];
-    static spawn_t sp;   /* controller thread only; too big for its stack budget */
+    /* controller thread only; too big for its stack budget. wargs is static
+     * as well: sp.wargs points to it and sp outlives this call */
+    static wchar_t wargs[1024];
+    static spawn_t sp;
     HANDLE out_rd = NULL, out_wr = NULL, in_rd = NULL, in_wr = NULL;
     LONG ctx_gen;   /* ctx belongs to the reader once it runs */
     HANDLE t = NULL, th, wproc = NULL, wreader = NULL, waits[3], cancel = g_cancel_ev;
