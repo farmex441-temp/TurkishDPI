@@ -28,16 +28,30 @@ KULLANIM
 6) Yeni sürüm çıkınca pencerenin üstünde "Yeni sürüm hazır" yazar.
    "Güncelle" düğmesine basın: TurkishDPI yeni sürümü GitHub'dan indirir,
    doğrular, kendini aynı klasörde değiştirir ve yeniden açılır. Ayarlarınız
-   korunur. Güncelleme yapılamazsa düğme sürüm sayfasını açar (aşağıda
+   korunur. Güncelleme yapılamazsa pencere "Yeniden dene" der (aşağıda
    "GÜNCELLEME OLMAZSA").
-   <!-- AUTO-UPDATE: filled in after the update package merges (automatic updates for the user: what they do, how to turn them off) -->
+   Otomatik güncelleme (varsayılan açık): TurkishDPI yeni sürümü arka planda
+   denetler (yaklaşık 6 saatte bir), indirir, doğrular ve hazırlar; kurulumu
+   siz bir şey yapmadan yalnızca uygun bir anda yapar: program açılırken
+   (motor başlamadan önce) ya da ekran bir dakikadır kilitliyken; hiç
+   kilitlenmeyen bir bilgisayarda paket 7 günden eskiyse, 60 dakikadır
+   klavye/fare kullanılmamışsa ve masaüstü öndeyse. Oyun ya da tam ekran
+   uygulama varken kurmaz. Pencerede "vX hazır: uygun anda kurulacak" ve
+   "Şimdi kur" düğmesi görünür. Kapatmak için Ayarlar > "Otomatik güncelle"
+   (ini: AutoUpdate=0); kapalıyken yalnızca "Güncelle" düğmesine basınca
+   güncellenir. 2.0.1/2.0.2 kullanıcıları 2.1.0'a bir kez "Güncelle"ye
+   basarak geçer. Dosyalar kod imzalı değildir: zincir bozuk ya da
+   değiştirilmiş indirmeyi yakalar, indirme kaynağı hesabının ele
+   geçirilmesine karşı koruma sağlamaz; otomatik güncelleme açıkken öyle bir
+   sürüm onay istemeden kurulurdu. Bu akış yayından önce gerçek bir sistemde
+   denenmedi.
 7) TurkishDPI zaten çalışırken TurkishDPI.exe'yi yeniden başlatırsanız
    çalışan pencere öne gelir.
 
 2.1.0'DA NE YENİ
 - Hızlı başlangıç: öğrenilmiş bir ağda tarama yapılmaz, öğrenilmiş yöntem
   hemen başlar ve tek turla doğrulanır. Doğrulama olmazsa her zamanki tam
-  tarama çalışır. (Süre: ölçüm bekleniyor.)
+  tarama çalışır. (Başlangıç süresi 2.1.0 için henüz ölçülmedi.)
 - Duraklat, çıkış, yeniden tara ve site kontrolü taramanın ortasında bile
   yaklaşık bir saniyede yanıtlanır. Yarıda kesilen bir test hiçbir şey
   öğretmez.
@@ -54,7 +68,7 @@ KULLANIM
   küçüktür; karşılaştırılamaz.
 - Motor başlatılırken yeni güvenlik denetimleri var (hata adları: JOB, IMAGE,
   SPAWN; aşağıda "SÜRÜCÜ HATALARI").
-- İndirme boyutu: CI derlemesinden sonra yazılacaktır (2.0.2: x64 zip 0,39 MB).
+- İndirme boyutu için sürüm sayfasına bakın.
 
 ÖNEMLİ
 - WinDivert.dll ve WinDivert64.sys dosyaları TurkishDPI.exe ile aynı
@@ -116,17 +130,20 @@ SÜRÜCÜ HATALARI (kod günlükteki "err=" değeridir)
          (Ayarlar > "Antivirüs yardımı").
 
 GÜNCELLEME OLMAZSA
-  Güncelleme, indirilen exe'nin sürümü etiketle aynı ve çalışandan yeni
-  değilse ya da yanındaki WinDivert dosyaları zip'tekilerden farklıysa
-  yapılmaz. Olağan durum: pencerede "Güncelleme yapılamadı" yazar, program
-  çalışmaya devam eder (lisans ve BENIOKU metinleri değişmez).
-  "Sayfa →" düğmesiyle sürüm sayfasını açın, yeni zip'i indirin,
-  TurkishDPI'ı kapatın (simge > Çıkış) ve zip'teki dosyaları eski klasöre
-  kopyalayıp eskilerin üzerine yazın. Nedenini günlükteki "update: failed"
-  satırı gösterir.
-  Nadir durum: eski exe geri konamazsa "Güncelleme tamamlanamadı.
-  TurkishDPI kapatılıyor." çıkar, Tamam'a basınca sürümler sayfası açılır
-  ve program kapanır; son sürümü oradan indirin.
+  Hazır güncelleme C:\ProgramData\TurkishDPI\update\ klasöründedir. Yeni
+  sürüm 90 saniye içinde çalıştığını bildirmezse sonlandırılır, eski
+  dosyalar geri konur ve koruma yeniden başlar. Yavaş açılış bir hata,
+  erken çıkış ya da reddedilen paket iki hata sayılır; iki hata alan sürüm,
+  daha yenisi çıkana ya da pencerede "Yeniden dene" düğmesine basana kadar
+  denenmez. Güncelleme hiçbir zaman tarayıcı açmaz. Nedenini günlükteki
+  "update:" satırları gösterir.
+  Nadir durum: eski dosyalar geri konamazsa bir ileti kutusu çıkar ve
+  program kapanır; adres yalnızca yazı olarak verilir, son sürümü oradan
+  indirin.
+  Elle güncelleme: zip'i indirin, TurkishDPI'ı kapatın (simge > Çıkış) ve
+  zip'teki dosyaları eski klasöre kopyalayıp eskilerin üzerine yazın.
+  Otomatik güncellemeyi kapatmak: Ayarlar > "Otomatik güncelle" (ini:
+  AutoUpdate=0).
 
 ELLE KALDIRMA
   En kolay yol Ayarlar > "Kaldır ve temizle…" düğmesidir. Program
@@ -169,7 +186,7 @@ AYARLAR DOSYASI
   kapatıp düzenleyin, sonra yeniden açın). Okunan anahtarlar:
   Auto (1 otomatik, 0 elle seçilen yöntem), Preset (0-9), Dns (0-5),
   PaymentProtection (1/0), DnsHybrid (1/0), WatchdogMinutes (1-240),
-  CheckUpdates (1/0), Targets ve Control (virgülle ayrılmış site adları,
+  CheckUpdates (1/0), AutoUpdate (1/0), Targets ve Control (virgülle ayrılmış site adları,
   en çok 8; yorumu satır sonuna değil ayrı satıra, ; ile yazın).
   [net_...] bölümleri programın öğrendikleridir; elle düzenlemeyin.
   Ayrıntı: README.md.
