@@ -19,16 +19,16 @@
 #define TURKISHDPI_VER_MAJOR 2
 #endif
 #ifndef TURKISHDPI_VER_MINOR
-#define TURKISHDPI_VER_MINOR 0
+#define TURKISHDPI_VER_MINOR 1
 #endif
 #ifndef TURKISHDPI_VER_PATCH
-#define TURKISHDPI_VER_PATCH 2
+#define TURKISHDPI_VER_PATCH 0
 #endif
 #ifndef TURKISHDPI_VERSION_A
-#define TURKISHDPI_VERSION_A "2.0.2"
+#define TURKISHDPI_VERSION_A "2.1.0"
 #endif
 #ifndef TURKISHDPI_VERSION_W
-#define TURKISHDPI_VERSION_W L"2.0.2"
+#define TURKISHDPI_VERSION_W L"2.1.0"
 #endif
 #define TURKISHDPI_URL L"https://github.com/farmex441-temp/TurkishDPI"
 #define TURKISHDPI_RELEASES_URL L"https://github.com/farmex441-temp/TurkishDPI/releases/latest"
