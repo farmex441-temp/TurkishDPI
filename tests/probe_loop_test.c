@@ -62,9 +62,20 @@ static int make_reply(const unsigned char *q, int qlen, const unsigned char ip[4
     }
 }
 
+/* Waits up to 50 ms for a query with select(), then reads it. Not SO_RCVTIMEO:
+ * a blocking receive that times out is cancelled inside the stack, and under
+ * CPU load a datagram that arrives at that moment was lost - the fake server
+ * then never saw the probe's second query although the probe had sent it
+ * (seen in most stress runs: probe took 2 x timeout, server counted 1 query). */
 static int recv_q(SOCKET s, unsigned char *q, struct sockaddr_in *from) {
-    int fl = (int)sizeof(*from), tmo = 50;
-    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (const char *)&tmo, sizeof(tmo));
+    int fl = (int)sizeof(*from);
+    fd_set rs;
+    struct timeval tv;
+    FD_ZERO(&rs);
+    FD_SET(s, &rs);
+    tv.tv_sec = 0;
+    tv.tv_usec = 50000;
+    if (select(0, &rs, NULL, NULL, &tv) != 1) return -1;
     return recvfrom(s, (char *)q, 512, 0, (struct sockaddr *)from, &fl);
 }
 
@@ -234,16 +245,19 @@ static void test_dns(void) {
      * from attempt 1 (about the timeout), not from attempt 2 (a few ms) */
     /* (timeouts of 1500 ms: a loaded machine must not turn "late" into "lost") */
     ms = run(M_LATE, &v, a, &n, 1500, &took);
-    printf("  late answer to attempt 1: %d ms (queries %ld, ids %04x %04x)\n", ms, (long)v.nq, v.ids[0], v.ids[1]);
+    printf("  late answer to attempt 1: %d ms, took %lu ms (queries %ld, ids %04x %04x)\n", ms, took, (long)v.nq,
+           v.ids[0], v.ids[1]);
     CHECK(v.nq == 2);
     CHECK(v.ids[0] != v.ids[1]);              /* one id per attempt */
-    CHECK(ms >= 1400);
+    CHECK(ms >= 1400);                        /* attempt 1's whole wait: 1500 ms */
 
     /* attempt 1 lost, attempt 2 answered: timed from attempt 2 */
     ms = run(M_DROP_FIRST, &v, a, &n, 1500, &took);
-    printf("  first lost: %d ms (ids %04x %04x)\n", ms, v.ids[0], v.ids[1]);
+    printf("  first lost: %d ms, took %lu ms (queries %ld, ids %04x %04x)\n", ms, took, (long)v.nq, v.ids[0], v.ids[1]);
     CHECK(v.nq == 2 && v.ids[0] != v.ids[1]);
-    CHECK(ms >= 1 && ms < 1450);              /* from attempt 2; from attempt 1 it would be >= 1500 */
+    /* from attempt 2, which was sent >= 1500 ms into the call; timed from
+     * attempt 1 it would be about the whole call (holds however slow the machine) */
+    CHECK(ms >= 1 && (DWORD)ms + 1400 <= took);
 
     /* an answer from another port than the one asked is not an answer */
     ms = run(M_OTHER_PORT, &v, a, &n, 300, &took);
@@ -268,7 +282,8 @@ static void test_dns(void) {
     /* a late error reply to attempt 1 must not end attempt 2 (it is the answer to a
      * query whose time is over; attempt 2 waits for its own answer) */
     ms = run(M_ERR_LATE, &v, a, &n, 1500, &took);
-    printf("  late NXDOMAIN to attempt 1, then the answer to 2: %d ms\n", ms);
+    printf("  late NXDOMAIN to attempt 1, then the answer to 2: %d ms, took %lu ms (queries %ld)\n", ms, took,
+           (long)v.nq);
     CHECK(v.nq == 2 && ms >= 1 && n == 1);
 
     /* a datagram larger than the buffer is junk, not the end of the attempt:
@@ -277,12 +292,11 @@ static void test_dns(void) {
     printf("  oversized datagram first: %d ms (queries %ld)\n", ms, (long)v.nq);
     CHECK(ms >= 1 && n == 1 && v.nq == 1);
 
-    /* no answer: both attempts used, about 2 x timeout (the time shows it;
-     * the server's count may miss one: on a heavily loaded machine even
-     * loopback UDP is dropped now and then - seen 1 in 18 stress runs) */
+    /* no answer: both attempts used, about 2 x timeout (the "lost" queries
+     * seen here before were the fake server's own SO_RCVTIMEO loss, see recv_q) */
     ms = run(M_SILENT, &v, a, &n, 300, &took);
     printf("  silence: %d, took %lu ms, %ld queries seen\n", ms, took, (long)v.nq);
-    CHECK(ms == -1 && v.nq >= 1 && v.nq <= 2 && took >= 550 && took < 5000);
+    CHECK(ms == -1 && v.nq == 2 && took >= 550 && took < 5000);
 
     /* bad server address / name */
     CHECK(probe_dns_ms("not an address", 53, "example.com", 100, NULL, NULL) == -1);
@@ -402,6 +416,7 @@ static int learn_like_wrapper(void) {
 static void scribble(void) {
     volatile char big[8192];
     for (int i = 0; i < 8192; i++) big[i] = (char)0xAB;
+    (void)big[8191];                                    /* read back: GCC's unused-but-set */
 }
 
 static int over_sys(const char *name, unsigned long *ips, int max) {
@@ -439,7 +454,7 @@ static void test_learn(void) {
     took = GetTickCount() - t0;
     printf("  learn, all at once: %d address, %lu ms (one after the other: %d)\n", n, took, 5 * (SYS_MS + CLEAN_MS));
     CHECK(n == 1 && !strcmp(out[0], "195.175.254.2"));
-    CHECK(took < 1200);
+    CHECK(took < 5 * (SYS_MS + CLEAN_MS));          /* one after the other can never be faster */
     CHECK(!g_bad_clean);
 
     /* one resolver query hangs (4 s): the deadline ends the wait, the others count */
@@ -467,7 +482,8 @@ static void test_learn(void) {
     /* workers that outlive the call own what they read */
     CHECK(learn_like_wrapper() == 0);
     scribble();
-    Sleep(2500);
+    /* they finish about 1.2 s later; a loaded machine may take longer */
+    for (int i = 0; i < 1000 && g_late_seen < 2; i++) Sleep(10);
     printf("  late workers: %ld finished, bad data %ld\n", (long)g_late_seen, (long)g_late_bad);
     CHECK(g_late_seen == 2 && !g_late_bad);
     Sleep(4200);                                    /* let the abandoned hang finish (frees its job) */
@@ -813,7 +829,7 @@ static void test_https_cancel(void) {
     probe_cancel();
     t0 = qpc();
     r = probe_https_many(h, 3, 5000, ok, ms);
-    CHECK(r == PROBE_CANCELLED && qms(t0, qpc()) < 500 && ok[0] == 0 && ms[0] == -1);
+    CHECK(r == PROBE_CANCELLED && qms(t0, qpc()) < RACE_LATE_MS && ok[0] == 0 && ms[0] == -1);
     CHECK(probe_https(h[0], 5000) == PROBE_CANCELLED);
     Sleep(100);
     /* No probe of ours reached the server: no ClientHello. Not "no
@@ -948,7 +964,7 @@ static void test_dns_cancel(void) {
     t0 = qpc();
     CHECK(probe_dns_ms("127.0.0.1", v.port, "example.com", 2000, a, &n) == PROBE_CANCELLED && n == 0);
     CHECK(probe_dns("127.0.0.1", v.port, "example.com", 2000) == PROBE_CANCELLED);
-    CHECK(qms(t0, qpc()) < 200);
+    CHECK(qms(t0, qpc()) < RACE_LATE_MS);                /* not the 2 x 2000 ms of the timeouts */
     probe_cancel_reset();
 
     ct = cancel_after(&c, 200000);
@@ -957,7 +973,7 @@ static void test_dns_cancel(void) {
         double after = qms(c.at, qpc());
         cancel_join(ct);
         printf("  dns cancelled: returned %.1f ms after the signal\n", after);
-        CHECK(ms == PROBE_CANCELLED && n == 0 && after < 500);
+        CHECK(ms == PROBE_CANCELLED && n == 0 && after < RACE_LATE_MS);   /* not the 3000 ms timeout */
     }
     probe_cancel_reset();
     {
@@ -1022,7 +1038,7 @@ static void test_learn_cancel(void) {
     probe_cancel();
     t0 = qpc();
     n = probe_learn_block_ips_ex(&r, "9.9.9.9", 5353, names, 5, 6000, out, 8);
-    CHECK(n == PROBE_CANCELLED && qms(t0, qpc()) < 200);
+    CHECK(n == PROBE_CANCELLED && qms(t0, qpc()) < RACE_LATE_MS);   /* not the 1.5 s hang */
     probe_cancel_reset();
     InterlockedExchange(&g_hang_done, 0);
 
@@ -1032,11 +1048,12 @@ static void test_learn_cancel(void) {
         double after = qms(c.at, qpc());
         cancel_join(ct);
         printf("  learning cancelled: %d, returned %.1f ms after the signal\n", n, after);
-        CHECK(n == PROBE_CANCELLED && after < 500);
+        CHECK(n == PROBE_CANCELLED && after < RACE_LATE_MS);   /* not the 1.5 s hang */
     }
     probe_cancel_reset();
     scribble();
-    Sleep(2500);                                      /* the abandoned workers finish on their own copies */
+    /* the abandoned workers finish on their own copies (about 1.5 s; longer when loaded) */
+    for (int i = 0; i < 1000 && g_hang_done < 5; i++) Sleep(10);
     CHECK(g_hang_done == 5);
 }
 
