@@ -557,6 +557,74 @@ int main(void) {
         sys_update_unstage(g_stage);
         rm_tree(g_dir);
     }
+    /* ---- S3: a journal acted on by another copy of the program ----
+     * An install into a folder that lacked this system's driver (ADD) is
+     * killed before the exe step; the old version's exe is back under its
+     * name. Then the folder is replaced by a freshly extracted copy of the
+     * same old version that ships the driver (new files, new file IDs). The
+     * journal's transaction belongs to the exe that is gone: nothing of the
+     * fresh copy may be deleted or replaced. */
+    g_case = "S3: a fresh copy of the old version in the same folder";
+    {
+        HANDLE self = exe_folder("journal-fresh"), h2;
+        upd_txn_t *txn = NULL;
+        int busy = 0, rc;
+        const char *why = "", *what = "";
+        wchar_t jp[MAX_PATH], p[MAX_PATH];
+        path_join(p, MAX_PATH, g_dir, L"WinDivert64.sys");
+        CloseHandle(self);
+        DeleteFileW(p);                                  /* the old folder had no driver: the update ADDs it */
+        self = CreateFileW(g_exe, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+        EXPECT(stage("v9.9.9"), "staged");
+        rc = sys_update_install_staged(g_stage, (void **)&self, g_exe, &txn, &busy, &why);
+        EXPECT(rc == 1 && txn, why);
+        txn_free(txn);                                   /* "killed" */
+        path_join(jp, MAX_PATH, g_stage, L"journal.txt");
+        EXPECT(GetFileAttributesW(jp) != INVALID_FILE_ATTRIBUTES, "journal left");
+        /* the folder replaced by a fresh extraction of the old version */
+        rm_tree(g_dir);
+        CreateDirectoryW(g_dir, NULL);
+        write_at(g_dir, L"TurkishDPI.exe", "MZ running exe", 14);
+        write_at(g_dir, L"WinDivert.dll", "old dll", 7);
+        write_at(g_dir, L"WinDivert64.sys", g_data[2], g_len[2]);   /* the fresh copy ships the driver */
+        h2 = CreateFileW(g_exe, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+        rc = sys_update_repair(g_stage, g_exe, &what);
+        printf("  repair rc %d: %s\n", rc, what);
+        EXPECT(holds(g_dir, L"WinDivert64.sys", g_data[2], g_len[2]), "the fresh copy's driver is still there");
+        EXPECT(holds(g_dir, L"WinDivert.dll", "old dll", 7), "the fresh copy's DLL untouched");
+        EXPECT(rc == 4, "the journal is not this exe's: kept, nothing touched");
+        EXPECT(GetFileAttributesW(jp) != INVALID_FILE_ATTRIBUTES, "journal kept until it expires");
+        if (h2 != INVALID_HANDLE_VALUE) CloseHandle(h2);
+        sys_update_unstage(g_stage);
+        rm_tree(g_dir);
+    }
+    g_case = "S3: a copy extracted over the folder keeps the put-aside files";
+    {
+        HANDLE self = exe_folder("journal-over"), h2;
+        upd_txn_t *txn = NULL;
+        int busy = 0, rc;
+        const char *why = "", *what = "";
+        wchar_t jp[MAX_PATH];
+        EXPECT(stage("v9.9.9"), "staged");
+        rc = sys_update_install_staged(g_stage, (void **)&self, g_exe, &txn, &busy, &why);
+        EXPECT(rc == 1 && txn, why);
+        txn_free(txn);                                   /* "killed" after the swap: the new exe in place */
+        path_join(jp, MAX_PATH, g_stage, L"journal.txt");
+        /* an old copy extracted over it: exe, DLL and driver written anew;
+         * the put-aside "<name>.<n>.old" files stay */
+        write_at(g_dir, L"TurkishDPI.exe", "MZ running exe", 14);
+        write_at(g_dir, L"WinDivert.dll", "fresh dll", 9);
+        write_at(g_dir, L"WinDivert64.sys", "fresh sys", 9);
+        h2 = CreateFileW(g_exe, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+        rc = sys_update_repair(g_stage, g_exe, &what);
+        printf("  repair rc %d: %s\n", rc, what);
+        EXPECT(holds(g_dir, L"WinDivert.dll", "fresh dll", 9) && holds(g_dir, L"WinDivert64.sys", "fresh sys", 9),
+               "the extracted files are not replaced by the stale put-aside ones");
+        EXPECT(rc == 4, "not this exe's journal: kept");
+        if (h2 != INVALID_HANDLE_VALUE) CloseHandle(h2);
+        sys_update_unstage(g_stage);
+        rm_tree(g_dir);
+    }
     g_case = "commit and rollback close the journal";
     for (int rb = 0; rb < 2; rb++) {
         HANDLE self = exe_folder(rb ? "journal-rb" : "journal-commit"), back = INVALID_HANDLE_VALUE;
