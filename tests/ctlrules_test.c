@@ -7,7 +7,10 @@
  * (A6), the window's rows after learning a site (A10), the double-counted
  * failure and config_save's changed keys (A11). Each expectation is written
  * from the rule as the header states it, and the named cases are the bug
- * scenarios of docs/arastirma/ogrenme-ve-hatalar.md part 1 A.
+ * scenarios of docs/arastirma/ogrenme-ve-hatalar.md part 1 A. 3.0.0: the
+ * timed pause (command, deadline, clocks, every state at the deadline,
+ * display time) and removing a user site (matching, cut row names, the
+ * joined list).
  */
 #include <stdio.h>
 #include <string.h>
@@ -545,7 +548,236 @@ static void test_scan_stop(void) {
     CHECK(ctl_scan_stop_known(1, 3, 1, 900000, one) == 0, "an extra trial was made");
 }
 
+/* ---------- timed pause (3.0.0) ---------- */
+#define MIN_MS 60000ull
+
+static void test_pause_cmd(void) {
+    ctl_pause_t p = { 0, 0 };
+    unsigned long long t0 = 5000000ull;
+    /* the accepted range */
+    CHECK(!ctl_pause_minutes_ok(0) && ctl_pause_minutes_ok(1) && ctl_pause_minutes_ok(60) &&
+          ctl_pause_minutes_ok(1440) && !ctl_pause_minutes_ok(1441) && !ctl_pause_minutes_ok(-60) &&
+          !ctl_pause_minutes_ok(2147483647L), "range 1..1440");
+    /* refused: nothing changes, paused or not */
+    CHECK(ctl_pause_cmd(&p, 0, 1, 0, t0) == CTL_PCMD_REFUSE && !p.timed, "0 refused");
+    CHECK(ctl_pause_cmd(&p, 0, 1, 1441, t0) == CTL_PCMD_REFUSE && !p.timed, "1441 refused");
+    CHECK(ctl_pause_cmd(&p, 0, 1, -5, t0) == CTL_PCMD_REFUSE && !p.timed, "negative refused");
+    /* a timed pause from running */
+    CHECK(ctl_pause_cmd(&p, 0, 1, 60, t0) == CTL_PCMD_PAUSE && p.timed && p.deadline == t0 + 60 * MIN_MS,
+          "timed pause");
+    /* refused while timed: the timer is kept */
+    CHECK(ctl_pause_cmd(&p, 1, 1, 5000, t0 + 5) == CTL_PCMD_REFUSE && p.timed && p.deadline == t0 + 60 * MIN_MS,
+          "refused keeps the timer");
+    /* a second timed pause replaces the deadline (also a shorter one) */
+    CHECK(ctl_pause_cmd(&p, 1, 1, 10, t0 + 30 * MIN_MS) == CTL_PCMD_RETIME && p.timed &&
+          p.deadline == t0 + 40 * MIN_MS, "retime shorter");
+    CHECK(ctl_pause_cmd(&p, 1, 1, 1440, t0 + 30 * MIN_MS) == CTL_PCMD_RETIME &&
+          p.deadline == t0 + 30 * MIN_MS + 1440 * MIN_MS, "retime longest");
+    /* a plain pause while timed: untimed */
+    CHECK(ctl_pause_cmd(&p, 1, 0, 0, t0) == CTL_PCMD_UNTIME && !p.timed, "plain makes it untimed");
+    /* and once more: ignored (the old "already paused") */
+    CHECK(ctl_pause_cmd(&p, 1, 0, 0, t0) == CTL_PCMD_IGNORE && !p.timed, "plain twice ignored");
+    /* the plain pause's minutes are never looked at */
+    CHECK(ctl_pause_cmd(&p, 1, 0, 99999, t0) == CTL_PCMD_IGNORE && !p.timed, "plain ignores minutes");
+    /* a timed pause while plainly paused: timed */
+    CHECK(ctl_pause_cmd(&p, 1, 1, 60, t0) == CTL_PCMD_RETIME && p.timed && p.deadline == t0 + 60 * MIN_MS,
+          "timed while plain");
+    /* a plain pause from running clears a stale timer */
+    p.timed = 1;
+    p.deadline = 7;
+    CHECK(ctl_pause_cmd(&p, 0, 0, 0, t0) == CTL_PCMD_PAUSE && !p.timed, "plain pause, stale timer cleared");
+    /* paused flag 0 with a stale timer (ended by a rescan) and a plain pause
+     * again later: never "untime" */
+    p.timed = 1;
+    CHECK(ctl_pause_cmd(&p, 0, 0, 0, t0) == CTL_PCMD_PAUSE, "not paused: a pause, not an untime");
+}
+
+static void test_pause_due(void) {
+    ctl_pause_t p = { 0, 0 };
+    unsigned long w;
+    unsigned long long late, t0 = 1000ull, dl;
+    /* not paused / untimed: nothing, infinite wait */
+    CHECK(ctl_pause_due(&p, 0, 0, 0, t0, &w, &late) == CTL_PDUE_NONE && w == CTL_PAUSE_NO_WAIT && late == 0,
+          "running");
+    CHECK(ctl_pause_due(&p, 1, 0, 0, t0, &w, NULL) == CTL_PDUE_NONE && w == CTL_PAUSE_NO_WAIT, "plain paused");
+    ctl_pause_cmd(&p, 0, 1, 60, t0);
+    dl = p.deadline;
+    /* never early: every moment before the deadline waits, at most a minute */
+    for (unsigned long long now = t0; now < dl; now += 997) {
+        ctl_pause_t q = p;
+        ctl_pdue_t d = ctl_pause_due(&q, 1, 0, 0, now, &w, &late);
+        if (d != CTL_PDUE_WAIT || w == 0 || w > CTL_PAUSE_POLL_MS || w > dl - now || !q.timed) {
+            CHECK(0, "early or bad wait at %llu: d=%d w=%lu", now - t0, (int)d, w);
+            break;
+        }
+    }
+    {
+        ctl_pause_t q = p;
+        CHECK(ctl_pause_due(&q, 1, 0, 0, dl - 1, &w, NULL) == CTL_PDUE_WAIT && w == 1, "1 ms before");
+        CHECK(ctl_pause_due(&q, 1, 0, 0, dl - 30000, &w, NULL) == CTL_PDUE_WAIT && w == 30000, "30 s before");
+        CHECK(ctl_pause_due(&q, 1, 0, 0, t0, &w, NULL) == CTL_PDUE_WAIT && w == CTL_PAUSE_POLL_MS, "capped wait");
+    }
+    /* exactly at the deadline: resume, timer cleared, then nothing more */
+    {
+        ctl_pause_t q = p;
+        CHECK(ctl_pause_due(&q, 1, 0, 0, dl, &w, &late) == CTL_PDUE_RESUME && late == 0 && !q.timed &&
+              w == CTL_PAUSE_NO_WAIT, "at the deadline");
+        CHECK(ctl_pause_due(&q, 1, 0, 0, dl + 5, &w, &late) == CTL_PDUE_NONE, "fires once");
+    }
+    /* a sleep that outlasts the deadline: GetTickCount64 went on during the
+     * sleep, so the first look after the wake resumes (late = the overrun) */
+    {
+        ctl_pause_t q = p;
+        unsigned long long wake = dl + 3ull * 3600000ull;
+        CHECK(ctl_pause_due(&q, 1, 0, 0, wake, &w, &late) == CTL_PDUE_RESUME && late == 3ull * 3600000ull,
+              "resumed at wake");
+    }
+    /* a short sleep: still waits for the rest */
+    {
+        ctl_pause_t q = p;
+        CHECK(ctl_pause_due(&q, 1, 0, 0, t0 + 20 * MIN_MS, &w, NULL) == CTL_PDUE_WAIT && q.timed,
+              "short sleep waits");
+    }
+    /* the wall clock is no input at all: the decision depends on the
+     * monotonic now only (the display follows it, see test_pause_wall) */
+    /* the conflicting-service question is open: unpaused, start held */
+    {
+        ctl_pause_t q = p;
+        CHECK(ctl_pause_due(&q, 1, 1, 0, dl, &w, NULL) == CTL_PDUE_RESUME_HELD && !q.timed, "conflict: held");
+        q = p;
+        CHECK(ctl_pause_due(&q, 1, 1, 0, dl - 10, &w, NULL) == CTL_PDUE_WAIT && w == 10, "conflict: waits too");
+    }
+    /* exit in progress: nothing, the timer is not touched */
+    {
+        ctl_pause_t q = p;
+        CHECK(ctl_pause_due(&q, 1, 0, 1, dl + 1, &w, NULL) == CTL_PDUE_NONE && q.timed, "quitting");
+    }
+    /* ended by "Devam et", a rescan, auto, a profile, "Yine de çalıştır":
+     * paused is 0 - the timer is cleared and never fires later */
+    {
+        ctl_pause_t q = p;
+        CHECK(ctl_pause_due(&q, 0, 0, 0, t0 + 5, &w, NULL) == CTL_PDUE_NONE && !q.timed, "resume clears");
+        CHECK(ctl_pause_due(&q, 1, 0, 0, dl + 5, &w, NULL) == CTL_PDUE_NONE, "a later plain pause is untimed");
+    }
+    /* each state the controller can show while paused: ST_PAUSED with an
+     * offline link, a managed network or a driver error underneath are all
+     * the same inputs (paused, no conflict): RESUME, i.e. "Devam et"'s start,
+     * whose prelude finds the offline link / the managed network / the error */
+    {
+        ctl_pause_t q = p;
+        CHECK(ctl_pause_due(&q, 1, 0, 0, dl + 100, &w, &late) == CTL_PDUE_RESUME && late == 100,
+              "paused (any underlying state)");
+    }
+    /* a deadline near the top of the clock does not wrap */
+    {
+        ctl_pause_t q = { 0, 0 };
+        unsigned long long big = 0xFFFFFFFFFFFFFFFFull - 1441ull * MIN_MS;
+        ctl_pause_cmd(&q, 0, 1, 1440, big);
+        CHECK(q.deadline > big && ctl_pause_due(&q, 1, 0, 0, big, &w, NULL) == CTL_PDUE_WAIT, "no wrap");
+    }
+}
+
+static void test_pause_wall(void) {
+    ctl_pause_t p = { 0, 0 };
+    unsigned long long utc = 133900000000000000ull, t0 = 777ull;   /* some day in 2025 */
+    CHECK(ctl_pause_wall(&p, 1, t0, utc) == 0, "untimed: 0");
+    ctl_pause_cmd(&p, 0, 1, 60, t0);
+    CHECK(ctl_pause_wall(&p, 0, t0, utc) == 0, "not paused: 0");
+    CHECK(ctl_pause_wall(&p, 1, t0, utc) == utc + 3600ull * 10000000ull, "an hour from now");
+    /* 20 minutes later, wall clock set back by 2 hours: the shown end moves
+     * with it (it is now + time left), the pause itself does not */
+    {
+        unsigned long long now = t0 + 20 * MIN_MS, wall = utc + 1200ull * 10000000ull - 7200ull * 10000000ull;
+        CHECK(ctl_pause_wall(&p, 1, now, wall) == wall + 2400ull * 10000000ull, "clock set back");
+        wall = utc + 1200ull * 10000000ull + 86400ull * 10000000ull;   /* forward a day */
+        CHECK(ctl_pause_wall(&p, 1, now, wall) == wall + 2400ull * 10000000ull, "clock set forward");
+    }
+    /* past the deadline (before the controller acted): now */
+    CHECK(ctl_pause_wall(&p, 1, p.deadline + 5, utc) == utc, "past: now");
+    /* jitter is not a change; a real change and 0 are taken at once */
+    CHECK(ctl_pause_wall_keep(utc, utc + 15000000ull) == utc, "1.5 s later kept");
+    CHECK(ctl_pause_wall_keep(utc, utc - 15000000ull) == utc, "1.5 s earlier kept");
+    CHECK(ctl_pause_wall_keep(utc, utc + 20000000ull) == utc + 20000000ull, "2 s taken");
+    CHECK(ctl_pause_wall_keep(utc, 0) == 0, "0 taken");
+    CHECK(ctl_pause_wall_keep(0, utc) == utc, "from 0 taken");
+}
+
+/* ---------- removing a user site (3.0.0) ---------- */
+static void test_remove(void) {
+    static const wchar_t *const req[] = { L"discord.com", L"www.roblox.com" };
+    wchar_t long1[80], long2[80], cut[64];
+    const wchar_t *user[4];
+    int idx;
+    /* 70-character names sharing their first 63 */
+    wmemset(long1, L'a', 70);
+    long1[70] = 0;
+    wcscpy(long1 + 66, L".com");
+    wcscpy(long2, long1);
+    long2[65] = L'b';
+    wcsncpy(cut, long1, 63);
+    cut[63] = 0;
+    user[0] = L"wikipedia.org";
+    user[1] = L"www.wattpad.com";   /* a built-in default that is a user site here */
+    user[2] = long1;
+    CHECK(ctl_site_remove_kind(L"wikipedia.org", req, 2, user, 3, &idx) == CTL_RM_USER && idx == 0, "user");
+    CHECK(ctl_site_remove_kind(L"WikiPedia.ORG", req, 2, user, 3, &idx) == CTL_RM_USER && idx == 0,
+          "case-insensitive");
+    CHECK(ctl_site_remove_kind(L"www.wattpad.com", req, 2, user, 3, &idx) == CTL_RM_USER && idx == 1,
+          "a default that is not required is a user site");
+    CHECK(ctl_site_remove_kind(L"discord.com", req, 2, user, 3, &idx) == CTL_RM_BUILTIN && idx == -1, "built-in");
+    CHECK(ctl_site_remove_kind(L"DISCORD.COM", req, 2, user, 3, &idx) == CTL_RM_BUILTIN, "built-in any case");
+    CHECK(ctl_site_remove_kind(L"example.com", req, 2, user, 3, &idx) == CTL_RM_ABSENT && idx == -1, "absent");
+    CHECK(ctl_site_remove_kind(L"", req, 2, user, 3, &idx) == CTL_RM_ABSENT, "empty");
+    CHECK(ctl_site_remove_kind(NULL, req, 2, user, 3, &idx) == CTL_RM_ABSENT, "NULL");
+    CHECK(ctl_site_remove_kind(L"wikipedia.or", req, 2, user, 3, &idx) == CTL_RM_ABSENT, "a prefix is not a match");
+    CHECK(ctl_site_remove_kind(L"wikipedia.org", req, 2, user, 0, &idx) == CTL_RM_ABSENT, "no user sites");
+    /* the row name cut at 63 characters: the one site it starts */
+    CHECK(ctl_site_remove_kind(cut, req, 2, user, 3, &idx) == CTL_RM_USER && idx == 2, "cut row name");
+    CHECK(ctl_site_remove_kind(long1, req, 2, user, 3, &idx) == CTL_RM_USER && idx == 2, "full long name");
+    /* two sites start so: ambiguous, nothing removed */
+    user[3] = long2;
+    CHECK(ctl_site_remove_kind(cut, req, 2, user, 4, &idx) == CTL_RM_ABSENT && idx == -1, "ambiguous cut");
+    CHECK(ctl_site_remove_kind(long2, req, 2, user, 4, &idx) == CTL_RM_USER && idx == 3, "exact still works");
+    /* a cut name that starts a built-in and a user site: nothing */
+    {
+        const wchar_t *r2[1] = { long2 };
+        const wchar_t *u2[1] = { long1 };
+        CHECK(ctl_site_remove_kind(cut, r2, 1, u2, 1, &idx) == CTL_RM_ABSENT, "cut: built-in and user");
+        CHECK(ctl_site_remove_kind(cut, r2, 1, u2, 0, &idx) == CTL_RM_BUILTIN, "cut: built-in only");
+    }
+    /* a name in both lists (never after ctl_split_targets): not removed */
+    {
+        const wchar_t *u3[1] = { L"discord.com" };
+        CHECK(ctl_site_remove_kind(L"discord.com", req, 2, u3, 1, &idx) == CTL_RM_BUILTIN, "both: refused");
+    }
+    /* a cut name shorter or longer than 63 is never a prefix match */
+    CHECK(ctl_site_remove_kind(L"aaaaaaaaaa", req, 2, user, 3, &idx) == CTL_RM_ABSENT, "short prefix");
+    CHECK(ctl_host_eq(L"A.b", L"a.B") && !ctl_host_eq(L"a.b", L"a.bc") && !ctl_host_eq(NULL, L"a"),
+          "host_eq");
+    CHECK(ctl_host_find(user, 3, L"WWW.WATTPAD.COM") == 1 && ctl_host_find(user, 3, L"x") == -1, "host_find");
+}
+
+static void test_join(void) {
+    static const wchar_t *const l[] = { L"a.com", L"b.com", L"c.com" };
+    wchar_t out[64];
+    CHECK(ctl_join_hosts(out, 64, l, 3, NULL, NULL) && !wcscmp(out, L"a.com,b.com,c.com"), "all");
+    CHECK(ctl_join_hosts(out, 64, l, 3, L"B.COM", NULL) && !wcscmp(out, L"a.com,c.com"), "skip any case");
+    CHECK(ctl_join_hosts(out, 64, l, 3, L"a.com", L"d.com") && !wcscmp(out, L"b.com,c.com,d.com"), "skip + add");
+    CHECK(ctl_join_hosts(out, 64, l, 1, L"a.com", NULL) && !wcscmp(out, L""), "last one removed: empty");
+    CHECK(ctl_join_hosts(out, 64, l, 0, NULL, NULL) && !wcscmp(out, L""), "empty list");
+    CHECK(ctl_join_hosts(out, 64, l, 3, L"x.com", NULL) && !wcscmp(out, L"a.com,b.com,c.com"), "skip absent");
+    /* "a.com,b.com,c.com" is 17 characters: 18 fit, 17 do not */
+    CHECK(ctl_join_hosts(out, 18, l, 3, NULL, NULL) && !wcscmp(out, L"a.com,b.com,c.com"), "exact fit");
+    CHECK(!ctl_join_hosts(out, 17, l, 3, NULL, NULL), "one short");
+    CHECK(!ctl_join_hosts(out, 0, l, 3, NULL, NULL), "no room");
+}
+
 int main(void) {
+    test_pause_cmd();
+    test_pause_due();
+    test_pause_wall();
+    test_remove();
+    test_join();
     test_scan_stop();
     test_health();
     test_watch();

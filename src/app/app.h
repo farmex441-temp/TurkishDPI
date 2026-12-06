@@ -62,6 +62,9 @@ enum { NOTE_NONE = 0, NOTE_CAPTIVE = 1, NOTE_CLOCK = 2 };
  *               run=<n on this network> v=<netkind_code> hint=<bits, hex>
  *               ok=<control sites answered>/<asked> act=<netgate_act_code>
  *               same_user=<1 proxy facts used, 0/-1 scrubbed>
+ * type=pause    a timed pause (3.0.0): act=start min=<minutes> (set, or set
+ *               again while paused), or act=timeout late=<s after the
+ *               deadline> held=<1 the conflict question still holds the start>
  */
 
 /* CMD_PAUSE / CMD_RESUME are explicit, chosen by the UI from its state
@@ -74,7 +77,13 @@ enum { CMD_NONE, CMD_RESCAN, CMD_SELECT, CMD_AUTO, CMD_PAUSE, CMD_RESUME,
        CMD_UPDATE_CHECK  /* ask GitHub now; arg UPD_CHECK_* */,
        CMD_AUTOUPDATE    /* arg: 1 on, 0 off ("Otomatik güncelle") */,
        CMD_NETGATE_RUN   /* "Yine de çalıştır" in the managed state (per network) */,
-       CMD_REPORT        /* "Tanı raporu: göster": build the report, then WM_REPORT */ };
+       CMD_REPORT        /* "Tanı raporu: göster": build the report, then WM_REPORT */,
+       /* 3.0.0 work in progress, not wired to the UI yet: */
+       CMD_PAUSE_FOR     /* "1 saat duraklat": arg minutes, 1..1440 (CTL_PAUSE_*_MINUTES);
+                          * another value is refused (nothing changes). Paused: the
+                          * deadline is replaced. A plain CMD_PAUSE while timed makes
+                          * the pause untimed; CMD_RESUME ends it at once. */,
+       CMD_SITE_REMOVE   /* internal: post_site_remove (arg: its request slot) */ };
 /* controller -> UI: the diagnostic report is ready (app_report_take); no
  * pointer travels in the message, any other sender finds nothing to take */
 #define WM_REPORT (WM_APP + 4)
@@ -146,6 +155,15 @@ typedef struct {
      * ends, cmd_done stays below its ticket, so the commands finished
      * meanwhile are reported together with it. */
     unsigned cmd_done;
+    /* 3.0.0 work in progress (not wired to the UI yet). With kind ==
+     * ST_PAUSED: when a timed pause (CMD_PAUSE_FOR) ends, as a FILETIME
+     * value (100 ns units since 1601-01-01, UTC) - the UI turns it into local
+     * "ss:dd" itself (FileTimeToSystemTime + SystemTimeToTzSpecificLocalTime),
+     * so a time-zone or DST change needs nothing from the controller.
+     * 0 = not a timed pause. For display only: the pause itself runs on the
+     * monotonic clock; after a change of the wall clock this value follows
+     * within a minute (approximate by up to that much meanwhile). */
+    unsigned long long pause_until;
 } ui_state_t;
 
 /* app.c (autostart_enabled/autostart_set: autostart.c, app_update_done: update.c;
@@ -217,5 +235,15 @@ long smart_score(int preset);                 /* learn_score_q today, millionths
 /* this network's record of a preset for the diagnostic report: learn_class
  * today (learn.h LEARN_CLASS_*), trials, ok, ms; returns 0 out of range */
 int  smart_rec(int preset, int *cls, int *trials, int *ok, int *ms);
+
+/* app.c, 3.0.0 work in progress (not wired to the UI yet): remove one of
+ * the user's sites ("Sitelerim": sil). Any thread. host: the row's name as
+ * g_ui.target[i] holds it (a user row: i >= g_ui.nreq). Returns the ticket
+ * like post_cmd (0: dropped - queue full, exiting, or more than CMD_QUEUE
+ * removals waiting). The controller removes it from Sites= (and Targets=)
+ * and refreshes g_ui's rows; a built-in target or a name not watched
+ * changes nothing, and the ticket is answered either way. No rescan follows.
+ * A test of that very site waiting to be repeated is dropped. */
+unsigned post_site_remove(const wchar_t *host);
 
 #endif

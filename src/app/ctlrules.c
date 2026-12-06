@@ -4,6 +4,7 @@
  * Copyright 2026 TurkishDPI contributors. Apache License 2.0.
  */
 #include "ctlrules.h"
+#include <stddef.h>
 #include <string.h>
 
 ctl_health_t ctl_health(int partial, int last_score, int score, int nreq, int streak, int rescans,
@@ -190,4 +191,139 @@ unsigned ctl_changed_mask(const int *saved, const int *now, int n) {
     for (int i = 0; i < n && i < 32; i++)
         if (saved[i] != now[i]) m |= 1u << i;
     return m;
+}
+
+/* ---------- timed pause ---------- */
+int ctl_pause_minutes_ok(long minutes) {
+    return minutes >= CTL_PAUSE_MIN_MINUTES && minutes <= CTL_PAUSE_MAX_MINUTES;
+}
+
+ctl_pcmd_t ctl_pause_cmd(ctl_pause_t *p, int paused, int timed_cmd, long minutes, unsigned long long now) {
+    int was_timed = paused && p->timed;
+    if (timed_cmd && !ctl_pause_minutes_ok(minutes)) return CTL_PCMD_REFUSE;
+    if (timed_cmd) {
+        p->timed = 1;
+        p->deadline = now + (unsigned long long)minutes * 60000ull;
+        return paused ? CTL_PCMD_RETIME : CTL_PCMD_PAUSE;
+    }
+    p->timed = 0;
+    p->deadline = 0;
+    if (!paused) return CTL_PCMD_PAUSE;
+    return was_timed ? CTL_PCMD_UNTIME : CTL_PCMD_IGNORE;
+}
+
+ctl_pdue_t ctl_pause_due(ctl_pause_t *p, int paused, int conflict_wait, int quitting, unsigned long long now,
+                         unsigned long *wait_ms, unsigned long long *late_ms) {
+    *wait_ms = CTL_PAUSE_NO_WAIT;
+    if (late_ms) *late_ms = 0;
+    if (!paused) {             /* ended by another command: the timer goes with it */
+        p->timed = 0;
+        p->deadline = 0;
+        return CTL_PDUE_NONE;
+    }
+    if (!p->timed || quitting) return CTL_PDUE_NONE;
+    if (now < p->deadline) {
+        unsigned long long left = p->deadline - now;
+        *wait_ms = left < CTL_PAUSE_POLL_MS ? (unsigned long)left : CTL_PAUSE_POLL_MS;
+        return CTL_PDUE_WAIT;
+    }
+    if (late_ms) *late_ms = now - p->deadline;
+    p->timed = 0;
+    p->deadline = 0;
+    return conflict_wait ? CTL_PDUE_RESUME_HELD : CTL_PDUE_RESUME;
+}
+
+unsigned long long ctl_pause_wall(const ctl_pause_t *p, int paused, unsigned long long now,
+                                  unsigned long long now_utc) {
+    unsigned long long left;
+    if (!paused || !p->timed) return 0;
+    left = p->deadline > now ? p->deadline - now : 0;
+    return now_utc + left * 10000ull;     /* ms -> 100 ns */
+}
+
+unsigned long long ctl_pause_wall_keep(unsigned long long shown, unsigned long long computed) {
+    const unsigned long long two_s = 20000000ull;
+    if (!computed || !shown) return computed;
+    if (computed >= shown ? computed - shown < two_s : shown - computed < two_s) return shown;
+    return computed;
+}
+
+/* ---------- removing a user site ---------- */
+static wchar_t ascii_lower(wchar_t c) {
+    return c >= L'A' && c <= L'Z' ? (wchar_t)(c - L'A' + L'a') : c;
+}
+
+/* n < 0: whole strings; else the first n characters */
+static int host_eq_n(const wchar_t *a, const wchar_t *b, long n) {
+    for (long i = 0; n < 0 || i < n; i++) {
+        wchar_t x = ascii_lower(a[i]), y = ascii_lower(b[i]);
+        if (x != y) return 0;
+        if (!x) return 1;
+    }
+    return 1;
+}
+
+int ctl_host_eq(const wchar_t *a, const wchar_t *b) {
+    if (!a || !b) return 0;
+    return host_eq_n(a, b, -1);
+}
+
+int ctl_host_find(const wchar_t *const *list, int n, const wchar_t *host) {
+    for (int i = 0; i < n; i++)
+        if (ctl_host_eq(list[i], host)) return i;
+    return -1;
+}
+
+/* exact match, else (a name of exactly CTL_ROW_CHARS) the one host it is
+ * the start of; -1 none, -2 ambiguous */
+static int row_find(const wchar_t *const *list, int n, const wchar_t *host) {
+    int at = ctl_host_find(list, n, host), hits = 0;
+    if (at >= 0) return at;
+    if (wcslen(host) != CTL_ROW_CHARS) return -1;
+    for (int i = 0; i < n; i++)
+        if (wcslen(list[i]) > CTL_ROW_CHARS && host_eq_n(list[i], host, CTL_ROW_CHARS)) {
+            at = i;
+            hits++;
+        }
+    return hits == 1 ? at : hits ? -2 : -1;
+}
+
+ctl_rm_t ctl_site_remove_kind(const wchar_t *host, const wchar_t *const *req, int nreq,
+                              const wchar_t *const *user, int nuser, int *idx) {
+    int u, r;
+    *idx = -1;
+    if (!host || !host[0]) return CTL_RM_ABSENT;
+    /* an exact name first (a built-in one wins: removing it is refused) */
+    if (ctl_host_find(req, nreq, host) >= 0) return CTL_RM_BUILTIN;
+    if ((u = ctl_host_find(user, nuser, host)) >= 0) {
+        *idx = u;
+        return CTL_RM_USER;
+    }
+    /* a cut row name: only when exactly one host of both lists starts so */
+    r = row_find(req, nreq, host);
+    u = row_find(user, nuser, host);
+    if (r == -2 || u == -2 || (r >= 0 && u >= 0)) return CTL_RM_ABSENT;
+    if (r >= 0) return CTL_RM_BUILTIN;
+    if (u < 0) return CTL_RM_ABSENT;
+    *idx = u;
+    return CTL_RM_USER;
+}
+
+int ctl_join_hosts(wchar_t *out, size_t cap, const wchar_t *const *list, int n, const wchar_t *skip,
+                   const wchar_t *add) {
+    size_t used = 0;
+    if (!cap) return 0;
+    out[0] = 0;
+    for (int i = 0; i <= n; i++) {
+        const wchar_t *h = i < n ? list[i] : add;
+        size_t len;
+        if (!h || (skip && ctl_host_eq(h, skip))) continue;
+        len = wcslen(h);
+        if (used + len + 2 > cap) return 0;
+        if (used) out[used++] = L',';
+        memcpy(out + used, h, len * sizeof(wchar_t));
+        used += len;
+        out[used] = 0;
+    }
+    return 1;
 }

@@ -67,7 +67,10 @@ void ini_set_str(const wchar_t *key, const wchar_t *v);     /* v NULL: removed *
 void config_load(void);
 void config_save(void);
 int  targets_add(const wchar_t *host);      /* a user site; 1 added or already watched */
-int  targets_remove(const wchar_t *host);   /* a user site only; 1 removed (no UI yet) */
+/* a user site only (controller thread, CMD_SITE_REMOVE); removed: its full
+ * name (may be NULL). See config.c. */
+enum { TARGETS_RM_DONE = 1, TARGETS_RM_ABSENT = 0, TARGETS_RM_BUILTIN = -1, TARGETS_RM_FAILED = -2 };
+int  targets_remove(const wchar_t *host, wchar_t *removed, size_t cap);
 
 /* engine_proc.c */
 extern PROCESS_INFORMATION g_engine;

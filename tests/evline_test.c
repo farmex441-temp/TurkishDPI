@@ -59,6 +59,19 @@ static void test_exact(void) {
     CHECK(!strcmp(ev_end(&e), "EV type=trial m=3 r=1,0,1 ms=148,-1,139 sc=2/3 why=startup"), "exact: %s", e.buf);
     CHECK(well_formed(e.buf), "exact well formed");
 
+    /* type=pause (3.0.0, app.h): the two forms app.c's ev_pause writes */
+    ev_begin(&e, "pause");
+    ev_str(&e, "act", "start");
+    ev_int(&e, "min", 60);
+    CHECK(!strcmp(ev_end(&e), "EV type=pause act=start min=60"), "pause start: %s", e.buf);
+    CHECK(well_formed(e.buf), "pause start well formed");
+    ev_begin(&e, "pause");
+    ev_str(&e, "act", "timeout");
+    ev_int(&e, "late", 2147483647L);
+    ev_int(&e, "held", 1);
+    CHECK(!strcmp(ev_end(&e), "EV type=pause act=timeout late=2147483647 held=1"), "pause timeout: %s", e.buf);
+    CHECK(well_formed(e.buf), "pause timeout well formed");
+
     ev_begin(&e, NULL);
     ev_str(&e, NULL, NULL);
     ev_str(&e, "", "");

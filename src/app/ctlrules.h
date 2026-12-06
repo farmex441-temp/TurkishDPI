@@ -179,4 +179,115 @@ void ctl_keep_rows(const wchar_t (*old_names)[64], const int *old_ok, const int 
  * writes only those keys. */
 unsigned ctl_changed_mask(const int *saved, const int *now, int n);
 
+/* ---------- timed pause ("1 saat duraklat", 3.0.0) ---------- */
+/*
+ * A timed pause is the normal pause (engine stopped, nothing started or
+ * recorded) plus a deadline. The deadline is kept on the MONOTONIC clock the
+ * caller passes as `now` (app.c: GetTickCount64, milliseconds, which counts
+ * time in sleep / hibernation and ignores changes of the wall clock):
+ *   - it is never reached early (now >= deadline is the only way out);
+ *   - a sleep that outlasts the deadline resumes at wake (the clock went on
+ *     during the sleep; QueryUnbiasedInterruptTime would not have, and the
+ *     pause would have grown by the length of the sleep);
+ *   - setting the wall clock back or forward neither shortens nor extends it.
+ * Nothing is persisted: a new process starts without a timer (a plain
+ * restart is not paused; a start after an update with --start-paused is a
+ * plain, untimed pause).
+ */
+#define CTL_PAUSE_MIN_MINUTES 1
+#define CTL_PAUSE_MAX_MINUTES 1440
+/* the longest single wait of the controller while a timed pause runs: a
+ * missed wake-up or a wait that does not count sleep (Windows 8+ waits use
+ * unbiased time) is late by at most this much */
+#define CTL_PAUSE_POLL_MS 60000ul
+#define CTL_PAUSE_NO_WAIT 0xFFFFFFFFul   /* INFINITE */
+typedef struct {
+    int timed;                       /* 1: deadline is valid             */
+    unsigned long long deadline;     /* monotonic ms (GetTickCount64)    */
+} ctl_pause_t;
+/* 1 when minutes is a valid timed-pause length (1..1440). */
+int ctl_pause_minutes_ok(long minutes);
+
+/*
+ * A pause command. timed_cmd: the timed command (minutes must be valid),
+ * else the plain pause (minutes ignored). paused: the app is paused now.
+ *   timed, minutes invalid      -> REFUSE (nothing changes)
+ *   not paused                  -> PAUSE  (timer set when timed, else cleared)
+ *   paused, timed               -> RETIME (the deadline is replaced, also when
+ *                                  the pause was untimed)
+ *   paused, plain, was timed    -> UNTIME (timer cleared: paused until resumed)
+ *   paused, plain, untimed      -> IGNORE (as before: "already paused")
+ */
+typedef enum { CTL_PCMD_PAUSE, CTL_PCMD_RETIME, CTL_PCMD_UNTIME, CTL_PCMD_IGNORE, CTL_PCMD_REFUSE } ctl_pcmd_t;
+ctl_pcmd_t ctl_pause_cmd(ctl_pause_t *p, int paused, int timed_cmd, long minutes, unsigned long long now);
+
+/*
+ * The controller's look at the timer, at every pass of its loop when no
+ * command waits (commands come first: a click at the deadline wins).
+ *   not paused (a resume, rescan, auto, profile choice or "Yine de
+ *   çalıştır" ended the pause)  -> NONE, the timer is cleared
+ *   no timer, or quitting       -> NONE
+ *   now < deadline              -> WAIT, *wait_ms = min(left, CTL_PAUSE_POLL_MS)
+ *   otherwise the timer is cleared and the pause ends exactly as a user's
+ *   "Devam et" would in that state:
+ *     conflict_wait (the conflicting-service question is open)
+ *                               -> RESUME_HELD (unpaused, the start still
+ *                                  waits for the answer)
+ *     else                      -> RESUME (the normal start: its prelude
+ *                                  finds an offline link, a managed network
+ *                                  or a driver error, as after a click)
+ * *wait_ms is CTL_PAUSE_NO_WAIT unless WAIT; *late_ms (may be NULL) is how
+ * long after the deadline the resume is decided (0 unless RESUME*).
+ */
+typedef enum { CTL_PDUE_NONE, CTL_PDUE_WAIT, CTL_PDUE_RESUME, CTL_PDUE_RESUME_HELD } ctl_pdue_t;
+ctl_pdue_t ctl_pause_due(ctl_pause_t *p, int paused, int conflict_wait, int quitting, unsigned long long now,
+                         unsigned long *wait_ms, unsigned long long *late_ms);
+
+/*
+ * For display: the wall-clock time (FILETIME units: 100 ns since 1601, UTC)
+ * at which the timed pause ends = now_utc + time left on the monotonic
+ * clock; 0 when not paused or untimed. Recomputed by the controller on every
+ * pass (at least every CTL_PAUSE_POLL_MS), so after a change of the wall
+ * clock the shown time follows within a minute. ctl_pause_wall_keep: the
+ * value to show given the one shown now - the shown one is kept while the new
+ * one is within 2 s of it (no refresh for timing jitter), 0 is taken at once.
+ */
+unsigned long long ctl_pause_wall(const ctl_pause_t *p, int paused, unsigned long long now,
+                                  unsigned long long now_utc);
+unsigned long long ctl_pause_wall_keep(unsigned long long shown, unsigned long long computed);
+
+/* ---------- removing a user site ("Sitelerim": sil, 3.0.0) ---------- */
+/* Host names compare equal ignoring ASCII case (the lists hold
+ * probe_normalize_host's form: lower case, punycode - pure ASCII). */
+int ctl_host_eq(const wchar_t *a, const wchar_t *b);
+/* Index of host in list (ctl_host_eq), -1 when absent. */
+int ctl_host_find(const wchar_t *const *list, int n, const wchar_t *host);
+
+/*
+ * Which watched host a removal request names. host: the name as the UI has
+ * it, normalised by the caller when it can be. A row's name in g_ui is cut
+ * at CTL_ROW_CHARS (63) characters: a name of exactly that length also
+ * matches the one host whose first 63 characters it is (two such hosts:
+ * ambiguous, nothing is removed).
+ *   a built-in required target  -> BUILTIN (never removed; checked first, so
+ *                                a name in both lists - never the case after
+ *                                ctl_split_targets - is not removed)
+ *   a user site                 -> USER, *idx its index in user[]
+ *   none / ambiguous            -> ABSENT (a no-op that still answers)
+ * Exact names are matched before cut ones.
+ */
+#define CTL_ROW_CHARS 63
+typedef enum { CTL_RM_ABSENT, CTL_RM_BUILTIN, CTL_RM_USER } ctl_rm_t;
+ctl_rm_t ctl_site_remove_kind(const wchar_t *host, const wchar_t *const *req, int nreq,
+                              const wchar_t *const *user, int nuser, int *idx);
+
+/*
+ * The list joined with ',' without the entries equal to skip (ctl_host_eq;
+ * NULL: none), plus add (NULL: none). 0 when it would not fit in cap
+ * characters with its terminator (out is then not to be saved); out is
+ * always terminated when cap > 0.
+ */
+int ctl_join_hosts(wchar_t *out, size_t cap, const wchar_t *const *list, int n, const wchar_t *skip,
+                   const wchar_t *add);
+
 #endif
