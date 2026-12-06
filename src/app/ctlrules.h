@@ -35,6 +35,47 @@ typedef enum { CTL_HEALTH_OK, CTL_HEALTH_FAIL, CTL_HEALTH_FULL, CTL_HEALTH_STALE
 ctl_health_t ctl_health(int partial, int last_score, int score, int nreq, int streak, int rescans,
                         unsigned long since_s, int *streak_out);
 
+/* ---------- one watchdog check, with leaving and re-entering partial ---------- */
+/*
+ * The watchdog's state between checks (app.c keeps one; partial/last_score
+ * mirror the window state, the rest is carried here):
+ *   grace        checks left after a recovery from partial mode in which a
+ *                drop to a score no worse than grace_score re-enters partial
+ *                quietly (no failure recorded, no rescan, no balloon)
+ *   hold         checks left after such a quiet re-entry before partial mode
+ *                may be left again
+ * phase: CTL_PHASE_FIRST the scheduled check, CTL_PHASE_FAIL_RECHECK the
+ * re-check 20 s after a failed one, CTL_PHASE_FULL_RECHECK the re-check
+ * 20 s after a full round in partial mode.
+ *
+ * Partial mode:
+ *   every built-in target opens
+ *     hold > 0                 -> OK (counted as better; streak 0)
+ *     first check              -> RECHECK (nothing changes yet)
+ *     re-check of a full round -> RECOVER: partial = 0, grace =
+ *                                 CTL_RECOVER_GRACE, grace_score = last_score
+ *     re-check of a failure    -> OK (not a confirmed full round)
+ *   otherwise ctl_health (FAIL worse, STALE, OK with the streak).
+ * Active:
+ *   every built-in target opens -> OK
+ *   grace > 0 and score >= grace_score -> REPARTIAL: partial = 1, last_score
+ *                                 = grace_score, streak 0, grace 0, hold =
+ *                                 CTL_RECOVER_HOLD
+ *   otherwise                   -> FAIL (a drop below the old partial score,
+ *                                 or after the grace: a normal failure)
+ * grace and hold count scheduled checks only (phase FIRST). The caller acts:
+ * RECHECK / FAIL -> the 20 s re-check; RECOVER -> announce "active";
+ * REPARTIAL -> partial again without a balloon; STALE -> rescan.
+ */
+#define CTL_RECOVER_GRACE 6
+#define CTL_RECOVER_HOLD  6
+#define CTL_PHASE_FIRST        0
+#define CTL_PHASE_FAIL_RECHECK 1
+#define CTL_PHASE_FULL_RECHECK 2
+typedef struct { int partial, last_score, streak, rescans, grace, grace_score, hold; } ctl_watch_t;
+typedef enum { CTL_W_OK, CTL_W_FAIL, CTL_W_STALE, CTL_W_RECHECK, CTL_W_RECOVER, CTL_W_REPARTIAL } ctl_watch_act_t;
+ctl_watch_act_t ctl_watch_step(ctl_watch_t *w, int score, int nreq, unsigned long since_s, int phase);
+
 /* ---------- a confirmed watchdog failure ---------- */
 /* 1: record it against the running preset - only when the link works
  * (link_ok > 0) and no network change waits to be identified (it would go
@@ -79,17 +120,16 @@ void ctl_fast_slots(int nreq, int nuser, int nctl, int max, int *req, int *user,
 /*
  * t: entries of the ini's Targets= (normalised, no duplicates); s: entries of
  * Sites= (has_sites: the key exists); b: the built-in default targets.
- * Required (built-in control) targets:
- *   Sites= present  -> the Targets= entries that are not in Sites=
- *                      (Targets= may still hold a 2.1.0 ini's learned sites:
- *                      they are user sites from the first write of Sites=)
- *   Sites= missing  -> the Targets= entries that are built-in defaults (an
- *                      older ini: every other entry was learned or added by
- *                      hand and becomes a user site)
- *   none left       -> the built-in defaults (fallback = 1); never empty.
- * At most max_req (extra entries: dropped_req). User sites: Sites= (or, old
- * format, the Targets= entries that are not built-in), without those that
- * are required, until required + user reach max_total (extra: dropped_user).
+ * One rule for both formats (with or without Sites=):
+ *   required  = the built-in defaults that Targets= names (in its order);
+ *               none named -> the built-in defaults (fallback = 1), so the
+ *               set is never empty; at most max_req (extra: dropped_req);
+ *   user      = Sites= (has_sites), then every other name in Targets= - a
+ *               2.1.0 ini's learned sites, a site a 2.1.0 learned after a
+ *               downgrade, a hand-written entry - without duplicates or
+ *               required ones, until required + user reach max_total
+ *               (extra: dropped_user).
+ * So no name the user or a site test added can ever become required.
  * req[] and user[] point at the given strings.
  */
 typedef struct { int nreq, nuser, dropped_req, dropped_user, fallback; } ctl_split_t;

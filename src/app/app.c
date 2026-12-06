@@ -88,10 +88,13 @@ static int g_abort_preset = -1;       /* preset of an interrupted restart (SCAN_
  * cleared when the command is popped; finish_interrupted_scan needs it). */
 static LONG g_abort_kind_saved;
 static int g_last_score = -1;         /* score that put us in ST_PARTIAL */
-/* Partial mode's way out (ctl_health): watchdog checks in a row that were
- * not better than g_last_score, when partial mode was entered (or last
- * rescanned), and how many rescans for staleness ended partial again. */
-static int g_partial_streak, g_partial_rescans;
+/* The watchdog's state between checks (ctl_watch_step): partial mode's
+ * streak of checks not better than g_last_score and its rescans for
+ * staleness that ended partial again, the grace after a recovery and the
+ * hold after a quiet re-entry. Its partial/last_score fields are filled
+ * from g_ui.kind / g_last_score before each step. g_partial_since: when
+ * partial mode was entered (or last rescanned). */
+static ctl_watch_t g_watch;
 static int g_partial_rescan_pending;   /* the scan running now is such a rescan */
 static ULONGLONG g_partial_since;
 /* The preset whose confirmed watchdog failure was just recorded (-1 none):
@@ -185,7 +188,7 @@ static state_kind_t g_notified_kind = ST_STARTING;
 typedef enum {
     WHY_STARTUP, WHY_USER_RESCAN, WHY_USER_AUTO, WHY_USER_PROFILE, WHY_RESUME_PAUSE,
     WHY_SETTINGS, WHY_NETWORK, WHY_WAKE, WHY_WATCHDOG, WHY_CRASH, WHY_ONLINE, WHY_SITE_TEST,
-    WHY_KNOWN_NET, WHY_DNS_SWITCH, WHY_UPDATE
+    WHY_KNOWN_NET, WHY_DNS_SWITCH, WHY_UPDATE, WHY_PARTIAL_RECOVERED, WHY_PARTIAL_AGAIN, WHY_PARTIAL_STALE
 } why_t;
 
 static const struct { const char *code; const wchar_t *text; } WHY[] = {
@@ -204,6 +207,9 @@ static const struct { const char *code; const wchar_t *text; } WHY[] = {
     { "known_network", L"bilinen ağda hızlı seçildi" },   /* fast_start */
     { "dns_switch",    L"DNS değişince seçildi" },        /* deferred DNS switch failed */
     { "update",        L"güncelleme kurulamayınca seçildi" },   /* update not installed / rolled back */
+    { "partial_recovered", L"bütün siteler yeniden açılınca etkinleşti" },   /* partial -> active */
+    { "partial_again",     L"siteler yine tam açılmayınca kısmi kipe dönüldü" }, /* quiet re-entry */
+    { "partial_recheck",   L"kısmi sonuç uzun sürünce yeniden seçildi" },   /* stale partial rescan */
 };
 static const char *g_reason_code = "startup";
 static const wchar_t *g_reason_text = L"açılışta seçildi";
@@ -570,14 +576,18 @@ static void notify_state(state_kind_t kind, const wchar_t *title, const wchar_t 
  * clock start over; a rescan for staleness that ends partial again makes
  * the next one wait longer (ctl_health). */
 static void partial_entered(void) {
-    g_partial_streak = 0;
+    g_watch.streak = 0;
     g_partial_since = GetTickCount64();
-    g_partial_rescans = g_partial_rescan_pending ? g_partial_rescans + 1 : 0;
+    g_watch.rescans = g_partial_rescan_pending ? g_watch.rescans + 1 : 0;
+    g_watch.grace = g_watch.hold = 0;
     g_partial_rescan_pending = 0;
 }
 
+/* a full decision: no partial bookkeeping, no grace (a recovery from
+ * partial mode sets its grace after announcing) */
 static void partial_left(void) {
-    g_partial_streak = g_partial_rescans = g_partial_rescan_pending = 0;
+    g_watch.streak = g_watch.rescans = g_watch.grace = g_watch.hold = 0;
+    g_partial_rescan_pending = 0;
 }
 
 /*
@@ -612,7 +622,7 @@ static void announce(int p, int score) {
     g_ui.reason[63] = 0;
     LeaveCriticalSection(&g_lock);
     log_line("decision: preset %d (%d/%d) reason=%s%s", p, score, g_ntargets, g_reason_code,
-             score >= g_ntargets ? "" : g_partial_rescans ? ", partial again after a rescan" : "");
+             score >= g_ntargets ? "" : g_watch.rescans ? ", partial again after a rescan" : "");
     if (score >= g_ntargets) {
         set_state(ST_ACTIVE, L"Koruma aktif", d);
         notify_state(ST_ACTIVE, L"TurkishDPI aktif", PRESETS[p].name);
@@ -1291,95 +1301,141 @@ static int health_record(int s) {
 
 static int network_change_pending(void);
 
+/* Seconds since partial mode was entered (or last rescanned). */
+static unsigned long partial_age_s(void) {
+    ULONGLONG age = (GetTickCount64() - g_partial_since) / 1000u;
+    return age > 0xFFFFFFFFull ? 0xFFFFFFFFul : (unsigned long)age;
+}
+
 /*
- * One health check: the built-in targets through the running engine, judged
- * by ctl_health (partial mode included). Returns a ctl_health_t, or
- * CANCELLED (nothing concluded). streak_out: the partial streak after this
- * check (only kept by the watchdog), score_out: built-in targets open.
+ * A network change's check (no second strike): the built-in targets through
+ * the running engine. 1 healthy, 0 not, CANCELLED (nothing recorded). In
+ * partial mode a full round counts as healthy but does not leave partial
+ * mode (only the watchdog does that, with its re-check); a stale partial
+ * state counts as not healthy (a start follows).
  */
-static int health_eval(int *streak_out, int *score_out) {
-    int score;
-    ULONGLONG age;
-    unsigned long since;
-    *streak_out = g_partial_streak;
-    *score_out = 0;
-    if (g_running_preset >= 0 && !engine_alive()) return CTL_HEALTH_FAIL;
+static int health_ok(int record) {
+    int score, st, s;
+    ctl_health_t h;
+    if (g_running_preset >= 0 && !engine_alive()) return 0;
     score = targets_score(NULL);
     if (score == CANCELLED) return CANCELLED;
-    *score_out = score;
-    age = (GetTickCount64() - g_partial_since) / 1000u;
-    since = age > 0xFFFFFFFFull ? 0xFFFFFFFFul : (unsigned long)age;
-    return ctl_health(g_ui.kind == ST_PARTIAL && g_last_score >= 0, g_last_score, score, g_ntargets,
-                      g_partial_streak, g_partial_rescans, since, streak_out);
-}
-
-/* Partial mode, and every built-in target opens again: back to "active"
- * with the preset that runs (announce: the state, the incumbent, a balloon
- * since the kind of state changes). 0 when nothing runs to announce. */
-static int partial_recovered(int score) {
-    if (g_running_preset < 0) return 0;
-    log_line("partial mode: every built-in target opens again with preset %d (%d/%d), active", g_running_preset,
-             score, g_ntargets);
-    announce(g_running_preset, score);
-    return 1;
-}
-
-/* For a network change's check: 1 healthy, 0 not, CANCELLED (nothing
- * recorded). A stale partial state counts as not healthy (a start follows). */
-static int health_ok(int record) {
-    int st, score, h = health_eval(&st, &score), s;
-    if (h == CANCELLED) return CANCELLED;
-    if (h == CTL_HEALTH_FULL) { partial_recovered(score); return 1; }
-    s = h == CTL_HEALTH_OK;
+    h = ctl_health(g_ui.kind == ST_PARTIAL && g_last_score >= 0, g_last_score, score, g_ntargets, g_watch.streak,
+                   g_watch.rescans, partial_age_s(), &st);
+    s = h == CTL_HEALTH_OK || h == CTL_HEALTH_FULL;
     if (record) health_record(s);
     return s;
+}
+
+/* Back in partial mode after a recovery (ctl_watch_step REPARTIAL): the
+ * window says "partial" again, without a balloon, nothing recorded, no
+ * rescan; leaving it again waits for the hold. */
+static void partial_again_quietly(const ctl_watch_t *w, int score) {
+    wchar_t d[160];
+    int p = g_running_preset;
+    set_reason(WHY_PARTIAL_AGAIN);
+    g_last_score = w->last_score;
+    partial_entered();
+    g_watch.hold = w->hold;
+    _snwprintf(d, 159, L"%ls · %ls", PRESETS[p].name, g_reason_text);
+    d[159] = 0;
+    EnterCriticalSection(&g_lock);
+    wcsncpy(g_ui.reason, g_reason_text, 63);
+    g_ui.reason[63] = 0;
+    LeaveCriticalSection(&g_lock);
+    log_line("decision: preset %d (%d/%d) reason=%s, quietly (no balloon, nothing recorded, no rescan; "
+             "partial mode is left again after %d checks at the earliest)", p, score, g_ntargets, g_reason_code,
+             w->hold);
+    g_notified_kind = ST_PARTIAL;   /* the change is not a balloon */
+    set_state(ST_PARTIAL, L"Kısmen aktif", d);
 }
 
 /*
  * Watchdog check with a second strike: one failed probe round (a target site
  * having a bad minute, a lost packet) is not worth a rescan that interrupts
  * every connection. A failure is re-checked after a short pause; only a
- * repeated failure counts. Returns 1 healthy (or back to active from
- * partial mode), 0 failed twice, WATCHDOG_STALE partial mode was not better
- * for too long (ctl_health: a rescan without a recorded failure), -1
- * interrupted by a command, exit or a network change (the caller goes back
- * to its loop, which handles the change: nothing is recorded here then).
+ * repeated failure counts. Leaving partial mode takes a second full round
+ * too, and right after it a drop back to the old partial score is quiet
+ * (ctl_watch_step). Returns 1 healthy (or partial mode left / re-entered),
+ * 0 failed twice, WATCHDOG_STALE partial mode was not better for too long
+ * (a rescan without a recorded failure), -1 interrupted by a command, exit
+ * or a network change (the caller goes back to its loop, which handles the
+ * change: no result of this check is used then).
  */
 #define WATCHDOG_RECHECK_MS 20000
 #define WATCHDOG_STALE 2
+#define WD_FAIL    (-2)   /* the caller re-checks (a failure)             */
+#define WD_RECHECK (-3)   /* the caller re-checks (a full round in partial) */
 
-static int watchdog_verdict(int h, int st, int score, int second) {
-    switch (h) {
-    case CTL_HEALTH_FULL:              /* nothing to announce without an engine: still fine */
-        partial_recovered(score);
+/* One probe round and its ctl_watch_step on a copy of the state (w). */
+static int watch_round(int phase, ctl_watch_t *w, int *score) {
+    *score = targets_score(NULL);
+    if (*score == CANCELLED) return CANCELLED;
+    *w = g_watch;
+    w->partial = g_ui.kind == ST_PARTIAL && g_last_score >= 0;
+    w->last_score = g_last_score;
+    return (int)ctl_watch_step(w, *score, g_ntargets, partial_age_s(), phase);
+}
+
+/* Acts on a step's result; the state is taken over only here. */
+static int watchdog_act(int act, const ctl_watch_t *w, int score, int phase) {
+    /* every path: a result seen while a network change waits to be
+     * identified would land in the previous network's data (a record, the
+     * incumbent, a rescan's trials) - the loop handles the change instead */
+    if (network_change_pending()) {
+        log_line("watchdog: network change pending, this check's result is not used");
+        return -1;
+    }
+    switch (act) {
+    case CTL_W_OK:
+        if (phase == CTL_PHASE_FAIL_RECHECK) log_line("watchdog: transient failure, second check passed");
+        if (w->partial && w->streak)
+            log_line("watchdog: partial result %d/%d not better, %d check(s) in a row", score, g_ntargets, w->streak);
+        g_watch = *w;
+        health_record(1);
         return 1;
-    case CTL_HEALTH_STALE:
+    case CTL_W_RECHECK:
+        return WD_RECHECK;
+    case CTL_W_STALE:
         log_line("watchdog: partial result %d/%d not better for %d check(s) in a row or for %lu min "
-                 "(after %d such rescan(s)): rescan", score, g_ntargets, g_partial_streak + 1,
-                 (unsigned long)((GetTickCount64() - g_partial_since) / 60000u), g_partial_rescans);
-        g_partial_streak = 0;
+                 "(after %d such rescan(s)): rescan", score, g_ntargets, g_watch.streak + 1,
+                 partial_age_s() / 60u, g_watch.rescans);
+        g_watch = *w;
         return WATCHDOG_STALE;
-    case CTL_HEALTH_OK:
-        if (second) log_line("watchdog: transient failure, second check passed");
-        if (st) log_line("watchdog: partial result %d/%d not better, %d check(s) in a row", score, g_ntargets, st);
-        g_partial_streak = st;
-        if (network_change_pending()) log_line("watchdog: network change pending, success not recorded");
-        else health_record(1);
+    case CTL_W_RECOVER:
+        if (g_running_preset < 0) return 1;
+        set_reason(WHY_PARTIAL_RECOVERED);
+        log_line("partial mode: every built-in target opened in two rounds %d s apart with preset %d (%d/%d): "
+                 "active; for %d checks a drop to %d/%d re-enters partial mode quietly", WATCHDOG_RECHECK_MS / 1000,
+                 g_running_preset, score, g_ntargets, w->grace, w->grace_score, g_ntargets);
+        announce(g_running_preset, score);   /* resets the bookkeeping ... */
+        g_watch.grace = w->grace;            /* ... the grace comes after it */
+        g_watch.grace_score = w->grace_score;
+        return 1;
+    case CTL_W_REPARTIAL:
+        if (g_running_preset >= 0) partial_again_quietly(w, score);
         return 1;
     default:
-        return -2;   /* CTL_HEALTH_FAIL: the caller goes on */
+        g_watch = *w;
+        return WD_FAIL;
     }
 }
 
 static int watchdog_check(void) {
     HANDLE w[3];
     DWORD r;
-    int h, c, st, score;
-    h = health_eval(&st, &score);
-    if (h == CANCELLED) return -1;
-    if ((h = watchdog_verdict(h, st, score, 0)) != -2) return h;
+    int a, b, c, score, phase;
+    ctl_watch_t ws;
+    if (g_running_preset >= 0 && !engine_alive()) return 0;   /* no point probing */
+    a = watch_round(CTL_PHASE_FIRST, &ws, &score);
+    if (a == CANCELLED) return -1;
+    if ((a = watchdog_act(a, &ws, score, CTL_PHASE_FIRST)) > WD_FAIL) return a;
     if (g_running_preset >= 0 && !engine_alive()) return 0;   /* no point waiting */
-    log_line("watchdog: first check failed, re-checking in %d s", WATCHDOG_RECHECK_MS / 1000);
+    if (a == WD_RECHECK)
+        log_line("watchdog: every built-in target opened (%d/%d) in partial mode, confirming in %d s", score,
+                 g_ntargets, WATCHDOG_RECHECK_MS / 1000);
+    else
+        log_line("watchdog: first check failed, re-checking in %d s", WATCHDOG_RECHECK_MS / 1000);
     w[0] = g_quit_event;
     w[1] = g_cmd_event;
     w[2] = g_net_event;   /* manual-reset: left set for the controller loop */
@@ -1390,24 +1446,28 @@ static int watchdog_check(void) {
         return -1;
     }
     if (r != WAIT_TIMEOUT || g_quitting) return -1;
-    h = health_eval(&st, &score);
-    if (h == CANCELLED) return -1;
-    if ((h = watchdog_verdict(h, st, score, 1)) != -2) return h;
-    /* only a confirmed failure counts against the preset, only when the link
-     * itself works (the caller then waits offline; it reuses this result,
-     * control_check) and only on the network it was seen on: a change that
-     * waits to be identified would put it into the previous network's
-     * statistics - the loop handles that change instead */
-    if (network_change_pending()) {
-        log_line("watchdog: failed twice, but a network change is pending: handled as one, nothing recorded");
-        return -1;
+    phase = a == WD_RECHECK ? CTL_PHASE_FULL_RECHECK : CTL_PHASE_FAIL_RECHECK;
+    b = watch_round(phase, &ws, &score);
+    if (b == CANCELLED) return -1;
+    if (a == WD_RECHECK && b == CTL_W_FAIL) {
+        /* one worse round after a full one: neither is confirmed */
+        if (network_change_pending()) return -1;
+        log_line("watchdog: the full round was not repeated (%d/%d), staying in partial mode", score, g_ntargets);
+        return 1;
     }
+    if ((b = watchdog_act(b, &ws, score, phase)) > WD_FAIL) return b;
+    /* a confirmed failure counts against the preset only when the link
+     * itself works (the caller then waits offline; it reuses this result,
+     * control_check) and only on the network it was seen on */
     c = control_ok();
     if (c == CANCELLED) return -1;
     if (ctl_record_confirmed_fail(c, network_change_pending())) {
         if (health_record(0)) g_wd_failed = g_running_preset;
     } else if (!c) {
         log_line("watchdog: control sites unreachable too, not recorded against the preset");
+    } else {
+        log_line("watchdog: network change pending, failure not recorded");
+        return -1;
     }
     return 0;
 }
@@ -2649,7 +2709,10 @@ static DWORD WINAPI controller(LPVOID unused) {
             if (h != 1) {
                 if (h == WATCHDOG_STALE) log_line("watchdog: partial mode not better, rescanning");
                 else log_line("watchdog: health check failed twice");
-                set_reason(WHY_WATCHDOG);
+                /* a stale partial state is not a wedged engine: its rescan
+                 * keeps an identical engine (scan_begin clears the running
+                 * arguments only for WHY_WATCHDOG and WHY_USER_RESCAN) */
+                set_reason(h == WATCHDOG_STALE ? WHY_PARTIAL_STALE : WHY_WATCHDOG);
                 c = control_ok();             /* the watchdog's own result, if fresh */
                 if (c == CANCELLED) { g_wd_failed = -1; continue; }
                 if (c) {

@@ -21,6 +21,46 @@ ctl_health_t ctl_health(int partial, int last_score, int score, int nreq, int st
     return CTL_HEALTH_OK;
 }
 
+ctl_watch_act_t ctl_watch_step(ctl_watch_t *w, int score, int nreq, unsigned long since_s, int phase) {
+    int n = nreq < 1 ? 1 : nreq, first = phase == CTL_PHASE_FIRST, st, held, graced;
+    if (w->partial) {
+        held = w->hold > 0;
+        if (first && held) w->hold--;   /* this check is one of the held ones */
+        if (score >= n) {
+            if (since_s >= CTL_PARTIAL_MAX_S) return CTL_W_STALE;
+            if (held || phase == CTL_PHASE_FAIL_RECHECK) {
+                w->streak = 0;
+                return CTL_W_OK;
+            }
+            if (first) return CTL_W_RECHECK;
+            w->partial = 0;
+            w->grace = CTL_RECOVER_GRACE;
+            w->grace_score = w->last_score;
+            w->streak = 0;
+            w->hold = 0;
+            w->rescans = 0;
+            return CTL_W_RECOVER;
+        }
+        switch (ctl_health(1, w->last_score, score, nreq, w->streak, w->rescans, since_s, &st)) {
+        case CTL_HEALTH_FAIL:  return CTL_W_FAIL;
+        case CTL_HEALTH_STALE: w->streak = 0; return CTL_W_STALE;
+        default:               w->streak = st; return CTL_W_OK;
+        }
+    }
+    graced = w->grace > 0;
+    if (first && graced) w->grace--;   /* this check is one of the graced ones */
+    if (score >= n) return CTL_W_OK;
+    if (graced && score >= w->grace_score) {
+        w->partial = 1;
+        w->last_score = w->grace_score;
+        w->streak = 0;
+        w->grace = 0;
+        w->hold = CTL_RECOVER_HOLD;
+        return CTL_W_REPARTIAL;
+    }
+    return CTL_W_FAIL;
+}
+
 int ctl_record_confirmed_fail(int link_ok, int net_pending) {
     return link_ok > 0 && !net_pending;
 }
@@ -78,9 +118,9 @@ void ctl_split_targets(const wchar_t *const *t, int nt, const wchar_t *const *s,
     int nr = 0, nu = 0;
     out->dropped_req = out->dropped_user = out->fallback = 0;
     if (!has_sites) ns = 0;
+    /* required: the built-in defaults Targets= names, in its order */
     for (int i = 0; i < nt; i++) {
-        int required = has_sites ? !in_list(s, ns, t[i]) : in_list(b, nb, t[i]);
-        if (!required || in_list(req, nr, t[i])) continue;
+        if (!in_list(b, nb, t[i]) || in_list(req, nr, t[i])) continue;
         if (nr < max_req) req[nr++] = t[i];
         else out->dropped_req++;
     }
@@ -89,11 +129,12 @@ void ctl_split_targets(const wchar_t *const *t, int nt, const wchar_t *const *s,
         for (int i = 0; i < nb && nr < max_req; i++)
             if (!in_list(req, nr, b[i])) req[nr++] = b[i];
     }
-    {
-        const wchar_t *const *c = has_sites ? s : t;
-        int nc = has_sites ? ns : nt;
+    /* user sites: Sites=, then every other name in Targets= (a learned or
+     * hand-written site, also one a 2.1.0 added after a downgrade) */
+    for (int pass = 0; pass < 2; pass++) {
+        const wchar_t *const *c = pass ? t : s;
+        int nc = pass ? nt : ns;
         for (int i = 0; i < nc; i++) {
-            if (!has_sites && in_list(b, nb, c[i])) continue;   /* old format: defaults are required */
             if (in_list(req, nr, c[i]) || in_list(user, nu, c[i])) continue;
             if (nr + nu < max_total) user[nu++] = c[i];
             else out->dropped_user++;

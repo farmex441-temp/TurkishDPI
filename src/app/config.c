@@ -15,16 +15,18 @@
 #include "ctlrules.h"
 
 /*
- * Two target lists (ctl_split_targets has the rule):
- *   Targets=  the built-in control targets: they alone decide whether a
- *             preset works (scan winner, watchdog, site test);
- *   Sites=    the user's sites ("Sitelerim"): learned by a site test (or
- *             written by hand), probed and shown, never deciding.
- * An ini without Sites= (2.1.0 and older) keeps working unchanged: every
- * Targets= entry that is not a built-in default is a user site. The ini is
- * only written when a site is added or removed: Sites= then gets the whole
- * user list; Targets= is left as it is (a 2.1.0 started later still finds
- * its list), except that a removed site is taken out of it too.
+ * Two kinds of target (ctl_split_targets has the rule):
+ *   required  the built-in defaults that Targets= names (all of them when
+ *             it names none): they alone decide whether a preset works
+ *             (scan winner, watchdog, site test);
+ *   user      the user's sites ("Sitelerim"): Sites= plus every other name
+ *             in Targets= (learned by a site test, by a 2.1.0, or written by
+ *             hand): probed and shown, never deciding.
+ * The same rule reads an ini with or without Sites= (2.1.0 and older), and
+ * one where a 2.1.0 learned a site into Targets= after a downgrade. The ini
+ * is only written when a site is added or removed: Sites= then gets the
+ * whole user list; Targets= is left as it is (a 2.1.0 started later still
+ * finds its list), except that a removed site is taken out of it too.
  */
 #define BUILTIN_TARGETS L"discord.com,www.roblox.com,www.wattpad.com"
 static const wchar_t *const BUILTIN[] = { L"discord.com", L"www.roblox.com", L"www.wattpad.com" };

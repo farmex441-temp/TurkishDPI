@@ -79,6 +79,150 @@ static void test_health(void) {
     CHECK(ctl_health(0, 0, 0, 0, 0, 0, 0, &st) == CTL_HEALTH_FAIL, "nreq 0 is never healthy at 0");
 }
 
+/* ---------- A1 review: leaving and re-entering partial mode ---------- */
+/*
+ * The watchdog as app.c's watchdog_check drives ctl_watch_step: a scheduled
+ * check; RECHECK -> a re-check (FULL_RECHECK) that may RECOVER; FAIL -> a
+ * re-check (FAIL_RECHECK) where a second FAIL is a confirmed failure:
+ * recorded when the state is not partial, and a rescan; STALE -> rescan;
+ * RECOVER -> "active" with a balloon; REPARTIAL -> partial, quietly.
+ * scores[] are the probe rounds in order (a re-check takes the next one).
+ */
+typedef struct { int changes, recoveries, quiet, rescans, records, records_in_grace, last_recover, min_recover_gap; } sim_t;
+
+static void sim_change(sim_t *r, int check, int recover) {
+    r->changes++;
+    if (!recover) { r->quiet++; return; }
+    if (r->recoveries && check - r->last_recover < r->min_recover_gap) r->min_recover_gap = check - r->last_recover;
+    r->recoveries++;
+    r->last_recover = check;
+}
+
+static void sim_run(ctl_watch_t *w, const int *sc, int n, sim_t *r) {
+    int i = 0, check = 0;
+    memset(r, 0, sizeof(*r));
+    r->min_recover_gap = 1 << 30;
+    while (i < n) {
+        ctl_watch_act_t a, b;
+        check++;
+        a = ctl_watch_step(w, sc[i++], 3, 0, CTL_PHASE_FIRST);
+        if (a == CTL_W_RECHECK || a == CTL_W_FAIL) {
+            if (i >= n) break;
+            b = ctl_watch_step(w, sc[i++], 3, 0, a == CTL_W_RECHECK ? CTL_PHASE_FULL_RECHECK : CTL_PHASE_FAIL_RECHECK);
+            if (b == CTL_W_RECOVER) sim_change(r, check, 1);
+            else if (b == CTL_W_REPARTIAL) sim_change(r, check, 0);
+            else if (b == CTL_W_STALE) r->rescans++;
+            else if (b == CTL_W_FAIL && a == CTL_W_FAIL) {
+                if (!w->partial) {
+                    r->records++;
+                    if (r->recoveries && check - r->last_recover <= CTL_RECOVER_GRACE) r->records_in_grace++;
+                    /* the rescan that follows finds the flaky target again:
+                     * partial at the score the grace protected */
+                    w->partial = 1;
+                    w->last_score = w->grace_score;
+                    w->streak = w->grace = w->hold = 0;
+                }
+                r->rescans++;
+            }
+        } else if (a == CTL_W_REPARTIAL) {
+            sim_change(r, check, 0);
+        } else if (a == CTL_W_STALE) {
+            r->rescans++;
+        }
+    }
+}
+
+static ctl_watch_t partial_at(int last) {
+    ctl_watch_t w;
+    memset(&w, 0, sizeof(w));
+    w.partial = 1;
+    w.last_score = last;
+    return w;
+}
+
+static void test_watch(void) {
+    ctl_watch_t w;
+    sim_t r;
+    {   /* the review's flaky target: partial 2/3, now and then a 3/3 round */
+        static const int sc[] = {
+            3, 2,          /* full, re-check not full: stays partial          */
+            3, 3,          /* full twice: recovered (one balloon)             */
+            2,             /* drop to the old score: partial again, quietly    */
+            3, 2, 3, 2, 3, 2,   /* held: full rounds do not leave partial      */
+            3, 3,          /* hold over: recovered again                       */
+            2,             /* quietly partial                                  */
+            3, 2, 3, 2, 3, 2, 3, 3, 2, 3, 3, 2 };
+        w = partial_at(2);
+        sim_run(&w, sc, (int)(sizeof(sc) / sizeof(sc[0])), &r);
+        CHECK(r.rescans == 0 && r.records == 0, "flaky: rescans %d records %d", r.rescans, r.records);
+        CHECK(r.recoveries == 3 && r.quiet == 3, "flaky: recoveries %d quiet %d", r.recoveries, r.quiet);
+        CHECK(r.min_recover_gap > CTL_RECOVER_HOLD, "flaky: recoveries %d checks apart", r.min_recover_gap);
+        CHECK(w.partial == 1, "flaky: ends partial");
+    }
+    {   /* pseudo-random flaky target (opens half the time): no record within
+         * the grace after a recovery (only after CTL_RECOVER_GRACE full
+         * checks in a row, a normal failure), recoveries at least CTL_RECOVER_HOLD + 1 checks apart; every
+         * quiet re-entry follows a recovery */
+        unsigned x = 12345;
+        int sc[4000];
+        for (int i = 0; i < 4000; i++) {
+            x = x * 1103515245u + 12345u;
+            sc[i] = (x >> 16) & 1 ? 3 : 2;
+        }
+        w = partial_at(2);
+        sim_run(&w, sc, 4000, &r);
+        CHECK(r.records_in_grace == 0, "random flaky: %d records within the grace", r.records_in_grace);
+        CHECK(r.recoveries > 0 && r.min_recover_gap > CTL_RECOVER_HOLD, "random flaky: %d recoveries, gap %d",
+              r.recoveries, r.min_recover_gap);
+        CHECK(r.quiet <= r.recoveries, "random flaky: quiet %d > recoveries %d", r.quiet, r.recoveries);
+    }
+    {   /* a real recovery stays; after the grace a drop is a normal failure */
+        static const int sc[] = { 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 2, 2 };
+        w = partial_at(2);
+        sim_run(&w, sc, (int)(sizeof(sc) / sizeof(sc[0])), &r);
+        CHECK(r.recoveries == 1 && r.quiet == 0 && r.records == 1 && r.rescans == 1,
+              "after grace: rec %d quiet %d records %d rescans %d", r.recoveries, r.quiet, r.records, r.rescans);
+    }
+    {   /* within the grace a drop BELOW the old partial score is a failure */
+        static const int sc[] = { 3, 3, 1, 1 };
+        w = partial_at(2);
+        sim_run(&w, sc, 4, &r);
+        CHECK(r.recoveries == 1 && r.quiet == 0 && r.records == 1 && r.rescans == 1, "below old score: %d %d %d %d",
+              r.recoveries, r.quiet, r.records, r.rescans);
+    }
+    {   /* within the grace: below, then the re-check at the old score: quiet */
+        static const int sc[] = { 3, 3, 1, 2 };
+        w = partial_at(2);
+        sim_run(&w, sc, 4, &r);
+        CHECK(r.quiet == 1 && r.records == 0 && r.rescans == 0 && w.partial && w.last_score == 2, "re-check quiet");
+    }
+    {   /* a full round whose re-check is worse than partial: nothing yet */
+        static const int sc[] = { 3, 1 };
+        w = partial_at(2);
+        sim_run(&w, sc, 2, &r);
+        CHECK(r.changes == 0 && r.rescans == 0 && w.partial, "full then worse: nothing");
+    }
+    {   /* the last graced check still re-enters quietly, the one after fails */
+        ctl_watch_t g;
+        memset(&g, 0, sizeof(g));
+        g.grace = 1;
+        g.grace_score = 2;
+        CHECK(ctl_watch_step(&g, 2, 3, 0, CTL_PHASE_FIRST) == CTL_W_REPARTIAL && g.hold == CTL_RECOVER_HOLD,
+              "last graced check");
+        memset(&g, 0, sizeof(g));
+        g.grace_score = 2;
+        CHECK(ctl_watch_step(&g, 2, 3, 0, CTL_PHASE_FIRST) == CTL_W_FAIL, "no grace: failure");
+    }
+    {   /* partial: the A1 rules still hold (stuck at 0/3 rescans on the third) */
+        w = partial_at(0);
+        CHECK(ctl_watch_step(&w, 0, 3, 0, CTL_PHASE_FIRST) == CTL_W_OK && w.streak == 1, "stuck 1");
+        CHECK(ctl_watch_step(&w, 0, 3, 0, CTL_PHASE_FIRST) == CTL_W_OK && w.streak == 2, "stuck 2");
+        CHECK(ctl_watch_step(&w, 0, 3, 0, CTL_PHASE_FIRST) == CTL_W_STALE && w.streak == 0, "stuck 3 rescans");
+        w = partial_at(2);
+        CHECK(ctl_watch_step(&w, 3, 3, CTL_PARTIAL_MAX_S, CTL_PHASE_FIRST) == CTL_W_STALE, "6 h bound");
+    }
+}
+
 /* ---------- A2 ---------- */
 static void test_crash(void) {
     for (int am = 0; am <= 1; am++)
@@ -204,16 +348,39 @@ static void test_split(void) {
         split(t, 4, s, 2, 1, req, user, &o);
         CHECK(same(req, o.nreq, B, 3) && same(user, o.nuser, s, 2), "new format");
     }
-    {   /* new format: a hand-written required target is honoured */
+    {   /* a hand-written Targets= entry is a user site, never required */
         const wchar_t *t[] = { L"discord.com", L"x.org" };
         const wchar_t *s[] = { L"a.com" };
+        const wchar_t *wr[] = { L"discord.com" }, *wu[] = { L"a.com", L"x.org" };
         split(t, 2, s, 1, 1, req, user, &o);
-        CHECK(same(req, o.nreq, t, 2) && same(user, o.nuser, s, 1), "hand-written required");
+        CHECK(same(req, o.nreq, wr, 1) && same(user, o.nuser, wu, 2), "hand-written entry is a user site");
     }
-    {   /* new format, Sites= empty: nothing is a user site */
+    {   /* Sites= empty: the other Targets= names are still user sites */
         const wchar_t *t[] = { L"discord.com", L"x.org" };
+        const wchar_t *wr[] = { L"discord.com" }, *wu[] = { L"x.org" };
         split(t, 2, NULL, 0, 1, req, user, &o);
-        CHECK(same(req, o.nreq, t, 2) && o.nuser == 0, "empty Sites=");
+        CHECK(same(req, o.nreq, wr, 1) && same(user, o.nuser, wu, 1), "empty Sites=");
+    }
+    {   /* downgrade then upgrade: 2.2 wrote Sites=a.com, 2.1.0 then learned
+         * y.com into Targets=; y.com must not become required */
+        const wchar_t *t[] = { L"discord.com", L"www.roblox.com", L"www.wattpad.com", L"y.com" };
+        const wchar_t *s[] = { L"a.com" };
+        const wchar_t *wu[] = { L"a.com", L"y.com" };
+        split(t, 4, s, 1, 1, req, user, &o);
+        CHECK(same(req, o.nreq, B, 3) && same(user, o.nuser, wu, 2), "downgrade/upgrade: learned site stays a user site");
+    }
+    {   /* a hand-edited Targets= cut at 511 characters: the cut name is a site */
+        const wchar_t *t[] = { L"discord.com", L"www.roblox.com", L"www.wattpad.com", L"some-long-na.co" };
+        const wchar_t *s[] = { L"a.com" };
+        split(t, 4, s, 1, 1, req, user, &o);
+        CHECK(same(req, o.nreq, B, 3) && o.nuser == 2, "truncated entry is a user site");
+    }
+    {   /* a built-in the user took out of Targets= but listed in Sites= */
+        const wchar_t *t[] = { L"www.roblox.com" };
+        const wchar_t *s[] = { L"discord.com" };
+        const wchar_t *wr[] = { L"www.roblox.com" };
+        split(t, 1, s, 1, 1, req, user, &o);
+        CHECK(same(req, o.nreq, wr, 1) && same(user, o.nuser, s, 1), "built-in listed as a site");
     }
     {   /* new format, every Targets= entry is a site: the defaults */
         const wchar_t *t[] = { L"a.com" };
@@ -228,12 +395,19 @@ static void test_split(void) {
         split(t, 3, s, 3, 1, req, user, &o);
         CHECK(same(req, o.nreq, B, 3) && same(user, o.nuser, wu, 2), "duplicate site");
     }
-    {   /* caps: at most 6 required, 8 in all */
-        const wchar_t *t[] = { L"1.com", L"2.com", L"3.com", L"4.com", L"5.com", L"6.com", L"7.com", L"8.com" };
+    {   /* cap: 8 in all (Sites= first, then the other Targets= names) */
+        const wchar_t *t[] = { L"discord.com", L"www.roblox.com", L"www.wattpad.com", L"1.com", L"2.com",
+                               L"3.com", L"4.com", L"5.com" };
         const wchar_t *s[] = { L"a.com", L"b.com", L"c.com" };
+        const wchar_t *wu[] = { L"a.com", L"b.com", L"c.com", L"1.com", L"2.com" };
         split(t, 8, s, 3, 1, req, user, &o);
-        CHECK(o.nreq == 6 && o.dropped_req == 2 && o.nuser == 2 && o.dropped_user == 1, "caps %d %d %d %d",
-              o.nreq, o.dropped_req, o.nuser, o.dropped_user);
+        CHECK(o.nreq == 3 && same(user, o.nuser, wu, 5) && o.dropped_user == 3, "total cap %d %d %d", o.nreq,
+              o.nuser, o.dropped_user);
+    }
+    {   /* cap: at most max_req required (a longer built-in list) */
+        const wchar_t *b8[] = { L"1.com", L"2.com", L"3.com", L"4.com", L"5.com", L"6.com", L"7.com", L"8.com" };
+        ctl_split_targets(b8, 8, NULL, 0, 0, b8, 8, 6, 8, req, user, &o);
+        CHECK(o.nreq == 6 && o.dropped_req == 2, "required cap %d %d", o.nreq, o.dropped_req);
     }
     {   /* nothing at all */
         split(NULL, 0, NULL, 0, 0, req, user, &o);
@@ -295,6 +469,7 @@ static void test_mask(void) {
 
 int main(void) {
     test_health();
+    test_watch();
     test_crash();
     test_records();
     test_slots();

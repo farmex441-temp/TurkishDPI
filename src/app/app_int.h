@@ -54,9 +54,10 @@ void log_write(const char *data, DWORD len);
 void log_line(const char *fmt, ...);
 void log_rotate(void);
 
-/* config.c: g_targets are the built-in control targets (ini Targets=): only
- * they decide whether a preset works; g_sites are the user's sites (ini
- * Sites=, "Sitelerim"): probed and shown, never deciding. g_ntargets >= 1,
+/* config.c: g_targets are the built-in control targets (the defaults that
+ * ini Targets= names): only they decide whether a preset works; g_sites are
+ * the user's sites (ini Sites= plus any other Targets= name, "Sitelerim"):
+ * probed and shown, never deciding. g_ntargets >= 1,
  * g_ntargets <= PROBE_MAX_HOSTS - 2, g_ntargets + g_nsites <= PROBE_MAX_HOSTS. */
 extern const wchar_t *g_targets[PROBE_MAX_HOSTS], *g_sites[PROBE_MAX_HOSTS], *g_control[PROBE_MAX_HOSTS];
 extern int g_ntargets, g_nsites, g_ncontrol;
