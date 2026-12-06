@@ -118,14 +118,19 @@ HANDLE g_self_exe = INVALID_HANDLE_VALUE;
 HANDLE g_job;
 volatile LONG g_quitting;
 int g_running_preset = -1, g_dns_hybrid = 1, g_payment_protect = 1;
-/* app.c's accessor: this network's learned block pages (one, known) */
+/* app.c's accessor: this network's learned block pages. t_blk_known 1: the
+ * list t_blk (in ini order) is known; 0: nothing is known for this network
+ * (count 0, as app.c returns it then). Default: one known address. */
+static int t_blk_known = 1, t_blk_n = 1;
+static const char *t_blk[8] = { "195.175.254.2" };
 int block_ips_get(char out[8][16], int *known) {
-    if (known) *known = 1;
+    int n = t_blk_known ? t_blk_n : 0;
+    if (known) *known = t_blk_known;
     if (out) {
         memset(out, 0, 8 * 16);
-        strcpy(out[0], "195.175.254.2");
+        for (int i = 0; i < n; i++) strcpy(out[i], t_blk[i]);
     }
-    return 1;
+    return n;
 }
 CRITICAL_SECTION g_lock;
 ui_state_t g_ui;
@@ -320,6 +325,34 @@ static void case_basic(HANDLE probe) {
     CHECK(WaitForSingleObject(probe, 0) == WAIT_TIMEOUT, "probe event untouched");
     CHECK(pid_gone_within(pid, 0), "engine process gone");
     CHECK(g_running_preset == -1 && !engine_alive(), "state cleared");
+}
+
+/* The --dns-block-ip arguments: this network's learned addresses in ini
+ * order with hybrid DNS on and a known list; none when nothing is known for
+ * this network; none with hybrid DNS off (even with a known list). */
+static void case_block_ips(void) {
+    log_clear();
+    set_mode("ok");
+    t_blk_known = 1; t_blk_n = 3;
+    t_blk[0] = "195.175.254.2"; t_blk[1] = "10.0.0.7"; t_blk[2] = "81.212.3.4";
+    g_dns_hybrid = 1;
+    CHECK(engine_start(0, 0) == ENGINE_START_OK, "start (hybrid, known list)");
+    CHECK(strstr(g_running_args, " --dns-hybrid --dns-block-ip 195.175.254.2 --dns-block-ip 10.0.0.7"
+                                 " --dns-block-ip 81.212.3.4") != NULL, "known list: every address, ini order");
+    engine_stop();
+    t_blk_known = 0;
+    CHECK(engine_start(0, 0) == ENGINE_START_OK, "start (hybrid, nothing known)");
+    CHECK(strstr(g_running_args, "--dns-hybrid") && !strstr(g_running_args, "--dns-block-ip"),
+          "nothing known: no --dns-block-ip");
+    engine_stop();
+    t_blk_known = 1;
+    g_dns_hybrid = 0;
+    CHECK(engine_start(0, 0) == ENGINE_START_OK, "start (hybrid off)");
+    CHECK(!strstr(g_running_args, "--dns-hybrid") && !strstr(g_running_args, "--dns-block-ip"),
+          "hybrid off: no --dns-block-ip");
+    engine_stop();
+    g_dns_hybrid = 1;
+    t_blk_n = 1; t_blk[0] = "195.175.254.2";
 }
 
 /* Windows 10 and later (GetSystemCpuSetInformation is new there) know
@@ -768,6 +801,7 @@ int main(int argc, char **argv) {
 
     case_basic(probe);
     case_born_in_job();
+    case_block_ips();
     case_legacy();
     case_assign_fails();
     case_win7();

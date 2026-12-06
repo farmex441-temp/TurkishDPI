@@ -728,9 +728,12 @@ static int reach_plan(reach_plan_t *p) {
     {
         int known;
         p->nblock = block_ips_get(p->block, &known);
-        /* not known for this network: no answer of the system resolver can be
-         * told from a block page, so none is used (probe_reach_many, -1) */
-        if (!known) p->nblock = -1;
+        /* hybrid on and not known for this network: no answer of the system
+         * resolver can be told from a block page, so none is used
+         * (probe_reach_many, -1). Hybrid off: learning never runs, the list
+         * counts as known (empty if nothing was learned here), bogus
+         * addresses alone are filtered - as before the list was per network */
+        if (!known && g_dns_hybrid) p->nblock = -1;
     }
     return 1;
 }
@@ -992,7 +995,7 @@ static void load_block_ips(void) {
         memcpy(g_block_ips[g_n_block_ips++], a, sizeof(a));
     }
     EnterCriticalSection(&g_lock);
-    g_ui.n_block_ips = g_n_block_ips;
+    g_ui.n_block_ips = g_block_ips_known ? g_n_block_ips : 0;   /* as block_ips_get counts */
     g_ui.hybrid = g_dns_hybrid;
     LeaveCriticalSection(&g_lock);
 }
@@ -2226,10 +2229,15 @@ static int method_diag(method_ev_t *m) {
     LONGLONG t0 = mdiag_qpc();
     char blk[8][16];
     int known, nblk = block_ips_get(blk, &known);
+    if (!g_dns_hybrid) known = 1;   /* see below: "known, empty" with hybrid off */
     if (!known) {
-        /* this network's block pages are not known: a forged answer cannot
-         * be told from a real one, so no verdict can say "name-based" or
-         * "not": unknown, nothing reduced */
+        /* hybrid DNS on and this network's block pages are not known: a
+         * forged answer cannot be told from a real one, so no verdict can say
+         * "name-based" or "not": unknown, nothing reduced. With hybrid off
+         * learning never runs, and the engine sends every query to the clean
+         * resolver, so the list counts as known (empty if nothing was ever
+         * learned here): the non-DNS verdicts stay valid and an empty list
+         * can only make the poisoning branch miss. */
         for (int i = 0; i < g_ntargets && i < REACH_MAX; i++) {
             if (!(m->failed & (1u << i))) continue;
             memset(&m->dd[n], 0, sizeof(m->dd[n]));
