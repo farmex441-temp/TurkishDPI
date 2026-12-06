@@ -2,7 +2,7 @@
 
 TurkishDPI v2.1.0 (dev/v3 = 15ea836/bcde852): bug hunt and design for the learning system
 
-I read the controller and learning code myself: app.c, learn.c/h, smart.c, startplan.c, config.c, plus the UI's state mapping. Two sub-reviewers covered the engine (src/engine/) and probe.c / engine_proc.c / ui.c / log.c. Every item marked "verified" was confirmed by reading the code around it. Where a test exists, it is under C:\Users\sallanankedi\Desktop\TurkishDPI\.claude\worktrees\integration\build\agent_main\ and build\agent_eng\ (untracked). Nothing in the repo was changed and TurkishDPI.exe was not run.
+I read the controller and learning code myself: app.c, learn.c/h, smart.c, startplan.c, config.c, plus the UI's state mapping. Two sub-reviewers covered the engine (src/engine/) and probe.c / engine_proc.c / ui.c / log.c. Every item marked "verified" was confirmed by reading the code around it. Where a test exists, it is under build/agent_main/ and build\agent_eng\ (untracked). Nothing in the repo was changed and TurkishDPI.exe was not run.
 
 ---------------------------------------------------------------------
 # PART 1 – Bugs

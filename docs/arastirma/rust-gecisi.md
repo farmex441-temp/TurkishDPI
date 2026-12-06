@@ -2,7 +2,7 @@
 
 # TurkishDPI: should the next major version move to Rust for speed? (read-only assessment)
 
-Scope: worktree `C:\Users\sallanankedi\Desktop\TurkishDPI\.claude\worktrees\integration` (dev/v3 = v2.1.0). Nothing was edited, built or started. The only commands I ran were a registry read of KnownDLLs and module lists of two System32 processes (ping.exe, timeout.exe). Line numbers are from this worktree. **[E]** marks an estimate. Anything else comes from the code, from CLAUDE.md, or from the sources at the end.
+Scope: the integration worktree (dev/v3 = v2.1.0). Nothing was edited, built or started. The only commands I ran were a registry read of KnownDLLs and module lists of two System32 processes (ping.exe, timeout.exe). Line numbers are from this worktree. **[E]** marks an estimate. Anything else comes from the code, from CLAUDE.md, or from the sources at the end.
 
 ## Recommendation (10 lines)
 

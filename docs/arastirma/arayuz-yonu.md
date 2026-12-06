@@ -2,7 +2,7 @@
 
 # TurkishDPI v3: design direction
 
-**How this was done.** Nothing tracked in the repo changed (`git status` is clean). I built the app with llvm-mingw into `build/ui-study/x64/`, which git ignores. I took 18 `--ui-preview` screenshots and viewed every one: 14 states on the status page, the details and settings pages, 200% scale, and black high contrast. They are in `C:\Users\sallanankedi\Desktop\TurkishDPI\.claude\worktrees\integration\build\ui-study\png\`.
+**How this was done.** Nothing tracked in the repo changed (`git status` is clean). I built the app with llvm-mingw into `build/ui-study/x64/`, which git ignores. I took 18 `--ui-preview` screenshots and viewed every one: 14 states on the status page, the details and settings pages, 200% scale, and black high contrast. They are in `build/ui-study/png/`.
 
 To get real numbers for the GDI vs Direct2D choice, I wrote a small test program and ran it: `build\ui-study\d2dprobe.c`, untracked.
 

@@ -122,7 +122,7 @@ Anything in rows 5–8 of the table needs one: proxy, interception, IP/port bloc
 
 **5a. "Network kind" diagnosis: highest value, cheap**
 
-A finding from the repository: `diag_classify` (C:\Users\sallanankedi\Desktop\TurkishDPI\.claude\worktrees\integration\src\app\diag.c) returns `DIAG_TLS_BLOCK` whenever TCP works and HTTPS fails. A certificate error from interception or a captive portal therefore lands in `tls_block`, which `diag_bypassable` treats as fixable, so the app runs a useless preset search. Also, probes run with `WINHTTP_ACCESS_TYPE_NO_PROXY` (probe.c:242), so on an explicit-proxy network every probe fails as if blocked.
+A finding from the repository: `diag_classify` (src/app/diag.c) returns `DIAG_TLS_BLOCK` whenever TCP works and HTTPS fails. A certificate error from interception or a captive portal therefore lands in `tls_block`, which `diag_bypassable` treats as fixable, so the app runs a useless preset search. Also, probes run with `WINHTTP_ACCESS_TYPE_NO_PROXY` (probe.c:242), so on an explicit-proxy network every probe fails as if blocked.
 
 Proposed checks, in order, each tiny, all against hosts the app already contacts or Microsoft's own check host:
 1. **Captive portal:** read Windows' own result first (Network List Manager connectivity; no traffic). Otherwise one HTTP GET to msftconnecttest.com/connecttest.txt and compare the body exactly.
@@ -171,6 +171,6 @@ Cost: at most about 5 extra connections, run only after a failure. All of them a
 - How Güvenli İnternet filters (DNS only, or DNS plus proxy).
 
 **Files I read:**
-- C:\Users\sallanankedi\Desktop\TurkishDPI\.claude\worktrees\integration\src\app\diag.c
-- C:\Users\sallanankedi\Desktop\TurkishDPI\.claude\worktrees\integration\src\app\probe.c (proxy flag, around line 242)
-- C:\Users\sallanankedi\Desktop\TurkishDPI\.claude\worktrees\integration\src\app\system.c (proxy-repair functions)
+- src/app/diag.c
+- src/app/probe.c (proxy flag, around line 242)
+- src/app/system.c (proxy-repair functions)
