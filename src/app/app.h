@@ -287,6 +287,7 @@ void ui_show(void);
 void ui_toggle(void);
 void ui_refresh(void);
 void ui_set_unattended(int on);   /* no message box if the window cannot be created (--selftest) */
+void ui_set_lazy(int on);         /* quiet start: the window's content is built on its first show */
 HWND ui_hwnd(void);
 /* Hides the "Tanı raporu" window if it is open (exit, uninstall, update
  * hand-over: an owned popup is not hidden with its owner). Any thread. */

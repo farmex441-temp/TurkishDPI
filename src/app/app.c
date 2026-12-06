@@ -50,6 +50,7 @@ _Static_assert(NETGATE_NET_LEN >= LEARN_ID_CAP, "netgate_t.net must hold a netwo
  * site by its row) */
 _Static_assert(UI_HOST_CAP == CTL_HOST_CAP, "g_ui.target rows must hold a whole list entry");
 _Static_assert(HANDOVER_PAUSE_MAX_MIN == CTL_PAUSE_MAX_MINUTES, "--start-paused-for takes any timed pause");
+_Static_assert(STARTPLAN_PAUSE_MAX_MIN == HANDOVER_PAUSE_MAX_MIN, "startplan_args accepts what handover_parse reads");
 /* reach.h tracks every built-in target and stores whole list names */
 _Static_assert(REACH_MAX == PROBE_MAX_HOSTS, "one reach_t per watched row");
 _Static_assert(REACH_HOST_CAP == CTL_HOST_CAP, "a built-in target's name fits a reach entry");
@@ -5532,6 +5533,7 @@ static int app_main(int quiet) {
     else if (!g_selftest) check_conflicts_at_start(quiet);
     /* an automated run must never wait on a message box */
     if (g_selftest) ui_set_unattended(1);
+    ui_set_lazy(quiet);                  /* H5: --tray / --selftest: no page, fonts or GDI+ until shown */
     if (!ui_init(GetModuleHandleW(NULL))) {
         log_line("ui init failed");
         return 1;
@@ -5610,6 +5612,16 @@ static void attach_console_if_any(void) {
 }
 
 int main(int argc, char *argv[]) {
+    startargs_t plan = startplan_args(argc, argv);
+    /* an option no caller of ours writes, or one in the wrong place
+     * (startplan.h; words are ignored): no window, no engine, no data
+     * folder, no message box - a mistyped developer command such as
+     * "--lazy --ui-preview active" must never become a real, elevated start */
+    if (plan == STARTARGS_REFUSE) {
+        attach_console_if_any();
+        fprintf(stderr, "TurkishDPI: unknown arguments, nothing started (TurkishDPI.exe --help)\n");
+        return 2;
+    }
     start_clock_init();   /* "start: ... t=" lines measure from here (cheap) */
     /* First of all: System32-only DLL search for this elevated process, and
      * WinHTTP / IP Helper loaded from there (see sysdll.h). */
@@ -5618,13 +5630,13 @@ int main(int argc, char *argv[]) {
                     L"TurkishDPI", MB_ICONERROR);
         return 1;
     }
-    if (argc >= 2 && !strcmp(argv[1], "--engine")) {
+    if (plan == STARTARGS_ENGINE) {
         engine_report_stats = 1;   /* "STATS" lines are for the app only */
         attach_console_if_any();
         argv[1] = argv[0];
         return engine_main(argc - 1, argv + 1);
     }
-    if (argc >= 2 && (!strcmp(argv[1], "--help") || !strcmp(argv[1], "-h") || !strcmp(argv[1], "/?"))) {
+    if (plan == STARTARGS_HELP) {
         MessageBoxW(NULL,
             L"TurkishDPI " TURKISHDPI_VERSION_W L"\n\n"
             L"TurkishDPI.exe                 Uygulama (otomatik mod)\n"
@@ -5634,9 +5646,9 @@ int main(int argc, char *argv[]) {
             L"TurkishDPI", MB_ICONINFORMATION);
         return 0;
     }
-    if (argc >= 2 && !strcmp(argv[1], "--ui-preview"))
+    if (plan == STARTARGS_PREVIEW)
         return ui_preview_main(argc, argv);   /* UI only: no data folder, engine or network */
-    if (argc >= 2 && !strcmp(argv[1], "--selftest")) {
+    if (plan == STARTARGS_SELFTEST) {
         g_selftest = 1;
         return app_main(1);
     }
