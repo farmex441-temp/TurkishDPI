@@ -2446,29 +2446,40 @@ static LRESULT CALLBACK rpt_edit_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     return CallWindowProcW(g_rpt_edit_proc, h, msg, wp, lp);
 }
 
-/* the box's whole text to the clipboard; 1 = done */
+/* the box's whole text to the clipboard; 1 = done. The block is ours until
+ * SetClipboardData succeeds and the clipboard's afterwards. */
 static int rpt_copy(HWND owner) {
-    int n = GetWindowTextLengthW(g_rpt_edit), ok = 0;
+    int n = GetWindowTextLengthW(g_rpt_edit);
     HGLOBAL g;
     wchar_t *p;
     if (n <= 0) return 0;
     g = GlobalAlloc(GMEM_MOVEABLE, ((size_t)n + 1) * sizeof(wchar_t));
     if (!g) return 0;
     p = (wchar_t *)GlobalLock(g);
-    if (p) {
-        GetWindowTextW(g_rpt_edit, p, n + 1);
-        p[n] = 0;
-        GlobalUnlock(g);
-        if (OpenClipboard(owner)) {
-            if (EmptyClipboard() && SetClipboardData(CF_UNICODETEXT, g)) {
-                ok = 1;
-                g = NULL;   /* the clipboard owns it now */
-            }
-            CloseClipboard();
-        }
+    if (!p) {
+        GlobalFree(g);
+        return 0;
     }
-    if (g) GlobalFree(g);
-    return ok;
+    GetWindowTextW(g_rpt_edit, p, n + 1);
+    p[n] = 0;
+    GlobalUnlock(g);
+    if (!OpenClipboard(owner)) {
+        GlobalFree(g);
+        return 0;
+    }
+    if (!EmptyClipboard()) {
+        CloseClipboard();
+        GlobalFree(g);
+        return 0;
+    }
+    if (!SetClipboardData(CF_UNICODETEXT, g)) {
+        CloseClipboard();
+        /* cppcheck-suppress doubleFree ; SetClipboardData owns the block only on success */
+        GlobalFree(g);
+        return 0;
+    }
+    CloseClipboard();   /* success: the clipboard owns g, it is never freed here */
+    return 1;
 }
 
 static void rpt_close(HWND h) {
