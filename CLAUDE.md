@@ -33,11 +33,13 @@ and run every synthetic packet class of `filtercase.c` through
 exit 0 valid, 1 filter too long, 2 bad option, 3 filter rejected, 4 DLL not
 usable, 5 a packet class diverted wrongly; CI's smoke job runs it for every
 preset), `--ui-preview <scenario> [--scale F] [--page status|details|settings]
-[--focus N] [--shot out.bmp]` (developer tool, not in `--help`: the window with
-mock `g_ui` data, no data folder/engine/network/tray, every action gated in
-`do_click`/`command`; own window class so the real app never finds it; runs
-without admin via `__COMPAT_LAYER=RunAsInvoker`; scenarios in `preview_fill`;
-more developer options - `--workarea`, `--hc`, `--churn`, `--pv-*`, `--sim-*` -
+[--focus N] [--shot out.bmp] [--report]` (developer tool, not in `--help`: the
+window with mock `g_ui` data, no data folder/engine/network/tray, every action
+gated in `do_click`/`command`; own window class so the real app never finds it;
+runs without admin via `__COMPAT_LAYER=RunAsInvoker`; scenarios in
+`preview_fill` - 2.2.0 added `managed`, `captive`, `clock`; `--report` opens the
+"Tanı raporu" window with a sample `report_build` text, with `--shot` only that
+window is captured; more developer options - `--workarea`, `--hc`, `--churn`, `--pv-*`, `--sim-*` -
 are documented above the preview code in ui.c; they open windows, so do not run
 them while the owner is using the machine).
 
@@ -57,31 +59,80 @@ only the first five fields; new fields are only ever appended** (readers must
 ignore what they do not know). `packets` counts every packet the filter handed
 to the engine (`in` the inbound ones) - the filter is much narrower than in
 2.0.2 (see Narrow filter), so the number is not comparable with older versions.
+STATS counters are unsigned 32-bit (`%lu`, modulo 2^32; 2.2.0).
 Plain notes: `Large first segment: …`, `Length field differs: captured N, IP
 field M, port P (IPv4|IPv6)` (first 5 per run), `Translation table full: new
-connections are not record-split` (once), `DNS block list full: …`, `Engine
-note: --stop-on-stdin-eof …` (ignored/unavailable), `Engine stopping: stdin
-closed`, `Engine stopped`, `Engine stopped: receive error N`.
+connections are not record-split` (once), `Reset distance: blocker_hops=<n|?>
+server_hops=<m|?>` (2.2.0: a dropped forged reset; hops to its sender estimated
+from its TTL/hop limit by `decide_hops_guess`, the server's from the hop table -
+only known with `--autottl` and decoys; at most `DECIDE_RST_NOTES` = 4 per run,
+only when the pair changes; no address; `engine_proc.c` keeps the last pair for
+the diagnostic report, cleared at each engine start), `DNS block list full: …`,
+`Engine note: --stop-on-stdin-eof …` (ignored/unavailable), `Engine note: N note
+lines dropped (output stalled)`, `Engine stopping: stdin closed`, `Engine
+stopped`, `Engine stopped: receive error N`. **The packet loop never writes to
+stdout** (2.2.0): its notes (Large first segment, Length field differs,
+Translation table full, Reset distance) go into a 16-line queue that a writer
+thread prints, so a stalled pipe reader cannot stop packet handling; a full
+queue drops lines and says so.
 
 ## Layout
 
 ```
 src/app/            the app (controller, UI, probes, learning)
   app.c             entry point (main, modes), controller thread (auto_scan,
-                    fast_start, manual_start, site_test, watchdog, network
-                    events, command queue with tickets, deferred work), state
-                    updates to the UI, exit/uninstall, conflict question,
-                    block-page address handling (bt=, b0..b7)
+                    fast_start with H1, manual_start, site_test, watchdog,
+                    network events, command queue with tickets, deferred
+                    work), state updates to the UI, exit/uninstall, conflict
+                    question, block-page address handling (bt=, b0..b7), the
+                    managed-network gate's wiring (netkind_run, gate_apply,
+                    mo=), EV lines, report_fill (CMD_REPORT -> WM_REPORT)
   app.h             shared ui_state_t g_ui (guarded by g_lock), commands,
-                    post_cmd tickets, prototypes of app.c/ui.c/smart.c
+                    post_cmd tickets, prototypes of app.c/ui.c/smart.c; the
+                    EV line format block; ST_MANAGED, NOTE_CAPTIVE/CLOCK
   app_int.h         declarations shared by the app's own modules (not the UI
                     contract): engine start results/error codes, spawn lock
   log.c             TurkishDPI.log: log_line/log_write, rotation at 1 MB
-  config.c          ini [TurkishDPI] keys, Targets/Control lists (normalised
-                    through probe_normalize_host on load)
+  config.c          ini [TurkishDPI] keys, Targets/Sites/Control lists
+                    (normalised through probe_normalize_host on load):
+                    g_targets = the built-in required targets Targets= names
+                    (they alone decide), g_sites = the user's sites (Sites= +
+                    every other Targets= name; probed and shown, never
+                    deciding), split by ctl_split_targets; at most 6 required
+                    (PROBE_MAX_HOSTS - 2: room for 2 control sites in the fast
+                    round), 8 in all; a site test adds to Sites=
+                    (targets_add), targets_remove has no UI yet; config_save
+                    writes only changed keys, load rewrites nothing (a 2.1.0
+                    ini stays as it was)
+  ctlrules.c/.h     pure controller rules (tests/ctlrules_test.c): health
+                    verdict and partial mode (ctl_health, ctl_watch_step/
+                    _running/_net/_reset), confirmed-failure recording, zero-
+                    open trials (ctl_zero_trial), scan early stop
+                    (ctl_scan_stop_known), crash restart (ctl_crash_action),
+                    fast-round slots (ctl_fast_slots), target split, window
+                    rows, changed-key mask
+  netkind.c/.h      pure: network-kind verdict from facts (netkind_classify:
+                    OPEN / UNKNOWN / CAPTIVE / CLOCK / INTERCEPT_LOCAL_AV /
+                    MANAGED_INTERCEPT / MANAGED_PROXY), what each allows
+                    (netkind_allowed), report hints, HTTP-date / proxy / PAC /
+                    resolver-locality / local-filter-vendor helpers
+                    (tests/netkind_test.c); the rule text in netkind.h is the
+                    reference
+  netgate.c/.h      pure: the managed-network gate's state machine (two
+                    agreeing runs, re-check intervals, leaving, captive/clock
+                    note, per-network override, proxy scrub, report issuer
+                    groups; tests/netgate_test.c)
+  evline.c/.h       pure: formatter of the log's `EV ` lines (printable ASCII,
+                    <= 200 chars, sanitised keys/values; tests/evline_test.c);
+                    the format is documented in app.h
+  report.c/.h       pure: the diagnostic report from report_in_t (numbers,
+                    enums, fixed-table indexes, NO text field) + the
+                    report_selfcheck anonymity filter (tests/report_test.c)
   engine_proc.c     the engine child: command line from a preset, start
                     (inside the job, only its own pipe handles, verified
-                    image), graceful stop, stdout reader, windivert_error_text
+                    image), graceful stop, stdout reader (keeps the last
+                    `Reset distance` pair: engine_reset_distance),
+                    windivert_error_text
   autostart.c       logon task (Task Scheduler XML), its cached state
                     (autostart_enabled: 1/0/-1 unknown), migration to the
                     Program Files copy
@@ -89,24 +140,33 @@ src/app/            the app (controller, UI, probes, learning)
                     on the controller, install at start, journal repair, restart
                     or exit on the UI thread (see Updates)
   updplan.c/.h      pure: update schedule, install moment, strikes, staged-update
-                    manifest, WinDivert swap plan (tests/updplan_test.c)
+                    manifest, WinDivert swap plan, install journal format 2
+                    (parse/write) and what the repair at start may do with it
+                    (updplan_journal_action / _wd_step; tests/updplan_test.c)
   handover.c/.h     hand-over to the new exe: inherited ready event + instance
                     mutex, image check, wait/kill, argument parsing
   uictl.h           the window's controls as one list (ids, rects, dispatch)
   selftest.c        --selftest verdict
   startplan.c/.h    pure: fast-start decision, verification verdict, deferred
                     DNS restart rule, control-site reuse, ticket arithmetic
-  learn.c/.h        pure: record format, ageing, reliability + speed order with
-                    incumbent, network id rules, pruning, ini section merge
+  learn.c/.h        pure: record format (7th field fs), ageing with a clock-
+                    jump cap, Wilson reliability score, classes WORKED / NONE /
+                    FAILED, speed order with incumbent, fast-start once a day,
+                    network id rules, pruning, ini section merge
   smart.c/.h        Win32 shell of learning: finds the network (gateway MAC...),
-                    reads/writes [net_<id>] (only changed keys), smart_set_winner
+                    reads/writes [net_<id>] (only changed keys), smart_set_winner,
+                    smart_record_fast, smart_score, smart_rec (the report)
   probe.c/.h        async WinHTTP HTTPS probes (TCP+TLS set-up time, one
                     deadline per round, cancellable), DNS RTT probes, forged-
                     answer check, parallel block-page learning, site facts
+                    (with how the HTTPS request failed: diag_https_class,
+                    certificate flags), the network-kind collector
+                    (probe_collect_netkind, probe_captive; see netkind)
   dnswire.c/.h      pure: DNS wire parsing for the probes, block-page decision,
                     host-name extraction/validation (IDN via probe.c)
   diag.c/.h         site diagnosis verdict (ok / no_dns / dns_poison /
-                    tls_block / ip_block); pure C, no Win32, unit tested
+                    tls_block / ip_block / cert) and diag_https_class; pure C,
+                    no Win32, unit tested
   traypolicy.h      pure: what a WM_TRAY callback may do (header only)
   ui.c              400x520 dark window, pages Durum / Ayrıntılar / Ayarlar
                     (docs/design/), GDI+ flat API + GDI text; clickable items
@@ -115,11 +175,17 @@ src/app/            the app (controller, UI, probes, learning)
                     the app in every theme state); painted text is mirrored
                     into invisible STATIC controls (`g_a11y`) so Narrator/NVDA
                     read status, details, site results and the banner; tray
-                    icon (NOTIFYICON_VERSION_4); --ui-preview; never blocks on
-                    the controller
+                    icon (NOTIFYICON_VERSION_4); the modal "Tanı raporu"
+                    window (WM_REPORT, "Panoya kopyala"); --ui-preview; never
+                    blocks on the controller
   sysdll.c/.h       winhttp.dll + iphlpapi.dll resolved at run time from
                     System32 (not linked), SetDefaultDllDirectories;
-                    `sysdll_winhttp_tls` turns on TLS 1.2 on Windows 7/8.0
+                    `sysdll_winhttp_tls` turns on TLS 1.2 on Windows 7/8.0;
+                    optional WinHttpGetIEProxyConfigForCurrentUser (NULL if
+                    missing); `sysdll_crypt32` loads crypt32.dll's certificate
+                    chain/CTL functions on first use (sd_Cert*, never
+                    redirected: callers check for NULL; a failure never stops
+                    the app)
   system.c/.h       rival tools, broken system proxy repair, GitHub update check,
                     admin-only data folder (sys_secure_dir), protected
                     Program Files copy for autostart (sys_install_copy,
@@ -137,15 +203,18 @@ src/engine/         the packet engine
   engine.c/.h       engine_main, the receive loop (carries out decide.c's
                     verdicts), DNS hand-over to dns.c + the hold releaser
                     thread, payment learning, STATS reporter, --check-args,
-                    stdin watch (graceful stop); the protocol is in engine.h
+                    stdin watch (graceful stop), the 16-line note queue and
+                    its writer thread; the protocol is in engine.h
   engine_args.c/.h  pure: command line parsing; the filter options and the
                     decision context for a command line
   policy.c/.h       pure: the WinDivert filter text (policy_build_filter, with
                     a fit check) and the payment-exclusion precedence
                     (policy_excluded, ECH public names)
   decide.c/.h       pure: the per-packet decision (one parsed view for IPv4 and
-                    IPv6): decoy/cut/tlsrec, reset drop, hop table, decoy-hurt
-                    watch, QUIC, Discord voice, DNS hand-over, payment exclusion
+                    IPv6): decoy/cut/tlsrec, reset drop (+ the reset-distance
+                    note), hop table, decoy-hurt watch (also with tlsrec),
+                    QUIC, Discord voice, DNS hand-over (never for IPv4
+                    fragments), payment exclusion
   desync.c/.h       pure: composes the finished packets for one first request
                     (decoy, cut, fakedsplit/fakeddisorder, seqovl, tlsrec,
                     IPv4 and IPv6 without extension headers); a captured
@@ -166,7 +235,10 @@ src/engine/         the packet engine
   dns.c/.h          own DNS question table + hybrid race verdicts (incl. the
                     NXDOMAIN hold) + forged-answer check (block IPs, bogons,
                     error rcodes, malformed = forged; LAN addresses allowed
-                    from a local resolver)
+                    from a local resolver); a repeated question (retransmit,
+                    reused id) keeps its live entry (2.2.0: before, an expired
+                    slot ahead of it gave it a second entry and a held answer
+                    was delivered after the real one)
   exclude.c/.h      payment/bank "never touch" list (names + IPs learned from
                     DNS, expiring table, list-file loader)
   windivert_dyn.c   loads WinDivert.dll at runtime from the exe's folder only;
@@ -174,9 +246,12 @@ src/engine/         the packet engine
   syslib.h          load_system_dll / load_dll_path: System32-only loading
                     that also works on Windows 7 without KB2533623
 tests/              unit tests (no admin), listed in .github/scripts/build-tests.sh
-                    (26): core/test_{proto,tcpdpi,udpdpi,rawscope}.c (Shroudly's,
+                    (31): core/test_{proto,tcpdpi,udpdpi,rawscope}.c (Shroudly's,
                     strategy parts removed), exclude, dns, dnswire, diag, learn,
-                    startplan, probe_loop (fake DNS server / loopback HTTPS,
+                    startplan, ctlrules (named controller scenarios), netkind
+                    (verdict tables, parsers), netgate (gate state machine),
+                    evline, report (golden text, hostile structs, selfcheck),
+                    probe_loop (fake DNS server / loopback HTTPS,
                     cancellation), updpkg (+ updpkg_vectors.h from Python's
                     zlib; `updpkg_test pkg.zip name file` checks a real zip;
                     `--pe-version exe X.Y.Z` is what CI runs on the release
@@ -190,7 +265,8 @@ tests/              unit tests (no admin), listed in .github/scripts/build-tests
                     _test.c. Not in the list: windivert_hash_test.c (DLL +
                     driver pinning, stand-in DLL, never the driver; run by its own
                     CI step); manual tools: probe_test.c (network/latency/
-                    diagnosis), hosts_test.c (DNS answer + TCP+TLS per host, e.g.
+                    diagnosis; network kind of the three control sites and of
+                    badssl.com hosts with broken TLS), hosts_test.c (DNS answer + TCP+TLS per host, e.g.
                     Discord endpoints), uia_probe.c (native UI Automation
                     dump/invoke/tray rect - what a screen reader sees)
 tests/fuzz/         libFuzzer harnesses for the byte parsers (10 targets, list
@@ -203,18 +279,25 @@ tools/              see tools/README.md (written for the elevated scripts'
                     all sources and tests, no admin), e2e_common.ps1 +
                     e2e_helpers_test.ps1 (shared helpers and their test),
                     ui_shots.ps1 (--ui-preview screenshots -> docs/design/
-                    screenshots/; bmp_to_png.py converts), make_icons.py
+                    screenshots/, plus `-ReportScenarios` shots of the "Tanı
+                    raporu" window; bmp_to_png.py converts; smoke.ps1 reads its
+                    -Scenarios default), tokens_check.py (WCAG contrast of
+                    docs/design/tokens.json), make_icons.py
                     (src/app/res/*.ico + assets/logo.png, Pillow: flat shield,
                     tray shields coloured by state, uncompressed BMP frames)
-docs/design/        UI audit, design system, screens, preview plan
+docs/design/        UI audit, design system, screens, preview plan; V3-SPEC.md
+                    (the v3.0.0 UI spec, NOT implemented: 2.2.0 keeps the 2.x
+                    window) + tokens.json (checked by tools/tokens_check.py)
 docs/IYILESTIRME-PLANI.md   the improvement plan (phases 1-3) with a status table
+docs/GELISTIRME-PLANI-V3.md the plan for 2.2.0 / 3.0.0 / 3.1.0 (Turkish), its
+                    research in docs/arastirma/
 docs/RELEASE-NOTES-*.md     release notes (Turkish), one per release
 .github/workflows/  build.yml (below), fuzz.yml (Linux clang libFuzzer + MSVC
                     libFuzzer), codeql.yml (MSVC build, security-extended),
                     static-analysis.yml (cppcheck, errors fail)
 .github/scripts/    build-tests.sh (the one list of unit tests, used by every
                     job), smoke.ps1 (zip checks, --check-args per preset,
-                    --ui-preview scenarios)
+                    --ui-preview scenarios, the --report window)
 ```
 
 build.yml jobs: `test` (native Windows gcc, all tests + WinDivert pinning),
@@ -229,9 +312,11 @@ required by the release), `release` (v* tags: draft, verify, publish) and
 Runtime data: `%ProgramData%\TurkishDPI\` (admin-owned, protected DACL):
 `TurkishDPI.ini` (settings + learned data), `TurkishDPI.log` (rotated at 1 MB).
 `[TurkishDPI]` keys read by the app: `Auto`, `Preset`, `Dns`, `PaymentProtection`,
-`DnsHybrid`, `WatchdogMinutes`, `CheckUpdates`, `AutoUpdate`, `Targets`, `Control`;
+`DnsHybrid`, `WatchdogMinutes`, `CheckUpdates`, `AutoUpdate`, `Targets`, `Sites`
+(2.2.0), `Control`;
 written by the updater: `UpdateLastCheck`, `UpdateFailedTag`, `UpdateFailedCount`, `UpdateFailedKind`.
-`[net_<id>]`: `e<N>` records, `Dns`, `Name`, `u`, `w`, `bt`, `b0..b7`.
+`[net_<id>]`: `e<N>` records, `Dns`, `Name`, `u`, `w`, `bt`, `b0..b7`, `mo` (2.2.0,
+app.c: 1 = the user chose "Yine de çalıştır" on this network).
 
 ## Key behaviours (what was built and why)
 
@@ -248,7 +333,14 @@ written by the updater: `UpdateLastCheck`, `UpdateFailedTag`, `UpdateFailedCount
   counts) and keep the fastest (a later preset replaces the winner only if it
   is more than 20% faster); the walk stops at a preset already known on this
   network, and on a network with more than one learned preset a known preset
-  that works ends it at once. A driver error from the engine (any code except
+  that works ends it at once - unless its Wilson score (after this success) is
+  below 0.5 (`ctl_scan_stop_known`, 2.2.0: a weak method that keeps working
+  must not keep the untried ones from ever being tried; the two-extra limit
+  still holds). "Opens every target" means every BUILT-IN target
+  (`g_ntargets`); the user's sites (`g_sites`) are probed and shown but never
+  decide. A trial that opens no built-in target is recorded as a failure only
+  when the link works (`ctl_zero_trial`: control sites with the engine, else
+  again without it; both down = offline, nothing recorded). A driver error from the engine (any code except
   87, a filter syntax error) or an app-defined start error (JOB/IMAGE/SPAWN,
   `app_int.h`) is fatal after one attempt: `engine_fatal` shows the window text
   from `windivert_error_text` (unknown codes get a generic text that contains
@@ -257,13 +349,21 @@ written by the updater: `UpdateLastCheck`, `UpdateFailedTag`, `UpdateFailedCount
   arguments are identical, so a re-check that ends on the same preset drops no
   connection. Watchdog every `WatchdogMinutes` (1-240) with a second strike: a
   failed check is repeated after 20 s, only a repeated failure rescans. Network
-  changes are debounced (4 s quiet, 20 s max). Partial mode only rescans if
-  it gets worse. Only every 6th successful check counts in the learning
+  changes are debounced (4 s quiet, 20 s max). Partial mode: see its own
+  bullet. Only every 6th successful check counts in the learning
   stats (`health_record`; one counter shared by the watchdog and the
   post-network-change check `health_ok(1)` in the controller loop), i.e.
   hourly only at the default 10 minutes with no network changes. A confirmed
-  watchdog failure always counts (outside partial mode); the post-network-
-  change check has no second strike, so a single failure there counts at once.
+  watchdog failure counts (outside partial mode) only when the link works and
+  no network change waits to be identified (`ctl_record_confirmed_fail`; every
+  watchdog result path returns early while a change is pending, so nothing
+  lands in the previous network's data); the post-network-change check has no
+  second strike, so a single failure there counts at once. Engine crash
+  (`ctl_crash_action`): automatic mode restarts the preset that ran up to 3
+  crashes close together and keeps it only if every built-in target opens,
+  then the full scan; manual mode restarts the user's preset, more than 3 =
+  error state. The winner is announced only with its engine running (see
+  Conventions: `announce`).
   Manual mode (`Auto=0`) holds the user's preset: a scan only re-checks it, a
   site test does no preset search. A site check while paused runs without the
   engine and starts nothing.
@@ -283,7 +383,48 @@ written by the updater: `UpdateLastCheck`, `UpdateFailedTag`, `UpdateFailedCount
   engine restarts only when the choice changed, reason `dns_switch`), the logon
   task query/migration. Selftest, manual mode and a network without settled
   learning always take the full scan. Log lines `fast start: …` and
-  `start: <phase> t=<ms>` (since process creation) measure a real start.
+  `start: <phase> t=<ms>` (since process creation) measure a real start (2.2.0
+  keeps their format; H1 fields come after `t=`).
+  **H1** (2.2.0, `fast_start`): with a fast plan, no block-page relearning due,
+  no engine running, no fresh control result (`startplan_ctl_reuse`) and not
+  the network of the last failed concurrent check (`g_h1_fail_net`), the
+  control check runs on a worker thread (`h1_ctl_thread`) WHILE the engine
+  starts. Pre-gate without traffic: `route_up` (GetBestRoute2 to a public
+  address; no route = offline at once, no probe). A failed concurrent check
+  never makes "offline" by itself: the engine is stopped and the link checked
+  again WITHOUT it (`prelude_link`); only if that fails too is it offline (+
+  the network-kind diagnosis); if it works, the planned preset is started and
+  verified the old way, and when the engine had run, `g_h1_fail_net` = this
+  network (its next start checks the link first; cleared by a verified fast
+  start and by a new network id). Nothing is recorded on a cancel. The fast
+  round has at least min(nctl, 2) control slots (`ctl_fast_slots`). A verified
+  fast start records its success through `smart_record_fast` (at most once a
+  day per preset, see Learning). The speed gain (~one control round) was NOT
+  measured on a real start.
+- **Partial mode** (2.2.0 rules in `ctlrules.c`, state `ctl_watch_t` in app.c;
+  "Kısmen aktif" / "Çalışan yöntem bulunamadı" with a preset kept): entered
+  with `last_score` of the built-in targets open. Each watchdog check
+  (`ctl_watch_step`): every target open -> a re-check 20 s later, and only a
+  second full round leaves partial (RECOVER, reason `partial_recovered`; one
+  full round after a failed re-check is not enough); fewer open than
+  `last_score` -> FAIL (second strike, rescan); more (not all) -> OK, streak
+  restarts; the same -> "not better", streak + 1, and a STALE rescan (reason
+  `partial_recheck`; no longer WHY_WATCHDOG, so an identical engine is kept)
+  once the streak reaches 3 << min(rescans, 4) checks (3, 6, 12, 24, 48: a
+  network where nothing works is not rescanned - ten trials, ten records -
+  every half hour for ever) or after `CTL_PARTIAL_MAX_S` = 6 h whatever the
+  streak. After a recovery, for `CTL_RECOVER_GRACE` = 6 scheduled checks a drop
+  to a score no worse than the old partial score re-enters partial QUIETLY
+  (REPARTIAL, reason `partial_again`: no failure recorded, no rescan, no
+  balloon), and partial is then held for `CTL_RECOVER_HOLD` = 6 checks before
+  it may be left again (no flapping on a flaky target). The state carries its
+  network id (`ctl_watch_net`): another network's state is reset and partial
+  mode decided there is not judged (a start follows, nothing recorded);
+  `ctl_watch_reset` on scan, pause, manual start, standby, error, offline,
+  starting; without a running preset REPARTIAL/RECOVER become FAIL/OK
+  (`ctl_watch_running`). Accepted gap: the grace compares counts only, so a
+  DIFFERENT target failing during it (same number open) also re-enters partial
+  quietly for a few checks.
 - **Responsiveness**: every probe is cancellable (`probe_cancel`; async WinHTTP,
   the request handle closed by its owner; one deadline per round, a retry only
   after a fast failure and only when a full attempt still fits). A command or
@@ -298,16 +439,35 @@ written by the updater: `UpdateLastCheck`, `UpdateFailedTag`, `UpdateFailedCount
   select). Pause/exit stop the engine through its stdin (1 s grace, then
   `TerminateProcess`). A quiet (`--tray`) start with a conflicting service holds
   the start (`CMD_CONFLICT_DONE`) without blocking the controller or window.
-- **Learning** (`learn.c`, ini `[net_<id>]`): record `e<N>=trials,ok,ms,day,
-  t100,o100`; `trials`/`ok` are the v2.0.x fields (kept >= 1 as "ever tried" /
-  "ever worked": ageing never makes a preset unknown), `t100`/`o100` the same
-  counts with an age weight (half-life 14 days), `ms` the smoothed TCP+TLS time,
-  `day` the last result. A v2.0.x record `trials,ok,ms` is read as today's and
-  rewritten with all fields. Order (`learn_order`): reliability tiers
-  ((ok+1)/(trials+2), tier width 0.10), inside a tier speed groups (<= 25%
-  apart), hand-tuned index order inside a group; the INCUMBENT (the preset the
-  controller runs, `w=`) stays first unless another is >20% faster or clearly
-  more reliable. **Only the controller names the incumbent**
+- **Learning** (`learn.c`, ini `[net_<id>]`; learn.h's header is the
+  reference): record `e<N>=trials,ok,ms,day,t100,o100[,fs]`; `trials`/`ok` are
+  the v2.0.x fields (kept >= 1 as "ever tried" / "ever worked": ageing never
+  makes a preset unknown), `t100`/`o100` the same counts with weights in 1/100,
+  `ms` the smoothed TCP+TLS time, `day` the last result (never moved backwards),
+  `fs` (2.2.0, optional, written only when set) the day a fast start last
+  counted. A v2.0.x record `trials,ok,ms` is read as today's and rewritten with
+  all fields; a 7th field that is not a day, or more fields, belong to a later
+  version and are not rewritten. Forgetting (2.2.0): each new result first
+  multiplies the old weighted counts by 0.95 (so ~20 results carry a record),
+  and the calendar halves them every 14 days without results; one step applies
+  at most `LEARN_MAX_STEP_AGE` = 61 days of calendar ageing (a clock that jumps
+  ahead cannot wipe a history). Successes are rounded DOWN in every step
+  (failures to nearest): with rounding to nearest 0.95 * x == x for x <= 10 and
+  a dead preset kept "worked" for good. Reliability (`learn_score_q`): the
+  Wilson lower bound with z = 1 (1/1 = 0.50, 4/4 = 0.80, 20/20 = 0.95), integer
+  arithmetic. Class (`learn_class`): WORKED = a success that still weighs and a
+  score >= `LEARN_SCORE_FLOOR` (0.01), or - when successes were at least half of
+  the results - less than one result's weight of failures; FAILED = at least one
+  result of failures and nothing above; NONE = the rest (an idle dead preset
+  fades to NONE, never back to WORKED). Order (`learn_order`): reliability
+  tiers (score, tier width 0.10; a FAILED record ranks with score 0), inside a
+  tier WORKED presets with a speed in speed groups (<= 25% apart, index order
+  inside), then WORKED without speed, NONE, FAILED in index order; the
+  INCUMBENT (the preset the controller runs, `w=`) stays first when it is
+  WORKED, in the first tier and nothing there is >20% faster. `learn_best`
+  returns only a WORKED preset. A verified fast start counts at most once a day
+  per preset (`learn_update_fast` / `smart_record_fast`), so daily restarts do
+  not push the running preset towards 100%. **Only the controller names the incumbent**
   (`smart_set_winner` from `announce`, automatic mode only); `smart_record`
   never does. Network id: default gateway's MAC (IPv4 ARP or IPv6 neighbour);
   one failed look-up on the same connection reuses the last id (memo); else
@@ -366,13 +526,46 @@ written by the updater: `UpdateLastCheck`, `UpdateFailedTag`, `UpdateFailedCount
     changed them, WinDivert files swapped all-or-nothing with rollback; a journal
     `update\journal.txt` is open during the transaction and `sys_update_repair`
     finishes or undoes it at the next start, before the engine, whatever
-    `AutoUpdate` says. Window and tray icon go away first. Old exe is moved to
+    `AutoUpdate` says (see *Journal and repair*). Window and tray icon go away
+    first. Old exe is moved to
     `<name>.<tick>.old` (deleted by the next start after 20 s together with
-    `<known file>.upd-new`, nothing else: `sys_update_cleanup`); new files are
+    `<known file>.upd-new`, nothing else: `sys_update_cleanup_in`, which keeps
+    the `.old` names a present journal may still need); new files are
     created CREATE_NEW without following links, checked inside the folder and
     renamed relative to the folder handle with `NtSetInformationFile`; the new
     exe is re-opened read-only without delete sharing and compared byte by byte;
     the licence/read-me texts are replaced only after the exe is in place.
+  - *Journal and repair* (2.2.0, `updplan.h` "the install journal" is the
+    reference; `sys_update_repair` in system.c): journal FORMAT 2, rewritten
+    atomically before each step: `tag`, `from` (the version that started the
+    transaction), `dir`, `exe`, `self` and `new` (volume serial + file ID +
+    SHA-256 of the running exe and of the new exe), one `wd` line per WinDivert
+    file added or replaced (identities of the new and, if replaced, the old
+    file and its aside name), `exeaside`; anything malformed = unusable. The
+    repair acts ONLY for the exe the journal belongs to: same folder and exe
+    name AND the running exe is provably the journaled `self` file with this
+    build's version == `from` (ROLLBACK: put its WinDivert files back) or the
+    journaled `new` file with version == `tag` (COMPLETE: add missing WinDivert
+    files from the verified stage). Per WinDivert file
+    (`updplan_journal_wd_step`) only files whose identity is the journaled one
+    are touched: an old file goes back only if it is still the one moved aside
+    and the name holds the file the update wrote (or nothing); a file the
+    update ADDED is moved aside (`<name>.<n>.old`, never deleted directly) on
+    rollback, so a newer driver left next to an old exe cannot fail its pins
+    and cost the logon task; nothing is renamed over a taken name; anything
+    else is left alone and logged; a held file = retry at the next start. One
+    shared 5 s wait budget for held files per repair (`REPAIR_BUSY_BUDGET_MS`:
+    same-user code holding them cannot delay a start longer). A 2.1.0 journal
+    (format 1) is never acted on (dropped when it is this folder's). A journal
+    that is not this exe's (another folder/name/file, versions that do not
+    fit, a later format) is kept, untouched, for `UPDPLAN_JOURNAL_KEEP_S` = 2
+    days (was 14), then dropped. A byte-identical copy extracted later is a
+    new file ID, so it never acts on an old journal. Accepted limits: on
+    FAT/exFAT a file ID can change on a rename, the identities then do not
+    match and the repair fails safe (touches nothing); a 2.1.0 copy that runs
+    while a journal is kept acts on it by 2.1.0's own rules (its code cannot be
+    changed from here). Repair, cleanup and journal parser were exercised by
+    unit tests and fuzzing only, never by a real interrupted update.
   - *Hand-over* (`handover.c`): the new exe is started suspended with ONLY
     inherited handles (explicit handle list): `--updated-from X.Y.Z --ready-event
     0x<h> --instance-mutex 0x<h>` (plus `--tray`/`--start-paused` as the old
@@ -410,13 +603,145 @@ written by the updater: `UpdateLastCheck`, `UpdateFailedTag`, `UpdateFailedCount
     system before the 2.1.0 release (unit tests and stand-in processes only).
 - **Explained decisions**: every scan/start has a reason (`set_reason`,
   `WHY_*`): logged as `scan: reason=…` / `decision: preset N … reason=…` and
-  shown after the profile name in the window.
+  shown after the method name in the window. 2.2.0 reasons: `partial_recovered`,
+  `partial_again`, `partial_recheck`, `netgate_left`, `netgate_user`,
+  `self_check` (a start that `g_start_due` asked for). User-visible strings say
+  "yöntem", never "profil" (2.2.0), and no text tells the user to read the log.
 - **Balloons** (`notify_state`): only when the kind of state last told to the
-  user changes (error/partial/active); restarts and re-checks are silent.
+  user changes (error/partial/active/managed); restarts and re-checks are
+  silent; the quiet partial re-entry leaves the last told kind unchanged (on a
+  flaky line only the first recovery shows a balloon); the managed balloon
+  once per network.
 - **Site test diagnosis**: before trying presets for a site that does not
   open, `probe_collect_facts` + `diag_classify` tell DNS poisoning and TLS/SNI
   blocks (worth a preset search) from IP blocks / dead servers and unknown
-  names (reported at once; no preset can fix them).
+  names (reported at once; no preset can fix them). 2.2.0: the facts say how
+  the HTTPS request ended (`diag_https_class`: OK / CERT / RESET / TIMEOUT /
+  CONNECT / NAME / OTHER; only real certificate reasons make CERT - a secure
+  failure with nothing but SECURITY_CHANNEL_ERROR is RESET, as an injected
+  reset mid-handshake looks like that) and a refused certificate's
+  `DIAG_CERT_*` flags (WinHTTP's own bit values). Verdict order: ok, no_dns,
+  ip_block, dns_poison (BEFORE anything certificate-related: a Turkish
+  block-page address answers HTTPS with another name's certificate - a DNS
+  block, not interception), cert, tls_block. `DIAG_CERT` is bypassable
+  (searched like TLS_BLOCK) but its own verdict for the log, the report and
+  the window text; a CERT verdict also triggers the network-kind run. While
+  managed or paused, a site test only checks without the engine (no
+  diagnosis, no search).
+- **Network kind and the managed-network gate** (2.2.0; netkind.h, netgate.h,
+  probe.h `probe_collect_netkind`, app.c `netkind_run`/`gate_apply`). WHY: on a
+  school/company network that inspects TLS itself (its own CA installed, or a
+  forced proxy) no packet trick can work, and running the engine there would
+  only bypass the institution's filter and put the user at odds with its rules.
+  So the app diagnoses, explains and stops - it never tunnels, never installs
+  or trusts a certificate, never changes a proxy, never tries to evade. And
+  because a wrong "managed" verdict at home would switch the program off, the
+  evidence is strict and every doubtful case fails open (today's behaviour).
+  *When*: only after a failure - a confirmed control-site failure (start
+  prelude, network change, H1, a scan trial with the link down) or a site test
+  whose control check failed or whose site got a certificate error - and while
+  managed, for its re-checks. Never on the healthy path, never periodically
+  while everything works. Not without a route out (`route_up`). *Cost*: at
+  most 5 connections under one 5 s deadline: a plain HTTP GET of
+  `www.msftconnecttest.com/connecttest.txt` (captive portal + the server's Date
+  for the clock) and one HTTPS HEAD per control site, plus one DNS query per
+  control site to the network's resolver (TCP first, then UDP) and local reads
+  (the user's proxy settings, Microsoft's root list in HKLM, the adapters' DNS
+  servers). Control sites: exactly `www.google.com`, `www.microsoft.com`,
+  `www.apple.com` (`NETKIND_CTL` in app.c; never the user's sites, never the
+  ini's `Control=`). Every request is direct (no proxy, no WPAD, no PAC download
+  or execution), follows no redirect, sends no cookies or credentials, and never
+  ignores a certificate error (a refused certificate is read from the failed
+  handshake; no request is sent; it is never a success). Names are reduced in
+  the probe to a root class / vendor index; the leaf issuer only as a 64-bit
+  hash (`issuer_id`) that stays in memory. *Verdicts* (netkind.h rules, first
+  match wins): CAPTIVE (portal answer and no control site answered), CLOCK
+  (date errors on >= 2 sites, or >= 1 with the clock known off by > 24 h),
+  MANAGED_INTERCEPT, INTERCEPT_LOCAL_AV, MANAGED_PROXY, OPEN (any control site
+  answered), else UNKNOWN. MANAGED_INTERCEPT needs >= 3 control sites, none
+  DNS-poisoned, no local-filter root on any, and an AGREEING PAIR: two control
+  sites of different operators with the same non-zero leaf-issuer hash, each
+  of which either failed with a TRUST error (`DIAG_CERT_UNKNOWN_CA` or
+  `DIAG_CERT_INVALID`; a name, date, usage or revocation error alone never
+  counts - one valid public certificate for another name served for every site,
+  e.g. an ISP redirect, says nothing about the signer) or answered over a chain
+  ending in a FOREIGN root (needs Microsoft's root list); a PUBLIC-root site
+  never takes part, UNKNOWN/NONE roots never count, one site never decides.
+  Why it holds: different operators' sites carry leaf certificates from
+  different issuing CAs, an intercepting box signs every site with its own.
+  Local security/filter software (antivirus HTTPS scanning, parental/ad
+  filters; `netkind_av_match`, whole words) is INTERCEPT_LOCAL_AV = carry on as
+  normal. MANAGED_PROXY needs a manual proxy or PAC that is NOT on this
+  computer (never "detect automatically", never a local or unparseable one),
+  evidence that the line carries traffic (`net_up`: the system resolver
+  answered while every configured resolver is beyond the LAN
+  (`netkind_resolver_local`), the captive check got an HTTP answer, or a TLS
+  set-up reached a certificate), >= 2 control sites and every one failed at
+  connection level (CONNECT/TIMEOUT/RESET; a NAME failure does not count).
+  Proxy facts are the elevated process's HKCU: they are used only when the
+  process user is provably the shell user (`shell_user_same` == 1, token user
+  of the shell window's process; otherwise `netgate_scrub_proxy` drops them and
+  MANAGED_PROXY cannot fire - over-the-shoulder UAC). *Gate* (`netgate_result`):
+  UNKNOWN never changes a visible state; a first managed verdict changes
+  nothing visible: the engine is stopped, 20 s pass (`NETGATE_CONFIRM_WAIT_MS`;
+  a command, exit, network change or resume cancels it and drops the pending
+  verdict) and a confirmation runs; only the SAME managed kind twice enters
+  ST_MANAGED "Bu ağda kapalı" (engine stopped, no search, no learning records,
+  no block-page learning, no proxy repair, no watchdog - all through
+  `netkind_allowed()` bits mirrored in `g_gate_allowed`). Re-checks every 30
+  min (interception) / 2 min (proxy, the weaker evidence) and on every network
+  event; interception is left only on OPEN with >= 2 control sites answering
+  (`NETGATE_LEAVE_MIN_OK`), proxy on the first run that is not MANAGED_PROXY
+  (UNKNOWN -> the normal offline path). A different network id resets
+  everything. CAPTIVE / CLOCK: shown as offline with a note ("Ağa giriş
+  gerekiyor" / "Bilgisayarın saati yanlış olabilir"; engine stopped, no search,
+  no records), cleared by the next working control check. *Override* "Yine de
+  çalıştır" (CMD_NETGATE_RUN, yes/no question): every managed verdict on this
+  network is then OVERRIDDEN (logged only); stored as `[net_<id>] mo=1` only
+  for an id of the network's own (MAC / interface source: `gate_id_own`) -
+  a shared id (`gw…`, `unknown`) would carry it to other networks, so then it
+  is kept in memory only; a method chosen by hand while managed is an
+  in-memory override. Invariant (`managed_mismatch`): the controller loop
+  checks the shown state against the gate (at most once a minute) and starts
+  when they disagree. Accepted gaps: an appliance that passes some control
+  sites through, or signs each with a different CA, is missed (fails open); a
+  proxy-only network whose resolver refuses outside names is missed; an
+  undetected captive portal that answers every site with one self-signed
+  certificate reads as managed until the login (the re-checks then leave);
+  local filter vendors' CORPORATE gateways (Kaspersky, ESET, McAfee, Trend
+  Micro, Bitdefender name them too; "comodo" was a public CA) read as local
+  software, i.e. not managed. None of this was run on a real managed, captive
+  or proxy network.
+- **EV log lines** (2.2.0; format block in app.h, formatter evline.c): one
+  structured `EV type=<trial|fast|watch|site|netkind> key=value …` line per scan
+  trial, fast start, watchdog round, site test and network-kind run, so the
+  rules can later be tuned from real traces instead of guesses. Always
+  printable ASCII, <= `EV_MAX` = 200 characters, keys `[a-z0-9_]`, values
+  `[A-Za-z0-9_.,:/+-]` (anything else becomes `_`), ` cut=1` when pairs had to
+  be dropped. PRIVACY RULE: codes, numbers and indexes only - built-in targets
+  by index in order, never a user site's name, a host name, an address, a
+  network id, certificate or proxy data. Extending a type: append keys, update
+  the app.h block.
+- **Diagnostic report** (2.2.0; report.h is the contract, report_fill in app.c
+  the one mapping): Ayarlar -> "Tanı raporu" -> "Göster" posts CMD_REPORT; the
+  controller fills `report_in_t` (snapshot under `g_lock`, `report_build`
+  outside it), hands the UTF-16 text over through `app_report_take` and posts
+  WM_REPORT (no pointer in the message: any other sender finds nothing to
+  take); the UI opens a modal window with the privacy line, the whole text
+  read-only and "Panoya kopyala" (CF_UNICODETEXT) / "Kapat". Nothing is written
+  to disk or sent. Builder contract: the caller zeroes the whole struct first
+  (memset), every enum-like field is defined so that 0 = unknown / none (a fact
+  is claimed only when set), fields marked "value + 1" in report.h store the
+  value plus one (0 = none); integers are clamped, out-of-table values print
+  `?`, counts and times print as buckets, ages are relative (seconds + 1),
+  never an absolute time. NEVER add a char array, a pointer or any other
+  free-text field to `report_in_t`: the anonymity guarantee comes from the
+  struct having no text; `report_selfcheck` (rejects address-, path-, mail-,
+  host-, MAC/IPv6- and identifier-like text, long digit/hex runs, overlong
+  lines) is defence in depth, run on every output (a failure returns a fixed
+  fallback report). Still left 0 (unknown) by report_fill: provider, ipv6,
+  dns_forged, lat_with_ms / lat_without_ms (only the self-test measures
+  latency).
 - **STANDBY** only happens when no preset opens any target but the targets
   open without the engine (the engine itself is the problem). If the test
   sites are simply unblocked, every preset scores full and one stays active.
@@ -445,6 +770,15 @@ written by the updater: `UpdateLastCheck`, `UpdateFailedTag`, `UpdateFailedCount
   as it is not forged. `dns_add_block_ip` returns 1 added/present, 0 does not
   parse, -1 list full (32 per family, built-in included); the built-in block
   page is added first (hybrid on) so it is never the one a full list drops.
+  **Fragments** (2.2.0, `decide_udp`): an IPv4 UDP fragment never takes the DNS
+  path (dns.c would judge and rewrite part of a message; a large answer's
+  first fragment used to be dropped as malformed or broke its reassembly) and
+  gets no voice decoys. Later fragments always pass. Dropped are only first
+  fragments of a QUIC Initial (as before) and, while the hybrid race is on,
+  inbound first fragments from port 53 or the clean resolver's port: a
+  fragmented answer cannot be judged, and passing it would let a forged one
+  through unchecked; the name is still served by the race's other answer or
+  the program's retry over TCP. Without the race nothing is dropped.
 - **Narrow filter** (`policy_build_filter`: divert only what a feature that is
   on consumes; `filtercase.c` + `--check-args` prove it, `presets_test`
   checks the cases): outbound a TLS ClientHello (record 22, handshake type 1)
@@ -467,10 +801,13 @@ written by the updater: `UpdateLastCheck`, `UpdateFailedTag`, `UpdateFailedCount
   Ethernet padding (the view ends at the field); smaller (or 0 when sending) on
   a larger capture = a large-send segment, the whole capture is the segment;
   larger than the capture or below the headers = `badlen`, TCP passed unchanged.
-  IPv4 fragments are passed unchanged; IPv6 with extension headers is not
+  IPv4 TCP fragments are passed unchanged (UDP fragments: see Hybrid DNS,
+  Fragments); IPv6 with extension headers is not
   parsed; the TLS record split only applies to port 443; the decoy-hurt watch
   takes a server's TLS alert only when its hop count is within 1 of the
-  SYN-ACK's, in both families (IPv6 took any alert before 2.1.0).
+  SYN-ACK's, in both families (IPv6 took any alert before 2.1.0), and since
+  2.2.0 also runs with tlsrec (it sees the client's segment as the client sent
+  it, before the record split).
 - **tlsrec** (presets 4 and 9; adds 5 bytes to the stream): `tcpdpi.c` keeps a
   4096-entry table with a hash index; outbound sequence numbers shift, inbound
   ACK and SACK edges map back (never beyond what the client sent), the TCP
@@ -577,8 +914,10 @@ follow; releases never use it, and the CI tag guard reads the unchanged
 `-fdata-sections` (GNU ld then stored ~0.9 MB of zeros in `.data`).
 
 Unit tests: the one list of tests lives in `.github/scripts/build-tests.sh`
-(26 tests; `<exe>|<sources>|<flags>|<libs>` per line, `-Wall -Wextra -Werror`,
-the same script for the native, cross (-static, x64/x86) and sanitizer builds):
+(31 tests since 2.2.0; `<exe>|<sources>|<flags>|<libs>` per line, `-Wall -Wextra
+-Werror`, the same script for the native, cross (-static, x64/x86) and
+sanitizer builds; the Linux sanitizer job's `TEST_ONLY` in build.yml lists the
+tests without Windows headers - add a new pure test there too):
 
 ```bash
 bash .github/scripts/build-tests.sh gcc build/tests          # native
@@ -674,7 +1013,48 @@ likewise first ran in CI only.
 - Pure engine logic (desync.c, policy.c, decide.c, engine_args.c, filtercase.c,
   parts of dns.c/exclude.c) stays free of WinDivert/Win32 so it can be unit
   tested; keep new decisions there, not in engine.c's loop. The same holds for
-  the app's pure modules (startplan, learn, dnswire, diag, updpkg, traypolicy.h).
+  the app's pure modules (startplan, learn, dnswire, diag, updpkg, updplan,
+  ctlrules, netkind, netgate, evline, report, traypolicy.h): **a new controller
+  decision goes into a pure module with NAMED SCENARIO TESTS** (a sequence of
+  steps that tells the story, e.g. "flaky target after a recovery"), app.c
+  only gathers inputs and acts. Every review round of 2.2.0 found its bugs in
+  sequences (flapping, a result landing on another network, a dead preset
+  reviving), not in single steps.
+- **Never call `announce` without the preset's engine running.** An engine
+  state ("active"/"partial") must never be shown without that engine:
+  `announce` refuses (`g_running_preset != p || !engine_alive()`), logs
+  `announce_no_engine`, stops the engine, sets `g_start_due` and gives up with
+  an error after 3 refusals in a row (no loop of starts). A path that stopped
+  the engine for a check (`trial_link_ok`, the netkind confirmation) must start
+  and re-check it before announcing.
+- **Every start clears `g_start_due`** (`start_due_clear` in `scan_begin`,
+  `manual_start`, `fast_start`): whatever start ran first answers the due one,
+  no second scan follows; a start that is not the self-check's own resets the
+  refusal count.
+- **Log lines and EV lines carry codes only**: never a network id (the
+  watchdog's new-network line has none), a host name of a user site, an
+  address, certificate data (names, issuers, hashes) or proxy data (address,
+  PAC URL). The log is admin-only but users paste it into issues.
+- **report.h has no free-text field** and never gets one (no char array, no
+  pointer); see Diagnostic report.
+- **WM_REPORT must never be allowed through UIPI** (like WM_COMMAND): it is
+  `WM_APP + 4` and carries no pointer; only the controller's own
+  `app_report_take` text is shown. The UIPI allow-list stays `TaskbarCreated`
+  + `WM_TRAY` (`TURKISHDPI_SHOW_MSG` is not on it either).
+- **Proxy facts only when the shell user equals the process user**
+  (`shell_user_same` == 1, `netgate_scrub_proxy`): under over-the-shoulder UAC
+  the elevated HKCU is the admin's, not the logged-in user's, and a remote
+  proxy there would read as a managed network.
+- **The netkind control sites must be three operators with different issuing
+  CAs** (now Google Trust Services, Microsoft, Apple; checked 2026-12-06): the
+  agreeing-pair rule assumes two control sites never share a public issuing CA
+  (no two Let's Encrypt or same-CDN sites). Re-check the issuers before
+  changing `NETKIND_CTL` / `PROBE_NETKIND_EXTRA_CTL`.
+- MSVC needs `/utf-8` for sources with Turkish string literals (app.c, ui.c,
+  report.c, tests that compare them) when you build tests by hand;
+  `tools/msvc_check.ps1` passes it already. Without it the files (UTF-8
+  without BOM) are decoded in the system's ANSI code page: wide literals come
+  out wrong and text comparisons can fail for reasons that are not bugs.
 - Engine buffers are packed bytes: use `memcpy`, not misaligned pointer casts.
 - `g_lock` guards `g_ui` and the command queue; file logging uses `g_log_lock`.
   Never hold `g_lock` across process waits, file I/O or message boxes.
@@ -691,7 +1071,10 @@ likewise first ran in CI only.
   `ENGINE_START_CANCELLED` (a cancelled `engine_start` is `-1`, which is
   non-zero: compare with `== ENGINE_START_OK`).
 - The controller is the only source of the learning incumbent
-  (`smart_set_winner`); learning code never decides what runs.
+  (`smart_set_winner`); learning code never decides what runs. Every record
+  (`smart_record`, `smart_record_fast`, `smart_set_winner`, block-page
+  learning) is guarded by `NK_ALLOW_LEARN` in `g_gate_allowed`: nothing is
+  learned on a managed, captive or wrong-clock network.
 - Update paths: the stage folder `%ProgramData%\TurkishDPI\update\` is admin-only
   and only the update code writes into it (manifest `staged.txt`, journal
   `journal.txt`; everything is re-verified before install, never trusted because
@@ -701,7 +1084,9 @@ likewise first ran in CI only.
   opens a browser or calls `ShellExecute` (the last-resort box shows a URL as
   text); an automatic install never runs during a full-screen app, a busy
   controller or while the window is in use (`updplan_moment`: add a case and a
-  test when changing it); a hand-over that is not confirmed always rolls back.
+  test when changing it); a hand-over that is not confirmed always rolls back;
+  the journal repair touches files only for the exe the journal names, by
+  file identity (volume + file ID + SHA-256), never by name or version alone.
 - UI controls live in ONE list (`uictl.h`: ids, pages, rectangles, dispatch);
   add a control there, not by extending an id range (`tests/uictl_test.c`
   checks that every control is dispatched, ids are unique and nothing overlaps).
@@ -771,7 +1156,8 @@ likewise first ran in CI only.
     file is deleted right after;
   - DNS learning for payment exclusion trusts only answers that match a
     tracked query (txid, port, the server it went to) or come from the clean
-    resolver (`dns_trusted`); malformed answers count as forged.
+    resolver (the `trusted` decision in engine.c's DNS hand-over: race verdict
+    `DNS_IN_PASS` or `dns_answer_matches`); malformed answers count as forged.
 - Autostart is a Task Scheduler logon task registered from XML
   (`autostart_set`): no "AC power only", no 72 h limit. Its state is queried on
   the controller thread; the UI only reads the cache and posts `CMD_AUTOSTART`.
@@ -785,7 +1171,9 @@ likewise first ran in CI only.
   `ip.SrcAddr == X and udp.SrcPort == P` clause (in `policy_build_filter`); a
   plain port rule would catch mDNS (5353) or QUIC (443).
 - Known limits (be honest in docs/UI): IP-level blocks cannot be bypassed by
-  DPI tricks; no Windows service mode (logon task instead - a service would
+  DPI tricks; a network that inspects TLS itself (own CA, forced proxy) cannot
+  be passed by any packet method and the app deliberately does not try (see
+  Network kind); no Windows service mode (logon task instead - a service would
   need an IPC channel between session 0 and the UI, new attack surface);
   Windows only (WinDivert), no ARM64 (no WinDivert ARM64 driver). Discord was
   measured on 2026-11-08: web, gateway, CDN and updater (updates.discord.com)
@@ -981,7 +1369,8 @@ likewise first ran in CI only.
   package was found (the loop variable `$arch` was the script's `-Arch`
   parameter, a string[]; fixed after the release). Not run: x86 self-test, the
   other e2e steps, e2e_update.ps1, measure.ps1.
-  Open after the last review (not a blocker, for the next version): a
+  Open after the last review (not a blocker, for the next version; addressed
+  on `dev/v3` by S3, journal format 2, see v2.2.0): a
   journal kept for another folder can be acted on up to 14 days later, after
   that folder was changed by something else (the logon-task copy refreshed, a
   different zip extracted); the repair decides "old or new" only by comparing
@@ -1024,6 +1413,65 @@ likewise first ran in CI only.
   confirmation, rollback (tools/e2e_update.ps1 with builds labelled 1.9.9 and
   9.9.9 can do it now that a release >= 2.1.0 exists); x86 on a real system;
   VirusTotal and a Defender scan of the 2.1.0 files.
+- v2.2.0 (in progress on `dev/v3`, NOT released; `version.h` still says 2.1.0
+  until the owner approves a release). Plan: docs/GELISTIRME-PLANI-V3.md (wave
+  1: K1, K2, K3, N1, S3, UF; wave 2: P1, F1). Merged, each package written by
+  one agent and reviewed independently by another, with fix rounds:
+  - K3 engine (dns.c, decide.c/.h, engine.c/.h, engine_args.c): a repeated DNS
+    question keeps its live entry; IPv4 UDP fragments skip the DNS path (hybrid:
+    inbound first fragments from 53 / the clean port dropped); decoy-hurt watch
+    with tlsrec; unsigned STATS counters; note queue + writer thread;
+    `Reset distance:` line.
+  - S3 update journal (updplan.c/.h, system.c, update.c): format 2 with file
+    identities, repair only for the journal's own old/new exe, per-file
+    rollback/complete rules, 2-day keep window, 2.1.0 journals never acted on,
+    cleanup keeps journaled aside files, one 5 s wait budget. Closes the open
+    point of the v2.1.0 review below.
+  - K2 learning (learn.c/.h, smart.c): clock-jump cap, Wilson score, classes
+    with the floor, one 0.95 forgetting factor, successes rounded down, no
+    revival of an idle dead preset, fast start once a day (`fs`).
+  - K1 controller (ctlrules.c/.h, app.c, config.c, engine_proc.c): pure rules,
+    partial mode with ways out, no result on another network's data, `Sites=`
+    vs `Targets=`, `config_save` writes only changed keys.
+  - N1 network kind (netkind.c/.h, probe.c/.h, diag.c/.h, sysdll.c/.h) and P1
+    wiring (app.c, netgate.c/.h, evline.c/.h, ui.c, uictl.h): H1, the
+    managed-network gate, EV lines, announce guard, "profil" -> "yöntem",
+    diagnostic report window; F1 report builder (report.c/.h).
+  - Also on the branch: docs/arastirma/*, docs/design/tokens.json,
+    tools/tokens_check.py, docs/design/V3-SPEC.md (v3.0.0 UI spec only).
+  Verification: unit tests (31) pass on x64 and x86 with a local llvm-mingw
+  (clang) build; both exes build without warnings; the pure parts were fuzzed
+  by the reviewers (update-journal parser 1.9 M cases, netkind parsers 2-3 M,
+  report builder 2 M structs under ASan/UBSan, EV formatter 2 M, netgate state
+  machine 5 M random steps); `--ui-preview` screenshots of the new states and
+  the report window were looked at; the manual tool `tests/probe_test.c` run
+  unelevated on the developer's line gave verdict `open` for the three control
+  sites; the three control sites' issuers were checked to differ on 2026-12-06.
+  NOT verified: nothing of this was run elevated or with the real app on a real
+  line (no real start with H1, no real managed / captive / proxy / school
+  network, no antivirus HTTPS scanning, no real interrupted update, no real
+  over-the-shoulder UAC case); the 20 s confirmation and the 2/30 min re-checks
+  only in unit scenarios; Windows 7/8.1; other ISPs; IPv6.
+  Open: elevated end-to-end tests (tools/e2e.ps1, measure.ps1 for the H1
+  start time); the release decision (version bump, release notes); the v3.0.0 UI is not
+  started (spec in docs/design/V3-SPEC.md and the Figma file
+  `egLE8rp74Z64lN1VhLkXXg` exist); report fields still unknown (provider,
+  ipv6, dns_forged, latencies). Known gaps the reviewers accepted: the update
+  repair on FAT/exFAT fails safe (no repair); a 2.1.0 copy running while a
+  journal is kept acts on it by 2.1.0's rules; during the grace after a
+  partial recovery a different target failing is masked for a few checks; an
+  undetected captive portal with one self-signed certificate reads as managed
+  until the login; local filter vendors' corporate gateways are missed (read
+  as local software).
+  CI (draft PR 7 from `dev/v3`, 2026-12-06): the first run found a GCC
+  built-in name clash (a static `yn` in report.c), advapi32 missing from the
+  MSVC link of probe_loop_test (probe.c reads the registry now) and a cppcheck
+  doubleFree report on `rpt_copy` (SetClipboardData ownership; restructured,
+  one inline suppression). The run after those fixes passed every job (tests
+  with GCC, MSVC ASan, Linux ASan/UBSan, cppcheck, fuzz, build x64/x86, smoke,
+  reproducible) except CodeQL, which flagged two "offset used before range
+  check" loops in `ev_str`; the bound is tested first since then. A local
+  `tools/msvc_check.ps1` run (every source, all 31 tests under ASan) was clean.
 - Size and memory of the released v2.0.1 (measured 2026-11-14, idle): exe
   2.16 MB, x64 zip about 0.57 MB; app process 16 MB working set / 7 MB private,
   engine process 3 MB / 2 MB (README quotes these; do not quote older figures).

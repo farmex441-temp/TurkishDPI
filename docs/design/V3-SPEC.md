@@ -16,7 +16,7 @@ Figma fits in the app, but line breaks can differ. The final word is the
 
 ## 1. Global rules
 
-- Window: client area **400 x 520** (recommended, section 11), native caption kept
+- Window: client area **400 x 520** (the only size, section 11), native caption kept
   (dark caption attribute + caption/border colour set to `bg.base` on Windows 11).
   No custom chrome, no Mica, no translucency, no blur, no shadows inside the window.
 - Coordinates below are relative to the client area's top-left.
@@ -28,9 +28,9 @@ Figma fits in the app, but line breaks can differ. The final word is the
 |---|---|---|---|
 | `type.display` | 26 / 34 | 600 | home headline |
 | `type.title` | 16 / 22 | 600 | app bar title, page titles |
-| `type.body` | 14 / 20 | 400 | sub-line, rows, secondary/text buttons, fields |
+| `type.body` | 14 / 20 | 400 | sub-line, rows, secondary/text buttons, fields, "n bildirim daha" |
 | `type.body-strong` | 14 / 20 | 600 | primary button, result title, notice action, list heading |
-| `type.caption` | 12 / 16 | 400 | counters, hints, field error, "n bildirim daha" |
+| `type.caption` | 12 / 16 | 400 | switch-row captions, hints, field error |
 
   No 12 px semibold (the dot on "İ" disappears). Segoe UI's digits are tabular:
   numbers are replaced in place and never animated.
@@ -42,39 +42,48 @@ Figma fits in the app, but line breaks can differ. The final word is the
   only for errors. The primary button is neutral (inverse) and appears only when
   the user must act.
 - Icons: stroke icons on a 24 grid, round caps and joins; 1.5 px stroke at 16/20 px
-  next to regular text, 2 px next to semibold, 3 px for the 40 px status glyph.
+  next to regular text, 2 px next to semibold; in the 40 px status glyph 4 px for
+  check, cross and minus, 3 px for the other marks (section 6.1).
   Outline only. Set (Figma `icon/*`): check, cross, bang, minus, pause, play,
-  wifi-off, shield, spinner, arrow-up, gear, chevron-left/right/down, refresh,
-  globe, info, external, question, copy, clock, trash, close.
+  wifi-off, shield, shield-off, spinner, arrow-up, gear, chevron-left/right/down,
+  refresh, globe, info, external, question, copy, clock, trash, close.
 - Focus ring: 2 px `focus`, 2 px gap in the surface colour, radius = control radius
   + 4 (outer edge 4 px outside the control). Exception: list rows draw a 2 px ring
   inside their own rect (rows touch each other) and the text field turns its own
   border into a 2 px `focus` border.
-- Hit targets >= 40 tall, text buttons inside rows >= 32.
+- Hit targets >= 40 tall, text buttons inside rows and cards >= 32.
+- Two-line text that is centred (home sub-line) is broken in code: measure, then
+  break at the space nearest the middle; never `DT_WORDBREAK` alone, never a single
+  word on the last line. Strings keep plain spaces; Figma shows the break as a soft
+  line break (U+2028).
 
 ## 2. Home (pages: none, it is the root)
 
-### 2.1 Layout (both heights)
+### 2.1 Layout (400 x 520)
 
-| Element | 520: x, y, w, h | 460: x, y, w, h | Style / colour token |
-|---|---|---|---|
-| App bar | 0, 0, 400, 48 | same | `bg.base` |
-| Brand mark | 24, 14, 20, 20 | same | `brand.red`, cut `brand.on` |
-| App name "TurkishDPI" | 52, 13, auto, 22 | same | `type.title`, `text.primary` |
-| Settings icon button (gear) | 344, 4, 40, 40 (visual 32 at 348, 8) | same | icon 20, `text.primary` |
-| Status glyph | 152, 72, 96, 96 | 152, 60, 96, 96 | section 6.1 |
-| Headline | 24, 192, 352, 34 (1 line, centred) | 24, 168, 352, 34 | `type.display`, `text.primary` |
-| Sub-line | 24, 234, 352, 60 (top-aligned, centred, <= 2 lines; 3 reserved) | 24, 210, 352, 60 | `type.body`, `text.secondary` |
-| Action slot | 24, 306, 352, 40 | 24, 278, 352, 40 | Button primary/secondary |
-| Action slot, two buttons (conflict) | 24, 306, 236, 40 + 268, 306, 108, 40 | y = 278 | primary + secondary |
-| Notice slot | 24, 362, 352, 48 | 24, 330, 352, 48 | Notice |
-| "n bildirim daha ›" link | 24, 414, auto, 16 (hit 24, 406, w, 32) | 24, 382 | `type.caption`, `accent` |
-| Footer divider | 0, 463, 400, 1 | 0, 403, 400, 1 | `border.subtle` |
-| Pause toggle (left) | 16, 476, auto, 32 | 16, 416 | TextButton, icon 16 |
-| "Ayrıntılar" (right) | right edge 384, 476, auto, 32 | right edge 384, 416 | TextButton neutral, no icon |
+| Element | x, y, w, h | Style / colour token |
+|---|---|---|
+| App bar | 0, 0, 400, 48 | `bg.base` |
+| Brand mark | 24, 14, 20, 20 | `brand.red`, notched shield, no inner mark |
+| App name "TurkishDPI" | 52, 13, auto, 22 | `type.title`, `text.primary` |
+| Settings icon button (gear) | 344, 4, 40, 40 (visual 32 at 348, 8) | icon 20, `text.primary` |
+| Status glyph | 152, 92, 96, 96 | section 6.1 |
+| Headline | 24, 212, 352, 34 (1 line, centred) | `type.display`, `text.primary` |
+| Sub-line | 24, 254, 352, 60 (top-aligned, centred, <= 2 lines, balanced break; 3 reserved) | `type.body`, `text.secondary` |
+| Action slot | 24, 326, 352, 40 | Button primary/secondary |
+| Action slot, two buttons (conflict) | 24, 326, 236, 40 + 268, 326, 108, 40 | primary + secondary |
+| Notice slot | 24, 375, 352, 48 (ends at 423) | Notice |
+| "n bildirim daha ›" link | 24, 433, auto, 20 (hit 24, 423, w, 40: the band 423-463) | `type.body`, `accent` |
+| Footer divider | 0, 463, 400, 1 | `border.subtle` |
+| Pause toggle (left) | 16, 476, auto, 32 | TextButton, icon 16; hidden in the states listed in 2.2 |
+| "Ayrıntılar" (right) | right edge 384, 476, auto, 32 | TextButton neutral, no icon |
 
-Slots never move: an empty slot is just background. The sub-line keeps 60 px
-(3 lines) so that the managed-network sentence fits without moving the action slot.
+Slots never move: an empty slot is just background. The status group (glyph to
+action) sits 20 px lower than in the first draft; the notice slot and the link band
+are anchored just above the footer, whether or not the link is shown, so a notice
+change never moves anything. The sub-line keeps 60 px (3 lines) so a long sentence
+never moves the action slot. The gap between the action slot and the notice is
+9 px; accepted for now, to be judged on real renders in U3b.
 
 ### 2.2 Per-state table
 
@@ -98,14 +107,14 @@ glued to it; the following word "ağında" is a separate word).
 | offline | offline | İnternet yok | Bağlantı gelince TurkishDPI kendiliğinden başlar. | empty | - | Duraklat |
 | captive | captive (globe) | Giriş gerekiyor | Bu ağa önce giriş yapmanız gerekiyor. | primary "Giriş sayfasını aç" | - | Duraklat |
 | clock-wrong | clock | Saat yanlış | Bilgisayarın saati yanlış; bu yüzden güvenli siteler açılmıyor. | primary "Saat ayarlarını aç" | - | Duraklat |
-| managed-network | managed (shield-off, warn tone); engine stopped | Bu ağda kapalı | Okul ya da kurum ağı bağlantıları denetliyor olabilir. TurkishDPI bu ağda kapalı kalır. | secondary "Raporu kopyala" | - | none (hidden) |
+| managed-network | managed (shield-off, warn tone); engine stopped | Bu ağda kapalı | Okul ya da kurum ağı bağlantıları denetliyor olabilir. TurkishDPI bu ağda kapalı kalır. | secondary "Yine de çalıştır" (asks for confirmation; then the engine runs on this network and the choice is remembered per network, as in 2.2.0) | - | none (hidden) |
 | error-driver | error | Sürücü yüklenemedi | TurkishDPI'ın ağ sürücüsü eksik ya da bozuk. Programı yeniden indirmek sorunu çözer. | primary "Nasıl düzeltilir?" | - | none (hidden) |
 | error-antivirus | error | Antivirüs engelledi | Antivirüs programı TurkishDPI'ın sürücüsünü durdurdu. | primary "Nasıl izin verilir?" | - | none (hidden) |
 | error-engine | error | Koruma durdu | Koruma beklenmedik biçimde kapandı. | primary "Yeniden dene" | - | Duraklat |
 | error-no-method | error | Yöntem bulunamadı | {ağ} ağında hiçbir yöntem engelli siteleri açamadı. | primary "Yeniden dene" | - | none (hidden) |
-| conflict | question | Çakışan program var | {ad} de aynı işi yapıyor; ikisi birlikte çalışamaz. | primary "{ad} programını durdur" (236) + secondary "TurkishDPI'ı kapat" (108; if it does not fit at 100 %: stacked, both 352) | - | none (hidden) |
+| conflict | question | Çakışan program var | {ad} de aynı işi yapıyor; ikisi birlikte çalışamaz. | primary "{ad} programını durdur" (236) + secondary "Çıkış" (108; `home.exit`) | - | none (hidden) |
 | updated (one-time) | per state | per state | per state | per state | info "Sürüm {x.y.z} yüklendi" + close; fades after 6 s or first click | per state |
-| payment-off | per state | per state | per state | per state | warn "Ödeme koruması kapalı." + action "Aç" | per state |
+| payment-off | per state | per state | per state | per state | warn "Banka siteleri korunmuyor." + action "Aç" | per state |
 | notices-several | per state | per state | per state | per state | highest-severity notice + link "{n} bildirim daha ›" (opens Ayrıntılar) | per state |
 
 Rules:
@@ -126,7 +135,8 @@ Rules:
 - The conflict state replaces today's MessageBox; no spinner while the app waits
   for the user.
 - The managed-network state stops the engine, records nothing, and never repairs
-  the proxy (plan 2.4).
+  the proxy (plan 2.4). "Yine de çalıştır" is the way out of a wrong verdict
+  (decision 16.15); the diagnostic report is reached from Ayarlar ("Tanı raporu").
 
 ## 3. Ayrıntılar (pushed page)
 
@@ -146,35 +156,41 @@ App bar: back icon button 8, 4, 40, 40 (chevron-left, name "Geri"), title
 | Heading "Test siteleri" | 24, 279 | `type.body-strong`, `text.primary` |
 | "Yeniden tara" text button (refresh icon) | right edge 384, 273, auto, 32 | neutral |
 | Site rows | y 309 + 32 i, h 32: icon 16 at 24, y+8; name at 48, y+6; value right-aligned 256..376 | ok: check `status.ok` + "148 ms" `text.secondary`; blocked: cross `status.error` + "engelli" `status.error`; unknown: minus `text.tertiary` + "—" |
-| Counters | 24, 488, 352, 16 | `type.caption`, `text.tertiary` |
+| Footer divider | 0, 463, 400, 1 | `border.subtle` |
+| "Günlüğü aç" | 16, 476, auto, 32 | TextButton neutral, external icon 16; opens the log in System32 Notepad |
 
-Unknown values are "—" (em dash), never guessed. With no counters yet:
-"Sayaçlar koruma başlayınca görünür." More than 5 test sites: the list scrolls
-(rows 309..480) - not drawn in Figma (open item).
+Unknown values are "—" (em dash), never guessed. There is no counters line: the
+packet counters ("paket", "HTTPS") live in the diagnostic report only (decision
+16.11). More than 4 test sites: the list scrolls (rows 309..455) - not drawn in
+Figma (open item).
 
 ## 4. Ayarlar (pushed page) and Sitelerim
 
-Rows are ListRow (x 12, w 376, h 40, label text at x 24):
+Rows are ListRow (x 12, w 376, label text at x 24). Nav, external and action rows
+are 40 high (label at y+10). Switch rows are 56 high: label at 24, y+8 (`type.body`,
+`text.primary`), caption at 24, y+30, 304, 16 (`type.caption`, `text.tertiary`, one
+line, end ellipsis), switch at 336, y+18.
 
 | y | Row | Kind | Right side |
 |---|---|---|---|
-| 52 | Sitelerim | nav | "{n} site" + chevron -> Sitelerim page |
-| 92 | Dokunulmayacak siteler | nav | "Banka ve ödeme" + chevron -> list page (built-in + user list) |
-| 132 | Ödeme koruması | switch | on |
-| 176 | divider 24, 176, 352, 1 | | |
-| 181 | Windows açılışında başlat | switch | state from the controller cache; "checking" while unknown |
-| 221 | Otomatik güncelle | switch | |
-| 265 | divider | | |
-| 270 | Tanı raporu | action | text button "Kopyala" (copy icon); copies the anonymous report |
-| 310 | Antivirüs yardımı | external | opens the help page in the non-elevated browser |
-| 350 | Günlüğü aç | external | System32 notepad |
-| 394 | divider | | |
-| 399 | "Sürüm 3.0.0 · güncel" | action | text button "Denetle"; while downloading the label reads "İndiriliyor… %40", staged: "Yeniden başlatınca 3.0.1" |
+| 52 | Sitelerim | nav, 40 | "{n} site" + chevron -> Sitelerim page |
+| 92 | Banka sitelerine dokunma | switch, 56; caption "Banka ve ödeme siteleri değiştirilmeden geçer." | on by default (ini `PaymentProtection`, engine option unchanged) |
+| 152 | divider 24, 152, 352, 1 | | |
+| 157 | Windows açılışında başlat | switch, 56; caption "Oturum açınca tepside sessizce başlar." | state from the controller cache; "checking" while unknown |
+| 213 | Otomatik güncelle | switch, 56; caption "Yeni sürümü kendisi indirir, uygun anda kurar." | |
+| 273 | divider | | |
+| 278 | Tanı raporu | nav, 40 | "Göster" + chevron -> diagnostic report window (copy is done there) |
+| 318 | Antivirüs yardımı | external, 40 | opens the help page in the non-elevated browser |
+| 362 | divider | | |
+| 367 | "Sürüm 3.0.0 · güncel" | action, 40 | text button "Denetle"; while downloading the label reads "İndiriliyor… %40", staged: "Yeniden başlatınca 3.0.1" |
+| 407 | Kaldır… | nav, 40 | chevron -> confirmation page; last row |
 | 463 | footer divider 0, 463, 400, 1 | | |
-| 476 | "Kaldır…" text button at 16 (opens a confirmation page); "Çıkış" right-aligned to 384 | | |
+| 476 | "Çıkış" right-aligned to 384; nothing on the left | | |
 
 This fits 520 without scrolling and without group labels (dividers separate the
-groups). At 460 it would need a scroll region - one reason for the 520 pick.
+groups; the last row ends at 447). "Günlüğü aç" is on Ayrıntılar (section 3). The
+"Dokunulmayacak siteler" row and its list page are merged into the bank switch row;
+a UI for the user's own list does not exist in 3.0.0 (the `--exclude` file stays).
 "Gelişmiş: ayar dosyasını aç" (ini in Notepad) is left out of v3 on purpose; it can
 return under Yardım if the owner wants it.
 
@@ -196,13 +212,18 @@ buraya eklenir."
 | "Kontrol et" | 24, 160, 352, 40 | primary (the page's required action); disabled while searching; Enter triggers it |
 | Hint (empty state) | 24, 216, 352, auto | `type.caption`, `text.tertiary`: "TurkishDPI siteyi dener; açılmıyorsa uygun yöntemi arar." |
 | Result card | 24, 216, 352, auto | ResultCard, one at a time |
+| Next hint (blocked only) | 24, card bottom + 12, 352, 20 | `type.body`, `text.secondary`: "Başka bir siteyi deneyebilirsiniz."; the field gets focus with its text selected |
+
+The searching card puts "İptal" (TextButton neutral, 32 high) at the card's right
+edge, top-aligned with the title; the title, sentence and progress bar take the
+remaining width (225).
 
 | Diagnosis | Kind | Glyph | Title | Sentence | Extra |
 |---|---|---|---|---|---|
 | ok | ok | check, status.ok | {site} açılıyor | Bu site şu an engelli değil. | - |
-| dns_poison / tls_block, searching | searching | refresh, status.busy | Engel bulundu | Uygun yöntem aranıyor… {i} / {n} | progress bar + "İptal" |
+| dns_poison / tls_block, searching | searching | refresh, status.busy | Engel bulundu | Uygun yöntem aranıyor… {i} / {n} | progress bar; "İptal" at the right edge |
 | fixed | fixed | check, status.ok | {site} artık açılıyor | Yöntem değişti; site Sitelerim listesine eklendi. | - |
-| ip_block | blocked | cross, status.error | Bu engel aşılamıyor | Sağlayıcı bu sitenin sunucusuna giden yolu kapatmış. TurkishDPI bu tür engeli aşamaz. | no action (no false hope) |
+| ip_block | blocked | cross, status.error | Bu engel aşılamıyor | Sağlayıcı bu sitenin sunucusuna giden yolu kapatmış. TurkishDPI bu tür engeli aşamaz. | no action (no false hope); next hint under the card |
 | no_dns | no-address | bang, status.warn | Adres bulunamadı | Böyle bir site yok ya da adres yanlış yazılmış. | - |
 | nothing worked | not-found | bang, status.warn | Çözüm bulunamadı | Denenen yöntemlerin hiçbiri bu siteyi açamadı. | - |
 | interrupted (Esc / back while searching) | - | - | (card removed) | - | search cancelled, nothing recorded |
@@ -218,18 +239,21 @@ text is mirrored into invisible STATIC controls for screen readers (as today).
 ### 6.1 Status glyph (not focusable)
 
 96 x 96: disc 90 at (3, 3) filled `tint.<tone>`; ring = 3 px arc (`size.glyph.ring-stroke`)
-in `status.<tone>`; glyph 40 x 40 at (28, 28), 3 px stroke in `status.<tone>`.
+in `status.<tone>`; glyph 40 x 40 at (28, 28) in `status.<tone>`, stroke 4 px for
+check, cross and minus (`size.glyph.icon-stroke`), 3 px for the other marks. The
+ring stays a circle in 3.0.0 (a shield-shaped ring is an option for the owner).
 
 | Variant | Tone | Glyph | Notes |
 |---|---|---|---|
-| ok | ok | check | |
+| ok | ok | check (4 px) | |
 | warn | warn | bang | |
-| error | error | cross | |
-| idle | idle | minus | standby, managed network |
+| error | error | cross (4 px) | |
+| idle | idle | minus (4 px) | standby only |
+| managed | warn | shield-off (shield with a slash) | managed network; never the grey minus |
 | paused | idle | pause | |
 | offline | idle | wifi-off | |
-| busy | busy | none | track = full ring `border.subtle`; arc from 12 o'clock clockwise = progress fraction |
-| busy-indeterminate | busy | none | 90° arc rotating (motion table) |
+| busy | busy | none | track = full ring `border.control` (>= 2:1 against the background); arc from 12 o'clock clockwise = progress fraction |
+| busy-indeterminate | busy | none | track as busy; 90° arc rotating (motion table) |
 | question | warn | question | conflict |
 | captive | warn | globe | |
 | clock | warn | clock | |
@@ -257,7 +281,7 @@ and a state change raises one UIA notification.
 | | disabled | none | - | `text.disabled` | |
 | IconButton (hit 40, visual 32 r8, icon 20) | rest / hover / pressed | none / `bg.hover` / `bg.pressed` | - | `text.primary` | push button; name + tooltip: "Ayarlar" (gear), "Geri" (back), "Kaldır: {site}" (trash) |
 | | focus | ring 40x40 r12 | | | |
-| ListRow (376x40 at x 12, r8) | rest / hover / pressed | none / `bg.hover` / `bg.pressed` | - | label `text.primary`, value `text.secondary`, chevron/external `text.secondary` | nav: push button "Sitelerim, 3 site"; external: push button (link); switch row: check box with toggle state, name = label; action: the trailing text button is the control, the label is its name prefix ("Tanı raporu: Kopyala") |
+| ListRow (376x40 at x 12, r8; switch rows 376x56 with a caption) | rest / hover / pressed | none / `bg.hover` / `bg.pressed` | - | label `text.primary`, value `text.secondary`, chevron/external `text.secondary` | nav: push button "Sitelerim, 3 site"; external: push button (link); switch row: check box with toggle state, name = label; action: the trailing text button is the control, the label is its name prefix ("Sürüm 3.0.0 · güncel: Denetle") |
 | | focus | 2 px `focus` ring inside the row, r8 | | | |
 | Switch (40x20, knob 14) | off | none (hover: `bg.hover`) | 1 px `border.control` | knob `switch.knob-off` at x 3 | toggle off |
 | | on | `accent` | - | knob `switch.knob` at x 23 | toggle on |
@@ -269,8 +293,8 @@ and a state change raises one UIA notification.
 | | focus | `bg.raised` | 2 px `focus` | caret `text.primary` | |
 | | error | `bg.raised` | 2 px `status.error` | message line in `status.error` | description = error text |
 | | disabled | `bg.raised` | 1 px `border.subtle` | `text.disabled` | |
-| Notice (352x48, r8, padding 14/6, gap 12) | info / ok / warn / error | `tint.busy` / `tint.ok` / `tint.warn` / `tint.error` | - | glyph 16 `status.<tone>`; text `text.primary` (1 line, ellipsis); action `text.primary` `type.body-strong`; close 16 `text.secondary` | STATIC text + buttons; appearance raises one polite UIA notification; close name "Kapat" |
-| ResultCard (352 x auto, r12, padding 16, gap 12) | any | `bg.raised` | 1 px `border.subtle` | glyph 24 `status.<tone>`; title `text.primary` body-strong; sentence `text.secondary` body | STATIC mirror "title. sentence", description = technical verdict |
+| Notice (352x48, r8, padding 14/6, gap 12) | info / ok / warn / error | `tint.busy` / `tint.ok` / `tint.warn` / `tint.error` | - | glyph 16 `status.<tone>`; text `text.primary` (1 line, ellipsis); action `text.primary` `type.body-strong`; close button 32 x 32 with icon 16 `text.secondary` | STATIC text + buttons; appearance raises one polite UIA notification; close name "Kapat" |
+| ResultCard (352 x auto, r12, padding 16, gap 12) | any | `bg.raised` | 1 px `border.subtle` | glyph 24 `status.<tone>`; title `text.primary` body-strong; sentence `text.secondary` body; searching: "İptal" TextButton (h32) as the card's last column | STATIC mirror "title. sentence", description = technical verdict |
 | Progress (h4, r2) | determinate / indeterminate | track `border.subtle` | - | bar `status.busy` | progress bar with value / no value |
 
 Hover and pressed colours switch instantly (no animation, no scale on press:
@@ -280,11 +304,11 @@ a scaled GDI bitmap blurs ClearType text).
 
 | Page | Tab order (first item gets focus when the page opens) |
 |---|---|
-| Home | action slot (primary, then "Çıkış" in conflict) -> notice action -> notice close -> "n bildirim daha" -> pause toggle -> Ayrıntılar -> Ayarlar (gear). With an empty action slot the pause toggle gets the first focus. The action slot is always reachable in <= 1 Tab. |
-| Ayrıntılar | back -> "Otomatik" -> "Yeniden tara" (value rows are not focusable; their text is in STATIC mirrors) |
-| Ayarlar | back -> Sitelerim -> Dokunulmayacak siteler -> Ödeme koruması -> Windows açılışında başlat -> Otomatik güncelle -> Kopyala -> Antivirüs yardımı -> Günlüğü aç -> Denetle -> Kaldır… -> Çıkış |
+| Home | action slot (primary, then "Çıkış" in conflict) -> notice action -> notice close -> "n bildirim daha" -> pause toggle (skipped when hidden) -> Ayrıntılar -> Ayarlar (gear). With an empty action slot the pause toggle gets the first focus (Ayrıntılar when it is hidden). The action slot is always reachable in <= 1 Tab. |
+| Ayrıntılar | back -> "Otomatik" -> "Yeniden tara" -> "Günlüğü aç" (value rows are not focusable; their text is in STATIC mirrors) |
+| Ayarlar | back -> Sitelerim -> Banka sitelerine dokunma -> Windows açılışında başlat -> Otomatik güncelle -> Tanı raporu -> Antivirüs yardımı -> Denetle -> Kaldır… -> Çıkış |
 | Sitelerim | back -> remove buttons top to bottom -> Site ekle… |
-| Site kontrolü | field (focused on entry) -> Kontrol et -> card action ("İptal") -> back |
+| Site kontrolü | field (focused on entry) -> Kontrol et -> card action ("İptal") -> back. After a "Bu engel aşılamıyor" result focus returns to the field with its text selected. |
 
 Shortcuts: **Esc** and **Alt+Left** = back on every pushed page (Esc while a search
 runs cancels it first, a second Esc goes back); **Ctrl+,** = Ayarlar; **Ctrl+K** =
@@ -295,7 +319,7 @@ window closes to the tray with the caption's close button, as today).
 ## 8. Motion
 
 One clock: `SetTimer(motion.duration.tick = 16 ms)` only while an animation runs
-(a 10 ms timer really ticks at about 15.6 ms; decision 16.9);
+(Windows rounds shorter timers up to about 15.6 ms anyway; decision 16.9);
 progress from the high-resolution clock, last frame snaps to the end value; only the
 listed rectangle is invalidated, painted from a cached static layer. Curves:
 `motion.curve.out` = (0.22, 1, 0.36, 1), `motion.curve.in-out` = (0.65, 0, 0.35, 1),
@@ -306,11 +330,11 @@ lerped toward the solid background behind it (no alpha, works with ClearType).
 |---|---|---|---|---|---|
 | Page push / back | `page` 200 | out | none: crossfade between two cached page bitmaps (`AlphaBlend` on whole bitmaps is safe with ClearType); no 8 px slide (decision 16.9) | client area | instant |
 | Protection turns on (signature, once) | `ring-complete` 300 arc to 360°, then `status` 200 colour busy->ok, then `check-in` 150 check fade | out / in-out / out | - | glyph rect | final check at once |
-| Busy -> warn / error (decision 16.9) | `status-settle` 240: the ring's arc fades to the state colour while the mark fades in | in-out | - | glyph rect | instant |
 | Other status change | `status` 200 | in-out | - | glyph rect | instant |
+| Busy -> warn / error (scan ends in partial or error) | `status-settle` 240 | in-out | arc fills to a full ring while the ring colour fades busy -> state colour, then the mark fades in from the tint | glyph rect | final glyph at once |
 | Headline / sub-line swap | `text-out` 100 + `text-in` 150 | out | none (no rise) | headline + sub-line rects | instant |
 | Notice in / out | `notice-in` 200 / `notice-out` 150 | out | none | notice slot | instant |
-| Notice reflow: the count or the first notice changes (decision 16.9) | `notice-swap-out` 150, then `notice-swap-in` 200 (old notice fades out, new one fades in; nothing moves) | out | none | notice slot | instant |
+| Notice reflow (the count changes) | `notice-swap-out` 150, then `notice-swap-in` 200 | out | none: old notice fades out, the new highest-severity one fades in; the link keeps its place, its text is replaced in place | notice slot + link band | instant |
 | One-time "updated" note | holds `note-hold` 6000 (or first click), then `note-fade` 150 | out | none | notice slot | removed at once |
 | Switch | `switch` 150 | out | knob `distance.switch` 20 px | switch rect + 4 | instant |
 | Determinate progress step | `progress` 300 | out | arc angle | glyph rect (or bar rect) | instant |
@@ -377,7 +401,7 @@ cannot be met on one line; the limit here is tighter on purpose.
 | home.standby.sub | {ağ} ağında siteler TurkishDPI olmadan da açılıyor. | 46+{ağ} | 90 | 2 | home |
 | home.paused.head | Duraklatıldı | 12 | 22 | 1 | home, tray header |
 | home.paused.sub | Engelli siteler şu an açılmıyor. | 32 | 90 | 1 | home |
-| home.paused.sub.timed | Saat {ss:dd} olunca kendiliğinden devam eder. | 43 | 90 | 1 | home |
+| home.paused.sub.timed | Saat {ss:dd} olunca kendiliğinden devam eder. | 45 | 90 | 1 | home |
 | home.offline.head | İnternet yok | 12 | 22 | 1 | home |
 | home.offline.sub | Bağlantı gelince TurkishDPI kendiliğinden başlar. | 49 | 90 | 2 | home |
 | home.captive.head | Giriş gerekiyor | 15 | 22 | 1 | home |
@@ -387,8 +411,8 @@ cannot be met on one line; the limit here is tighter on purpose.
 | home.clock.sub | Bilgisayarın saati yanlış; bu yüzden güvenli siteler açılmıyor. | 63 | 90 | 2 | home |
 | home.clock.action | Saat ayarlarını aç | 18 | 28 | 1 | home (primary) |
 | home.managed.head | Bu ağda kapalı | 14 | 22 | 1 | home |
-| home.managed.sub | Okul ya da kurum ağı bağlantıları denetliyor olabilir. TurkishDPI bu ağda kapalı kalır. | 87 | 90 | 2 | home (decision 16.3; replaces the 103-character sentence) |
-| home.managed.action | Raporu kopyala | 14 | 28 | 1 | home (secondary) |
+| home.managed.sub | Okul ya da kurum ağı bağlantıları denetliyor olabilir. TurkishDPI bu ağda kapalı kalır. | 87 | 90 | 2 | home |
+| home.managed.action | Yine de çalıştır | 16 | 28 | 1 | home (secondary; asks for confirmation) |
 | home.err.driver.head | Sürücü yüklenemedi | 18 | 22 | 1 | home |
 | home.err.driver.sub | TurkishDPI'ın ağ sürücüsü eksik ya da bozuk. Programı yeniden indirmek sorunu çözer. | 84 | 90 | 2 | home |
 | home.err.driver.action | Nasıl düzeltilir? | 17 | 28 | 1 | home (primary) |
@@ -413,7 +437,7 @@ cannot be met on one line; the limit here is tighter on purpose.
 | notice.firstrun | Windows ile başlasın mı? | 24 | 34 | 1 | notice (info) |
 | notice.firstrun.action | Evet | 4 | 12 | 1 | notice |
 | notice.updated | Sürüm {x.y.z} yüklendi | 14+{x.y.z} | 40 | 1 | notice (info, close) |
-| notice.payoff | Ödeme koruması kapalı. | 22 | 34 | 1 | notice (warn) |
+| notice.payoff | Banka siteleri korunmuyor. | 26 | 34 | 1 | notice (warn) |
 | notice.payoff.action | Aç | 2 | 12 | 1 | notice |
 | notice.close.name | Kapat | 5 | - | - | accessible name |
 | site.title | Site kontrolü | 13 | - | 1 | page title, tray "Bir siteyi kontrol et…" opens it |
@@ -432,13 +456,17 @@ cannot be met on one line; the limit here is tighter on purpose.
 | site.fixed.text | Yöntem değişti; site Sitelerim listesine eklendi. | 49 | 90 | 2 | result |
 | site.blocked.title | Bu engel aşılamıyor | 19 | 32 | 1 | result |
 | site.blocked.text | Sağlayıcı bu sitenin sunucusuna giden yolu kapatmış. TurkishDPI bu tür engeli aşamaz. | 85 | 90 | 2 | result |
+| site.blocked.next | Başka bir siteyi deneyebilirsiniz. | 34 | 60 | 1 | site check, under the blocked card |
 | site.noaddr.title | Adres bulunamadı | 16 | 32 | 1 | result |
 | site.noaddr.text | Böyle bir site yok ya da adres yanlış yazılmış. | 47 | 90 | 2 | result |
 | site.notfound.title | Çözüm bulunamadı | 16 | 32 | 1 | result |
 | site.notfound.text | Denenen yöntemlerin hiçbiri bu siteyi açamadı. | 46 | 90 | 2 | result |
-| details.* | Ağ, Yöntem, Otomatik, Hız, DNS, Öğrenilen, Test siteleri, Yeniden tara, engelli, — | - | - | 1 | Ayrıntılar (technical words allowed) |
-| details.nocounters | Sayaçlar koruma başlayınca görünür. | 35 | 56 | 1 | Ayrıntılar |
-| settings.* | Ayarlar, Sitelerim, {n} site, Dokunulmayacak siteler, Banka ve ödeme, Ödeme koruması, Windows açılışında başlat, Otomatik güncelle, Tanı raporu, Kopyala, Antivirüs yardımı, Günlüğü aç, Sürüm {x.y.z} · güncel, Denetle, Kaldır…, Çıkış | - | 28 per label | 1 | Ayarlar |
+| details.* | Ağ, Yöntem, Otomatik, Hız, DNS, Öğrenilen, Test siteleri, Yeniden tara, engelli, —, Günlüğü aç | - | - | 1 | Ayrıntılar (technical words allowed) |
+| settings.* | Ayarlar, Sitelerim, {n} site, Windows açılışında başlat, Otomatik güncelle, Tanı raporu, Göster, Antivirüs yardımı, Sürüm {x.y.z} · güncel, Denetle, Kaldır…, Çıkış | - | 28 per label | 1 | Ayarlar |
+| settings.payment | Banka sitelerine dokunma | 24 | 28 | 1 | Ayarlar (switch row) |
+| settings.payment.caption | Banka ve ödeme siteleri değiştirilmeden geçer. | 46 | 50 | 1 | Ayarlar (caption) |
+| settings.start.caption | Oturum açınca tepside sessizce başlar. | 38 | 50 | 1 | Ayarlar (caption; from 2.x `toggle_desc`) |
+| settings.update.caption | Yeni sürümü kendisi indirir, uygun anda kurar. | 46 | 50 | 1 | Ayarlar (caption; from 2.x `toggle_desc`) |
 | mysites.intro | Site kontrolünde açılan siteler buraya eklenir ve düzenli olarak denenir. | 73 | 90 | 2 | Sitelerim |
 | mysites.add | Site ekle… | 10 | 28 | 1 | Sitelerim |
 | mysites.remove.name | Kaldır: {site} | - | - | - | accessible name |
@@ -447,29 +475,32 @@ cannot be met on one line; the limit here is tighter on purpose.
 
 Checks done by hand on this table: every home/site-check/notice string is free of
 the banned words; every headline <= 22, every button <= 28, every result title <= 32
-for {site} <= 17 characters (longer names: ellipsis in the middle). The one breach is
-home.managed.sub (103 > 90), kept because the plan fixes that text.
+for {site} <= 17 characters (longer names: ellipsis in the middle); every sub-line
+<= 90. Strings keep plain spaces: the balanced two-line break (section 1) is
+computed in code at run time. Removed in the 2026-12-06 pass: "Raporu kopyala"
+(home), "Ödeme koruması kapalı.", "Ödeme koruması", "Dokunulmayacak siteler",
+"Banka ve ödeme" (row value), "Kopyala" (Ayarlar row), "Sayaçlar koruma başlayınca
+görünür." (details.nocounters). Caption limit 50 = one 12 px line in the 304 px
+caption box.
 
-## 11. Window height: 520 (recommended) vs 460
+## 11. Window size: 400 x 520 only
 
-Both are in Figma side by side (`home/dark/520/*`, `home/dark/460/*`).
-
-Recommendation: **keep 400 x 520.**
-- Sub-pages fit without scrolling only at 520: Ayarlar uses the full 520 (9 rows
-  and 3 dividers end at 439, footer 464-520); Ayrıntılar with 3 test sites and the
-  counters ends at 504. At 460 both need a
-  scroll region, i.e. owner-drawn scrolling, more code and a worse keyboard story.
+The 460 px height is dropped (decision 16.17): the window is 400 x 520. The 460
+frames stay in Figma as an archive (`archive home/dark/460/*`) and are not
+maintained. Why 520:
+- Sub-pages fit without scrolling: Ayarlar's last row ends at 447, footer 464-520;
+  Ayrıntılar with 3 test sites ends at 405, "Günlüğü aç" sits in the footer. At 460
+  both would need a scroll region, i.e. owner-drawn scrolling, more code and a
+  worse keyboard story.
 - It fits a 1366 x 768 screen at 125 %: client 520 x 1.25 = 650 px, plus caption
   and frame about 39 + 10 px = ~699 px, inside the ~708 px work area (768 minus a
   60 px Windows 11 taskbar at 125 %; Windows 10's 50 px taskbar leaves ~718). The
   margin is small (~9 px), so the window must be positioned with
   `SystemParametersInfo(SPI_GETWORKAREA)` and clamped, never placed from saved
   coordinates without the clamp. 460 would leave ~84 px.
-- Home at 520 has a quiet band between the action and the footer when there is no
-  notice (~117 px). That is the price of fixed slots; it never looks broken, and the
-  notice slot uses it.
-- 460 is the fallback if the owner prefers a smaller home: the home layout above is
-  complete for it; Ayarlar would then scroll.
+- Home has a quiet band between the action and the footer when there is no notice
+  (366-463, ~97 px). That is the price of fixed slots; it never looks broken, and
+  the notice slot and link band use it.
 
 ## 12. Figma map (file egLE8rp74Z64lN1VhLkXXg)
 
@@ -485,38 +516,29 @@ the token id without the theme (`color-dark` / `color/text/secondary` =
 variables; Inter as stand-in). Components are bound to `color-dark`; light frames
 are clones whose paints were re-bound to `color-light`.
 
-Components (page 0:1): Icons frame 9:2 (23 icon components), StatusGlyph 9:136,
-Button 10:35, TextButton 10:78, IconButton 10:105, Switch 10:126, TextField 10:139,
-Progress 10:144, BrandMark 10:145, Notice 11:78, ResultCard 11:122, ListRow 11:224,
-AppBar 11:244.
+Components (page 0:1): Icons frame 9:2 (24 icon components; `icon/shield-off`
+19:93), StatusGlyph 9:136 (13 variants; `Status=managed` 19:96), Button 10:35,
+TextButton 10:78, IconButton 10:105, Switch 10:126, TextField 10:139, Progress
+10:144, BrandMark 10:145 (vector 10:147), Notice 11:78, ResultCard 11:122 (searching
+11:85, "İptal" frame 11:93 is its last column), ListRow 11:224 (`Kind=switch`
+variants 11:174/178/182/186 are 376x56 with a `caption` text), AppBar 11:244.
 
-Screens (page 8:2), every frame exactly the client size:
+Screens (page 8:2), every frame exactly the client size (400 x 520):
 
-| Frame | 520 dark | 460 dark |
-|---|---|---|
-| home/…/active | 12:93 | 12:843 |
-| active-new-method | 12:124 | 12:874 |
-| partial | 12:155 | 12:905 |
-| scanning | 12:186 | 12:936 |
-| scanning-indeterminate | 12:214 | 12:964 |
-| scanning-long | 12:242 | 12:992 |
-| first-run | 12:270 | 12:1020 |
-| first-run-done | 12:298 | 12:1048 |
-| standby | 12:343 | 12:1091 |
-| paused | 12:374 | 12:1122 |
-| paused-1h | 12:403 | 12:1151 |
-| offline | 12:432 | 12:1180 |
-| captive | 12:461 | 12:1209 |
-| clock-wrong | 12:493 | 12:1241 |
-| managed-network | 12:525 | 12:1273 |
-| error-driver | 12:556 | 12:1304 |
-| error-antivirus | 12:587 | 12:1335 |
-| error-engine | 12:618 | 12:1366 |
-| error-no-method | 12:649 | 12:1397 |
-| conflict | 12:680 | 12:1428 |
-| updated | 12:713 | 12:1461 |
-| payment-off | 12:756 | 12:1504 |
-| notices-several | 12:800 | 12:1546 |
+| Frame `home/dark/520/…` | Node | Frame | Node |
+|---|---|---|---|
+| active | 12:93 | managed-network | 12:525 |
+| active-new-method | 12:124 | error-driver | 12:556 |
+| partial | 12:155 | error-antivirus | 12:587 |
+| scanning | 12:186 | error-engine | 12:618 |
+| scanning-indeterminate | 12:214 | error-no-method | 12:649 |
+| scanning-long | 12:242 | conflict | 12:680 |
+| first-run | 12:270 | updated | 12:713 |
+| first-run-done | 12:298 | payment-off | 12:756 |
+| standby | 12:343 | notices-several | 12:800 |
+| paused | 12:374 | offline | 12:432 |
+| paused-1h | 12:403 | captive | 12:461 |
+| clock-wrong | 12:493 | | |
 
 Light (520): home active 12:1589, scanning 12:1618, paused 12:1644,
 managed-network 12:1671, error-driver 12:1700, partial 12:1729;
@@ -527,17 +549,31 @@ Sub-pages dark (520): details/three-sites 13:1179, details/long-name-unknown
 13:1362, invalid 13:1375, ok 13:1388, searching 13:1406, fixed 13:1430, blocked
 13:1448, no-address 13:1466, not-found 13:1484.
 
+Archive (not maintained): `archive home/dark/460/*`, the 23 frames 12:843 to 12:1546
+in the same order as above.
+
+Nodes added on 2026-12-06 (read back by name): paused "Devam et" action 21:1395
+(dark), 21:1413 (light), paused-1h 21:1397; Ayarlar "Kaldır…" row 21:1420 (dark),
+21:1425 (light); "Tanı raporu" row 13:1296 / 13:1550 (now `Kind=nav`, value "Göster");
+Ayrıntılar `footer-divider` + `open-log` 21:1430 + 21:1431 (13:1179), 21:1436 +
+21:1437 (13:1222), 21:1442 + 21:1443 (13:1502); site-check `next-hint` 21:1448
+(13:1448), 21:1450 (13:1600). Removed: Ayarlar rows "Dokunulmayacak siteler"
+(13:1277, 13:1544) and "Günlüğü aç" (13:1307, 13:1552), footer "Kaldır…" (13:1320,
+13:1556), Ayrıntılar counters (13:1221, 13:1264, 13:1527), BrandMark tick (10:148).
+
 Tray + motion (page 8:3): tray icons 14:93 (6 states x 16/20/24/32 x dark/light
 taskbar + tooltip), tray menus 14:309 (protecting/dark, paused/light), motion sheet
-15:93 (10 rows).
+15:93 (11 rows; new: busy -> warn/error 22:218, notice reflow 22:238).
 
 ## 13. Not done / known gaps
 
 - High-contrast frames are not drawn in Figma (mapping in section 9 only).
-- No 125 % / 200 % scale frames; no Ayrıntılar with 8 sites (needs the scroll
-  design); no "Dokunulmayacak siteler" list page; no uninstall confirmation page;
-  no settings update-progress variants (strings only); light theme only for the
-  frames listed in section 12.
+- No 125 % / 200 % scale frames; no Ayrıntılar with more than 4 sites (needs the
+  scroll design); no uninstall confirmation page; no "Yine de çalıştır"
+  confirmation; no diagnostic report window; no settings update-progress variants
+  (strings only); light theme only for the frames listed in section 12.
+- The motion sheet's mini frames are scaled copies drawn by hand; the page-push
+  minis follow the new home layout, the other rows show components only.
 - Variables carry no code syntax (Figma offers only WEB/ANDROID/iOS; the C name rule
   is in section 1).
 - Text in Figma is Inter, not Segoe UI.
@@ -549,23 +585,26 @@ taskbar + tooltip), tray menus 14:309 (protecting/dark, paused/light), motion sh
 - **Emptiness at 520:** the band under the action slot reads as unused space in
   calm states. Acceptable for an Operate-mode utility, but it is the weakest visual
   moment; the fixed notice slot is what justifies it.
-- **Paused discoverability:** resume lives only in the footer (accent "Devam et")
-  and the tray. A first-time user who paused by accident must find a quiet text
-  button. Mitigated by accent colour and the sub-line, not solved (open question 1).
-- **Brand:** the window is very neutral; brand lives only in the red mark. The
-  mark's white tick can be read as "ok" next to a red error ring (question 3).
+- **Paused discoverability:** solved by decision 16.4 (primary "Devam et" in the
+  action slot as well as the footer toggle).
+- **Brand:** the window is very neutral; brand lives only in the red mark, now a
+  neutral notched shield without the white tick (decision 16.12).
 - **Notices:** one line is tight (about 34 characters with an action); copy must be
   written to that.
 - **Ayrıntılar:** clean. The method chooser "Otomatik" got a 16 px chevron-down
-  (accent) after a first review showed no menu affordance; the counters line is
-  still technical ("paket", "HTTPS") - allowed on this page, but it is the one place
-  a non-technical user meets jargon.
+  (accent) after a first review showed no menu affordance; the technical counters
+  moved into the diagnostic report (decision 16.11).
+- **Spacing:** the 9 px gap between the action slot and the notice is tight; to be
+  judged on real renders in U3b (decision 16.16).
 - **Figma fidelity:** Inter vs Segoe UI and Figma's anti-aliasing differ from GDI;
   every layout number must be re-checked in `--ui-preview` at 100-200 %.
 - **Motion:** restrained and specified per rectangle; the only flourish is the ring
   completing. Not verified in motion (Figma frames are static).
 
 ## 15. Open questions for the owner
+
+All five are answered by section 16 (decisions 4, 3, 12, 13 and 10/17); kept as
+asked.
 
 1. Paused: keep the action slot empty and resume only through the footer's accent
    "Devam et" (consistent place), or also show a primary "Devam et" in the action
@@ -582,10 +621,11 @@ taskbar + tooltip), tray menus 14:309 (protecting/dark, paused/light), motion sh
 ## 16. Decisions after the design critique (2026-12-06)
 
 An independent critique (Nielsen 28/40; the visuals were judged good, the state
-logic and wording weak) was run on the Figma file. These decisions **override the
-sections above where they differ**; the Figma frames still show the earlier state
-and are to be brought in line by package U3a before any UI code is written.
-The owner has not confirmed them: they are the organiser's defaults.
+logic and wording weak) was run on the Figma file. On 2026-12-06 (package U3a) the
+earlier sections of this file and the Figma file were brought in line with these
+decisions; read sections 1-14 as they stand. This section is kept as the record
+of why. The owner has not confirmed the decisions: they are the organiser's
+defaults.
 
 1. **No "Duraklat" when nothing runs.** Footer-left is hidden in managed-network,
    error-driver, error-antivirus, error-no-method and conflict (section 2.2 rules).
@@ -619,9 +659,8 @@ The owner has not confirmed them: they are the organiser's defaults.
    add two transitions to the table in U3a: busy -> warn/error glyph (ring fades to
    the state colour, mark fades in, 240 ms) and notice reflow when the count
    changes (no movement: old notice fades out, new one fades in).
-10. **Layout:** the status group moves down 20 px (glyph centre near 40 % of the
-    client height); the notice slot is anchored just above the footer. Window stays
-    400 x 520.
+10. **Layout:** the status group moves down 20 px (exact numbers in decision 16);
+    the notice slot is anchored just above the footer. Window stays 400 x 520.
 11. **Targets:** "{n} bildirim daha ›" is 14 px text with a 40 px target; the
     notice close button is 32 x 32. The counters line in Ayrıntılar (it said
     "paket" and "HTTPS") moves into the diagnostic report.
@@ -633,8 +672,21 @@ The owner has not confirmed them: they are the organiser's defaults.
     name with "Segoe UI" as the fallback; keep the work-area clamp; the Windows
     "Text size" setting is honoured only through the DPI path in 3.0.0 (stated as a
     known limit).
+15. **Managed network action:** the action slot holds the secondary button "Yine
+    de çalıştır" (not "Raporu kopyala"). 2.2.0 already ships this override: it asks
+    for confirmation, then the engine runs on this network and the choice is
+    remembered per network. A wrong verdict at home is the costly failure, so the
+    way out must be on the screen. The diagnostic report stays reachable from
+    Ayarlar ("Tanı raporu" row -> "Göster").
+16. **Decision 10 corrected:** the shift is +20 px: glyph y 92, headline 212,
+    sub-line 254, action 326, notice slot 375-423, link band 423-463. The phrase
+    "glyph centre near 40 % of the client height" was wrong (the centre is at 140,
+    27 %) and is removed. The 9 px gap between action and notice is accepted for
+    now and is to be judged on real renders in U3b.
+17. **The 460 px height is dropped:** the window is 400 x 520 only. The 460 frames
+    stay in Figma as an archive (`archive home/dark/460/*`) and are not maintained.
 
-Open questions 1-5 of section 15 are answered by decisions 4, 3, 12, 13 and 10.
+Open questions 1-5 of section 15 are answered by decisions 4, 3, 12, 13 and 10/17.
 Not reviewed by the critic (Figma rate limit): tray icons and menus, the motion
 sheet, the component state tables (focus rings), every 460 frame, and at full size
 scanning-determinate, first-run, clock-wrong, error-antivirus, error-engine,
