@@ -73,6 +73,25 @@ static void test_rows(void) {
     row("active-new-method", &in, UH_GL_OK, UH_TONE_OK, L"Koruma açık",
         L"Sağlayıcı engelleme yöntemini değiştirdi; yeni yöntem bulundu.", 1, UH_A_SITECHECK, UH_BTN_SECONDARY,
         L"Bir site açılmıyor mu?", UH_FOOT_PAUSE);
+    /* L2: every built-in target unreachable - running, but nothing verifies it;
+     * the flag wins over the other active sub-lines */
+    in.unverified = 1;
+    in.learned_net = 1;
+    row("active-unverified", &in, UH_GL_WARN, UH_TONE_WARN, L"Doğrulanamıyor",
+        L"Test siteleri bu ağda açılmıyor; yöntemin çalıştığı denetlenemiyor.", 1, UH_A_SITECHECK, UH_BTN_SECONDARY,
+        L"Bir site açılmıyor mu?", UH_FOOT_PAUSE);
+    in.unverified = 0;
+    in.learned_net = 0;
+    in.state = UH_ST_PARTIAL;   /* only the active state reads the flag */
+    {
+        uh_out_t a, b;
+        uh_map(&in, &a);
+        in.unverified = 1;
+        uh_map(&in, &b);
+        CHECK(a.glyph == b.glyph && !wcscmp(a.head, b.head) && !wcscmp(a.sub, b.sub), "unverified: partial unchanged");
+    }
+    in.state = UH_ST_ACTIVE;
+    in.unverified = 0;
     in.new_method = 0;
     in.learned_net = 1;
     row("active learned", &in, UH_GL_OK, UH_TONE_OK, L"Koruma açık", L"Bu ağ için öğrenilen yöntem kullanıldı.", 1,
@@ -515,6 +534,7 @@ static void test_limits(void) {
             in.no_method = v & 8 ? 1 : 0;
             in.conflict = v & 16 ? 1 : 0;
             in.conflict_name = L"zapret";
+            in.unverified = v % 5 == 3;
             uh_map(&in, &o);
             CHECK(wl(o.head) <= 22, "headline over 22: %s", esc(o.head));
             CHECK(wl(o.sub) <= 90, "sub-line over 90 (%d): %s", wl(o.sub), esc(o.sub));

@@ -37,6 +37,8 @@ typedef struct {
     int still_trying;           /* the indeterminate wait has lasted motion.duration.still-trying */
     int new_method;             /* active: a rescan ended on another method (g_ui.new_method) */
     int learned_net;            /* active: the method came from this network's record (WHY_KNOWN_NET) */
+    int unverified;             /* active: every built-in target is unreachable, nothing verifies the
+                                 * method (g_ui.reach_empty, 3.0.0 L2) */
     const wchar_t *pause_at;    /* paused: "ss:dd" when a timed pause ends (local), NULL / "" untimed */
     long driver_err;            /* WinDivert error, 0 none */
     int app_err;                /* engine start error: 0 none, 1 a retry can help, 2 it cannot */

@@ -12,10 +12,10 @@
 
 /* text ids (head_id / sub_id): a text swap animates only when one changes */
 enum { H_NONE, H_ACTIVE, H_PARTIAL, H_SCAN, H_WAIT, H_WAIT_LONG, H_FIRSTRUN, H_STANDBY, H_PAUSED, H_OFFLINE,
-       H_CAPTIVE, H_CLOCK, H_MANAGED, H_DRIVER, H_AV, H_ENGINE, H_NOMETHOD, H_CONFLICT };
+       H_CAPTIVE, H_CLOCK, H_MANAGED, H_DRIVER, H_AV, H_ENGINE, H_NOMETHOD, H_CONFLICT, H_UNVERIFIED };
 enum { S_NONE, S_ACTIVE, S_ACTIVE_LEARNED, S_ACTIVE_NEW, S_PARTIAL, S_SCAN, S_WAIT, S_WAIT_LONG, S_FIRSTRUN,
        S_STANDBY, S_PAUSED, S_OFFLINE, S_CAPTIVE, S_CLOCK, S_MANAGED, S_DRIVER, S_AV, S_ENGINE, S_NOMETHOD,
-       S_CONFLICT, S_DETAIL, S_PAUSED_TIMED };
+       S_CONFLICT, S_DETAIL, S_PAUSED_TIMED, S_UNVERIFIED };
 
 /* ---------- bounded wide string building (no C library printf) ---------- */
 typedef struct { wchar_t *b; int n, len; } sb_t;
@@ -255,6 +255,18 @@ void uh_map(const uh_in_t *in, uh_out_t *o) {
     o->footer = UH_FOOT_PAUSE;
     switch (in->state) {
     case UH_ST_ACTIVE:
+        if (in->unverified) {
+            /* L2: the method runs, but no test site opens on this network, so
+             * nothing can verify it (V3-SPEC 2.2 "active-unverified") */
+            o->glyph = UH_GL_WARN;
+            o->tone = UH_TONE_WARN;
+            o->head = L"Doğrulanamıyor";
+            o->head_id = H_UNVERIFIED;
+            o->sub_id = S_UNVERIFIED;
+            sb_add(&sub, L"Test siteleri bu ağda açılmıyor; yöntemin çalıştığı denetlenemiyor.");
+            set_act(o, UH_A_SITECHECK, UH_BTN_SECONDARY, T_SITECHECK);
+            break;
+        }
         o->glyph = UH_GL_OK;
         o->tone = UH_TONE_OK;
         o->head = L"Koruma açık";

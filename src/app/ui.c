@@ -763,6 +763,7 @@ static void home_input(const ui_state_t *st, uh_in_t *in, wchar_t *pause_buf, in
     in->still_trying = g_still_trying;
     in->new_method = st->new_method;
     in->learned_net = st->why == WHY_KNOWN_NET;
+    in->unverified = st->reach_empty;
     pause_at_text(st->kind == ST_PAUSED ? st->pause_until : 0, pause_buf, pause_n);
     in->pause_at = pause_buf;
     in->driver_err = st->driver_err;
@@ -6009,6 +6010,7 @@ static int preview_fill(const char *name) {
         g_ui.scan_total = 0;
         g_ui.phase = PH_CHECK;
         pv_state(ST_SCANNING, L"Hazırlanıyor…", L"");
+    } else if (!strcmp(name, "active-unverified")) { /* L2 */ g_ui.reach_empty = 1;
     } else {
         return 0;
     }
