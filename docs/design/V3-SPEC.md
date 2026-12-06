@@ -479,7 +479,7 @@ a scaled GDI bitmap blurs ClearType text).
 | Ayarlar | back -> Sitelerim -> Banka sitelerine dokunma -> Windows açılışında başlat -> Otomatik güncelle -> Tanı raporu -> Antivirüs yardımı -> Denetle -> Kaldır… -> Çıkış |
 | Sitelerim | back (focused on entry) -> remove buttons top to bottom (a disabled one, "kaldırılıyor…", is skipped) -> Site ekle… |
 | Kaldır confirmation | "Vazgeç" (focused on entry) -> "Kaldır" -> back. Neither Enter nor Space on entry can remove anything. |
-| Site kontrolü | field (focused on entry) -> Kontrol et (while a check runs: drawn disabled but still focusable and inert, as Ayarlar' busy version button, so a focused button never hands the focus to back) -> card action ("İptal", only while busy; when it goes, the focus it held moves to the field) -> back. Backspace inside the field edits the text and never goes back. After a "Bu engel aşılamıyor" or "Güvenli bağlantı kurulamıyor" result the field gets the focus with its text selected, once per result, only while the window is in the foreground on this page, and never when the field's text changed after the check was posted (the user is typing the next name). An invalid entry keeps the focus in the field; the error line is the field's accessible description. The card's mirror reads "title. sentence" (description: "Teknik ayrıntı: {verdict}") and a new card is announced once (keyed on outcome + title, so the "i / n" steps are not read out). |
+| Site kontrolü | field (focused on entry) -> Kontrol et (while a check runs: drawn disabled but still focusable and inert, as Ayarlar' busy version button, so a focused button never hands the focus to back) -> card action ("İptal", only while busy; when it goes, the focus it held moves to the field) -> back. Backspace inside the field edits the text and never goes back. After a "Bu engel aşılamıyor" or "Güvenli bağlantı kurulamıyor" result the field gets the focus with its text selected, once per result, only on this page (a window that is not active then gets it on its next activation, decision 16.26), and never when the field's text changed after the check was posted (the user is typing the next name). An invalid entry keeps the focus in the field; the error line is the field's accessible description. The card's mirror reads "title. sentence" (description: "Teknik ayrıntı: {verdict}") and a new card is announced once (keyed on outcome + title, so the "i / n" steps are not read out). |
 
 Shortcuts: **Esc** and **Alt+Left** = back on every pushed page (Esc while a search
 runs cancels it first, a second Esc goes back); **Ctrl+,** = Ayarlar; **Ctrl+K** =
@@ -1099,6 +1099,55 @@ defaults.
     (letters do nothing, WM_TRAY only on our icon, never re-entered while a menu is
     open). The tooltip is "TurkishDPI · {home headline} · {network or pause
     deadline}".
+
+26. **Focus robustness and visual polish (U3f).** Where the spec was silent the
+    build decides as follows; the design file follows the build.
+    - **Wanted focus.** Every focus move the app makes by itself (a page opened,
+      a control that went away, Sitelerim's hand-on, the field after a blocked
+      result, Ayrıntılar' hand-on, the shown window) names its target
+      (`focus_want` in ui.c). It runs at once while the window is active;
+      otherwise it waits for the next activation and then overrides the
+      remembered focus. It never activates the window or brings it forward, and
+      it waits while a control holds the mouse (capture, pushed, a press giving
+      the focus): the button-up runs it. A target that is no longer shown and
+      enabled is dropped: the focus stays where it is if that is a shown
+      control, else the page's safe control gets it. Section 7's Site kontrolü
+      rule therefore reads: a blocked / certificate result that arrives while
+      the window is not active selects the field on the next activation, unless
+      the field's text was edited after the check was posted.
+    - **Focus cues.** A page opened from the keyboard (Enter, Space, Esc,
+      Backspace, Alt+Left, Ctrl+K / Ctrl+,, BM_CLICK - a screen reader's
+      Invoke) shows the focus ring on its first control; one opened by a mouse
+      click hides it (WM_CHANGEUISTATE), unless Windows keeps the cues always
+      on. Pages opened by the app (tray menu, preview) leave the cues as they are.
+    - **`--sim-keys`** simulates the activation (DEACT / ACT): the real one
+      (another window in front) has no effect on a sim, so the sims give the same
+      lines whichever window is in the foreground. Each line ends with
+      `cues=on|off|always`.
+    - **Button labels.** Table 1 is the rule: filled buttons (primary, danger)
+      and notice actions use `type.body-strong` (600), secondary and text buttons
+      `type.body` (400). Weight 600 is now really semibold: GDI maps 600 on the
+      "Segoe UI" / "Segoe UI Variable" families to Bold, so the app asks for the
+      "... Semibold" family (this also makes the display headline and the titles
+      semibold, as the tokens say). The design file's semibold secondary buttons
+      follow the build (regular).
+    - **Icon buttons.** Every IconButton draws a 20 px icon (`size.icon.md`,
+      stroke `size.icon.stroke-regular`) in its 32 px visual / 40 px hit area:
+      back, gear and Sitelerim's trash (was 16). The trash keeps
+      `text.secondary` (the spec's table says `text.primary`; left for the owner).
+      Row status icons (not buttons) stay 16.
+    - **Whole-pixel strokes.** Borders and the focus ring cover whole device
+      pixel rows: width = logical width × scale, rounded down, at least 1 (1 px
+      borders: 1/1/1/2 device px at 100/125/150/200 %; the 2 px ring and the
+      field's 2 px focus border 2/2/3/4). The ring's outer edge stays 4 logical px
+      (rounded) outside the control, so the gap is the rest: 2/3/3/4. Fills cover
+      exactly their rectangle (no half-covered edge pixel). This applies to every
+      shape drawn with `fill_round`: buttons, cards, notices, the field, switch
+      tracks, progress bars, scroll indicator.
+    - "Kontrol et" is named "Kontrol et, bekleyin" while a check runs (inert, drawn
+      disabled), as Ayarlar' busy version button.
+    - Preview scenarios `site-too-long` ("Adres çok uzun.") and `site-typed` (a
+      name typed, no result yet).
 
 Open questions 1-5 of section 15 are answered by decisions 4, 3, 12, 13 and 10/17.
 Not reviewed by the critic (Figma rate limit): tray icons and menus, the motion

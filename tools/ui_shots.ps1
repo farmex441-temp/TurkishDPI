@@ -65,7 +65,7 @@ param(
     [string[]]$SiteScenarios = @("site-empty", "site-checking", "site-step1", "site-step9", "site-ok", "site-fixed",
                                  "site-full", "site-blocked", "site-noaddr", "site-notfound", "site-cert",
                                  "site-held", "site-longname", "site-longname-busy", "site-invalid",
-                                 "site-empty-error", "site-paused"),
+                                 "site-empty-error", "site-paused", "site-too-long", "site-typed"),
     [string]$Scroll = "",
     [ValidateSet("", "black", "white", "system")][string]$HighContrast = "",
     [switch]$Unthemed

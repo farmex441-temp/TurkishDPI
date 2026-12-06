@@ -268,7 +268,21 @@ foreach ($w in 'x64', 'x86') {
                          '^CLICK412 .*un_ok_look=disabled', '^WAIT800 .*un_ok_look=armed'), @()),
                      @('mysites-5', 'P4,BKSP,RBKSP', @('^RBKSP +page=2 '), @('^RBKSP +page=0 ')),
                      @('settings-upd-current', 'P2,FOCUS401,ENTER,ENTER',
-                       @('^ENTER .*focus id=401 .*, bekleyin.* ver_stale=1'), @('^ENTER +page=0 ')))) {
+                       @('^ENTER .*focus id=401 .*, bekleyin.* ver_stale=1'), @('^ENTER +page=0 ')),
+                     # U3f (V3-SPEC 16.26): a page opened from the keyboard shows the
+                     # focus ring on its first control, one opened by a mouse click
+                     # does not ("always": the user keeps the cues on); a page opened
+                     # while the window is not active gets its focus on activation
+                     @('mysites-5', 'P2,TAB,TAB,TAB,TAB,TAB,TAB,TAB,TAB,ENTER',
+                       @('^ENTER +page=5 focus id=411 .*cues=(on|always)'), @()),
+                     @('mysites-5', 'P2,MOUSE220,MOUSE200,ENTER',
+                       @('^MOUSE220 +page=5 focus id=411 .*cues=(off|always)', '^MOUSE200 +page=2 focus id=220 .*cues=(off|always)',
+                         '^ENTER +page=5 focus id=411 .*cues=(on|always)'), @()),
+                     @('mysites-5', 'P2,MOUSE220,ESC', @('^ESC +page=2 focus id=220 .*cues=(on|always)'), @()),
+                     @('mysites-5', 'P0,MOUSE208,ENTER,ENTER',
+                       @('^MOUSE208 +page=2 focus id=200 .*cues=(off|always)', '^ENTER +page=0 focus id=208 .*cues=(on|always)',
+                         '^ENTER +page=2 focus id=200 .*cues=(on|always)'), @()),
+                     @('mysites-5', 'P2,DEACT,CLICK220,ACT', @('^DEACT +page=2 focus id=0 ', '^ACT +page=5 focus id=411 '), @()))) {
         $out = Join-Path $shotDir ("keys-u3d-" + ($k[1] -replace '[^A-Z0-9]', '') + ".txt")
         $code = Invoke-Timed $exe "--ui-preview $($k[0]) --sim-keys $($k[1]) `"$out`"" 60 $null
         if ($code -ne 0 -or -not (Test-Path $out)) { Fail "${w}: --sim-keys $($k[1]) exit code $code"; continue }
@@ -302,7 +316,13 @@ foreach ($w in 'x64', 'x86') {
                        @('^ENTER +page=3 focus id=222 .*checkbtn=inert'), @('^ENTER +page=0 ')),
                      @('site-step1', ' --page site', 'CLICK231', @('^CLICK231 +page=3 focus id=100 .*card=none'), @()),
                      @('mysites-5', '', 'P4,CLICK410,ESC',
-                       @('^CLICK410 +page=3 focus id=100 ', '^ESC +page=4 '), @()))) {
+                       @('^CLICK410 +page=3 focus id=100 ', '^ESC +page=4 '), @()),
+                     # U3f: a blocked result while the window is not active selects the
+                     # field on the next activation; a busy "Kontrol et" is named so
+                     @('site-empty', ' --page site', 'T=discord.com,ENTER,WAIT,TAB,DEACT,ENDB,ACT',
+                       @('^ENDB .*focus id=0 ', '^ACT .*focus id=100 .*sel=0-11 '), @()),
+                     @('site-empty', ' --page site', 'T=discord.com,TAB,ENTER',
+                       @("^ENTER +page=3 focus id=222 .*'Kontrol et, bekleyin'"), @()))) {
         $out = Join-Path $shotDir ("keys-u3e-" + ($k[2] -replace '[^A-Z0-9]', '') + ".txt")
         $code = Invoke-Timed $exe "--ui-preview $($k[0])$($k[1]) --sim-keys $($k[2]) `"$out`"" 60 $null
         if ($code -ne 0 -or -not (Test-Path $out)) { Fail "${w}: --sim-keys $($k[2]) exit code $code"; continue }

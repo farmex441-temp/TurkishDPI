@@ -28,8 +28,10 @@
  *     choose an item. The sender itself cannot choose one: input into our
  *     elevated menu (SendInput, posted WM_COMMAND) is blocked by UIPI.
  *   - The window: a window shown from the tray, by a second start or after
- *     having been hidden or minimized gets the keyboard focus on the selected
- *     tab button, whose activation only shows that page - never on the control
+ *     having been hidden or minimized gets the keyboard focus on the page's
+ *     safe control (ui.c page_safe: home's "Ayrıntılar", a pushed page's back
+ *     button, the site field, the uninstall page's "Vazgeç"), whose
+ *     activation does nothing harmful - never on the control
  *     that had it before ("Çıkış", "Duraklat", a switch). Auto-repeated Enter
  *     / Space (a key held down in another program when the window appeared)
  *     never activate a control.

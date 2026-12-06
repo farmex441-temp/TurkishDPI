@@ -400,7 +400,8 @@ typedef struct { int page, opener; } nav_t;
 static nav_t g_nav[4];
 static int g_nav_n;
 
-enum { IDM_AUTO = 1000, IDM_AUTOSTART, IDM_PAYMENT, IDM_LOG, IDM_INI, IDM_GITHUB,
+enum { IDM_AUTO = 1000, IDM_AUTOSTART, IDM_PAYMENT, IDM_LOG,
+       IDM_RETIRED_1004 /* was IDM_INI */, IDM_RETIRED_1005 /* was IDM_GITHUB: nothing sent them in 3.0.0 */,
        IDM_EXIT, IDM_SHOW, IDM_PAUSE, IDM_RESCAN, IDM_UNINSTALL, IDM_AVHELP, IDM_PROXY,
        IDM_DOWNLOAD_PAGE /* wrong WinDivert files (driver error 193/1006): the download page */,
        IDM_CHECK_UPDATE /* "Güncellemeleri denetle": ask GitHub now (no browser) */,
@@ -887,15 +888,33 @@ static void round_rect_path(GpPath *p, float x, float y, float w, float h, float
     GdipClosePathFigure(p);
 }
 
-/* border < 0: none */
+/* U3f: a stroke's width in whole device pixels - the logical width times the
+ * scale, rounded down, at least 1 (1 px: 1 device pixel at 100/125/150 %, 2 at
+ * 200 %; the 2 px focus ring 2/2/3/4) - so it covers whole pixel rows */
+static float stroke_px(float logical_px) {
+    int w = (int)(logical_px * g_scale + 0.01f);
+    return (float)(w < 1 ? 1 : w);
+}
+
+/* A path of whole-pixel rectangle r for a stroke of whole width w (0: a fill
+ * alone). GDI+'s default pixel offset puts pixel i's centre at i, so a pixel
+ * covers [i - 0.5, i + 0.5]: the fill's edge goes at left - 0.5 / right - 0.5
+ * and a stroke's centre line w/2 inside that - the fill covers exactly the
+ * pixels of r and the stroke exactly w pixel rows, no half-covered
+ * (anti-aliased) row along the straight edges. */
+static void crisp_round_path(GpPath *p, RECT r, float w, float rad) {
+    float in = w / 2 - 0.5f;
+    round_rect_path(p, r.left + in, r.top + in, (r.right - r.left) - w, (r.bottom - r.top) - w, rad);
+}
+
+/* border < 0: none; bw: the border's logical width (whole device pixels, stroke_px) */
 static void fill_round(HDC dc, RECT r, float rad, COLORREF fill, long border, float bw) {
     GpGraphics *g = gp(dc);
     GpPath *p;
     GpBrush *b;
-    float inset = border >= 0 ? bw / 2 : 0;
+    bw = border >= 0 ? stroke_px(bw / g_scale) : 0;
     GdipCreatePath(0, &p);
-    round_rect_path(p, r.left + inset, r.top + inset, (r.right - r.left) - 2 * inset - 1,
-                    (r.bottom - r.top) - 2 * inset - 1, SF(rad));
+    crisp_round_path(p, r, bw, SF(rad));
     GdipCreateSolidFill(AR(fill, 255), &b);
     GdipFillPath(g, b, p);
     GdipDeleteBrush(b);
@@ -920,10 +939,9 @@ static void focus_ring_on(HDC dc, RECT r, float rad, int filled) {
     GpGraphics *g = gp(dc);
     GpPath *p;
     GpPen *pen;
-    float w = SF(2);
+    float w = stroke_px(TOK_SIZE_FOCUS_WIDTH);   /* whole device pixels from r's outer edge in (U3f) */
     GdipCreatePath(0, &p);
-    round_rect_path(p, r.left + w / 2, r.top + w / 2, (r.right - r.left) - w - 1,
-                    (r.bottom - r.top) - w - 1, SF(rad));
+    crisp_round_path(p, r, w, SF(rad));
     GdipCreatePen1(AR(on_fill(filled, P->focus), 255), w, 2, &pen);
     GdipDrawPath(g, pen, p);
     GdipDeletePen(pen);
@@ -1355,9 +1373,19 @@ static const wchar_t *font_face(int px) {
     return text_cut ? L"Segoe UI Variable Text" : L"Segoe UI";
 }
 
+/* U3f: GDI maps weight 600 on "Segoe UI" / "Segoe UI Variable Text" to the
+ * family's Bold (tmWeight 700): semibold (type.*.weight 600) is asked for by
+ * the "... Semibold" family name when it exists */
 static HFONT mkfont(int px, int weight) {
+    const wchar_t *face = font_face(px);
+    wchar_t semi[LF_FACESIZE];
+    if (weight == FW_SEMIBOLD) {
+        _snwprintf(semi, LF_FACESIZE - 1, L"%ls Semibold", face);
+        semi[LF_FACESIZE - 1] = 0;
+        if (font_family_exists(semi)) face = semi;
+    }
     return CreateFontW(-S(px), 0, 0, 0, weight, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
-                       CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, font_face(px));
+                       CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, face);
 }
 
 /* The five type styles (V3-SPEC section 1); f_label is the 2.x row label
@@ -2952,6 +2980,119 @@ static HWND page_safe(int p) {
     return ctl(ID_BACK)->hwnd;
 }
 
+/* ---------- the wanted focus (U3f, decision 16.26) ----------
+ * Every focus move the app makes by itself (a page opened, a control that
+ * went away, a site that moved on Sitelerim, the field after a blocked
+ * result, Ayrıntılar' hand-on) names the control it wants: focus_want().
+ * It is applied at once while the window is the active one; otherwise it is
+ * kept and applied when the window is activated again (WM_ACTIVATE), so a
+ * move made while another program is in front is neither lost nor done by
+ * activating the window: nothing here calls SetForegroundWindow, and
+ * SetFocus only runs while the window is active. It also waits while a
+ * control holds the mouse (capture, pushed, or a press giving the focus):
+ * a click is never cancelled; the button-up / capture change runs it
+ * (btn_proc_inner). When it runs, a control that is no longer shown and
+ * enabled is not focused: the focus stays where it is if that is a control
+ * that is up, else the page's safe control gets it.
+ * --ui-preview --sim-keys: the activation is the one the sim driver
+ * simulates (DEACT / ACT), never the real one, so the sims do not depend on
+ * which window is in the foreground. */
+static HWND g_want;                    /* the control the focus should go to; NULL: nothing pending */
+static int g_want_sel;                 /* ... the site field, with its text selected (a blocked result) */
+static int g_want_quiet;               /* ... without scrolling Ayrıntılar' content (g_focus_noscroll) */
+static int g_pv_sim;                   /* --sim-keys runs: g_pv_active is the window's activation */
+static int g_pv_active = 1;            /* the activation the sim driver simulates */
+static int g_pv_act_msg;               /* the WM_ACTIVATE being handled was sent by the sim driver */
+static HWND g_pv_seen;                 /* --sim-keys: the control that got the focus last */
+static int g_in_bmclick;               /* inside a BM_CLICK: its button-down / -up are not the mouse */
+static int g_mouse_click;              /* inside a mouse button-up on a control (not BM_CLICK) */
+enum { CUE_NONE, CUE_SHOW, CUE_HIDE };
+static int g_cue_req;                  /* what a page switch does to the focus cues: what caused it */
+
+/* GetFocus(). --sim-keys: while the window the sim simulates is active, a real
+ * deactivation (another program's window in front) has no say - the focus
+ * it took is given back to the control that had it (the sim driver delivers
+ * the focus to our own controls itself; the preview only) */
+static HWND focus_now(void) {
+    HWND f = GetFocus();
+    if (!f && g_pv_sim && g_pv_active && g_pv_seen && ctl_up(g_pv_seen)) {
+        g_focus_noscroll++;
+        SetFocus(g_pv_seen);
+        g_focus_noscroll--;
+        f = GetFocus();
+    }
+    return f;
+}
+
+/* A page opened from the keyboard shows the focus cues (the ring on its first
+ * control, V3-SPEC section 1), one opened by a mouse click hides them - unless
+ * the user has the cues always shown (SPI_GETKEYBOARDCUES). WM_CHANGEUISTATE
+ * to the top-level window: it updates itself and every control. */
+static void nav_cues(int hide) {
+    BOOL always = FALSE;
+    if (!g_wnd) return;
+    if (hide) {
+        if (SystemParametersInfoW(SPI_GETKEYBOARDCUES, 0, &always, 0) && always) return;
+        SendMessageW(g_wnd, WM_CHANGEUISTATE, MAKEWPARAM(UIS_SET, UISF_HIDEFOCUS), 0);
+    } else {
+        SendMessageW(g_wnd, WM_CHANGEUISTATE, MAKEWPARAM(UIS_CLEAR, UISF_HIDEFOCUS), 0);
+    }
+}
+
+static int focus_window_active(void) {
+    if (!g_wnd) return 0;
+    if (g_ui_preview || g_preview_shot) return g_pv_active;   /* the preview: the simulated activation */
+    return GetForegroundWindow() == g_wnd && IsWindowVisible(g_wnd) && !IsIconic(g_wnd);
+}
+
+/* a control of ours holds the mouse: a press is giving the focus, or a
+ * control has the capture or is pushed (a click is under way) */
+static int focus_mouse_busy(void) {
+    HWND cap = GetCapture(), f = GetFocus();
+    if (g_focus_by_mouse) return 1;
+    if (cap && (cap == g_wnd || GetParent(cap) == g_wnd)) return 1;
+    return f && f != g_edit && GetParent(f) == g_wnd && (SendMessageW(f, BM_GETSTATE, 0, 0) & BST_PUSHED);
+}
+
+/* runs the wanted focus move when it may run now; activating: called from
+ * WM_ACTIVATE (the window is being activated, whatever the foreground says) */
+static void focus_apply(int activating) {
+    HWND to = g_want, f = focus_now();
+    int sel = g_want_sel, quiet = g_want_quiet;
+    if (!to || (!activating && !focus_window_active()) || focus_mouse_busy()) return;
+    g_want = NULL;
+    g_want_sel = g_want_quiet = 0;
+    /* the U3e rule: the field is not selected (nor focused for it) once its
+     * text was edited after the check was posted - the user is typing */
+    if (to == g_edit && sel && g_field_edited) return;
+    if (!ctl_up(to) || GetParent(to) != g_wnd) {
+        if (f && GetParent(f) == g_wnd && ctl_up(f)) return;   /* gone: the focus stays where it is */
+        to = page_safe(g_page);
+        sel = 0;
+        if (!ctl_up(to)) return;
+    }
+    if (to != f) {
+        if (quiet) g_focus_noscroll++;
+        SetFocus(to);
+        if (quiet) g_focus_noscroll--;
+    }
+    if (sel && to == g_edit) SendMessageW(g_edit, EM_SETSEL, 0, -1);
+}
+
+/* the focus should go to control to (sel: the field, its text selected;
+ * quiet: without scrolling); a later want replaces an earlier one */
+static void focus_want_ex(HWND to, int sel, int quiet) {
+    if (!to) return;
+    g_want = to;
+    g_want_sel = sel;
+    g_want_quiet = quiet;
+    focus_apply(0);
+}
+
+static void focus_want(HWND to) {
+    focus_want_ex(to, 0, 0);
+}
+
 /* ---------- Ayrıntılar: the scrolling content (uidetails.c) ---------- */
 static int measure_dc(void *ctx, const wchar_t *s, int len);
 
@@ -3118,11 +3259,8 @@ static void details_focus_fix(int force) {
         if (above) break;              /* the first one; otherwise the last */
     }
     if (!to) to = ctl(above ? ID_SITE_ROW : ID_BACK);
-    if (to && to->hwnd && ctl_up(to->hwnd)) {
-        g_focus_noscroll++;            /* not even the 4 px of its focus ring */
-        SetFocus(to->hwnd);
-        g_focus_noscroll--;
-    }
+    if (to && to->hwnd && ctl_up(to->hwnd))
+        focus_want_ex(to->hwnd, 0, 1);  /* quiet: not even the 4 px of its focus ring scroll */
 }
 
 /* A mirror's rectangle inside the viewport: a row scrolled out of view keeps
@@ -3234,16 +3372,18 @@ static void apply_view(int hidden_ok) {
     g_shown = cur;
     g_shown_valid = 1;
     g_dt_auto = cur.mode_auto;         /* one reading of g_auto for this pass (label, width, tooltip) */
-    focus = GetFocus();
+    focus = focus_now();
     /* U3d: Ayarlar' rows; Sitelerim's rows bound to their sites (a row whose
      * site changes while the page is shown remembers when: us_click_armed),
-     * and the site the focused trash button was for */
+     * and the site the focused trash button was for (U3f: the one the focus
+     * is wanted on, or - the window not active - the one it comes back to) */
     settings_map(&st);
     ms_n = ms_rows(&st, ms_idx);
     ms_focus[0] = 0;
     for (int k = 0; k < US_MS_MAX; k++) {
         const wchar_t *h = k < ms_n ? st.target[ms_idx[k]] : L"";
-        if (focus && focus == ctl(ID_MS_DEL0 + k)->hwnd) {
+        HWND mf = g_want ? g_want : focus ? focus : g_last_focus;
+        if (mf && mf == ctl(ID_MS_DEL0 + k)->hwnd) {
             ms_focus_k = k;
             wcscpy(ms_focus, g_ms_laid[k]);
         }
@@ -3384,8 +3524,9 @@ static void apply_view(int hidden_ok) {
             /* while a test runs: inert but enabled (do_site_test returns),
              * drawn as disabled (draw_item) - a disabled focused button would
              * hand the focus to back and the next Enter would leave the page
-             * (as U3d's version button) */
-            wcscpy(buf, US_CHECK);
+             * (as U3d's version button); its name then says to wait (U3f:
+             * "Kontrol et, bekleyin"), the label stays (paint_label) */
+            wcscpy(buf, us_check_name(g_card.busy));
             {
                 static int drawn_busy = -1;
                 if (drawn_busy != g_card.busy && c->hwnd) InvalidateRect(c->hwnd, NULL, FALSE);
@@ -3396,7 +3537,7 @@ static void apply_view(int hidden_ok) {
             wcscpy(buf, US_CANCEL);
             show = show && g_card.cancel;
             /* the search ended while "İptal" had the focus: the field takes it */
-            if (!show && g_page == PG_SITE && c->hwnd && GetFocus() == c->hwnd && g_edit) SetFocus(g_edit);
+            if (!show && g_page == PG_SITE && c->hwnd && GetFocus() == c->hwnd && g_edit) focus_want(g_edit);
             if (show) {
                 int w = text_w(f_body, US_CANCEL) + 16;
                 ctl_geom(c, 360 - w, SC_CARD_Y + 10, w, 32);
@@ -3493,7 +3634,7 @@ static void apply_view(int hidden_ok) {
          * a second quick Enter / Space never removes a second site */
         for (int j = 0; j < ms_n; j++)
             if (to == ctl(ID_MS_DEL0 + j)->hwnd && _wcsicmp(g_ms_laid[j], ms_focus)) g_ms_laid_at[j] = GetTickCount64();
-        if (to != GetFocus() && (GetForegroundWindow() == g_wnd || g_ui_preview)) SetFocus(to);   /* preview: see page_switch */
+        if (to != GetFocus()) focus_want(to);   /* at once, or on the next activation */
         focus = to;
     }
     {
@@ -3509,17 +3650,16 @@ static void apply_view(int hidden_ok) {
          * gets the focus with its text selected (section 7), once per result
          * and only while the user is on the page - never while they are
          * typing: not when the field's text changed after the check was
-         * posted (g_field_edited). (--ui-preview's sims run without being
-         * the foreground window, so the preview skips that test.) */
+         * posted (g_field_edited, checked again when the move runs). With
+         * the window not active the move waits for its next activation
+         * (focus_want, U3f). */
         static unsigned next_seq;
         static int next_code = -1;
         if (g_card.kind != US_K_NONE && g_card.next && (st.site_seq != next_seq || st.site_code != next_code)) {
             next_seq = st.site_seq;
             next_code = st.site_code;
-            if (vis && g_page == PG_SITE && !g_field_edited &&
-                (GetForegroundWindow() == g_wnd || g_ui_preview)) {
-                SetFocus(g_edit);
-                SendMessageW(g_edit, EM_SETSEL, 0, -1);
+            if (vis && g_page == PG_SITE && !g_field_edited) {
+                focus_want_ex(g_edit, 1, 0);
                 focus = g_edit;
             }
         }
@@ -3565,7 +3705,10 @@ static void apply_view(int hidden_ok) {
             known_site = 1;
         }
     }
-    if (!focus && GetForegroundWindow() == g_wnd) SetFocus(page_safe(g_page));
+    /* the focused control went (hidden, disabled) while the window is active:
+     * the page's safe control, unless a move is already wanted. (Not active:
+     * WM_ACTIVATE gives the focus back and checks the control is still up.) */
+    if (!focus && focus_window_active() && !g_want) focus_want(page_safe(g_page));
     note_hold();
     spinner_update();
     cache_drop();
@@ -3701,7 +3844,7 @@ static int g_un_ok_painted = -1;       /* the look "Kaldır" was last painted wi
 
 static void page_switch(int p, HWND focus_to, int fade) {
     RECT cr;
-    int can;
+    int can, moved = p != g_page;
     if (g_xf.on) xf_free();
     GetClientRect(g_wnd, &cr);
     can = fade && p != g_page && motion_allowed() && cr.right > 0 && cr.bottom > 0;
@@ -3723,11 +3866,10 @@ static void page_switch(int p, HWND focus_to, int fade) {
     nav_zorder();
     update_controls();
     spinner_update();
-    /* (--ui-preview's sims may run without being the foreground window, as
-     * in the smoke job: the preview skips that test, so a switch made there
-     * leaves the focus where the real, active window would have it) */
-    if (focus_to && ctl_up(focus_to)) SetFocus(focus_to);
-    else if (GetForegroundWindow() == g_wnd || g_preview_shot || g_ui_preview) SetFocus(page_first(p));
+    if (g_cue_req && moved) nav_cues(g_cue_req == CUE_HIDE);
+    /* the page's first control (or the one named): at once while the window
+     * is active, else on its next activation (focus_want, U3f) */
+    focus_want(focus_to && ctl_up(focus_to) ? focus_to : page_first(p));
     un_ok_timer();                     /* U3d: "Kaldır" armed later; or the timer goes with the page */
     if (!can) return;
     if (!xf_capture(1, cr.right, cr.bottom) || !xf_capture(2, cr.right, cr.bottom)) {
@@ -3841,7 +3983,16 @@ static void show_page(int p) {
  * "Yeniden tara" (V3-SPEC section 7); 1 = handled. Esc arrives as IDCANCEL.
  * U3d: Backspace is back too on a pushed page, except in the site field
  * (where it deletes a character). */
+static int nav_key_run(UINT msg, WPARAM wp, LPARAM lp);
 static int nav_key(UINT msg, WPARAM wp, LPARAM lp) {
+    int was = g_cue_req, r;
+    g_cue_req = CUE_SHOW;              /* a page opened by a key shows the focus cues (U3f) */
+    r = nav_key_run(msg, wp, lp);
+    g_cue_req = was;
+    return r;
+}
+
+static int nav_key_run(UINT msg, WPARAM wp, LPARAM lp) {
     int ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0, alt = (GetKeyState(VK_MENU) & 0x8000) != 0;
     if (msg == WM_SYSKEYDOWN && wp == VK_LEFT && alt && !ctrl) {
         nav_back();
@@ -4325,6 +4476,7 @@ static void paint_label(int id, wchar_t *label, int n) {
     else if (id == ID_MYSITES) _snwprintf(label, n - 1, L"%ls", US_T_MYSITES);   /* + "{n} site" (nav_value) */
     else if (id == ID_REPORT) _snwprintf(label, n - 1, L"%ls", US_T_REPORT);     /* + "Göster" */
     else if (id == ID_VER_CHECK) _snwprintf(label, n - 1, L"%ls", g_us.ver_btn);
+    else if (id == ID_TEST) _snwprintf(label, n - 1, L"%ls", US_CHECK);   /* the name may add ", bekleyin" */
     else if (id == ID_MORE && g_hout_valid) _snwprintf(label, n - 1, L"%ls", g_hout.more);
     else if (id == ID_N_ACT && g_hout_valid && g_hout.nnotice && g_hout.notice[0].action_label)
         _snwprintf(label, n - 1, L"%ls", g_hout.notice[0].action_label);
@@ -4405,7 +4557,9 @@ static void draw_item(const DRAWITEMSTRUCT *d) {
         int trash = c->id >= ID_MS_DEL0 && c->id <= ID_MS_DEL7;
         int gl = c->id == ID_BACK ? GL_CHEVRON_L : trash ? GL_TRASH : GL_GEAR;
         if (pressed || hot) fill_round(mem, v, TOK_RADIUS_CONTROL, btn_fill(pressed, hot, P->bg), -1, 0);
-        glyph(mem, gl, r.right / 2.0f, r.bottom / 2.0f, SF(trash ? (float)TOK_SIZE_ICON_SM : (float)TOK_SIZE_ICON_MD), SF(1.5f),
+        /* IconButton (V3-SPEC 6.2): a 20 px icon (size.icon.md) in every icon
+         * button - back, gear and Sitelerim's trash alike (U3f; was 16 for the trash) */
+        glyph(mem, gl, r.right / 2.0f, r.bottom / 2.0f, SF((float)TOK_SIZE_ICON_MD), SF((float)TOK_SIZE_ICON_STROKE_REGULAR),
               dis ? P->disabled : on_fill(hot || pressed, trash ? P->text2 : P->text));
         if (focus) focus_ring_on(mem, r, TOK_RADIUS_CONTROL + 4, 0);
         break;
@@ -4949,7 +5103,7 @@ static void do_site_test(void) {
     }
     if (r != US_IN_OK && r != US_IN_IDN) {
         g_site_err = r;
-        SetFocus(g_edit);
+        focus_want(g_edit);
         field_invalidate();
         update_controls();
         return;
@@ -4990,7 +5144,7 @@ static void site_cancel(void) {
     pend_start(&g_site_cancel, 1, t);
     /* "İptal" goes with the card: the focus it held moves to the field (the
      * next name is typed there), never to nothing */
-    if (GetFocus() == ctl(ID_SITE_CANCEL)->hwnd) SetFocus(g_edit);
+    if (GetFocus() == ctl(ID_SITE_CANCEL)->hwnd) focus_want(g_edit);
     update_controls();
 }
 
@@ -5009,6 +5163,13 @@ static LRESULT CALLBACK edit_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     if (msg == WM_CHAR && (wp == L'\r' || wp == L'\n')) return 0;
     if ((msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) && nav_key(msg, wp, lp)) return 0;
     if (msg == WM_SETFOCUS || msg == WM_KILLFOCUS) field_invalidate();   /* the frame shows the focus */
+    if (msg == WM_SETFOCUS && g_pv_sim) g_pv_seen = h;                  /* --sim-keys (focus_now) */
+    if (msg == WM_LBUTTONUP || msg == WM_CAPTURECHANGED) {
+        /* a selection drag is over: a focus move it held back runs (U3f) */
+        LRESULT r = CallWindowProcW(g_edit_proc, h, msg, wp, lp);
+        focus_apply(0);
+        return r;
+    }
     if (msg == WM_MOUSEMOVE && !g_edit_hot) {   /* the frame's hover border */
         TRACKMOUSEEVENT t = { sizeof(t), TME_LEAVE, h, 0 };
         g_edit_hot = 1;
@@ -5194,9 +5355,16 @@ static LRESULT btn_proc_inner(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_CAPTURECHANGED: {
         /* the press is over: a scroll during it that left this control not
          * fully in view (details_focus_fix kept it pending) hands on now */
-        LRESULT r = CallWindowProcW(g_btn_proc, h, msg, wp, lp);
+        /* a button-up that is not part of a BM_CLICK is the mouse's: a page
+         * it opens hides the focus cues (nav_cues) */
+        LRESULT r;
         const ctl_t *c = ctl(id);
+        int mouse = msg == WM_LBUTTONUP && !g_in_bmclick;
+        g_mouse_click += mouse;
+        r = CallWindowProcW(g_btn_proc, h, msg, wp, lp);
+        g_mouse_click -= mouse;
         if (c && c->hwnd == h && ctl_scrolls(c) && GetFocus() == h) details_focus_fix(0);
+        focus_apply(0);                /* a focus move the press held back (U3f) */
         return r;
     }
     case BM_CLICK: {
@@ -5206,10 +5374,15 @@ static LRESULT btn_proc_inner(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
          * no reveal is possible (another page, crossfade, not laid out),
          * do_click's guard refuses it. */
         ctl_t *c = ctl(id);
+        LRESULT r;
         if (c && c->hwnd == h && g_page == PG_DETAILS && ctl_scrolls(c) && !g_xf.on &&
             c->clip_known && !c->clip_full)
             details_reveal(c);
-        break;
+        g_in_bmclick++;                /* its button-down / -up are not the mouse's (nav_cues) */
+        r = CallWindowProcW(g_btn_proc, h, msg, wp, lp);
+        g_in_bmclick--;
+        focus_apply(0);
+        return r;
     }
     case WM_KEYDOWN:
         /* auto-repeat of Enter / Space never activates a button (Space only
@@ -5238,6 +5411,7 @@ static LRESULT btn_proc_inner(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         if (!g_focus_by_mouse && !g_focus_noscroll && c && c->hwnd == h && g_page == PG_DETAILS &&
             ctl_scrolls(c) && !g_xf.on)
             details_reveal(c);         /* fully into view; nothing when it already is */
+        if (g_pv_sim) g_pv_seen = h;   /* --sim-keys: the control the sim's activation keeps focused */
         ring_invalidate(h);
         break;
     }
@@ -5593,7 +5767,18 @@ static void notice_action(int slot) {
     }
 }
 
+/* U3f: a page a control opens shows the focus cues (the focus ring) when the
+ * control was run from the keyboard (Enter, Space, BM_CLICK - a screen
+ * reader's Invoke) and hides them when it was a mouse click (nav_cues) */
+static void do_click_run(int id);
 static void do_click(int id) {
+    int was = g_cue_req;
+    g_cue_req = g_mouse_click ? CUE_HIDE : CUE_SHOW;
+    do_click_run(id);
+    g_cue_req = was;
+}
+
+static void do_click_run(int id) {
     {
         /* A control of Ayrıntılar' scrolling content runs only while some of
          * it is in view. Normally that already holds: its window region stops
@@ -5622,7 +5807,7 @@ static void do_click(int id) {
             g_click_why = why;
             /* a BM_CLICK on a hidden button also gave it the focus: never
              * leave the focus where nothing can be seen */
-            if (k && GetFocus() == k->hwnd && !ctl_up(k->hwnd)) SetFocus(page_safe(g_page));
+            if (k && GetFocus() == k->hwnd && !ctl_up(k->hwnd)) focus_want(page_safe(g_page));
             return;
         }
         g_clicks_run++;
@@ -5820,8 +6005,6 @@ static void command(int id) {
         update_controls();
         break;
     case IDM_LOG:       app_open_file(g_log); break;
-    case IDM_INI:       app_open_file(g_ini); break;
-    case IDM_GITHUB:    app_open_url(TURKISHDPI_URL); break;
     case IDM_EXIT:      app_exit(); break;
     /* only for files the user has to replace by hand (wrong WinDivert
      * files); updates themselves never open a browser */
@@ -6334,6 +6517,9 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         /* the app mode's WM_SETTINGCHANGE comes from a medium-integrity
          * process and UIPI may drop it: check on activation too (returns at
          * once, no repaint, when nothing changed) */
+        /* --sim-keys: only the activation the sim driver sends counts; the
+         * real one (another preview window, the terminal) has no say there */
+        if (g_pv_sim && !g_pv_act_msg) return 0;
         if (LOWORD(wp) != WA_INACTIVE) theme_changed();
         if (LOWORD(wp) == WA_INACTIVE) {
             HWND f = GetFocus();
@@ -6348,10 +6534,15 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             g_focus_noscroll++;           /* a restored focus never scrolls the content */
             SetFocus(f);
             g_focus_noscroll--;
+            focus_apply(1);              /* U3f: a move wanted while the window was not active */
             details_focus_fix(1);        /* ... and does not stay on a control not fully in view */
+            focus_apply(1);
         }
         return 0;
     }
+    case WM_SETFOCUS:                  /* the window itself got the focus: a wanted move runs (U3f) */
+        if (g_want && !g_preview_shot) focus_apply(1);
+        return 0;
     case WM_CTLCOLOREDIT:
         SetTextColor((HDC)wp, P->text);
         SetBkColor((HDC)wp, P->sunken);
@@ -6365,7 +6556,12 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
              * Site kontrolü a running search is cancelled first; the next
              * Esc goes back. */
             if (g_page == PG_SITE && g_card.busy) site_cancel();
-            else if (g_page != PG_HOME) nav_back();
+            else if (g_page != PG_HOME) {
+                int was = g_cue_req;
+                g_cue_req = CUE_SHOW;      /* a key: the page below shows the focus cues (U3f) */
+                nav_back();
+                g_cue_req = was;
+            }
         } else if (id == 100 && code == EN_CHANGE && (HWND)lp == g_edit && g_edit) {
             /* the site field changed: its error line goes; the cue may
              * have to be drawn or wiped over the whole field */
@@ -6521,7 +6717,7 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_CLOSE:
         if (g_ui_preview) { DestroyWindow(h); PostQuitMessage(0); return 0; }
         ShowWindow(h, SW_HIDE);
-        g_last_focus = NULL;    /* shown again: starts on the selected tab */
+        g_last_focus = NULL;    /* shown again: starts on page_safe() */
         spinner_update();
         motion_stop_all();
         note_pause();
@@ -6626,7 +6822,7 @@ int ui_init(HINSTANCE inst) {
 }
 
 /* Shows the window (tray, second start, menu "aç"). Whatever had the focus
- * before, it starts on the selected tab (see WM_ACTIVATE): ui_show can be
+ * before, it starts on page_safe() (see WM_ACTIVATE): ui_show can be
  * caused by a forged WM_TRAY. */
 void ui_show(void) {
     theme_changed();                     /* a theme broadcast UIPI dropped (nothing if unchanged) */
@@ -6640,7 +6836,7 @@ void ui_show(void) {
     }
     spinner_update();                    /* the ring turns from the first frame on */
     SetForegroundWindow(g_wnd);
-    if (GetForegroundWindow() == g_wnd) SetFocus(page_safe(g_page));   /* already active: no WM_ACTIVATE */
+    focus_want(page_safe(g_page));       /* already active: no WM_ACTIVATE; else on the activation */
     PostMessageW(g_wnd, WM_STATUS, 0, 0);
 }
 
@@ -6717,7 +6913,7 @@ void ui_restore_after_update(int show) {
  *                          ENTER ESC LEFT RIGHT UP DOWN BACK CTRLK CTRLCOMMA F5
  *                          PGUP PGDN HOME END, WHEELUP WHEELDN: a wheel notch,
  *                          WHEELHR: a quarter notch down (high-resolution
- *                          wheel), P0-P3 page jumps, T=text: the site field's
+ *                          wheel), P0-P5 page jumps, T=text: the site field's
  *                          text, WAIT: one second of the mock controller,
  *                          ENDB / ENDC: the mock's running site test ends
  *                          blocked / certificate refused),
@@ -6869,6 +7065,12 @@ static int pv_site_scenario(const char *s) {
           L"cok-uzun-bir-alt-alan-adi.bir-baska-uzun-alan.ornek-site.com.tr" },
         { "invalid",       SR_NONE,          0,                   0, 0,  US_IN_BAD, L"", L"discord" },
         { "empty-error",   SR_NONE,          0,                   0, 0,  US_IN_EMPTY, L"", L"" },
+        /* U3f: "Adres çok uzun." (a name longer than the controller takes) and
+         * a name typed with no result yet (the design file's two field states) */
+        { "too-long",      SR_NONE,          0,                   0, 0,  US_IN_LONG, L"",
+          L"bu-cok-uzun-bir-alt-alan-adi-ornegidir.ve-bir-baska-cok-uzun-alt-alan-adi-daha.yine-bir-baska-uzun-alan-adi."
+          L"ornek-bir-site-adresi-com.com.tr" },
+        { "typed",         SR_NONE,          0,                   0, 0,  US_IN_OK,  L"", L"discord.com" },
         { "paused",        SR_PAUSED_FAIL,   0,                   0, 0,  US_IN_OK,  L"discord.com", L"discord.com" },
     };
     for (size_t i = 0; i < sizeof(t) / sizeof(t[0]); i++) {
@@ -7647,6 +7849,10 @@ static void pump_dlg(void) {
             TranslateMessage(&m);
             DispatchMessageW(&m);
         }
+        if (g_pv_sim) {                /* U3f: the sim's activation, not the real one */
+            (void)focus_now();
+            focus_apply(0);
+        }
     }
 }
 
@@ -7660,7 +7866,7 @@ static void sim_wait(DWORD ms) {
 
 /* one line: which control has the focus and what the controls say */
 static void sim_focus_line(FILE *f, const char *key) {
-    HWND fh = GetFocus();
+    HWND fh = focus_now();
     wchar_t t[200], cls[32];
     char a[600];
     int id = fh ? GetDlgCtrlID(fh) : 0;
@@ -7708,6 +7914,14 @@ static void sim_focus_line(FILE *f, const char *key) {
         }
         fprintf(f, "%s ignored=%u", n ? "]" : "", g_ms_ignored);
     }
+    {
+        /* U3f: the focus cues (ring shown from the keyboard, hidden after a
+         * mouse click; "always" when the user keeps them on) */
+        BOOL always = FALSE;
+        SystemParametersInfoW(SPI_GETKEYBOARDCUES, 0, &always, 0);
+        fprintf(f, " cues=%s", always ? "always"
+                               : (SendMessageW(g_wnd, WM_QUERYUISTATE, 0, 0) & UISF_HIDEFOCUS) ? "off" : "on");
+    }
     fputc('\n', f);
 }
 
@@ -7737,6 +7951,12 @@ static int preview_sim_keys(const char *keys, const char *out) {
     if (!f) return 4;
     ui_show();
     pump_dlg();
+    /* U3f: from here on the window's activation is the simulated one
+     * (DEACT / ACT): the sims give the same result whichever window is in
+     * the foreground */
+    g_pv_sim = 1;
+    g_pv_active = 1;
+    g_want = NULL;
     SetFocus(page_first(g_page));
     pump_dlg();
     pv_scroll_apply();
@@ -7862,12 +8082,16 @@ static int preview_sim_keys(const char *keys, const char *out) {
         if (!strcmp(k, "DEACT") || !strcmp(k, "ACT")) {
             /* the window loses / regains activation (Alt+Tab away and back):
              * WM_ACTIVATE as the system sends it, the focus gone in between */
+            g_pv_act_msg = 1;
             if (k[0] == 'D') {
                 SendMessageW(g_wnd, WM_ACTIVATE, WA_INACTIVE, 0);
+                g_pv_active = 0;
                 SetFocus(NULL);
             } else {
+                g_pv_active = 1;
                 SendMessageW(g_wnd, WM_ACTIVATE, WA_ACTIVE, 0);
             }
+            g_pv_act_msg = 0;
             pump_dlg();
             sim_focus_line(f, k);
             continue;
@@ -7925,7 +8149,7 @@ static int preview_sim_keys(const char *keys, const char *out) {
         ks[VK_CONTROL] = ctrl ? 0x80 : 0;
         ks[VK_MENU] = alt ? 0x80 : 0;
         SetKeyboardState(ks);
-        to = GetFocus() ? GetFocus() : g_wnd;
+        to = focus_now() ? focus_now() : g_wnd;
         EnterCriticalSection(&g_lock);
         _snwprintf(before, 159, L"%ls", g_ui.site_result);
         LeaveCriticalSection(&g_lock);
