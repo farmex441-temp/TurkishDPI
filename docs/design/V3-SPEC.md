@@ -300,7 +300,8 @@ Removal (decision 16.24): one click removes, no confirmation (the site can be ad
 again in seconds through Site kontrolü). The row does not vanish while the
 controller works: its trash is disabled and its value reads "kaldırılıyor…" until
 the site is gone from the state (or the controller goes silent, the usual pending
-timeout). A row whose site changed while the page was shown (the list moved up
+timeout). In a row being removed, the site name and the status icon are also drawn
+in `text.tertiary`. A row whose site changed while the page was shown (the list moved up
 under the pointer) ignores clicks for one double-click time, so a fast second click
 never removes the next site. The focus follows its site when the list moves; if the
 focused site was removed it goes to the next trash, else the previous one, else
