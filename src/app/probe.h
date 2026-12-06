@@ -123,7 +123,10 @@ int  probe_collect_facts(const wchar_t *host, const char *clean_v4, unsigned sho
  * tests ran to their end (the others are zeroed and must not be used) -,
  * PROBE_REACH_NOT_RUN (no usable clean DNS server or control name: nothing
  * was sent, out zeroed) or PROBE_CANCELLED (a command or exit: out zeroed).
- * Names that are not ASCII are not asked (complete = 0). */
+ * Names that are not ASCII are not asked (complete = 0). nblock -1: the
+ * network's block pages are not known - the system resolver's addresses are
+ * then never tried nor counted as real (only the clean resolver's are).
+ */
 #define PROBE_REACH_NOT_RUN (-2)
 int  probe_reach_many(const wchar_t *const *hosts, int n, const char *clean_v4, unsigned short clean_port,
                       const char (*block_ips)[16], int nblock, const wchar_t *control, HANDLE stop,
