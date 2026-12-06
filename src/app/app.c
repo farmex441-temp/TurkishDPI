@@ -4853,6 +4853,7 @@ static int app_main(int quiet) {
     else if (!g_selftest) check_conflicts_at_start(quiet);
     /* an automated run must never wait on a message box */
     if (g_selftest) ui_set_unattended(1);
+    ui_set_lazy(quiet);                  /* H5: --tray / --selftest: no page, fonts or GDI+ until shown */
     if (!ui_init(GetModuleHandleW(NULL))) {
         log_line("ui init failed");
         return 1;

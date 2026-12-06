@@ -17,6 +17,10 @@
     - every --ui-preview scenario of tools/ui_shots.ps1 exits 0 and writes a
       non-empty BMP (2.2.0 added managed, captive, clock there), and so does
       the "Tanı raporu" window (--ui-preview active --report --shot)
+    - H5: pages built lazily (--lazy, as a --tray start builds them on the
+      first show) give the same picture and children as built at once; the
+      tray menu works before the page exists; --realize-report shows a
+      tray-only window without GDI+, controls or fonts
   Not run on purpose: --help (message box), --selftest and --engine with real
   arguments (they would open the WinDivert driver on the elevated runner).
 #>
@@ -325,6 +329,51 @@ foreach ($w in 'x64', 'x86') {
         if ($bad) { Fail "${w}: --sim-tray $($t[0]): menu not as V3-SPEC section 10 says"; $lines | Write-Host }
         else { Write-Host "ok  $w sim-tray $($t[0])" }
     }
+
+    # H5 (lazy window): a --tray start builds the page only on its first show.
+    # --lazy builds the preview that way after feeding the mock state while
+    # there is nothing to show (first state, the scenario, the theme, the
+    # page); the picture and the children (reading order, texts, focus) must
+    # equal the ones built in WM_CREATE. Per case: scenario, page, extra args.
+    foreach ($z in @(@('active', 'home', ''), @('active', 'home', ' --theme light'), @('scanning-indeterminate', 'home', ''),
+                     @('banner-update', 'home', ' --theme light'), @('conflict', 'home', ''),
+                     @('error-driver', 'home', ' --scale 1.5'), @('active', 'home', ' --hc black'),
+                     @('notices-several', 'details', ''), @('details-notices-many', 'details', ' --theme light --scroll end'),
+                     @('updated', 'settings', ' --theme light'), @('active', 'settings', ''),
+                     @('site-blocked', 'site', ''), @('site-invalid', 'site', ' --theme light'),
+                     @('mysites-5', 'mysites', ''), @('uninstall', 'uninstall', ' --theme light'))) {
+        $name = "lazy-$($z[0])-$($z[1])" + ($z[2] -replace '[^a-z0-9.]', '')
+        $n = Join-Path $shotDir "$name-normal.bmp"; $l = Join-Path $shotDir "$name-lazy.bmp"
+        $nt = Join-Path $shotDir "$name-normal.txt"; $lt = Join-Path $shotDir "$name-lazy.txt"
+        $c1 = Invoke-Timed $exe "--ui-preview $($z[0]) --page $($z[1])$($z[2]) --shot `"$n`" --tree `"$nt`"" 60 $null
+        $c2 = Invoke-Timed $exe "--ui-preview $($z[0]) --page $($z[1])$($z[2]) --lazy --shot `"$l`" --tree `"$lt`"" 60 $null
+        if ($c1 -ne 0 -or $c2 -ne 0) { Fail "${w}: $name exit codes $c1 / $c2"; continue }
+        if ((Get-FileHash $n).Hash -ne (Get-FileHash $l).Hash) { Fail "${w}: $name picture differs when built lazily" }
+        elseif ((Get-FileHash $nt).Hash -ne (Get-FileHash $lt).Hash) { Fail "${w}: $name children differ when built lazily" }
+        else { Write-Host "ok  $w ${name}: same picture and children built lazily" }
+    }
+    # the tray's menu and tooltip before the page exists (exit 5: something built it)
+    foreach ($s in 'active', 'paused-1h', 'error-driver') {
+        $n = Join-Path $shotDir "lazy-tray-$s-normal.txt"; $l = Join-Path $shotDir "lazy-tray-$s-lazy.txt"
+        $c1 = Invoke-Timed $exe "--ui-preview $s --sim-tray `"$n`"" 60 $null
+        $c2 = Invoke-Timed $exe "--ui-preview $s --lazy --sim-tray `"$l`"" 60 $null
+        if ($c1 -ne 0 -or $c2 -ne 0) { Fail "${w}: lazy sim-tray $s exit codes $c1 / $c2"; continue }
+        if ((Get-FileHash $n).Hash -ne (Get-FileHash $l).Hash) { Fail "${w}: lazy sim-tray $s differs" }
+        else { Write-Host "ok  $w lazy sim-tray $s" }
+    }
+    # what the tray-only window holds: no GDI+, no controls, no fonts; all of it once built
+    $out = Join-Path $shotDir 'realize-report.txt'
+    $code = Invoke-Timed $exe '--ui-preview active --lazy --realize-report' 60 $out
+    $rr = if (Test-Path $out) { @(Get-Content $out) } else { @() }
+    $rr | Write-Host
+    $tray = @($rr -match '^realize-report stage=tray ')
+    $real = @($rr -match '^realize-report stage=realized ')
+    if ($code -ne 0 -or $tray.Count -ne 1 -or $real.Count -ne 1) { Fail "${w}: --realize-report exit $code, lines missing" }
+    elseif ($tray[0] -notmatch ' realized=0 gdiplus_started=0 gdiplus_dll=0 controls=0 mirrors=0 edit=0 tip=0 fonts=0 ') {
+        Fail "${w}: the tray-only window already holds page content: $($tray[0])"
+    } elseif ($real[0] -notmatch ' realized=1 gdiplus_started=1 gdiplus_dll=1 controls=[1-9]') {
+        Fail "${w}: the realized window lacks its content: $($real[0])"
+    } else { Write-Host "ok  $w realize-report" }
     Write-Host '::endgroup::'
 }
 

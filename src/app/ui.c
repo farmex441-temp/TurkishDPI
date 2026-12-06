@@ -392,6 +392,31 @@ static void preview_action(const wchar_t *what);
 static void cache_drop(void);
 static void page_invalidate(const RECT *r);
 
+/*
+ * H5: lazy window build-up. A quiet start (--tray, the logon task) builds only
+ * what the tray needs: the top-level window (it receives WM_TRAY,
+ * TaskbarCreated, the controller's posts, timers, power and session
+ * messages), the tray icons and the menus' theme. Everything that exists only
+ * to show the page - GDI+ (and gdiplus.dll), fonts, the logo, the controls,
+ * the screen-reader mirrors, the tooltips, the crossfade's window class, the
+ * edit's brush, the layout - is built once by ui_realize() on the first show
+ * (ui_show: tray, second start, balloon, menu). Until then the state lives in
+ * the model only (g_ui, g_page, g_scale, the palette, home_track's clock)
+ * and every function that needs the content returns at its top
+ * (!g_realized); realizing applies that state as a refresh would. A start
+ * that shows the window builds it in WM_CREATE, as before. UI thread only.
+ */
+static int g_lazy;                    /* ui_init leaves the content to ui_realize (ui_set_lazy) */
+static int g_realized;                /* the content exists */
+static int g_gdip_state;              /* GDI+: 0 not tried, 1 started, -1 failed */
+static int g_page_deferred;           /* a page switch came before the content: ui_realize replays it */
+
+static int gdip_start(void) {
+    GpStartupInput gi = { 1, NULL, FALSE, TRUE };
+    if (!g_gdip_state) g_gdip_state = gdiplus_load() && GdiplusStartup(&g_gdip, &gi, NULL) == 0 ? 1 : -1;
+    return g_gdip_state > 0;
+}
+
 /* The page shown and how it was reached: home is the root, every other page
  * is pushed on top of it (nav_push) and left with back (nav_back), which
  * returns the focus to the control that opened it. */
@@ -3220,7 +3245,7 @@ static void apply_view(int hidden_ok) {
     int vis, anim, ms_idx[US_MS_MAX], ms_n, ms_focus_k = -1;
     HWND focus;
 
-    if (!g_wnd || (!hidden_ok && !view_visible())) return;
+    if (!g_wnd || !g_realized || (!hidden_ok && !view_visible())) return;   /* H5: no content yet */
     vis = view_visible();
     snapshot(&st);
     home_track(&st);                   /* the first scan, the wait's clock */
@@ -3720,6 +3745,7 @@ static void page_switch(int p, HWND focus_to, int fade) {
     if (p != g_page) g_page_at = GetTickCount64();
     g_page = p;
     g_hot = 0;
+    if (!g_realized) { g_page_deferred = 1; return; }   /* H5: recorded; ui_realize switches to it */
     nav_zorder();
     update_controls();
     spinner_update();
@@ -3843,6 +3869,7 @@ static void show_page(int p) {
  * (where it deletes a character). */
 static int nav_key(UINT msg, WPARAM wp, LPARAM lp) {
     int ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0, alt = (GetKeyState(VK_MENU) & 0x8000) != 0;
+    if (!g_realized) return 0;         /* H5: a hidden window without content (active after the tray menu) */
     if (msg == WM_SYSKEYDOWN && wp == VK_LEFT && alt && !ctrl) {
         nav_back();
         return 1;
@@ -4244,6 +4271,7 @@ static void page_blit(HDC dc, const RECT *r) {
     RECT cr;
     HDC mem, comp;
     HBITMAP old, oldc;
+    if (!g_realized) return;           /* H5: no GDI+, fonts or controls yet (the window is hidden) */
     GetClientRect(g_wnd, &cr);
     if (cr.right <= 0 || cr.bottom <= 0) return;
     if (g_comp && (g_comp_w != cr.right || g_comp_h != cr.bottom)) {
@@ -5881,6 +5909,7 @@ static void apply_scale(float sc) {
     xf_end();            /* the crossfade's pictures have the old scale */
     g_scale = sc;
     g_shown_valid = 0;   /* the controls are re-laid out below: apply the view again */
+    if (!g_realized) return;   /* H5: ui_realize makes the fonts, logo and layout at this scale */
     fonts_create();
     load_logo();
     if (g_tip) SendMessageW(g_tip, TTM_SETMAXTIPWIDTH, 0, S(320));
@@ -6085,10 +6114,10 @@ static void theme_changed(void) {
     if (!palette_refresh()) return;
     xf_end();                            /* the crossfade's pictures have the old colours */
     if (g_sunken_brush) DeleteObject(g_sunken_brush);
-    g_sunken_brush = CreateSolidBrush(P->sunken);
+    g_sunken_brush = g_realized ? CreateSolidBrush(P->sunken) : NULL;   /* H5: else made by ui_realize */
     menu_theme();
     cache_drop();
-    if (g_wnd) {
+    if (g_wnd && g_realized) {           /* H5: else the caption and view are set by ui_realize */
         caption_theme(g_wnd);
         g_shown_valid = 0;
         apply_view(1);
@@ -6212,6 +6241,54 @@ static void create_controls(HWND h) {
     }
 }
 
+/* H5: everything the page needs (GDI+ is started by the caller), once: from
+ * WM_CREATE when the window is shown at start, else from ui_realize. The
+ * state recorded meanwhile (scale, palette, page) is applied as it is now. */
+static void content_create(HWND h) {
+    INITCOMMONCONTROLSEX icc = { sizeof(icc), ICC_STANDARD_CLASSES | ICC_WIN95_CLASSES };   /* + tooltips */
+    WNDCLASSEXW wc;
+    if (g_realized) return;
+    InitCommonControlsEx(&icc);
+    /* the page crossfade's overlay (page_switch); without it pages switch at once */
+    ZeroMemory(&wc, sizeof(wc));
+    wc.cbSize = sizeof(wc);
+    wc.lpfnWndProc = xf_proc;
+    wc.hInstance = g_inst;
+    wc.lpszClassName = L"TurkishDPI_xf";
+    RegisterClassExW(&wc);
+    g_sunken_brush = CreateSolidBrush(P->sunken);
+    fonts_create();
+    load_logo();
+    create_controls(h);
+    g_realized = 1;
+    layout();
+    update_controls();
+    if (g_page_deferred) {             /* a page asked for meanwhile: switched to as it would have been */
+        g_page_deferred = 0;
+        page_switch(g_page, NULL, 0);
+    }
+}
+
+/* The content on first show; 0 = it cannot be built (gdiplus.dll missing or
+ * broken): said once in a box, the app keeps running in the tray. */
+#define UI_FAIL_GDIPLUS L"TurkishDPI penceresi açılamadı: çizim kitaplığı (gdiplus.dll) yüklenemedi.\n\n" \
+                        L"Windows'u güncelleyip bilgisayarı yeniden başlatın, sonra tekrar deneyin."
+static int ui_realize(void) {
+    static int said;
+    if (g_realized) return 1;
+    if (!g_wnd) return 0;
+    if (!gdip_start()) {
+        if (!said && !g_ui_preview && !g_unattended)
+            MessageBoxW(NULL, UI_FAIL_GDIPLUS L"\n\nKoruma arka planda çalışmaya devam ediyor.", L"TurkishDPI",
+                        MB_OK | MB_ICONERROR | MB_SETFOREGROUND);
+        said = 1;
+        return 0;
+    }
+    content_create(g_wnd);
+    caption_theme(g_wnd);
+    return 1;
+}
+
 static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     if (msg == g_taskbar_created && msg) { g_tray_tries = 0; tray_add(); tray_update(); return 0; }
     /* Posted by a second start of the (elevated) exe. Not in the UIPI
@@ -6223,11 +6300,7 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         g_wnd = h;
         g_scale = g_force_scale > 0 ? g_force_scale : window_dpi(h) / 96.0f;   /* refit_window() clamps it */
         cmd_done_now();   /* the controller's counter as it is before any click */
-        fonts_create();
-        load_logo();
-        create_controls(h);
-        layout();
-        update_controls();
+        if (!g_lazy) content_create(h);   /* H5: a quiet start builds it on the first show (ui_realize) */
         return 0;
     case WM_DPICHANGED: {
         RECT *r = (RECT *)lp;
@@ -6342,7 +6415,7 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             } else {
                 g_last_focus = NULL;
             }
-        } else if (!g_preview_shot) {
+        } else if (!g_preview_shot && g_realized) {   /* H5: no controls to focus yet */
             HWND f = g_last_focus && IsWindowVisible(g_last_focus) && IsWindowEnabled(g_last_focus)
                          ? g_last_focus : page_safe(g_page);
             g_focus_noscroll++;           /* a restored focus never scrolls the content */
@@ -6553,20 +6626,22 @@ void ui_set_unattended(int on) {
     g_unattended = on;
 }
 
+/* H5: a quiet start (--tray, --selftest): the window's content waits for its
+ * first show. Before ui_init. */
+void ui_set_lazy(int on) {
+    g_lazy = on;
+}
+
 int ui_init(HINSTANCE inst) {
     WNDCLASSEXW wc;
-    GpStartupInput gi = { 1, NULL, FALSE, TRUE };
-    INITCOMMONCONTROLSEX icc = { sizeof(icc), ICC_STANDARD_CLASSES | ICC_WIN95_CLASSES };   /* + tooltips */
 
     g_inst = inst;
-    InitCommonControlsEx(&icc);
-    if (!gdiplus_load() || GdiplusStartup(&g_gdip, &gi, NULL) != 0)
+    if (!g_lazy && !gdip_start())      /* lazy: ui_realize starts it (and says so if it cannot) */
         return ui_fail(L"TurkishDPI açılamadı: çizim kitaplığı (gdiplus.dll) yüklenemedi.\n\n"
                        L"Windows'u güncelleyip bilgisayarı yeniden başlatın, sonra tekrar deneyin.");
     palette_refresh();
     menu_theme();
     reduced_refresh();
-    g_sunken_brush = CreateSolidBrush(P->sunken);
     for (int i = 0; i < 6; i++)
         g_tray_icons[i] = (HICON)LoadImageW(inst, MAKEINTRESOURCEW(i == 0 ? 1 : 10 + i), IMAGE_ICON,
                                             GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), 0);
@@ -6582,14 +6657,7 @@ int ui_init(HINSTANCE inst) {
     /* the preview must not be found by the real app's FindWindowW() */
     wc.lpszClassName = g_ui_preview ? L"TurkishDPI_preview" : L"TurkishDPI_main";
     if (!RegisterClassExW(&wc)) return ui_fail(UI_FAIL_WINDOW);
-    /* the page crossfade's overlay (page_switch); without it pages switch at once */
-    wc.lpfnWndProc = xf_proc;
-    wc.hIcon = NULL;
-    wc.hIconSm = NULL;
-    wc.hCursor = NULL;
-    wc.lpszClassName = L"TurkishDPI_xf";
-    RegisterClassExW(&wc);
-    wc.lpszClassName = g_ui_preview ? L"TurkishDPI_preview" : L"TurkishDPI_main";
+    /* (the crossfade's overlay class: content_create) */
 
     g_wnd = CreateWindowExW((g_preview_shot ? WS_EX_TOOLWINDOW : 0) | WS_EX_CONTROLPARENT,
                             wc.lpszClassName,
@@ -6597,7 +6665,7 @@ int ui_init(HINSTANCE inst) {
                             WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN,
                             CW_USEDEFAULT, CW_USEDEFAULT, 100, 100, NULL, NULL, inst, NULL);
     if (!g_wnd) return ui_fail(UI_FAIL_WINDOW);
-    caption_theme(g_wnd);
+    if (g_realized) caption_theme(g_wnd);   /* H5: lazy - by ui_realize */
     refit_window(1, 0, 0);   /* size for the DPI, centred in the work area, inside it */
     if (g_preview_shot)
         SetWindowPos(g_wnd, NULL, -32000, -32000, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
@@ -6629,6 +6697,7 @@ int ui_init(HINSTANCE inst) {
  * before, it starts on the selected tab (see WM_ACTIVATE): ui_show can be
  * caused by a forged WM_TRAY. */
 void ui_show(void) {
+    if (!ui_realize()) return;           /* H5: built on the first show; cannot be: said once */
     theme_changed();                     /* a theme broadcast UIPI dropped (nothing if unchanged) */
     apply_view(1);                       /* texts first: no empty buttons in the first frame */
     g_last_focus = NULL;
@@ -6759,6 +6828,19 @@ void ui_restore_after_update(int show) {
  *     --layout-report      print every text that does not fit its rectangle and
  *                          every pair of overlapping controls on the shown page
  *                          (stdout); exit code 2 if there is any, 0 if none
+ *     --lazy               build the window as a --tray start does (no content),
+ *                          feed the mock state while it has none (first state,
+ *                          the scenario, the theme, the page), then build it as
+ *                          the first show does (preview_lazy); a --shot must be
+ *                          byte-identical to the one without --lazy; with
+ *                          --sim-tray the menu and tooltip are read before the
+ *                          content exists (exit 5 if that built it)
+ *     --tree out.txt       with --shot: the children in reading order (class,
+ *                          id, text, visible, enabled, rectangle, region, focus)
+ *     --realize-report     print what exists and what it costs (modules, GDI /
+ *                          USER objects, private bytes, working set, time) after
+ *                          ui_init ("tray" and "fed" with --lazy) and once the
+ *                          content is built ("realized"), then exit 0 (stdout)
  *     --scroll N|end       Ayrıntılar: scroll its content to N px (clamped) or to
  *                          the end once the page is shown (shots, layout report,
  *                          --from, --race, sims)
@@ -8715,19 +8797,133 @@ static int parse_from(const char *arg, char *scen, int n, int *page, int *theme,
     return 1;
 }
 
+/* --realize-report (H5): one line per stage - what exists (controls, mirrors,
+ * fonts, GDI+ started, gdiplus.dll mapped), the loaded modules, GDI / USER
+ * objects, private bytes and working set, and the time since the preview's
+ * start (QueryPerformanceCounter) and since the process was created. A
+ * preview measurement: the real --tray start also runs the controller. psapi
+ * is not linked: kernel32's K32* entry points, resolved at run time. */
+static LARGE_INTEGER g_pv_t0;          /* ui_preview_main's start */
+
+typedef struct {                       /* PROCESS_MEMORY_COUNTERS_EX */
+    DWORD cb, PageFaultCount;
+    SIZE_T PeakWorkingSetSize, WorkingSetSize, QuotaPeakPagedPoolUsage, QuotaPagedPoolUsage;
+    SIZE_T QuotaPeakNonPagedPoolUsage, QuotaNonPagedPoolUsage, PagefileUsage, PeakPagefileUsage, PrivateUsage;
+} pv_mem_t;
+
+static void realize_report(const char *stage) {
+    typedef BOOL (WINAPI *enum_fn)(HANDLE, HMODULE *, DWORD, LPDWORD);
+    typedef BOOL (WINAPI *mem_fn)(HANDLE, pv_mem_t *, DWORD);
+    typedef void (WINAPI *ft_fn)(LPFILETIME);
+    HMODULE k = GetModuleHandleW(L"kernel32.dll");
+    enum_fn em = k ? (enum_fn)(void *)GetProcAddress(k, "K32EnumProcessModules") : NULL;
+    mem_fn mi = k ? (mem_fn)(void *)GetProcAddress(k, "K32GetProcessMemoryInfo") : NULL;
+    ft_fn precise = k ? (ft_fn)(void *)GetProcAddress(k, "GetSystemTimePreciseAsFileTime") : NULL;
+    HMODULE one;
+    DWORD need = 0;
+    pv_mem_t pm;
+    LARGE_INTEGER f, now;
+    FILETIME cr, ex, kt, ut, nf;
+    double t_main, t_proc = -1.0;
+    int nctl = 0, nmir = 0, nfont = 0;
+    for (int i = 0; i < NCTL; i++) nctl += g_ctl[i].hwnd != NULL;
+    for (int i = 0; i < A_COUNT; i++) nmir += g_a11y[i] != NULL;
+    nfont = (f_display != NULL) + (f_title != NULL) + (f_body != NULL) + (f_caption != NULL) + (f_label != NULL) +
+            (f_button != NULL);
+    ZeroMemory(&pm, sizeof(pm));
+    pm.cb = sizeof(pm);
+    if (!mi || !mi(GetCurrentProcess(), &pm, sizeof(pm))) ZeroMemory(&pm, sizeof(pm));
+    if (!em || !em(GetCurrentProcess(), &one, sizeof(one), &need)) need = 0;
+    QueryPerformanceFrequency(&f);
+    QueryPerformanceCounter(&now);
+    t_main = f.QuadPart ? (double)(now.QuadPart - g_pv_t0.QuadPart) * 1000.0 / (double)f.QuadPart : -1.0;
+    if (GetProcessTimes(GetCurrentProcess(), &cr, &ex, &kt, &ut)) {
+        ULARGE_INTEGER a, b;
+        if (precise) precise(&nf);
+        else GetSystemTimeAsFileTime(&nf);
+        a.LowPart = cr.dwLowDateTime; a.HighPart = cr.dwHighDateTime;
+        b.LowPart = nf.dwLowDateTime; b.HighPart = nf.dwHighDateTime;
+        if (b.QuadPart >= a.QuadPart) t_proc = (double)(b.QuadPart - a.QuadPart) / 10000.0;
+    }
+    printf("realize-report stage=%s lazy=%d realized=%d gdiplus_started=%d gdiplus_dll=%d controls=%d mirrors=%d "
+           "edit=%d tip=%d fonts=%d modules=%lu gdi_objects=%lu user_objects=%lu private_kb=%lu ws_kb=%lu "
+           "t_main_ms=%.2f t_proc_ms=%.2f\n",
+           stage, g_lazy, g_realized, g_gdip_state > 0, GetModuleHandleW(L"gdiplus.dll") != NULL, nctl, nmir,
+           g_edit != NULL, g_tip != NULL, nfont, (unsigned long)(need / sizeof(HMODULE)),
+           (unsigned long)GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS),
+           (unsigned long)GetGuiResources(GetCurrentProcess(), GR_USEROBJECTS),
+           (unsigned long)(pm.PrivateUsage / 1024), (unsigned long)(pm.WorkingSetSize / 1024), t_main, t_proc);
+    fflush(stdout);
+}
+
+/* --tree out.txt (H5, with --shot): the window's children in z- (reading)
+ * order as the Win32 UI Automation proxy finds them - class, id, text,
+ * visible, enabled, rectangle, window region - and the focused child: a lazy
+ * build must give the same tree as one made in WM_CREATE. UTF-8. */
+static int child_tree(const char *out) {
+    FILE *f = fopen(out, "wb");
+    HWND c, fh = GetFocus();
+    char a[600];
+    if (!f) return 0;
+    for (c = GetWindow(g_wnd, GW_CHILD); c; c = GetWindow(c, GW_HWNDNEXT)) {
+        wchar_t cls[64], t[300];
+        RECT r;
+        HRGN rg = CreateRectRgn(0, 0, 0, 0);
+        int rt = rg ? GetWindowRgn(c, rg) : ERROR;
+        if (rg) DeleteObject(rg);
+        if (!GetClassNameW(c, cls, 64)) cls[0] = 0;
+        t[0] = 0;
+        GetWindowTextW(c, t, 300);
+        GetWindowRect(c, &r);
+        MapWindowPoints(NULL, g_wnd, (POINT *)&r, 2);
+        fprintf(f, "%-8ls id=%-4d vis=%d en=%d rect=%ld,%ld,%ld,%ld rgn=%d%s text='%s'\n", cls, GetDlgCtrlID(c),
+                IsWindowVisible(c) != 0, IsWindowEnabled(c) != 0, r.left, r.top, r.right, r.bottom, rt,
+                c == fh ? " FOCUS" : "", u8(t, a, 600));
+    }
+    return fclose(f) == 0;
+}
+
+/* --lazy (H5): ui_init has left the content out, as a --tray start does. The
+ * mock controller now publishes as the real one would before anybody opens
+ * the window: its first state (preview_fill "starting", set by the caller
+ * before ui_init), a refresh, the scenario's state (a state change), a
+ * refresh, the theme the scenario asks for (a theme broadcast) and the page
+ * (a page request). The caller then builds the content as the first show
+ * does (ui_realize): the picture must be the one the window shows when it
+ * existed all along. */
+static void preview_lazy(const char *scenario, int page, int theme, int report) {
+    if (report) realize_report("tray");
+    ui_refresh();
+    pump();
+    EnterCriticalSection(&g_lock);
+    preview_fill(scenario);
+    g_ui.cmd_done = g_pv_ticket;
+    LeaveCriticalSection(&g_lock);
+    ui_refresh();
+    pump();
+    if (g_force_theme != theme) {
+        g_force_theme = theme;
+        SendMessageW(g_wnd, WM_SETTINGCHANGE, 0, (LPARAM)L"ImmersiveColorSet");
+    }
+    show_page(page);
+    pump();
+    if (report) realize_report("fed");
+}
+
 /* Exit codes: 0 ok, 2 bad arguments/scenario (--layout-report: findings), 3 window failed, 4 capture failed. */
 int ui_preview_main(int argc, char **argv) {
     const char *scenario, *shot = NULL, *churn_out = NULL, *sim_dpi = NULL, *sim_focus = NULL;
     const char *sim_keys = NULL, *sim_keys_out = NULL, *sim_pend = NULL, *sim_hc = NULL, *sim_menu = NULL, *sim_paygate = NULL;
     const char *sim_motion = NULL, *sim_tray = NULL;
     int page = PG_HOME, churn = 0, churn_hidden = 0, hc_arg = 0, unthemed = 0, report = 0;
-    int theme = 1, layout_report = 0, from_page = -1, from_theme = -1;
+    int theme = 1, layout_report = 0, from_page = -1, from_theme = -1, lazy = 0, realize_rep = 0;
     float from_scale = 0.0f;
     char from[64] = "";
-    const char *race = NULL;
+    const char *race = NULL, *tree = NULL;
     const char *theme_name = "dark";
     MSG m;
 
+    QueryPerformanceCounter(&g_pv_t0);
     if (argc < 3 || argv[2][0] == '-') return 2;
     scenario = argv[2];
     for (int i = 3; i < argc; i++) {
@@ -8808,6 +9004,12 @@ int ui_preview_main(int argc, char **argv) {
             race = argv[++i];
         } else if (!strcmp(argv[i], "--layout-report")) {
             layout_report = 1;
+        } else if (!strcmp(argv[i], "--lazy")) {
+            lazy = 1;                   /* H5: built on first show, after the mock state was fed */
+        } else if (!strcmp(argv[i], "--realize-report")) {
+            realize_rep = 1;
+        } else if (!strcmp(argv[i], "--tree") && i + 1 < argc) {
+            tree = argv[++i];
         } else if (!strcmp(argv[i], "--scroll") && i + 1 < argc) {
             const char *v = argv[++i];
             if (!strcmp(v, "end")) {
@@ -8833,6 +9035,9 @@ int ui_preview_main(int argc, char **argv) {
         }
     }
     if ((from[0] || race) && !shot) return 2;   /* --from / --race only make sense for a shot */
+    if (lazy && from[0]) return 2;              /* --from has its own order of events */
+    if (realize_rep && (shot || layout_report)) return 2;
+    if (tree && (!shot || race || report)) return 2;   /* the plain shot path only */
     g_ui_preview = 1;
     g_preview_shot = shot != NULL || sim_hc != NULL || layout_report;
     if (!sim_hc) g_force_hc = hc_arg;
@@ -8872,6 +9077,13 @@ int ui_preview_main(int argc, char **argv) {
         UpdateWindow(g_wnd);
         return preview_capture(g_wnd, shot) ? 0 : 4;
     }
+    if (lazy) {
+        /* H5: the controller's first state and the other theme until the
+         * window is fed (preview_lazy) */
+        preview_fill("starting");
+        if (theme) g_force_theme = theme == 1 ? 2 : 1;
+        g_lazy = 1;
+    }
     g_ui.cmd_done = g_pv_ticket;   /* nothing finished yet */
     if (unthemed) {
         /* visual styles off for this process only (Windows 7 Classic / High
@@ -8882,8 +9094,28 @@ int ui_preview_main(int argc, char **argv) {
         if (!f) return 2;
         f(0);
     }
+    if (realize_rep) {
+        HANDLE out = GetStdHandle(STD_OUTPUT_HANDLE);
+        if ((out == NULL || out == INVALID_HANDLE_VALUE) && AttachConsole(ATTACH_PARENT_PROCESS))
+            freopen("CONOUT$", "w", stdout);
+    }
     if (!ui_init(GetModuleHandleW(NULL))) return 3;
-    show_page(page);
+    if (lazy) {
+        preview_lazy(scenario, page, theme, realize_rep);
+        if (sim_tray) {
+            /* the tray's menu and tooltip without the content; exit 5 if
+             * anything on the tray's path built it */
+            int r = preview_sim_tray(sim_tray);
+            return r ? r : g_realized ? 5 : 0;
+        }
+        if (!ui_realize()) return 3;
+    } else {
+        show_page(page);
+    }
+    if (realize_rep) {                  /* the content exists (built now or in WM_CREATE): its cost */
+        realize_report("realized");
+        return 0;
+    }
     if (layout_report) {
         HANDLE out = GetStdHandle(STD_OUTPUT_HANDLE);
         int found;
@@ -8957,7 +9189,8 @@ int ui_preview_main(int argc, char **argv) {
         update_controls();
         pv_scroll_apply();
         UpdateWindow(g_wnd);
-        return preview_capture(g_wnd, shot) ? 0 : 4;
+        if (!preview_capture(g_wnd, shot)) return 4;
+        return !tree || child_tree(tree) ? 0 : 4;
     }
     SetTimer(g_wnd, TIMER_PV, 100, NULL);   /* the mock controller */
     ui_show();
