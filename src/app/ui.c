@@ -8846,7 +8846,9 @@ static void realize_report(const char *stage) {
     typedef BOOL (WINAPI *enum_fn)(HANDLE, HMODULE *, DWORD, LPDWORD);
     typedef BOOL (WINAPI *mem_fn)(HANDLE, PROCESS_MEMORY_COUNTERS_EX *, DWORD);
     typedef void (WINAPI *ft_fn)(LPFILETIME);
-    HMODULE k = GetModuleHandleW(L"kernel32.dll");
+    typedef DWORD (WINAPI *gui_fn)(HANDLE, DWORD);
+    HMODULE k = GetModuleHandleW(L"kernel32.dll"), u = GetModuleHandleW(L"user32.dll");
+    gui_fn gr = u ? (gui_fn)(void *)GetProcAddress(u, "GetGuiResources") : NULL;   /* (the exe's imports unchanged) */
     enum_fn em = k ? (enum_fn)(void *)GetProcAddress(k, "K32EnumProcessModules") : NULL;
     mem_fn mi = k ? (mem_fn)(void *)GetProcAddress(k, "K32GetProcessMemoryInfo") : NULL;
     ft_fn precise = k ? (ft_fn)(void *)GetProcAddress(k, "GetSystemTimePreciseAsFileTime") : NULL;
@@ -8881,8 +8883,8 @@ static void realize_report(const char *stage) {
            "t_main_ms=%.2f t_proc_ms=%.2f\n",
            stage, g_lazy, g_realized, g_gdip_state > 0, GetModuleHandleW(L"gdiplus.dll") != NULL, nctl, nmir,
            g_edit != NULL, g_tip != NULL, nfont, (unsigned long)(need / sizeof(HMODULE)),
-           (unsigned long)GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS),
-           (unsigned long)GetGuiResources(GetCurrentProcess(), GR_USEROBJECTS),
+           (unsigned long)(gr ? gr(GetCurrentProcess(), GR_GDIOBJECTS) : 0),
+           (unsigned long)(gr ? gr(GetCurrentProcess(), GR_USEROBJECTS) : 0),
            (unsigned long)(pm.PrivateUsage / 1024), (unsigned long)(pm.WorkingSetSize / 1024), t_main, t_proc);
     fflush(stdout);
 }
@@ -8896,7 +8898,8 @@ static int child_tree(const char *out) {
     HWND c, fh = GetFocus();
     char a[600];
     if (!f) return 0;
-    for (c = GetWindow(g_wnd, GW_CHILD); c; c = GetWindow(c, GW_HWNDNEXT)) {
+    /* direct children in z-order (FindWindowExW: already imported) */
+    for (c = FindWindowExW(g_wnd, NULL, NULL, NULL); c; c = FindWindowExW(g_wnd, c, NULL, NULL)) {
         wchar_t cls[64], t[300];
         RECT r;
         HRGN rg = CreateRectRgn(0, 0, 0, 0);
