@@ -13,9 +13,10 @@ KULLANIM
    arar. Açılan site sizin sitelerinize eklenir (ini: Sites=); sizin
    siteleriniz denenir ve gösterilir, ama bir yöntemin çalışıp
    çalışmadığına yalnızca yerleşik test siteleri karar verir.
+   (3.0.0'da Site kontrolü ayrı bir sayfadır; aşağıda "3.0.0'DA NE YENİ".)
 4) Banka ve ödeme sitelerinin (3D Secure dahil) trafiğine dokunulmaz
    ("Ödeme koruması", varsayılan olarak açık).
-5) Pencerenin sayfaları:
+5) Pencerenin sayfaları (yayımlanmış 2.1.0; 3.0.0 için aşağıya bakın):
    - Durum      : Koruma durumu, ağ ve hız; Duraklat / Devam et
    - Ayrıntılar : Kullanılan yöntem ve DNS, test siteleri, site kontrolü,
                   "Otomatik" / "Elle" düğmesi (yöntemi elle seçmek) ve
@@ -51,6 +52,51 @@ KULLANIM
    denenmedi.
 7) TurkishDPI zaten çalışırken TurkishDPI.exe'yi yeniden başlatırsanız
    çalışan pencere öne gelir.
+
+3.0.0'DA NE YENİ (henüz yayımlanmadı)
+  3.0.0 geliştirme dalındadır; yayımlanmadı, sürüm numarası hâlâ 2.1.0'dır.
+  Hiçbir parçası gerçek uygulama olarak, yönetici izniyle denenmedi
+  (yalnızca birim testleri ve sahte verili deneme penceresi).
+- Yeni pencere: sekme yoktur. Ana ekranda durum, o anda yapılabilecek bir
+  ya da iki düğme, varsa bir bildirim; altta "Duraklat"/"Devam et" ve
+  "Ayrıntılar", sağ üstte "Ayarlar". Diğer sayfalar üstüne açılır, "Geri"
+  ile kapanır.
+- Ayrıntılar: kaydırılan tek sayfa; bildirimler, Yöntem satırındaki
+  düğmeyle yöntemi elle seçme ("Otomatik (önerilen)" ya da bir yöntem),
+  DNS, "Yeniden tara", siteler, "Site kontrolü" ve altta "Günlüğü aç".
+- Site kontrolü: kendi sayfası (Ctrl+K ya da tepsi menüsü de açar). Sonuç
+  tek kartta görünür. Süren arama "İptal", Esc ya da geri ile durur; o
+  zaman önceki durum geri konur ve aramadan hiçbir şey kaydedilmez.
+- Ayarlar: Sitelerim, "Banka sitelerine dokunma", "Windows açılışında
+  başlat", "Otomatik güncelle", Tanı raporu, Antivirüs yardımı, sürüm
+  satırı ("Denetle" / "Güncelle" / "Şimdi kur" / "Yeniden dene"),
+  "Kaldır…" ve "Çıkış". Kalkanlar: "Otomatik yöntem seçimi" (Ayrıntılar'a
+  taşındı), "Günlüğü aç" (Ayrıntılar'a taşındı), "Gelişmiş ayarlar" ve
+  "GitHub sayfası". Pencerede ini dosyasını açan düğme yoktur; dosyayı
+  yönetici olarak açtığınız bir düzenleyiciyle elle açın.
+- Sitelerim: eklediğiniz siteler ve "Site ekle…". Satırdaki çöp kutusu
+  düğmesi siteyi tek tıkla, onay sormadan kaldırır; bitene kadar satır
+  soluk kalır ve "kaldırılıyor…" der. Yeri yeni değişen bir satırın düğmesi
+  bir çift tıklama süresi boyunca tıklamayı yok sayar. Yerleşik test
+  siteleri burada görünmez.
+- "Kaldır…": önce neyin silineceğini ve indirdiğiniz klasörün kalacağını
+  gösteren bir onay sayfası açılır; odak "Vazgeç"tedir. "Kaldır" düğmesi
+  sayfa tam açıldıktan kısa süre sonra çalışır (o zamana kadar soluktur).
+  Başka onay kutusu çıkmaz.
+- Tepsi menüsü: "Aç", "Duraklat" ve "1 saat duraklat" (ya da "Devam et"),
+  "Bir siteyi kontrol et…", "Çıkış"; süreli duraklatmada devam saati soluk
+  bir satırda yazar. "Yeniden tara" ve "Güncellemeleri denetle" menüden
+  kalktı. Simge ipucu: "TurkishDPI · durum · ağ".
+- Açık tema: Windows açık moddaysa pencere de açık renklidir; yüksek
+  karşıtlık her zaman önceliklidir.
+- Klavye: Tab, Boşluk, Enter; Esc, Alt+Sol ok ve (açılan sayfalarda,
+  site alanı dışında) Geri tuşu bir önceki sayfaya döner; ana ekranda Esc
+  bir şey yapmaz (pencere kapatma düğmesiyle tepsiye kapanır); Ctrl+K Site
+  kontrolü, Ctrl+, Ayarlar; Ayrıntılar'da F5 yeniden tarar.
+- Tanı raporunda "Sayaçlar" bölümü: paket, https, http, dns kaba aralık
+  olarak; motorun ilk sayaç satırı gelene kadar "bilinmiyor".
+- Ekran okuyucu metinleri yalnızca deneme penceresi ve birim testleriyle
+  denetlendi; Ekran Okuyucusu/NVDA ile denenmedi.
 
 2.2.0'DA NE YENİ
 - Okul ve iş yeri ağları: bazı ağlar her güvenli bağlantıyı kendisi
@@ -182,7 +228,8 @@ GÜNCELLEME OLMAZSA
   AutoUpdate=0).
 
 ELLE KALDIRMA
-  En kolay yol Ayarlar > "Kaldır ve temizle…" düğmesidir. Program
+  En kolay yol Ayarlar > "Kaldır ve temizle…" düğmesidir (3.0.0'da:
+  Ayarlar > "Kaldır…", sonra onay sayfasında "Kaldır"). Program
   açılmıyorsa, yönetici olarak açtığınız KOMUT İSTEMİ'nde (cmd; PowerShell
   değil - Windows 11'de Terminal PowerShell açarsa önce "cmd" yazın):
     taskkill /F /T /IM TurkishDPI.exe
@@ -209,7 +256,8 @@ KENDİ KENDİNE TEST VE GÜNLÜK
   kapanır. Son "SELFTEST" satırı PASS ya da CHECK olur (ödeme koruması
   kapalıysa hep CHECK).
   Günlük: C:\ProgramData\TurkishDPI\TurkishDPI.log
-  (Ayarlar > "Günlüğü aç"; 1 MB'ı geçince eskisi TurkishDPI.log.old olur.)
+  (Ayarlar > "Günlüğü aç", 3.0.0'da Ayrıntılar > "Günlüğü aç"; 1 MB'ı
+  geçince eskisi TurkishDPI.log.old olur.)
 
 UYUMLULUK
 - Windows 7 SP1, 8.1, 10 ve 11 (64 ve 32 bit). Windows 7'de sürücü imzası
@@ -227,7 +275,8 @@ AYARLAR DOSYASI
   (virgülle ayrılmış site adları; Targets ile Sites birlikte en çok 8;
   yorumu satır sonuna değil ayrı satıra, ; ile yazın). Bir siteyi
   listenizden çıkarmak için programı kapatıp adı Sites'tan (varsa
-  Targets'tan da) silin.
+  Targets'tan da) silin; 3.0.0'da Ayarlar > Sitelerim'deki çöp kutusu
+  düğmesi de kaldırır.
   [net_...] bölümleri programın öğrendikleridir; elle düzenlemeyin
   (mo=1: bu ağda "Yine de çalıştır" seçildi).
   Ayrıntı: README.md.

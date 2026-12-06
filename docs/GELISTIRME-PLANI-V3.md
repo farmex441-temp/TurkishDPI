@@ -328,15 +328,20 @@ Kabul etmediklerim:
 
 Eleştirmenlerin bakmadıkları (kendi beyanları): hiçbir şey derlenmedi ve çalıştırılmadı; uygulama ile motor arasındaki borunun erişim listesi; ServerHello süzgeç kuralının doğruluğu; Güvenli İnternet'in adresleri; `smart.c` sıralama ayrıntıları; ekran görüntülerinin çoğu.
 
-## 10. Durum (2026-12-06)
+## 10. Durum (2026-12-07)
 
-v2.2.0'ın bütün kod paketleri `dev/v3` dalında birleşti: dalga 1'den K1, K2, K3, N1, S3 ve UF (yalnızca tasarım: `tokens.json`, `V3-SPEC.md`, Figma dosyası; arayüzün kendisi v3.0.0'da), dalga 2'den P1 ve F1. Her paketi bir ajan yazdı, başka bir ajan bağımsız olarak inceledi; bulunan hatalar birleştirmeden önce düzeltildi. Belgeler (CLAUDE.md, README, BENIOKU) bu duruma göre güncellendi.
+Hiçbir sürüm yayımlanmadı ve sürüm numarası değişmedi: `version.h` hâlâ 2.1.0.
 
-Doğrulanan: 31 birim testi yerel llvm-mingw (clang) derlemesinde x64 ve x86'da geçiyor; iki exe uyarısız derleniyor; saf parçalar incelemecilerce rastgele girdilerle sınandı; yeni durumların ve tanı raporu penceresinin önizleme görüntülerine bakıldı; `tests/probe_test.c` geliştiricinin hattında yönetici izni olmadan üç kontrol sitesi için `open` kararı verdi.
+**v2.2.0** (`dev/v3`, taslak PR 7): dalga 1'den K1, K2, K3, N1, S3 ve UF (yalnızca tasarım), dalga 2'den P1 ve F1 birleşti. Her paketi bir ajan yazdı, başka bir ajan bağımsız olarak inceledi; bulunan hatalar birleştirmeden önce düzeltildi. CI'ın ilk koşusunun bulduğu hatalar düzeltildi; PR 7'nin CI'ı yeşil. Yönetici izinli uçtan uca testler (gerçek açılış, H1'in ölçümü, gerçek bir okul/kurum ağı ya da giriş sayfası olan bir ağ, yarıda kalan bir güncelleme) yapılmadı: sahibini bekliyor.
 
-Kalanlar:
-- Yönetici izinli uçtan uca testler (gerçek açılış, H1'in ölçümü, gerçek bir okul/kurum ağı ya da giriş sayfası olan bir ağ, yarıda kalan bir güncelleme). Hiçbiri yapılmadı.
-- CI: dal henüz gönderilmedi; GCC ve MSVC derlemesi hiç çalışmadı. `netgate_test` ve `evline_test` Linux sanitizer işinin listesine eklenmeli.
-- Sürüm kararı (sürüm numarası, sürüm notları, yayın): senin onayını bekliyor. `version.h` hâlâ 2.1.0.
+**v3.0.0** (`dev/v30`, taslak PR 8): yeni arayüzün paketleri U3a (tasarım belirteçleri, hareket), A3 (süreli duraklatma ve site kaldırma için denetleyici kancaları), U3b (ana ekran, sayfa geçişleri), U3c (kaydırılan Ayrıntılar sayfası), U3d (Ayarlar, Sitelerim, kaldırma onay sayfası, sürüm satırı) ve U3e (Site kontrolü sayfası, tepsi menüsü ve "1 saat duraklat") birleşti; her biri ayrı bir ajanca incelendi ve düzeltildi. Birim testleri 36'ya çıktı. Yalnızca birim testleri ve sahte verili önizleme penceresi (`--ui-preview`) ile denetlendi; gerçek uygulama olarak, yönetici izniyle ya da bir ekran okuyucuyla denenmedi. Belgeler (CLAUDE.md, README, BENIOKU) 3.0.0 için "henüz yayımlanmadı" diye işaretlenmiş metinlerle güncellendi.
 
-Bölüm 6'nın geri kalanı (v3.0.0, v3.1.0) değişmedi.
+Sürmekte olanlar:
+- **L2** (tanının kararlara bağlanması, açılamayan test siteleri, "Doğrulanamıyor" durumu): incelendi, birleştiriliyor.
+- **D1** eleştiriden sonra yalnızca ölçüme indirildi (M1, üzerinde çalışılıyor); bkz. `docs/design/D1-SIFRELI-DNS.md` bölüm 0.
+
+Açık kalanlar:
+- **H5**.
+- **H2**: ölçümü bekliyor.
+- **C1**: 2.2.0'ın gerçek hatta çalışmasını bekliyor.
+- Sürüm kararları (2.2.0 ve 3.0.0 için sürüm numarası, sürüm notları, yayın): sahibinin onayını bekliyor.
