@@ -1099,6 +1099,180 @@ static void test_large(void) {
                 }
 }
 
+/* ---------- 12. 2.2.0 engine fixes ---------- */
+/* B2: an IPv4 UDP fragment never enters the DNS path (nor gets voice
+ * decoys): the first fragment of a large DNS answer from :53 or from the
+ * clean resolver's port is passed unchanged, as is a later fragment whose
+ * bytes look like ports. A first fragment of a QUIC Initial is still
+ * dropped (the datagram cannot be reassembled without it: the same as
+ * dropping the Initial). IPv6 fragments (a Fragment extension header) are
+ * not parsed at all: passed. */
+static void test_udp_fragments(void) {
+    static uint8_t pay[1452], copy[4096];
+    decide_result r;
+    spec s;
+    int len;
+    for (int i = 0; i < (int)sizeof(pay); i++) pay[i] = (uint8_t)(i * 13 + 1);
+    pay[2] = 0x81; pay[3] = 0x80;                                     /* a DNS answer's flags */
+    for (int port = 0; port <= 1; port++) {
+        memset(&s, 0, sizeof(s));
+        s.proto = 17; s.out = 0; s.sport = port ? 1253 : 53; s.dport = 50000; s.ttl = 60;
+        s.mf = 1;                                                     /* first fragment: MF, offset 0 */
+        preset0();
+        len = mk(&s, pay, (int)sizeof(pay));                          /* 1480 bytes */
+        wr16(pkt + 24, 2000);                                         /* UDP length: the whole datagram */
+        memcpy(copy, pkt, (size_t)len);
+        CHECK(run(0, 0, len, 1000, &r) == DECIDE_PASS && !memcmp(copy, pkt, (size_t)len));
+        /* the same answer unfragmented: still DNS */
+        s.mf = 0;
+        len = mk(&s, pay, 100);
+        CHECK(run(0, 0, len, 1000, &r) == DECIDE_DNS_IN);
+    }
+    /* a later fragment (offset 1480) whose first bytes read as port 53 */
+    {
+        memset(&s, 0, sizeof(s));
+        s.proto = 17; s.out = 0; s.sport = 53; s.dport = 50000; s.ttl = 60;
+        preset0();
+        len = mk(&s, pay, 520);
+        wr16(pkt + 6, 185);
+        memcpy(copy, pkt, (size_t)len);
+        CHECK(run(0, 0, len, 1000, &r) == DECIDE_PASS && !memcmp(copy, pkt, (size_t)len));
+        s.out = 1; s.sport = 50000; s.dport = 53;                      /* outbound, a question's tail */
+        len = mk(&s, pay, 520);
+        wr16(pkt + 6, 0x2000 | 185);
+        CHECK(run(0, 1, len, 1000, &r) == DECIDE_PASS);
+    }
+    /* outbound first fragment to :53: not a DNS question for dns.c */
+    {
+        memset(&s, 0, sizeof(s));
+        s.proto = 17; s.out = 1; s.sport = 50000; s.dport = 53; s.ttl = 128; s.mf = 1;
+        preset0();
+        len = mk(&s, pay, 600);
+        CHECK(run(0, 1, len, 1000, &r) == DECIDE_PASS);
+    }
+    /* QUIC: the first fragment of an Initial is dropped as before; a later
+     * fragment never */
+    {
+        uint8_t q[1200] = { 0xc3, 0, 0, 0, 1, 8 };
+        memset(&s, 0, sizeof(s));
+        s.proto = 17; s.out = 1; s.sport = 50000; s.dport = 443; s.ttl = 128; s.mf = 1;
+        preset0();
+        len = mk(&s, q, 1000);
+        CHECK(run(0, 1, len, 1000, &r) == DECIDE_DROP);
+        len = mk(&s, q, 200);
+        wr16(pkt + 6, 0x2000 | 126);
+        CHECK(run(0, 1, len, 1000, &r) == DECIDE_PASS);
+    }
+    /* Discord voice decoys never for a fragment */
+    {
+        uint8_t disc[74] = { 0, 1, 0, 70 };
+        memset(&s, 0, sizeof(s));
+        s.proto = 17; s.out = 1; s.sport = 50000; s.dport = 50003; s.ttl = 128; s.mf = 1;
+        preset0();
+        ctx.cfg.udp_fake = 1;
+        len = mk(&s, disc, 74);
+        out.n = 0;
+        CHECK(run(0, 1, len, 1000, &r) == DECIDE_PASS && out.n == 0);
+        s.mf = 0;                                                     /* the whole datagram: decoys */
+        len = mk(&s, disc, 74);
+        CHECK(run(0, 1, len, 1000, &r) == DECIDE_SEND && out.n > 0);
+    }
+    /* IPv6: a DNS answer behind a Fragment header (next header 44) */
+    {
+        memset(&s, 0, sizeof(s));
+        s.v6 = 1; s.proto = 17; s.out = 0; s.sport = 53; s.dport = 50000; s.ttl = 60;
+        preset0();
+        len = mk(&s, pay, 600);
+        pkt[6] = 44;
+        memcpy(copy, pkt, (size_t)len);
+        CHECK(run(1, 0, len, 1000, &r) == DECIDE_PASS && !memcmp(copy, pkt, (size_t)len));
+    }
+}
+
+/* B3: with the TLS record split (presets 4 and 9) the client's own alert
+ * right after a ClientHello that carried a decoy switches decoys off for the
+ * server, as without it; the alert segment is still translated. */
+static void test_tlsrec_hurt(void) {
+    uint8_t pay[300];
+    for (int tlsrec = 0; tlsrec <= 1; tlsrec++) {
+        decide_result r;
+        spec sa = in_spec(0, 0x12), s = out_spec(0);
+        int len, v;
+        setup(0, RAW_SPLIT_ON, RAW_DESYNC_FAKE, 0, 1, 4, tlsrec);
+        sa.ttl = 50;
+        len = mk(&sa, NULL, 0);
+        run(0, 0, len, 1000, &r);
+        hello(pay, 300, "discord.com");
+        len = mk(&s, pay, 300);
+        CHECK(run(0, 1, len, 1100, &r) == DECIDE_SEND && out.fake[0]);
+        CHECK(!rawscope_nodecoy(REM4, 4, 1150));
+        s.seq += 300;                                                   /* right after the ClientHello */
+        len = mk(&s, ALERT, 7);
+        v = run(0, 1, len, 1200, &r);
+        if (tlsrec) CHECK(v == DECIDE_REWRITE && rd32(pkt + 24) == s.seq + TCPDPI_TLSREC_GROWTH);
+        else CHECK(v == DECIDE_PASS);
+        if (!rawscope_nodecoy(REM4, 4, 1300)) printf("  tlsrec %d: the client's alert did not switch decoys off\n", tlsrec);
+        CHECK(rawscope_nodecoy(REM4, 4, 1300));
+    }
+}
+
+/* The "Reset distance" note: a dropped forged reset reports its sender's
+ * estimated distance and, when the hop table has it, the server's; only new
+ * pairs, at most DECIDE_RST_NOTES per context. */
+static void test_rst_note(void) {
+    CHECK(decide_hops_guess(0) == -1);
+    CHECK(decide_hops_guess(1) == 63 && decide_hops_guess(60) == 4 && decide_hops_guess(64) == 0);
+    CHECK(decide_hops_guess(65) == 63 && decide_hops_guess(120) == 8 && decide_hops_guess(128) == 0);
+    CHECK(decide_hops_guess(129) == 126 && decide_hops_guess(250) == 5 && decide_hops_guess(255) == 0);
+    for (int v6 = 0; v6 <= 1; v6++) {
+        const uint8_t *rem = v6 ? REM6 : REM4;
+        int alen = v6 ? 16 : 4, len;
+        decide_result r;
+        spec f = in_spec(v6, 0x04);
+        f.ipid = 3; f.df = 0; f.flow = 0;
+        /* preset 0: no SYN-ACK is diverted, the server's distance is unknown */
+        preset0();
+        rawscope_touch(rem, alen, 1000);
+        f.ttl = 60;
+        len = mk(&f, NULL, 0);
+        CHECK(run(v6, 0, len, 1000, &r) == DECIDE_DROP && r.rst_note && r.rst_blocker_hops == 4 &&
+              r.rst_server_hops == -1);
+        len = mk(&f, NULL, 0);
+        CHECK(run(v6, 0, len, 1001, &r) == DECIDE_DROP && !r.rst_note);          /* the same pair again */
+        /* a reset that passes (untouched server, real reset) never notes */
+        {
+            spec g = in_spec(v6, 0x14);
+            g.ttl = 61;
+            len = mk(&g, NULL, 0);
+            CHECK(run(v6, 0, len, 1002, &r) == DECIDE_PASS && !r.rst_note);
+        }
+        for (int ttl = 59, n = 1; ttl >= 50; ttl--, n++) {
+            f.ttl = ttl;
+            len = mk(&f, NULL, 0);
+            CHECK(run(v6, 0, len, 1003, &r) == DECIDE_DROP);
+            CHECK(r.rst_note == (n < DECIDE_RST_NOTES));
+            if (r.rst_note) CHECK(r.rst_blocker_hops == 64 - ttl);
+        }
+        /* the server's distance from its SYN-ACK (--autottl with decoys) */
+        setup(0, RAW_SPLIT_DISORDER, RAW_DESYNC_FAKE, 2, 1, 4, 0);
+        {
+            spec sa = in_spec(v6, 0x12);
+            sa.ttl = 50;                                                 /* 14 hops */
+            len = mk(&sa, NULL, 0);
+            run(v6, 0, len, 1000, &r);
+        }
+        rawscope_touch(rem, alen, 1000);
+        f.ttl = 61;
+        len = mk(&f, NULL, 0);
+        CHECK(run(v6, 0, len, 1100, &r) == DECIDE_DROP && r.rst_note && r.rst_blocker_hops == 3 &&
+              r.rst_server_hops == 14);
+        /* hop limit 0 cannot be estimated, but is still a new pair */
+        f.ttl = 0;
+        len = mk(&f, NULL, 0);
+        CHECK(run(v6, 0, len, 1101, &r) == DECIDE_DROP && r.rst_note && r.rst_blocker_hops == -1);
+    }
+}
+
 int main(void) {
     test_compose_wiring();
     test_resets();
@@ -1112,6 +1286,9 @@ int main(void) {
     test_guards();
     test_large();
     test_untouched();
+    test_udp_fragments();
+    test_tlsrec_hurt();
+    test_rst_note();
     if (fails) { printf("%d of %d checks FAILED\n", fails, checks); return 1; }
     printf("decide_test: all %d checks passed\n", checks);
     return 0;
