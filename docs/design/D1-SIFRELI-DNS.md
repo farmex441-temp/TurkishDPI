@@ -206,6 +206,14 @@ All of the following must hold:
   a network change is pending, the result is discarded: no ini write, no EV line, one log line.
 - `--selftest` makes no DoH contact and writes nothing M1-related to the ini (no `du`, `dd`,
   `dm`, `dt`); `udp_clean_ok` is kept in memory only.
+- Re-check (2026-12-07): once the requests have started, `dm` is always written - a cancelled
+  contact (a command came) or a discarded one (network changed) stores no result (`dd`/`dt`
+  untouched) but `dm = now - 23 h` (`dohm_retry_stamp`), so it is not repeated within the hour:
+  a cancel after the TLS handshake may already have sent the query. The pending flag is not
+  re-armed; the next scan marks it again. A contact does not start while a start (`g_start_due`)
+  or a network change is pending. Every failure before `WinHttpSendRequest` (WinHttpOpen,
+  Connect, OpenRequest, an option) is `local`. Wording for users: "ağ başına günde bir kez;
+  zaman aşımında ya da yarıda kesilirse bir saat sonra yeniden denenir".
 
 ### 4.3 What is sent, exactly
 

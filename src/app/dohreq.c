@@ -54,15 +54,21 @@ typedef struct {
 } dctx_t;
 
 static volatile LONG g_live;
-static volatile LONG g_fail_secflags;   /* tests: the security-flags option fails */
 
 long dohreq_test_live(void) {
     return (long)g_live;
 }
 
+#ifdef DOHREQ_TEST_HOOKS
+static volatile LONG g_fail_secflags;   /* tests: the security-flags option fails */
+
 void dohreq_test_fail_secflags(int on) {
     InterlockedExchange(&g_fail_secflags, on ? 1 : 0);
 }
+#define FAIL_SECFLAGS() (g_fail_secflags != 0)
+#else
+#define FAIL_SECFLAGS() 0
+#endif
 
 static LONGLONG stamp_get(volatile LONGLONG *p) {
     return InterlockedCompareExchange64(p, 0, 0);
@@ -246,7 +252,7 @@ static dohm_why_t why_of_err(unsigned long err, unsigned long secflags) {
 static void post_until(const dohreq_ep_t *ep, LONGLONG deadline, dohreq_result_t *out) {
     static const wchar_t HDRS[] = L"Content-Type: application/dns-message\r\nAccept: application/dns-message\r\n";
     unsigned char q[512];
-    int qlen, res = -1, ok = 0, got = 0;
+    int qlen, res = -1, ok = 0, got = 0, local = 0;
     LONGLONG t0 = qpc_now();
     HINTERNET s = NULL, cn = NULL, r = NULL;
     dctx_t *ctx;
@@ -272,6 +278,9 @@ static void post_until(const dohreq_ep_t *ep, LONGLONG deadline, dohreq_result_t
     /* the probes' generic agent: nothing names TurkishDPI */
     s = WinHttpOpen(L"Mozilla/5.0 (Windows NT 10.0; Win64; x64)", WINHTTP_ACCESS_TYPE_NO_PROXY,
                     WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, WINHTTP_FLAG_ASYNC);
+    /* every failure before WinHttpSendRequest is this computer's, not the
+     * network's (no traffic yet): why = local */
+    local = 1;
     if (!s) { err = GetLastError(); goto out; }
     sysdll_winhttp_tls(s);
     WinHttpSetTimeouts(s, (int)left, (int)left, (int)left, (int)left);
@@ -314,12 +323,13 @@ static void post_until(const dohreq_ep_t *ep, LONGLONG deadline, dohreq_result_t
         /* the host is an IP literal: WinHTTP's own name check cannot pass;
          * the name is checked in SENDING_REQUEST instead. Nothing else. */
         DWORD sec = SECURITY_FLAG_IGNORE_CERT_CN_INVALID;
-        if (g_fail_secflags || !WinHttpSetOption(r, WINHTTP_OPTION_SECURITY_FLAGS, &sec, sizeof(sec))) {
-            err = g_fail_secflags ? ERROR_INVALID_PARAMETER : GetLastError();
+        if (FAIL_SECFLAGS() || !WinHttpSetOption(r, WINHTTP_OPTION_SECURITY_FLAGS, &sec, sizeof(sec))) {
+            err = FAIL_SECFLAGS() ? ERROR_INVALID_PARAMETER : GetLastError();
             goto out;
         }
     }
     /* from here on the callback may close r (it lives in ctx->req) */
+    local = 0;
     if (!WinHttpSendRequest(r, HDRS, (DWORD)-1L, q, (DWORD)qlen, (DWORD)qlen, (DWORD_PTR)ctx)) {
         err = ctx->aborted ? (unsigned long)ctx->err : GetLastError();
         goto out;
@@ -396,7 +406,7 @@ out:
     } else {
         if (ctx->aborted) err = (unsigned long)ctx->err;
         out->err = err;
-        out->why = why_of_err(err, out->secflags);
+        out->why = local ? DOHM_LOCAL : why_of_err(err, out->secflags);
         /* a deadline that coincided with the cancel signal: cancelled */
         if (out->why == DOHM_TIMEOUT && probe_cancelled()) out->why = DOHM_CANCEL;
     }

@@ -92,14 +92,24 @@ int dohm_parse_time(const char *s, unsigned long long *out);
  * (What is stored is dohm_outcome's decision, which also handles time-outs.) */
 int dohm_fold(dohm_why_t cf, dohm_why_t gg);
 
-/* after a contact that only timed out, the next one comes this much later */
+/* after a contact that only timed out, or was cancelled or discarded once
+ * it had started, the next one comes this much later */
 #define DOHM_RETRY_S 3600ull
+
+/* The dm= value that makes the next contact due DOHM_RETRY_S after now_s:
+ * now_s - (DOHM_INTERVAL_S - DOHM_RETRY_S), 0 when now_s is smaller (a clock
+ * near 1601; dohm_due then treats it as long past). */
+unsigned long long dohm_retry_stamp(unsigned long long now_s);
 
 /*
  * What one finished contact stores (D1 4.6, revised after review 2026-12-07).
  * streak: consecutive contacts on this network that ended with neither
  * request OK and at least one time-out (ini dt=, 0 when missing).
- *  - either CANCEL: store nothing (store = 0);
+ *  - either CANCEL: no result (store = 0, dd / dt untouched), but dm is
+ *    still written as dohm_retry_stamp(now): the requests had started and
+ *    may have reached the operators, so the next try is an hour away, not
+ *    at once (the same for a result discarded after a network change: m1.c
+ *    writes dohm_retry_stamp itself);
  *  - either OK: doh YES, dm = now, streak 0;
  *  - neither OK, either LOCAL: doh UNKNOWN, dm = now (again in a day), streak
  *    unchanged (a local failure says nothing about the network);
@@ -108,13 +118,12 @@ int dohm_fold(dohm_why_t cf, dohm_why_t gg);
  *    hour, streak + 1; the second one in a row stores NO, dm = now, streak 0;
  *  - both failed definitely (connect, trust, name, date, http, size,
  *    malformed, forged): NO at once, dm = now, streak 0.
- * A negative or huge streak counts as 0 / 1. now_s below the retry offset
- * (a clock near 1601) stores 0, which dohm_due treats as long past.
+ * A negative or huge streak counts as 0 / 1.
  */
 typedef struct {
-    int store;                  /* 1 write dm/dd/dt, 0 nothing at all (cancelled) */
+    int store;                  /* 1 write dd/dt, 0 not (cancelled)                */
     int doh;                    /* the tri-state to store as dd                    */
-    unsigned long long dm_s;    /* the time to store as dm                         */
+    unsigned long long dm_s;    /* the time to store as dm - always written        */
     int streak;                 /* the new dt                                       */
 } dohm_outcome_t;
 void dohm_outcome(dohm_why_t cf, dohm_why_t gg, int streak, unsigned long long now_s, dohm_outcome_t *out);

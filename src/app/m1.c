@@ -131,17 +131,25 @@ int m1_doh_contact(const m1_in_t *in) {
     g.can_store = in->learn;
     if (!dohm_should_contact(&g)) return M1_SKIPPED;
 
+    /* From here on the requests have started and may have reached the
+     * operators: whatever happens, dm= is written, so a cancelled or
+     * discarded contact is tried again an hour later at the earliest, not at
+     * once (dohm_retry_stamp; dd= and dt= stay as they were). */
     if (dohreq_measure(DOHREQ_EP, 2, DOHM_DEADLINE_MS, r) != 0) {
-        log_line("dohm: interrupted, nothing stored");
+        ini_put_time(sec, L"dm", dohm_retry_stamp(now));
+        log_line("dohm: interrupted, no result stored, again in an hour");
         return M1_CANCEL;
     }
     if (in->same_net && !in->same_net(net)) {
-        log_line("dohm: the network changed during the measurement, result discarded");
+        /* the section of the network the contact started on */
+        ini_put_time(sec, L"dm", dohm_retry_stamp(now));
+        log_line("dohm: the network changed during the measurement, result discarded, again in an hour");
         return M1_DISCARD;
     }
     dohm_outcome(r[0].why, r[1].why, ini_small(sec, L"dt", 0, 9), now, &o);
     if (!o.store) {                             /* cancelled after all */
-        log_line("dohm: interrupted, nothing stored");
+        ini_put_time(sec, L"dm", o.dm_s);
+        log_line("dohm: interrupted, no result stored, again in an hour");
         return M1_CANCEL;
     }
     remember_doh(net, o.doh);

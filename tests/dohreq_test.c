@@ -362,7 +362,7 @@ static void test_early_failure_frees(void) {
     dohreq_test_fail_secflags(1);
     for (int i = 0; i < 20; i++) {
         dohreq_post(&ep, 1000, &r);
-        CHECK(r.why == DOHM_CONNECT && r.err == ERROR_INVALID_PARAMETER && !r.reached_send,
+        CHECK(r.why == DOHM_LOCAL && r.err == ERROR_INVALID_PARAMETER && !r.reached_send,
               "early failure: why %s err %lu", dohm_why_code(r.why), r.err);
     }
     dohreq_test_fail_secflags(0);

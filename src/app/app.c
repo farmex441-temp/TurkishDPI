@@ -3897,6 +3897,8 @@ static void dohm_deferred(void) {
         return;
     }
     if (g_paused || g_running_preset < 0 || !engine_alive()) return;   /* stays pending */
+    /* a start or a network change waits: the contact would be discarded */
+    if (g_start_due || network_change_pending()) return;               /* stays pending */
     g_dohm_due = 0;
     memset(&m, 0, sizeof(m));
     m.net = g_dohm_net;
@@ -3906,7 +3908,9 @@ static void dohm_deferred(void) {
     m.learn = ((unsigned)g_gate_allowed & NK_ALLOW_LEARN) != 0;
     m.engine = 1;
     m.same_net = dohm_same_net;
-    if (m1_doh_contact(&m) == M1_CANCEL) g_dohm_due = 1;   /* a command came: a later pass */
+    /* cancelled or discarded: not re-armed - dm= says "an hour from now", the
+     * next scan on this network marks it pending again */
+    (void)m1_doh_contact(&m);
 }
 
 static void deferred_run(void) {
@@ -4658,8 +4662,8 @@ static DWORD WINAPI controller(LPVOID unused) {
             if (g_quitting) return 0;
         }
         /* M1's DoH contact: after the other deferred work, on the same terms */
-        if (g_dohm_due && !g_deferred && !g_conflict_wait && !cmd_pending() && !network_change_pending() &&
-            !g_paused && g_running_preset >= 0 && engine_alive()) {
+        if (g_dohm_due && !g_deferred && !g_conflict_wait && !g_start_due && !cmd_pending() &&
+            !network_change_pending() && !g_paused && g_running_preset >= 0 && engine_alive()) {
             cancel_reset_if_idle();
             set_activity("dns check");
             dohm_deferred();

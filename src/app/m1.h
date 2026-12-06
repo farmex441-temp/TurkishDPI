@@ -16,7 +16,8 @@
  * Stored per network, [net_<id>] of the ini, only with NK_ALLOW_LEARN (like
  * bt=) and never by --selftest: du= udp_clean_ok, dd= doh_ok (tri-states
  * 0/1/2), dm= the time of the last DoH contact (seconds since 1601; an hour
- * later again after a time-out, dohm_outcome), dt= time-outs in a row (0/1).
+ * later again after a time-out, a cancel or a discarded result:
+ * dohm_retry_stamp), dt= time-outs in a row (0/1).
  * Log: one "EV type=dohm" line per stored DoH measurement (app.h). Nothing
  * else about the answers is kept.
  */
@@ -43,8 +44,8 @@ typedef struct {
 
 #define M1_DONE     1          /* contacts made, result stored, EV line written    */
 #define M1_SKIPPED  0          /* not made: not due, switched off, a gate          */
-#define M1_CANCEL  (-1)        /* the cancel signal: nothing stored, still pending */
-#define M1_DISCARD (-2)        /* the network changed meanwhile: nothing stored    */
+#define M1_CANCEL  (-1)        /* the cancel signal: no result; dm= = an hour away  */
+#define M1_DISCARD (-2)        /* the network changed meanwhile: likewise           */
 int m1_doh_contact(const m1_in_t *in);
 
 /* The report's two fields for network net (REPORT_TRI_* values): this

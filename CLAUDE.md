@@ -1181,12 +1181,16 @@ app.c: 1 = the user chose "Yine de çalıştır" on this network).
     set back makes it due), NK_ALLOW_LEARN. The id is fixed at the start; a
     different id or a pending network change at the end discards the result
     (log line only). `--selftest`: no contact, nothing M1-related in the ini.
+    It does not start while `g_start_due` or a network change is pending.
   - *Outcome* (`dohm_outcome`): either OK -> yes; either `local`
     (winhttp/crypt32 not loadable, out of memory, no readable certificate in
     SENDING_REQUEST - Windows 7/8.1) with none OK -> unknown, `dm` stamped (a
     day); a time-out with none OK -> first time unknown with `dm` an hour from
     due (`now - 23 h`, the `bt=` pattern), the second in a row no; both
-    failed definitely -> no at once; cancel -> nothing stored, still pending.
+    failed definitely -> no at once; cancel or discard (once the requests
+    started) -> no result (`dd`/`dt` untouched) but `dm = now - 23 h`
+    (`dohm_retry_stamp`): not again within the hour, not re-armed (the next
+    scan marks it). Any failure before WinHttpSendRequest is `local`.
   - *Ini* `[net_<id>]` (only with NK_ALLOW_LEARN, never in the self-test):
     `du=` / `dd=` tri-states 0/1/2, `dm=` seconds since 1601, `dt=` time-outs
     in a row (0/1). EV `type=dohm udp eng cf gg doh cfms ggms cfwhy ggwhy`.
@@ -1194,7 +1198,9 @@ app.c: 1 = the user chose "Yine de çalıştır" on this network).
     IGNORE_CERT_CN_INVALID (IP-literal host); the NAME is ours in
     SENDING_REQUEST, failure closes the request before a byte of the query is
     sent (dohreq_test: 0 bytes). Request handle in `ctx->req` right after
-    WinHttpOpenRequest; whoever exchanges it out closes it.
+    WinHttpOpenRequest; whoever exchanges it out closes it. The test hook
+    `dohreq_test_fail_secflags` exists only with `-DDOHREQ_TEST_HOOKS`
+    (dohreq_test's flags in build-tests.sh), never in the app.
   - Verified: unit tests, ASan/UBSan, the real endpoints with
     `tests/doh_probe.c` (not elevated). NOT verified: the app making the
     contact on a real line (needs the elevated app), Windows 7/8.1.

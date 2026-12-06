@@ -48,8 +48,12 @@ int dohm_fold(dohm_why_t cf, dohm_why_t gg) {
     return DOHM_TRI_NO;
 }
 
-void dohm_outcome(dohm_why_t cf, dohm_why_t gg, int streak, unsigned long long now_s, dohm_outcome_t *out) {
+unsigned long long dohm_retry_stamp(unsigned long long now_s) {
     const unsigned long long back = DOHM_INTERVAL_S - DOHM_RETRY_S;
+    return now_s >= back ? now_s - back : 0;
+}
+
+void dohm_outcome(dohm_why_t cf, dohm_why_t gg, int streak, unsigned long long now_s, dohm_outcome_t *out) {
     if (!out) return;
     if (streak < 0) streak = 0;
     if (streak > 1) streak = 1;
@@ -60,6 +64,7 @@ void dohm_outcome(dohm_why_t cf, dohm_why_t gg, int streak, unsigned long long n
     if (cf == DOHM_CANCEL || gg == DOHM_CANCEL) {
         out->store = 0;
         out->doh = DOHM_TRI_UNKNOWN;
+        out->dm_s = dohm_retry_stamp(now_s);
         out->streak = streak;
         return;
     }
@@ -75,7 +80,7 @@ void dohm_outcome(dohm_why_t cf, dohm_why_t gg, int streak, unsigned long long n
     if (cf == DOHM_TIMEOUT || gg == DOHM_TIMEOUT) {
         if (streak >= 1) return;                        /* the second in a row: NO */
         out->doh = DOHM_TRI_UNKNOWN;
-        out->dm_s = now_s >= back ? now_s - back : 0;
+        out->dm_s = dohm_retry_stamp(now_s);
         out->streak = 1;
         return;
     }

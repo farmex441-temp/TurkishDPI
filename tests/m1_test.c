@@ -123,7 +123,8 @@ static void test_outcome_table(void) {
                 memset(&o, 0x55, sizeof(o));
                 dohm_outcome((dohm_why_t)a, (dohm_why_t)b, st, NOW, &o);
                 if (a == DOHM_CANCEL || b == DOHM_CANCEL) {
-                    CHECK(!o.store, "outcome %d %d: cancel stores nothing", a, b);
+                    CHECK(!o.store && o.dm_s == NOW - (DAY - DOHM_RETRY_S) && o.streak == s1,
+                          "outcome %d %d %d: cancel -> no result, dm an hour from due", a, b, st);
                     continue;
                 }
                 CHECK(o.store == 1, "outcome %d %d %d: stored", a, b, st);
@@ -149,6 +150,10 @@ static void test_outcome_table(void) {
         dohm_outcome_t o;
         dohm_outcome(DOHM_TIMEOUT, DOHM_TIMEOUT, 0, 100, &o);   /* a clock near 1601 */
         CHECK(o.store && o.dm_s == 0 && o.streak == 1, "retry stamp never wraps");
+        CHECK(dohm_retry_stamp(0) == 0 && dohm_retry_stamp(DAY - DOHM_RETRY_S) == 0 &&
+              dohm_retry_stamp(NOW) == NOW - DAY + DOHM_RETRY_S, "dohm_retry_stamp");
+        CHECK(!dohm_due(NOW + DOHM_RETRY_S - 1, 1, dohm_retry_stamp(NOW)) &&
+              dohm_due(NOW + DOHM_RETRY_S, 1, dohm_retry_stamp(NOW)), "retry stamp: due after exactly an hour");
         dohm_outcome(DOHM_TIMEOUT, DOHM_TIMEOUT, 0, 0, NULL);  /* no crash */
     }
 }
@@ -164,9 +169,9 @@ static int run(net_t *n, unsigned long long now, dohm_why_t cf, dohm_why_t gg) {
     dohm_outcome_t o;
     if (!dohm_due(now, n->have, n->dm)) return -1;   /* no contact */
     dohm_outcome(cf, gg, n->dt, now, &o);
-    if (!o.store) return 0;
     n->have = 1;
-    n->dm = o.dm_s;
+    n->dm = o.dm_s;                                  /* always written (m1.c) */
+    if (!o.store) return 0;
     n->dd = o.doh;
     n->dt = o.streak;
     return 1;
@@ -216,10 +221,35 @@ static void test_outcome_sequences(void) {
           "seq t local: unknown, a day, streak kept");
     CHECK(run(&n, NOW + H + DAY, DOHM_TIMEOUT, DOHM_TIMEOUT) == 1 && n.dd == DOHM_TRI_NO, "seq t local t: no");
 
-    /* cancel: nothing stored, still due */
+    /* cancel: no result, but not again before an hour */
     memset(&n, 0, sizeof(n));
-    CHECK(run(&n, NOW, DOHM_CANCEL, DOHM_OK) == 0 && !n.have, "seq cancel: nothing");
-    CHECK(run(&n, NOW, DOHM_OK, DOHM_OK) == 1, "seq cancel: still due");
+    n.dd = DOHM_TRI_YES;                             /* an older result stays */
+    CHECK(run(&n, NOW, DOHM_CANCEL, DOHM_OK) == 0 && n.have && n.dd == DOHM_TRI_YES && n.dt == 0,
+          "seq cancel: no result");
+    CHECK(run(&n, NOW + 60, DOHM_OK, DOHM_OK) == -1 && run(&n, NOW + H - 1, DOHM_OK, DOHM_OK) == -1,
+          "seq cancel: not again within the hour");
+    /* cancel -> ok */
+    CHECK(run(&n, NOW + H, DOHM_OK, DOHM_TIMEOUT) == 1 && n.dd == DOHM_TRI_YES && n.dm == NOW + H,
+          "seq cancel ok: yes, then a day");
+    /* cancel -> cancel: an hour each time, never a burst */
+    memset(&n, 0, sizeof(n));
+    CHECK(run(&n, NOW, DOHM_TIMEOUT, DOHM_CANCEL) == 0, "seq cancel cancel: first");
+    CHECK(run(&n, NOW + H - 1, DOHM_CANCEL, DOHM_CANCEL) == -1, "seq cancel cancel: not within the hour");
+    CHECK(run(&n, NOW + H, DOHM_CANCEL, DOHM_CANCEL) == 0 && n.dm == NOW + H - DAY + DOHM_RETRY_S && !n.dd,
+          "seq cancel cancel: second after the hour, no result");
+    /* a cancel keeps the time-out streak: timeout, cancel, timeout -> no */
+    memset(&n, 0, sizeof(n));
+    run(&n, NOW, DOHM_TIMEOUT, DOHM_TIMEOUT);
+    run(&n, NOW + H, DOHM_CANCEL, DOHM_TIMEOUT);
+    CHECK(n.dt == 1 && n.dd == DOHM_TRI_UNKNOWN, "seq t cancel: streak kept");
+    CHECK(run(&n, NOW + 2 * H, DOHM_TIMEOUT, DOHM_TIMEOUT) == 1 && n.dd == DOHM_TRI_NO, "seq t cancel t: no");
+    /* discard (m1.c: network changed during the contact): dm = the retry stamp only */
+    memset(&n, 0, sizeof(n));
+    n.have = 1;
+    n.dm = dohm_retry_stamp(NOW);                    /* what m1.c writes on M1_DISCARD */
+    CHECK(!n.dd && !dohm_due(NOW + H - 1, n.have, n.dm) && dohm_due(NOW + H, n.have, n.dm),
+          "seq discard: no result, again after an hour");
+    CHECK(run(&n, NOW + H, DOHM_OK, DOHM_OK) == 1 && n.dd == DOHM_TRI_YES, "seq discard ok");
 
     /* clock set back: after a time-out stamp, and after a normal one */
     memset(&n, 0, sizeof(n));

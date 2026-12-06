@@ -69,8 +69,11 @@ int dohreq_measure(const dohreq_ep_t *ep, int n, DWORD total_ms, dohreq_result_t
  * callback, HANDLE_CLOSING). */
 long dohreq_test_live(void);
 
-/* Tests only: 1 makes setting the security flags of an HTTPS request fail
- * (after the request handle and its context exist), 0 back to normal. */
+#ifdef DOHREQ_TEST_HOOKS
+/* Tests only (compiled in only with -DDOHREQ_TEST_HOOKS, never in the app):
+ * 1 makes setting the security flags of an HTTPS request fail (after the
+ * request handle and its context exist), 0 back to normal. */
 void dohreq_test_fail_secflags(int on);
+#endif
 
 #endif
