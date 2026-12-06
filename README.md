@@ -24,6 +24,7 @@ Sürüm 2.0'dan itibaren **kendi paket motorunu** kullanır: motorun IPv4 paket 
 - **Site testi ve onarımı:** Açılmayan bir siteyi yazın; TurkishDPI önce engelin türünü ayırır (DNS engeli, SNI/TLS engeli, IP engeli ya da sunucu kapalı, alan adı yok). DPI ile aşılabilen bir engelse o siteyi açan profili kendisi bulur ve siteyi izleme listesine ekler; aşılamıyorsa bunu açıkça söyler. 2.2.0'da (henüz yayımlanmadı) sitenin güvenli bağlantısı (sertifikası) reddedildiyse bu ayrıca söylenir.
 - **Sizin siteleriniz ve test siteleri (2.2.0, henüz yayımlanmadı):** Site kontrolünün eklediği siteler artık ayrı tutulur (ini'de `Sites=`). Bir yöntemin çalışıp çalışmadığına yalnızca yerleşik test siteleri (discord.com, www.roblox.com, www.wattpad.com) karar verir; sizin siteleriniz denenir ve pencerede listenin sonunda gösterilir, ama açılmamaları yöntem seçimini değiştirmez. "Açılan siteler x / n" sayısı da yalnızca yerleşik test sitelerini sayar. Böylece kapanmış ya da IP'den engellenmiş bir siteyi eklemek, koruma çalışırken programı "kısmen çalışıyor"a düşürmez. Listede test siteleriyle birlikte en çok 8 site olur. 2.1.0 ve 2.2.0'da pencerede site silme düğmesi yoktur; silmek için bkz. [Ayarlar](#ayarlar). **3.0.0'da (henüz yayımlanmadı)** *Ayarlar → Sitelerim* sayfasında eklediğiniz her sitenin yanında bir **Kaldır** (çöp kutusu) düğmesi vardır; bkz. [3.0.0'da pencere](#300da-pencere-henüz-yayımlanmadı).
 - **Tanı raporu (2.2.0, henüz yayımlanmadı):** *Ayarlar → Tanı raporu → Göster*, programın bu ağda ne gördüğünü özetleyen kısa bir metin açar (sürüm, Windows sürümü, durum, ağ türü kararı ve dayandığı evet/hayır gözlemleri, bu ağdaki yöntemlerin sonuçları, ayarlar; sayılar ve süreler kaba aralıklar olarak). Metinde adres, site adı ya da kişisel bilgi yoktur: ağ adı, kullanıcı ya da bilgisayar adı ve tarih de yer almaz; metin yalnızca sayılardan ve programın içindeki sabit listelerden (ör. tanınan bir güvenlik yazılımının adı) üretilir. Program metni hiçbir yere göndermez ve diske yazmaz: **Panoya kopyala** düğmesine siz basarsanız panoya kopyalanır, ister geliştiriciye gönderirsiniz, ister göndermezsiniz.
+- **Şifreli DNS ölçümü (3.1.0, henüz yayımlanmadı):** Bir ağda tarama bitip koruma çalışır durumdayken TurkishDPI, o ağda en çok günde bir kez, Cloudflare (1.1.1.1) ve Google'ın (8.8.8.8) şifreli DNS (DoH) hizmetine birer sorgu gönderir. Sorulan ad her zaman `discord.com`'dur; ziyaret ettiğiniz sitelerle ilgili hiçbir bilgi gönderilmez. Bu iki şirket bilgisayarınızın genel IP adresini ve bu tek sabit sorguyu görür; bunun dışında bilgisayarınızdan hiçbir şey çıkmaz. Sonuç ("şifreli DNS bu ağda çalışıyor mu") yalnızca bilgisayarınızda, tanı raporunda durur; siz kopyalayıp göndermedikçe hiçbir yere gitmez. Sorgu zaman aşımına uğrarsa bir saat sonra bir kez daha denenir. TurkishDPI'ın kapandığı ya da ağ türünü henüz denetlediği ağlarda, giriş sayfası ya da saat uyarısı varken, ebeveyn denetimi yazılımı görüldüğünde ve `--selftest` sırasında ölçüm yapılmaz. Kapatmak için `TurkishDPI.ini` dosyasına `DohMeasure=0` yazın (bkz. [Ayarlar](#ayarlar)).
 - **Okul ve iş yeri ağları (2.2.0, henüz yayımlanmadı):** Bağlantıları kendisi denetleyen bir ağda TurkishDPI çalışmaz, bunu söyler ve durur; ayrıntı: [Okulda ya da iş yerinde neden açılmıyor?](#okulda-ya-da-iş-yerinde-neden-açılmıyor)
 - **Ödeme koruması:** 100'den fazla banka, kart, 3D Secure ve ödeme sistemi alan adının (Garanti, İş Bankası, Akbank, Ziraat, Papara, iyzico, PayTR, PayPal, Stripe, Visa, Mastercard…) trafiğine **hiç dokunulmaz**. Böylece ödeme ve 3D Secure adımları etkilenmez. Karar, bağlantıda görünen sunucu adına göre verilir; DNS cevaplarından öğrenilen bir adres, yalnızca pakette sunucu adı yoksa ya da ad bilinen bir ECH genel adıysa (`cloudflare-ech.com`) belirleyicidir. Böylece ödeme sitesiyle aynı CDN adresini paylaşan engelli bir site (eskiden 2 saate kadar) dokunulmadan kalmaz. Motoru elle çalıştırırsanız (`TurkishDPI.exe --engine --exclude dosya.txt`; dosyada her satırda bir alan adı, `#` ile başlayan kısım yorumdur; satır sonu LF, CRLF ya da CR, başta UTF-8 BOM olabilir; NUL içeren ya da çok uzun satırlar atlanır) kendi listenizi de ekleyebilirsiniz; liste yerleşik listeden sonra yüklenir; uygulamanın kendisi bu seçeneği kullanmaz.
 - **Tüm siteler:** Motor, yalnızca belirli siteleri değil 80/443 portundaki tüm HTTP/HTTPS bağlantılarının ilk isteğini işler. Tüm profillerde QUIC/HTTP3 engellenir, böylece YouTube/Google gibi QUIC kullanan siteler de TCP'ye düşüp atlatmadan geçer.
@@ -234,6 +235,9 @@ Targets=discord.com,www.roblox.com,www.wattpad.com
 Sites=
 ; engelsiz kontrol siteleri (internet var mı?); en çok 8 site
 Control=www.google.com,www.microsoft.com
+; 3.1.0 (henüz yayımlanmadı): 1 = şifreli DNS ölçümü (ağ başına en çok günde bir kez
+; Cloudflare ve Google'a birer DoH sorgusu, ad hep discord.com); 0 = hiç yapılmaz
+DohMeasure=1
 
 ; akıllı motorun her ağ için öğrendikleri (program yazar, elle düzenlemeyin)
 [net_<ağ-kimliği>]
@@ -255,6 +259,13 @@ w=0
 bt=13400000000
 ; bu ağın DNS'inin engelli adlara verdiği engel sayfası adresleri
 b0=195.175.254.2
+; 3.1.0 (henüz yayımlanmadı; program yazar): temiz UDP DNS doğru yanıt verdi mi, şifreli DNS
+; (DoH) çalıştı mı (0 bilinmiyor, 1 hayır, 2 evet), son DoH ölçümünün zamanı (1601'den beri
+; geçen saniye; zaman aşımından sonra bir saat sonrası için yazılır), art arda zaman aşımı (0/1)
+du=2
+dd=2
+dm=13400000000
+dt=0
 ; 2.2.0: bu ağda "Yine de çalıştır" seçildi (yalnızca ağ, modemin donanım adresinden
 ; ya da bağlantının kendisinden tanındıysa yazılır; yoksa seçim yalnızca o oturumda geçerlidir)
 mo=1

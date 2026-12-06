@@ -348,6 +348,26 @@ src/app/            the app (controller, UI, probes, learning)
                     `reach_score`, ini `ur=` in `[net_<id>]` (7 numbers,
                     built-in names only: `reach_format_list`/`parse_list`);
                     reach_test
+  dohm.c/.h         pure (3.1.0 M1, docs/design/D1-SIFRELI-DNS.md 4): the
+                    encrypted-DNS measurement's decisions - why codes
+                    (`dohm_why_code`, incl. `local`), the 24 h rule
+                    (`dohm_due`), the contact gate (`dohm_should_contact`),
+                    `dohm_outcome` (what one contact stores: time-out retry
+                    after 1 h, NO only on the 2nd time-out in a row), WinHTTP
+                    error mapping, response check (status, 4096-byte cap,
+                    `dnsw_check_answer`), Content-Type, and the certificate
+                    NAME check (`dohm_cert_name_ok`: own DER reader, SAN
+                    dNSName, CN only without SAN); m1_test
+  dohreq.c/.h       M1's two DoH POSTs over WinHTTP (sysdll, async, req_run's
+                    flags, IP-literal hosts 1.1.1.1 / 8.8.8.8, only
+                    IGNORE_CERT_CN_INVALID): the name is checked in
+                    SENDING_REQUEST and the request handle closed there
+                    before the query leaves; one deadline (3 s) for both,
+                    probe cancel signal; dohreq_test (loopback server)
+  m1.c/.h           M1's glue: `m1_note_udp` after every pick_dns round,
+                    `m1_doh_contact` (gates at contact time, network id fixed
+                    at the start, ini `du/dd/dm/dt`, EV type=dohm),
+                    `m1_report` for report_fill
   uisite.c/.h       pure (3.0.0 U3e, V3-SPEC 5, decision 16.25): the
                     controller's site-test outcome codes `SR_*` (app.h
                     includes uisite.h; appended only), `usite_map` (code +
@@ -427,7 +447,7 @@ src/engine/         the packet engine
   syslib.h          load_system_dll / load_dll_path: System32-only loading
                     that also works on Windows 7 without KB2533623
 tests/              unit tests (no admin), listed in .github/scripts/build-tests.sh
-                    (37, reach_test is the newest): core/test_{proto,tcpdpi,udpdpi,rawscope}.c (Shroudly's,
+                    (39; m1_test and dohreq_test are the newest): core/test_{proto,tcpdpi,udpdpi,rawscope}.c (Shroudly's,
                     strategy parts removed), exclude, dns, dnswire, diag, learn,
                     startplan, ctlrules (named controller scenarios), netkind
                     (verdict tables, parsers), netgate (gate state machine),
@@ -447,15 +467,24 @@ tests/              unit tests (no admin), listed in .github/scripts/build-tests
                     (Ayrıntılar layout, scroll arithmetic, row texts, fitting),
                     uisite (one case per SR_* code, the field check),
                     uisettings (Ayarlar rows and version states, Sitelerim,
-                    uninstall page; 8 rows fit without scrolling)
+                    uninstall page; 8 rows fit without scrolling), reach,
+                    m1 (dohm.c: codes, 24 h rule, gate, outcome sequences,
+                    error map, response, the certificate name check against
+                    the 11 OpenSSL-made certificates of dohcert_vectors.h and
+                    hostile DER), dohreq (loopback HTTP server: request shape,
+                    responses, cap, deadline, cancel, the abort in
+                    SENDING_REQUEST with 0 bytes sent, early-failure handle
+                    and context release)
                     _test.c. Not in the list: windivert_hash_test.c (DLL +
                     driver pinning, stand-in DLL, never the driver; run by its own
                     CI step); manual tools: probe_test.c (network/latency/
                     diagnosis; network kind of the three control sites and of
                     badssl.com hosts with broken TLS), hosts_test.c (DNS answer + TCP+TLS per host, e.g.
                     Discord endpoints), uia_probe.c (native UI Automation
-                    dump/invoke/tray rect - what a screen reader sees)
-tests/fuzz/         libFuzzer harnesses for the byte parsers (10 targets, list
+                    dump/invoke/tray rect - what a screen reader sees),
+                    doh_probe.c (M1's two real DoH requests, not elevated;
+                    `--fake` loopback, `--wrong` name)
+tests/fuzz/         libFuzzer harnesses for the byte parsers (11 targets, list
                     in targets.txt, README there), corpus generator, runners
 third_party/WinDivert/include/windivert.h   header only; DLL/SYS are not in git
 tools/              see tools/README.md (written for the elevated scripts'
@@ -1130,6 +1159,45 @@ app.c: 1 = the user chose "Yine de çalıştır" on this network).
   by index in order, never a user site's name, a host name, an address, a
   network id, certificate or proxy data. Extending a type: append keys, update
   the app.h block.
+- **Encrypted-DNS measurement M1** (3.1.0 on wp/m1-dohm, not released;
+  docs/design/D1-SIFRELI-DNS.md 4, revised after review 2026-12-07; dohm.c
+  pure, dohreq.c requests, m1.c glue): records for the report only
+  `udp_clean_ok` (a clean UDP resolver answered pick_dns truthfully) and
+  `doh_ok` (one DoH POST for the fixed name discord.com to Cloudflare
+  https://1.1.1.1/dns-query, name cloudflare-dns.com, or Google
+  https://8.8.8.8/dns-query, name dns.google, returned a valid answer);
+  `dns_forged` comes from block pages learned on the current network.
+  - *When:* pick_dns only records udp_clean_ok (`m1_note`) and marks the DoH
+    contact pending for that network id. The controller loop makes it
+    (`dohm_deferred`) after the scan, after other deferred work, with no
+    command / network change queued, only while the chosen preset's engine
+    runs (not paused, `engine_alive`) - never inside a scan, so it cannot
+    delay the first preset trial; it goes through the running engine (EV
+    `eng=1`). No engine (standby, driver error, paused): stays pending; a
+    pending contact for another network id is dropped without traffic. Gates
+    at contact time: `DohMeasure` != 0, `m1_allowed` (gate NG_IDLE, no
+    override, no captive/clock note), no parental-control AV verdict
+    (`m1_parental`), known network id, `route_up`, `dohm_due` (24 h, a clock
+    set back makes it due), NK_ALLOW_LEARN. The id is fixed at the start; a
+    different id or a pending network change at the end discards the result
+    (log line only). `--selftest`: no contact, nothing M1-related in the ini.
+  - *Outcome* (`dohm_outcome`): either OK -> yes; either `local`
+    (winhttp/crypt32 not loadable, out of memory, no readable certificate in
+    SENDING_REQUEST - Windows 7/8.1) with none OK -> unknown, `dm` stamped (a
+    day); a time-out with none OK -> first time unknown with `dm` an hour from
+    due (`now - 23 h`, the `bt=` pattern), the second in a row no; both
+    failed definitely -> no at once; cancel -> nothing stored, still pending.
+  - *Ini* `[net_<id>]` (only with NK_ALLOW_LEARN, never in the self-test):
+    `du=` / `dd=` tri-states 0/1/2, `dm=` seconds since 1601, `dt=` time-outs
+    in a row (0/1). EV `type=dohm udp eng cf gg doh cfms ggms cfwhy ggwhy`.
+  - *Certificate:* WinHTTP checks chain and dates (never relaxed); only
+    IGNORE_CERT_CN_INVALID (IP-literal host); the NAME is ours in
+    SENDING_REQUEST, failure closes the request before a byte of the query is
+    sent (dohreq_test: 0 bytes). Request handle in `ctx->req` right after
+    WinHttpOpenRequest; whoever exchanges it out closes it.
+  - Verified: unit tests, ASan/UBSan, the real endpoints with
+    `tests/doh_probe.c` (not elevated). NOT verified: the app making the
+    contact on a real line (needs the elevated app), Windows 7/8.1.
 - **Diagnostic report** (2.2.0; report.h is the contract, report_fill in app.c
   the one mapping): Ayarlar -> "Tanı raporu" -> "Göster" posts CMD_REPORT; the
   controller fills `report_in_t` (snapshot under `g_lock`, `report_build`
@@ -1148,8 +1216,8 @@ app.c: 1 = the user chose "Yine de çalıştır" on this network).
   host-, MAC/IPv6- and identifier-like text, long digit/hex runs, overlong
   lines) is defence in depth, run on every output (a failure returns a fixed
   fallback report). Still left 0 (unknown) by report_fill: provider, ipv6,
-  dns_forged, lat_with_ms / lat_without_ms (only the self-test measures
-  latency).
+  lat_with_ms / lat_without_ms (only the self-test measures latency).
+  `dns_forged`, `udp_clean_ok`, `doh_ok`: M1 (3.1.0, see above).
   3.0.0 (dev/v30, not released): a "Sayaçlar" section with paket / https /
   http / dns as `traffic_bucket` buckets (no payment counter). They are
   "bilinmiyor" until the running engine's first STATS line arrived
@@ -1340,7 +1408,7 @@ follow; releases never use it, and the CI tag guard reads the unchanged
 `-fdata-sections` (GNU ld then stored ~0.9 MB of zeros in `.data`).
 
 Unit tests: the one list of tests lives in `.github/scripts/build-tests.sh`
-(31 tests in 2.2.0, 36 on the 3.0.0 work: motion_test, uihome_test, uidetails_test, uisite_test and uisettings_test added; `<exe>|<sources>|<flags>|<libs>` per line, `-Wall -Wextra
+(31 tests in 2.2.0, 37 on the 3.0.0 work: motion_test, uihome_test, uidetails_test, uisite_test, uisettings_test and reach_test added; 39 with 3.1.0's m1_test and dohreq_test; `<exe>|<sources>|<flags>|<libs>` per line, `-Wall -Wextra
 -Werror`, the same script for the native, cross (-static, x64/x86) and
 sanitizer builds; the Linux sanitizer job's `TEST_ONLY` in build.yml lists the
 tests without Windows headers - add a new pure test there too):
@@ -1361,8 +1429,10 @@ for one). It needs no admin and writes only `build\msvc`. Release exes link with
 so the exe is smaller); never `-s`: the symbol table stays on purpose (AV
 hygiene, see the v1.1.0-rc3 and VirusTotal notes in Status).
 
-Fuzzing (`tests/fuzz/README.md`): 10 libFuzzer targets over the byte parsers;
-Linux/clang runs 7 of them, MSVC the 3 that include Windows headers (dns,
+Fuzzing (`tests/fuzz/README.md`): 11 libFuzzer targets over the byte parsers
+(fuzz_dnswire, 3.1.0: DNS answer check, name reader, M1's certificate name
+check and SAN name match; seeds include dohcert_vectors.h's certificates);
+Linux/clang runs 8 of them, MSVC the 3 that include Windows headers (dns,
 exclude, exclude list); `bash tests/fuzz/run-replay.sh` replays the seed corpus
 with gcc + ASan/UBSan and needs no libFuzzer. CI: fuzz.yml (60 s per target).
 

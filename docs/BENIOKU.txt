@@ -53,6 +53,21 @@ KULLANIM
 7) TurkishDPI zaten çalışırken TurkishDPI.exe'yi yeniden başlatırsanız
    çalışan pencere öne gelir.
 
+3.1.0'DA NE YENİ (henüz yayımlanmadı)
+- Şifreli DNS ölçümü: bir ağda tarama bitip koruma çalışır durumdayken
+  TurkishDPI, o ağda en çok günde bir kez, Cloudflare (1.1.1.1) ve
+  Google'ın (8.8.8.8) şifreli DNS (DoH) hizmetine birer sorgu gönderir.
+  Sorulan ad her zaman discord.com'dur; ziyaret ettiğiniz sitelerle ilgili
+  hiçbir bilgi gönderilmez. Bu iki şirket bilgisayarınızın genel IP
+  adresini ve bu tek sabit sorguyu görür; bunun dışında bilgisayarınızdan
+  hiçbir şey çıkmaz. Sonuç ("şifreli DNS bu ağda çalışıyor mu") yalnızca
+  bilgisayarınızda, tanı raporunda durur; siz kopyalayıp göndermedikçe
+  hiçbir yere gitmez. Zaman aşımında bir saat sonra bir kez daha denenir.
+  TurkishDPI'ın kapandığı ya da ağ türünü henüz denetlediği ağlarda,
+  giriş sayfası ya da saat uyarısı varken, ebeveyn denetimi yazılımı
+  görüldüğünde ve "--selftest" sırasında yapılmaz. Kapatmak için TurkishDPI.ini dosyasına DohMeasure=0 yazın.
+  (Gerçek bir hatta, uygulamanın içinden henüz denenmedi.)
+
 3.0.0'DA NE YENİ (henüz yayımlanmadı)
   3.0.0 geliştirme dalındadır; yayımlanmadı, sürüm numarası hâlâ 2.1.0'dır.
   Hiçbir parçası gerçek uygulama olarak, yönetici izniyle denenmedi
