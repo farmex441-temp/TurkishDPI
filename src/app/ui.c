@@ -5416,9 +5416,10 @@ static int preview_fill(const char *name) {
         g_ui.update_state = UPD_UI_FAILED;
         wcscpy(g_ui.update_why, L"Güncelleme indirilemedi");
     } else if (!strcmp(name, "banner-update-rolledback")) {
-        wcscpy(g_ui.update_tag, L"v2.1.1");
+        /* the longest tag the notice must fit beside "Yeniden dene" */
+        wcscpy(g_ui.update_tag, L"v12.10.11");
         g_ui.update_state = UPD_UI_FAILED;
-        wcscpy(g_ui.update_why, L"v2.1.1 açılmadı; eski sürüm kaldı");
+        wcscpy(g_ui.update_why, L"v12.10.11 kurulamadı");
     } else if (!strcmp(name, "banner-update-staged")) {
         wcscpy(g_ui.update_tag, L"v2.1.1");
         g_ui.update_state = UPD_UI_STAGED;

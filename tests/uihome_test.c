@@ -450,12 +450,12 @@ static void test_priority(void) {
         base(&in, UH_ST_ACTIVE);
         for (int b = 0; b < UH_N_COUNT; b++) set_notice(&in, b);
         in.upd = upd[u];
-        in.upd_why = L"v3.0.1 açılmadı; eski sürüm kaldı";
+        in.upd_why = L"v3.0.1 kurulamadı";
         uh_map(&in, &o);
         CHECK(o.nnotice == UH_N_COUNT && o.notice[0].id == UH_N_UPD, "update step %d first", upd[u]);
         for (int i = 0; i < o.nnotice; i++) CHECK(o.notice[i].id == i, "all six: place %d holds %d", i, o.notice[i].id);
         CHECK_W(o.more, L"5 bildirim daha ›", "all six link");
-        if (upd[u] == UH_UPD_FAILED) CHECK_W(o.notice[0].text, L"v3.0.1 açılmadı; eski sürüm kaldı", "rolled back text");
+        if (upd[u] == UH_UPD_FAILED) CHECK_W(o.notice[0].text, L"v3.0.1 kurulamadı", "rolled back text");
     }
 }
 

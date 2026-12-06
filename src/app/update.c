@@ -152,9 +152,12 @@ static int failed_strike(const wchar_t *tag, int outcome, int package) {
     return n;
 }
 
-/* The banner line for a blocked tag. */
+/* The banner line for a blocked tag. A rolled-back start is only
+ * "{tag} kurulamadı": the notice is one line beside "Yeniden dene" and must
+ * fit with a tag as long as "v12.10.11" (V3-SPEC 10, notice.upd.rolledback);
+ * the log keeps the full story. */
 static void ui_blocked(const wchar_t *tag, int package) {
-    ui_failed(tag, package ? L"%ls kurulamadı (paket eksik)" : L"%ls açılmadı; eski sürüm kaldı");
+    ui_failed(tag, package ? L"%ls kurulamadı (paket eksik)" : L"%ls kurulamadı");
 }
 
 /* ---------- the moment (update thread) ---------- */
