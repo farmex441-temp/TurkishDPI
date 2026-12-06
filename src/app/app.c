@@ -594,6 +594,20 @@ static void reach_ev(int i, int ev, int v, const char *src) {
     log_line("%s", ev_end(&e));
 }
 
+/* The balloons (notify_state) and "nothing to verify": it is never told as
+ * "active" (no balloon at all - the method keeps running, so it is not an
+ * alarm; home and the tray say "Doğrulanamıyor" with the warn icon). An
+ * "active" told before it began is forgotten, so the next verified active
+ * state is news again; when it ends while the method runs, that is told now. */
+static void notify_state(state_kind_t kind, const wchar_t *title, const wchar_t *text);
+static void reach_told(int empty) {
+    if (empty) {
+        if (g_notified_kind == ST_ACTIVE) g_notified_kind = ST_STARTING;
+    } else if (g_ui.kind == ST_ACTIVE && g_running_preset >= 0 && g_running_preset < PRESET_COUNT) {
+        notify_state(ST_ACTIVE, L"TurkishDPI aktif", PRESETS[g_running_preset].name);
+    }
+}
+
 /* After any change: store, publish, and tell "nothing to verify" (or its
  * end) once per change. */
 static void reach_after(const char *src) {
@@ -609,6 +623,8 @@ static void reach_after(const char *src) {
         log_line("%s", ev_end(&e));
         log_line(empty ? "reach: every built-in target is unreachable: nothing to verify, no method's result is recorded"
                        : "reach: a built-in target counts again: results are recorded again");
+        reach_told(empty);
+        ui_refresh();   /* home, the tray icon and its tooltip follow at once */
     }
 }
 
@@ -1195,6 +1211,7 @@ static void announce(int p, int score) {
          * source; home: "Doğrulanamıyor"), never told as "active" by a balloon. */
         log_line("decision: preset %d runs unverified (nothing to verify)", p);
         set_state(ST_ACTIVE, L"Doğrulanamıyor", d);
+        reach_told(1);   /* no balloon; a later verified "active" is told again */
     } else if (score >= g_ntargets) {
         set_state(ST_ACTIVE, L"Koruma aktif", d);
         notify_state(ST_ACTIVE, L"TurkishDPI aktif", PRESETS[p].name);

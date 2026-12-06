@@ -610,18 +610,20 @@ static void snapshot(ui_state_t *st) {
     }
 }
 
-/* tray icons: 1 ok, 2 busy, 3 idle, 4 error, 5 warn (0 = app icon) */
+/* tray icons (traypolicy.h TRAY_ICON_*): 1 ok, 2 busy, 3 idle, 4 error,
+ * 5 warn (0 = app icon); tray_icon_pick turns ok into warn when nothing
+ * verifies the method (L2) */
 static int tray_icon_index(state_kind_t k) {
     switch (k) {
-    case ST_ACTIVE:   return 1;
+    case ST_ACTIVE:   return TRAY_ICON_OK;
     case ST_SCANNING:
-    case ST_STARTING: return 2;
+    case ST_STARTING: return TRAY_ICON_BUSY;
     case ST_STANDBY:
     case ST_PAUSED:
     case ST_OFFLINE:
-    case ST_MANAGED:  return 3;   /* idle, never the error icon */
-    case ST_PARTIAL:  return 5;
-    default:          return 4;
+    case ST_MANAGED:  return TRAY_ICON_IDLE;   /* idle, never the error icon */
+    case ST_PARTIAL:  return TRAY_ICON_WARN;
+    default:          return TRAY_ICON_ERROR;
     }
 }
 
@@ -4671,7 +4673,9 @@ static void tray_update(void) {
     HICON icon;
     wchar_t tip[128];
     snapshot(&st);
-    icon = g_tray_icons[tray_icon_index(st.kind)];
+    /* L2: nothing verifies the method - the warn icon, as home's glyph; the
+     * tooltip's headline is home's ("Doğrulanamıyor") through tray_tip */
+    icon = g_tray_icons[tray_icon_pick(tray_icon_index(st.kind), st.kind == ST_ACTIVE && st.reach_empty)];
     tray_tip(&st, tip, 128);
     if (g_tray_known && icon == g_tray_sent_icon && !wcscmp(tip, g_tray_sent_tip)) return;
     g_nid.uFlags = NIF_TIP | NIF_ICON | NIF_MESSAGE | NIF_SHOWTIP;   /* version 4 hides the tip without NIF_SHOWTIP */
