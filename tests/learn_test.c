@@ -30,10 +30,25 @@ static int sane(const learn_rec_t *r) {
     return r->trials >= 0 && r->trials <= LEARN_MAX_TRIALS && r->ok >= 0 && r->ok <= r->trials &&
            r->ms >= 0 && r->ms <= LEARN_MAX_MS && r->day >= 0 && r->day <= LEARN_MAX_DAY &&
            r->o100 >= 0 && r->o100 <= r->t100 && r->t100 <= LEARN_MAX_TRIALS * 100 &&
-           (r->trials == 0) == (r->t100 == 0) && (r->ok > 0 || r->o100 == 0);
+           (r->trials == 0) == (r->t100 == 0) && (r->ok > 0 || r->o100 == 0) &&
+           r->fast_day >= 0 && r->fast_day <= LEARN_MAX_DAY;
 }
 
-static int score_ok(long s) { return s > 0 && s < LEARN_SCORE_ONE; }
+static int score_ok(long s) { return s >= 0 && s < LEARN_SCORE_ONE; }
+
+/* Wilson lower bound (z = 1) in double, for o successes of t results: the
+ * reference the integer code is compared with. */
+static double sqrt_ref(double x) {        /* Newton; no libm (the Linux build links none) */
+    double r = x > 1 ? x : 1;
+    for (int i = 0; i < 200; i++) r = (r + x / r) / 2;
+    return r;
+}
+
+static double wilson_ref(double o, double t) {
+    double f = t - o;
+    if (t <= 0 || o <= 0) return 0;
+    return (o + 0.5 - sqrt_ref(o * f / t + 0.25)) / (t + 1);
+}
 
 static int is_perm(const int *o, int n) {
     int seen[LEARN_MAX_PRESETS] = { 0 };
@@ -81,10 +96,13 @@ static void test_parse_compat(void) {
     learn_fix_loaded(&r, TODAY);
     learn_format(&r, out, LEARN_VALUE_CAP);
     CHECK(!wcscmp(out, L"12,10,150,20406,1200,1000"));
-    /* a day in the future (clock was set back): today, so it is rewritten */
+    /* a day in the future (the clock is behind): kept, so nothing is
+     * rewritten and the history is not dated back (A8) */
     learn_parse(L"3,3,150,25000,300,300", &r);
     learn_fix_loaded(&r, TODAY);
-    CHECK(r.day == TODAY);
+    CHECK(r.day == 25000);
+    learn_format(&r, out, LEARN_VALUE_CAP);
+    CHECK(!wcscmp(out, L"3,3,150,25000,300,300"));
     learn_parse(L"3,3,150,20400,300,300", &r);
     learn_fix_loaded(&r, TODAY);
     CHECK(r.day == 20400);                         /* a past day stays */
@@ -94,6 +112,50 @@ static void test_parse_compat(void) {
     /* too small a buffer: empty, no overflow */
     r = rec(12, 10, 150, TODAY);
     CHECK(learn_format(&r, out, 8) == 0 && out[0] == 0);
+}
+
+/* Literal lines as v2.0.x, v2.1.0 and this version write them: read with the
+ * same meaning, and a six-field record is written back byte for byte. */
+static void test_parse_old_lines(void) {
+    static const struct {
+        const wchar_t *line;
+        int ret, trials, ok, ms, day, t100, o100, fast;
+        const wchar_t *back;     /* learn_format of the parsed record */
+    } t[] = {
+        /* v2.0.x: three fields */
+        { L"12,10,150", 1, 12, 10, 150, 0, 1200, 1000, 0, L"12,10,150,0,1200,1000" },
+        { L"3,0,0", 1, 3, 0, 0, 0, 300, 0, 0, L"3,0,0,0,300,0" },
+        { L"20,20,143", 1, 20, 20, 143, 0, 2000, 2000, 0, L"20,20,143,0,2000,2000" },
+        /* v2.1.0: six fields, the history cap's halved counts included */
+        { L"7,6,140,20400,650,560", 1, 7, 6, 140, 20400, 650, 560, 0, L"7,6,140,20400,650,560" },
+        { L"11,8,151,20790,1100,850", 1, 11, 8, 151, 20790, 1100, 850, 0, L"11,8,151,20790,1100,850" },
+        { L"20,20,150,20790,2000,2000", 1, 20, 20, 150, 20790, 2000, 2000, 0, L"20,20,150,20790,2000,2000" },
+        { L"1,1,150,20000,1,0", 1, 1, 1, 150, 20000, 1, 0, 0, L"1,1,150,20000,1,0" },
+        { L"4,0,0,20791,400,0", 1, 4, 0, 0, 20791, 400, 0, 0, L"4,0,0,20791,400,0" },
+        /* this version: the optional seventh field */
+        { L"7,6,140,20400,650,560,20401", 1, 7, 6, 140, 20400, 650, 560, 20401, L"7,6,140,20400,650,560,20401" },
+        { L"7,6,140,20400,650,560,0", 1, 7, 6, 140, 20400, 650, 560, 0, L"7,6,140,20400,650,560" },
+        /* a seventh field that does not start with a digit is not a day */
+        { L"7,6,140,20400,650,560, 20401 ", 2, 7, 6, 140, 20400, 650, 560, 0, L"7,6,140,20400,650,560" },
+        { L"7,6,140,20400,650,560,20401 ", 1, 7, 6, 140, 20400, 650, 560, 20401, L"7,6,140,20400,650,560,20401" },
+        /* a later version's fields after the sixth or seventh: kept (2) */
+        { L"7,6,140,20400,650,560,abc", 2, 7, 6, 140, 20400, 650, 560, 0, L"7,6,140,20400,650,560" },
+        { L"7,6,140,20400,650,560,", 2, 7, 6, 140, 20400, 650, 560, 0, L"7,6,140,20400,650,560" },
+        { L"7,6,140,20400,650,560,12x", 2, 7, 6, 140, 20400, 650, 560, 0, L"7,6,140,20400,650,560" },
+        { L"7,6,140,20400,650,560,20401,9", 2, 7, 6, 140, 20400, 650, 560, 20401, L"7,6,140,20400,650,560,20401" },
+        { L"7,6,140,20400,650,560,999999999", 1, 7, 6, 140, 20400, 650, 560, 0, L"7,6,140,20400,650,560" },
+    };
+    for (size_t i = 0; i < sizeof(t) / sizeof(t[0]); i++) {
+        learn_rec_t r;
+        wchar_t out[LEARN_VALUE_CAP];
+        int ret = learn_parse(t[i].line, &r);
+        learn_format(&r, out, LEARN_VALUE_CAP);
+        CHECK(ret == t[i].ret);
+        CHECK(r.trials == t[i].trials && r.ok == t[i].ok && r.ms == t[i].ms && r.day == t[i].day);
+        CHECK(r.t100 == t[i].t100 && r.o100 == t[i].o100 && r.fast_day == t[i].fast);
+        CHECK(!wcscmp(out, t[i].back));
+        if (wcscmp(out, t[i].back)) printf("  \"%ls\" -> \"%ls\"\n", t[i].line, out);
+    }
 }
 
 static void test_parse_damaged(void) {
@@ -154,7 +216,7 @@ static void test_parse_damaged(void) {
 }
 
 static void test_parse_fuzz(void) {
-    static const wchar_t alpha[] = L"0123456789,,,,--x 99999991";
+    static const wchar_t alpha[] = L"0123456789,,,,,,--x 99999991";
     for (int c = 0; c < 60000; c++) {
         wchar_t s[64], out[LEARN_VALUE_CAP];
         int len = (int)(rnd() % 50);
@@ -168,7 +230,7 @@ static void test_parse_fuzz(void) {
         if (learn_format(&r, out, LEARN_VALUE_CAP) > 0) {
             CHECK(learn_parse(out, &r2) == 1);
             CHECK(r2.trials == r.trials && r2.ok == r.ok && r2.ms == r.ms && r2.day == r.day &&
-                  r2.t100 == r.t100 && r2.o100 == r.o100);
+                  r2.t100 == r.t100 && r2.o100 == r.o100 && r2.fast_day == r.fast_day);
         }
     }
 }
@@ -177,31 +239,39 @@ static void test_parse_fuzz(void) {
 
 static void test_ageing_basic(void) {
     learn_rec_t good = rec(20, 20, 150, TODAY), bad = rec(20, 0, 0, TODAY);
-    long pg = LEARN_SCORE_ONE, pb = 0;
-    /* monotonic and bounded: a success fades towards 0.5 from above, a failure
-     * from below, never crossing it; same input, same output */
+    long pg = LEARN_SCORE_ONE;
+    /* monotonic and bounded: a success fades (less evidence, lower bound),
+     * never below a 1/1 record's 0.5 at the age cap; failures stay at 0;
+     * same input, same output */
     for (int age = 0; age <= 400; age++) {
         long g = learn_score_q(&good, TODAY + age), b = learn_score_q(&bad, TODAY + age);
         CHECK(g <= pg && g >= HALF && g < LEARN_SCORE_ONE);
-        CHECK(b >= pb && b <= HALF && b > 0);
+        CHECK(b == 0);
         CHECK(g == learn_score_q(&good, TODAY + age));
-        pg = g; pb = b;
+        pg = g;
     }
-    /* weighs half after one half-life: (0 + 1) / (10 + 2) */
+    /* weighs half after one half-life: 20/20 counts as 10/10 */
     {
-        learn_rec_t a = rec(20, 0, 0, TODAY);
-        CHECK(learn_score_q(&a, TODAY + LEARN_HALF_LIFE) == LEARN_SCORE_ONE / 12);
+        learn_rec_t a = rec(20, 20, 0, TODAY);
+        CHECK(learn_score_q(&a, TODAY + LEARN_HALF_LIFE) == 909090);
     }
-    /* an old failure streak is back among the never-tried presets in time */
+    /* an old failure streak is back among the never-tried presets once less
+     * than one result's weight is left; the longest possible streak (20,
+     * the bound of the history) keeps about one result at the age cap */
     {
         learn_rec_t r[2];
         int order[2];
-        r[0] = rec(20, 0, 0, TODAY);
+        r[0] = rec(10, 0, 0, TODAY);
         r[1] = rec(0, 0, 0, 0);
         learn_order(r, 2, TODAY + 1, -1, order);
         CHECK(order[0] == 1);
-        learn_order(r, 2, TODAY + 90, -1, order);
-        CHECK(order[0] == 0);          /* hand-tuned order again */
+        learn_order(r, 2, TODAY + 45, -1, order);
+        CHECK(order[0] == 1);          /* 10 * 0.108: still a failure */
+        learn_order(r, 2, TODAY + 47, -1, order);
+        CHECK(order[0] == 0);          /* 10 * 0.098: hand-tuned order again */
+        r[0] = rec(20, 0, 0, TODAY);
+        learn_order(r, 2, TODAY + 400, -1, order);
+        CHECK(order[0] == 1);          /* 20 * 0.051 = 1.03 results */
     }
     /* an old success no longer outranks a fresh, equally fast record */
     {
@@ -212,11 +282,12 @@ static void test_ageing_basic(void) {
         learn_order(r, 2, TODAY, -1, order);
         CHECK(order[0] == 1);
     }
-    /* updating ages first: 20/20 four weeks old weighs 5/5, then the failure */
+    /* updating ages first: 20/20 four weeks old weighs 5/5, times 0.95 for
+     * the new result, then the failure */
     {
         learn_rec_t r = rec(20, 20, 150, TODAY);
         learn_update(&r, 0, 0, TODAY + 28);
-        CHECK(r.t100 == 600 && r.o100 == 500 && r.trials == 6 && r.ok == 5 && r.day == TODAY + 28 && r.ms == 150);
+        CHECK(r.t100 == 575 && r.o100 == 475 && r.trials == 6 && r.ok == 5 && r.day == TODAY + 28 && r.ms == 150);
     }
     /* the reviewer's cases: ageing never erases a failure */
     {
@@ -268,19 +339,66 @@ static void test_ageing_basic(void) {
         CHECK(learn_score_q(&a, TODAY) == learn_score_q(&c, TODAY));
         CHECK(learn_score_q(&b, TODAY) == learn_score_q(&c, TODAY));
         learn_update(&a, 1, 0, TODAY);
-        CHECK(a.trials == 11 && a.ok == 11 && a.day == TODAY);
+        CHECK(a.t100 == 1050 && a.o100 == 1050 && a.trials == 10 && a.ok == 10 && a.day == TODAY);
+        learn_update(&b, 1, 0, TODAY);
+        CHECK(b.t100 == 1050 && b.day == TODAY + 50);   /* the later day stays (A8) */
     }
-    /* the history cap still halves */
+    /* no "halve at 20" any more: the old counts times 0.95, then the result */
     {
         learn_rec_t r = rec(20, 15, 150, TODAY);
         learn_update(&r, 1, 0, TODAY);
-        CHECK(r.trials == 11 && r.ok == 8 && r.t100 == 1100 && r.o100 == 850);
+        CHECK(r.t100 == 2000 && r.o100 == 1525 && r.trials == 20 && r.ok == 15);
+        r = rec(10, 10, 150, TODAY);
+        learn_update(&r, 0, 0, TODAY);
+        CHECK(r.t100 == 1050 && r.o100 == 950 && r.trials == 10 && r.ok == 9);
     }
 }
 
+/* One forgetting mechanism: every result multiplies the old counts by 0.95.
+ * The weighted history stays bounded by itself (t100 <= 2000, i.e. about 20
+ * effective results) for any sequence, also without calendar ageing, and
+ * reaches that bound with a steady stream of results. */
+static void test_forgetting(void) {
+    learn_rec_t r = rec(0, 0, 0, 0);
+    int maxt = 0;
+    for (int i = 0; i < 20000; i++) {
+        int day = TODAY + i / 50;                     /* 50 results a day */
+        learn_update(&r, chance(700), 100 + (int)(rnd() % 200), day);
+        CHECK(sane(&r));
+        if (r.t100 > maxt) maxt = r.t100;
+    }
+    printf("  forgetting: largest t100 in 20000 results = %d\n", maxt);
+    CHECK(maxt <= 2000 && maxt >= 1990);
+    /* only successes, the same day: 1.00, 1.95, 2.85, ... -> 20 */
+    r = rec(0, 0, 0, 0);
+    {
+        static const int want[] = { 100, 195, 285, 371, 452, 529, 603, 673, 739 };
+        for (int i = 0; i < 9; i++) {
+            learn_update(&r, 1, 150, TODAY);
+            CHECK(r.t100 == want[i] && r.o100 == want[i]);
+        }
+        for (int i = 0; i < 500; i++) learn_update(&r, 1, 150, TODAY);
+        CHECK(r.t100 >= 1990 && r.t100 <= 2000 && r.trials == 20 && r.ok == 20);
+    }
+    /* a stored record at the old cap stays in range under every update */
+    for (int t = 1; t <= 20; t++)
+        for (int o = 0; o <= t; o++)
+            for (int k = 0; k < 4; k++) {
+                learn_rec_t a = rec(t, o, 150, TODAY);
+                a.t100 = 2000; a.o100 = o * 100;
+                learn_update(&a, k & 1, 150, TODAY + (k >> 1));
+                CHECK(sane(&a) && a.t100 <= 2000);
+            }
+    /* a new result weighs as much as the last 0.95^k ones: after a steady
+     * success, 14 straight failures put the failures ahead */
+    r = rec(20, 20, 150, TODAY);
+    for (int i = 0; i < 14; i++) learn_update(&r, 0, 0, TODAY);
+    CHECK(r.t100 - r.o100 > r.o100);
+}
+
 /* Repeated age-then-add with a stationary success rate: the long-run score
- * stays near the Laplace estimate (p n + 1) / (n + 2) for the record's own
- * effective number of results n. */
+ * stays near the Wilson lower bound of p for the record's own effective
+ * number of results n, and never above p by more than the noise. */
 static void test_ageing_longrun(void) {
     static const int ps[] = { 0, 100, 500, 900, 1000 };   /* permille */
     static const int per_day[] = { 1, 4, 0 };             /* 0 = one a week */
@@ -301,37 +419,46 @@ static void test_ageing_longrun(void) {
             {
                 long mean = (long)(sum / samples);
                 long long n100 = sum_n / samples;                 /* effective results * 100 */
-                long lap = (long)(((long long)ps[k] * n100 / 1000 + 100) * LEARN_SCORE_ONE / (n100 + 200));
-                long tol = 40000;                                 /* 0.04 (measured: <= 0.027) */
-                printf("  long run: p=%4d/1000, %s: mean score %6ld, Laplace %6ld (n = %lld/100)\n",
+                double n = n100 / 100.0;
+                long ref = (long)(wilson_ref(ps[k] / 1000.0 * n, n) * LEARN_SCORE_ONE);
+                long tol = 50000;                                 /* 0.05 */
+                printf("  long run: p=%4d/1000, %s: mean score %6ld, Wilson %6ld (n = %lld/100)\n",
                        ps[k], per_day[c] == 1 ? "1/day " : per_day[c] == 4 ? "4/day " : "1/week",
-                       mean, lap, n100);
-                CHECK(labs(mean - lap) <= tol);
-                /* and never far from the truth itself (prior pull with n >= ~3) */
-                CHECK(labs(mean - ps[k] * 1000L) <= 200000);
+                       mean, ref, n100);
+                CHECK(labs(mean - ref) <= tol);
+                /* a lower bound: not above the truth, and not far below it
+                 * (with 1/week only ~3 results weigh: the bound is wide) */
+                CHECK(mean <= ps[k] * 1000L + 20000);
+                CHECK(ps[k] * 1000L - mean <= (per_day[c] ? 160000 : 300000));
             }
         }
 }
 
-static int days_until(learn_rec_t r, int ok, int per_day, int below) {
+static int days_until(learn_rec_t r, int ok, int per_day, int below, long th) {
     for (int d = 1; d <= 365; d++) {
         long s;
         for (int i = 0; i < per_day; i++) learn_update(&r, ok, 150, TODAY + d);
         s = learn_score_q(&r, TODAY + d);
-        if (below ? s < HALF : s > HALF) return d;
+        if (below ? s < th : s > th) return d;
     }
     return 999;
 }
 
 static void test_ageing_change(void) {
-    /* a preset that starts failing every day falls below 0.5 within 10 days
-     * (one result a day) or 3 days (four a day); one that recovers climbs
-     * above 0.5 as fast */
-    CHECK(days_until(rec(20, 20, 150, TODAY), 0, 1, 1) <= 10);
-    CHECK(days_until(rec(10, 10, 150, TODAY), 0, 1, 1) <= 10);
-    CHECK(days_until(rec(20, 20, 150, TODAY), 0, 4, 1) <= 3);
-    CHECK(days_until(rec(20, 0, 0, TODAY), 1, 1, 0) <= 10);
-    CHECK(days_until(rec(20, 0, 0, TODAY), 1, 4, 0) <= 3);
+    /* a preset that starts failing every day falls below 0.5 (a single
+     * fresh success) within 10 days (one result a day) or 3 days (four a
+     * day). One that recovers is above every failing or untried preset after
+     * its first success; as a lower bound it climbs more slowly than v2.1's
+     * mean: above 0.3 in 10 / 3 days, above 0.5 in 16 / 5 days (measured
+     * 8, 5, 3 / 9, 3 / 15, 5) */
+    CHECK(days_until(rec(20, 20, 150, TODAY), 0, 1, 1, HALF) <= 10);
+    CHECK(days_until(rec(10, 10, 150, TODAY), 0, 1, 1, HALF) <= 10);
+    CHECK(days_until(rec(20, 20, 150, TODAY), 0, 4, 1, HALF) <= 3);
+    CHECK(days_until(rec(20, 0, 0, TODAY), 1, 1, 0, 0) <= 1);
+    CHECK(days_until(rec(20, 0, 0, TODAY), 1, 1, 0, 300000) <= 10);
+    CHECK(days_until(rec(20, 0, 0, TODAY), 1, 4, 0, 300000) <= 3);
+    CHECK(days_until(rec(20, 0, 0, TODAY), 1, 1, 0, HALF) <= 16);
+    CHECK(days_until(rec(20, 0, 0, TODAY), 1, 4, 0, HALF) <= 5);
     /* the reviewer's daily-failure case no longer sticks at 11/10 */
     {
         learn_rec_t r = rec(10, 10, 150, TODAY);
@@ -354,7 +481,7 @@ static void test_known(void) {
         learn_format(&r, out, LEARN_VALUE_CAP);
         CHECK(learn_parse(out, &back) == 1 && learn_known(&back, TODAY + 1000));
     }
-    CHECK(learn_known(&(learn_rec_t){ 3, 1, 0, 0, 0, 0 }, TODAY));   /* v2.0.2 record without a day */
+    CHECK(learn_known(&(learn_rec_t){ 3, 1, 0, 0, 0, 0, 0 }, TODAY));   /* v2.0.2 record without a day */
     /* every record aged to no weight: best is still the best tried one that worked */
     rr[0] = rec(20, 0, 0, TODAY - 2000);
     rr[1] = rec(20, 20, 300, TODAY - 2000);
@@ -403,12 +530,21 @@ static void test_order_speed(void) {
     r[1] = rec(10, 5, 100, TODAY);
     learn_order(r, 2, TODAY, -1, order);
     CHECK(order[0] == 0);
-    /* one failure of the leader is not enough to switch (noise), two are */
-    r[0] = rec(11, 10, 150, TODAY);
-    r[1] = rec(10, 10, 150, TODAY);
+    /* a preset in daily use carries ~20 results: one failure of the leader
+     * is not enough to switch (noise), two are */
+    r[0] = rec(20, 20, 150, TODAY);
+    r[1] = rec(20, 20, 150, TODAY);
+    learn_update(&r[0], 0, 0, TODAY);
     learn_order(r, 2, TODAY, -1, order);
     CHECK(order[0] == 0);
-    r[0] = rec(12, 10, 150, TODAY);
+    learn_update(&r[0], 0, 0, TODAY);
+    learn_order(r, 2, TODAY, -1, order);
+    CHECK(order[0] == 1);
+    /* with only ~10 results the lower bound is wider: one failure already
+     * leaves the first tier (v2.1's mean needed two here) */
+    r[0] = rec(10, 10, 150, TODAY);
+    r[1] = rec(10, 10, 150, TODAY);
+    learn_update(&r[0], 0, 0, TODAY);
     learn_order(r, 2, TODAY, -1, order);
     CHECK(order[0] == 1);
     /* measured working presets before untried ones, untried before failures */
@@ -501,12 +637,26 @@ static void test_incumbent_noise(void) {
     }
 }
 
-/* Independent model of the documented rule, compared with learn_order. */
+/* The documented ageing weight (learn.h), written out again for the model:
+ * 0.5^(age / 14) in 1/65536, age capped at LEARN_MAX_STEP_AGE. */
+static long long model_weight(int day, int today) {
+    static const int tab[14] = { 65536, 62370, 59358, 56490, 53761, 51165, 48693,
+                                 46341, 44102, 41972, 39945, 38015, 36179, 34431 };
+    int age = (day <= 0 || day >= today) ? 0 : today - day;
+    if (age > LEARN_MAX_STEP_AGE) age = LEARN_MAX_STEP_AGE;
+    return tab[age % 14] >> (age / 14);
+}
+
+/* Independent model of the documented rule, compared with learn_order. The
+ * fuzz records are consistent (t, o from rec()), so the exact counts are
+ * 100 t and 100 o. */
 static void model_order(const learn_rec_t *r, int n, int today, int inc, int *o) {
     long sc[LEARN_MAX_PRESETS], top = -1;
-    int ms[LEARN_MAX_PRESETS], done[LEARN_MAX_PRESETS] = { 0 }, k = 0;
+    int ms[LEARN_MAX_PRESETS], cls[LEARN_MAX_PRESETS], done[LEARN_MAX_PRESETS] = { 0 }, k = 0;
     for (int i = 0; i < n; i++) {
+        long long w = model_weight(r[i].day, today);
         sc[i] = learn_score_q(&r[i], today);
+        cls[i] = r[i].ok > 0 ? 0 : (r[i].trials * 100LL * w >= 100LL * 65536 ? 2 : 1);
         ms[i] = r[i].ok > 0 ? r[i].ms : 0;
         if (sc[i] > top) top = sc[i];
     }
@@ -526,8 +676,9 @@ static void model_order(const learn_rec_t *r, int n, int today, int inc, int *o)
                     }
             }
         }
-        for (int i = 0; i < n; i++)
-            if (!done[i] && sc[i] >= t - LEARN_TIER) { o[k++] = i; done[i] = 1; }
+        for (int c = 0; c < 3; c++)
+            for (int i = 0; i < n; i++)
+                if (!done[i] && sc[i] >= t - LEARN_TIER && cls[i] == c) { o[k++] = i; done[i] = 1; }
     }
     if (inc >= 0 && inc < n && r[inc].ok > 0 && sc[inc] >= top - LEARN_TIER) {
         int beaten = 0;
@@ -577,6 +728,11 @@ static void test_order_fuzz(void) {
             learn_order(r2, n, today, p, order2);
             for (int i = 0; i < n; i++) { if (o1[i] == p) pos = i; if (order2[i] == p) pos2 = i; }
             CHECK(learn_score_q(&r2[p], today) >= learn_score_q(&r1[p], today));
+            {   /* and never rises by a failure */
+                learn_rec_t f = r1[p];
+                learn_update(&f, 0, 0, today);
+                CHECK(learn_score_q(&f, today) <= learn_score_q(&r1[p], today));
+            }
             if (pos == 0) CHECK(pos2 == 0);
             if (pos2 > pos) {
                 for (int i = 0; i < n; i++)
@@ -634,8 +790,11 @@ static void test_prune(void) {
     CHECK(learn_prune_day(TODAY, 0, TODAY, &stamp) == TODAY && !stamp);
     CHECK(learn_prune_day(0, 0, TODAY, &stamp) == TODAY && stamp);                 /* nothing: today, stamped */
     CHECK(learn_prune_day(0, 86400LL * 20300 + 7, TODAY, &stamp) == 20300 && !stamp);   /* v2.0.2: bt */
-    CHECK(learn_prune_day(0, 86400LL * (TODAY + 5), TODAY, &stamp) == TODAY && stamp);  /* future bt */
-    CHECK(learn_prune_day(TODAY + 9, 86400LL * 20300, TODAY, &stamp) == TODAY && stamp); /* future u */
+    /* a future bt or u (the clock is behind): today for the ranking, but not
+     * stamped - writing today would date the section back (A8) */
+    CHECK(learn_prune_day(0, 86400LL * (TODAY + 5), TODAY, &stamp) == TODAY && !stamp);
+    CHECK(learn_prune_day(TODAY + 9, 86400LL * 20300, TODAY, &stamp) == TODAY && !stamp);
+    CHECK(learn_prune_day(LEARN_MAX_DAY + 1, 0, TODAY, &stamp) == TODAY && stamp);      /* damaged u */
     CHECK(learn_prune_day(-4, 0, TODAY, &stamp) == TODAY && stamp);
 }
 
@@ -800,7 +959,257 @@ static void test_day(void) {
     }
 }
 
+/* ---- 8. v2.2: Wilson score, order rules, clock safety, fast starts --------- */
+
+static void test_score_table(void) {
+    static const struct { int t, o; long want; } tab[] = {
+        /* results, successes, expected (Wilson lower bound z = 1, millionths) */
+        { 0, 0, 0 },          /* never tried */
+        { 1, 0, 0 },
+        { 20, 0, 0 },
+        { 1, 1, 500000 },
+        { 2, 2, 666666 },
+        { 4, 4, 800000 },
+        { 16, 15, 847663 },   /* about 0.85 */
+        { 16, 16, 941176 },   /* about 0.94 */
+        { 20, 20, 952380 },   /* about 0.95 */
+        { 20, 19, 876407 },
+        { 10, 5, 349244 },
+        { 3, 1, 135643 },
+        { 20, 1, 19264 },
+    };
+    printf("  score table (Wilson lower bound, z = 1):\n");
+    for (size_t i = 0; i < sizeof(tab) / sizeof(tab[0]); i++) {
+        learn_rec_t r = rec(tab[i].t, tab[i].o, 150, TODAY);
+        long s = learn_score_q(&r, TODAY);
+        long ref = (long)(wilson_ref(tab[i].o, tab[i].t) * LEARN_SCORE_ONE);
+        printf("    %2d/%-2d -> %7ld (%.4f), reference %7ld\n", tab[i].o, tab[i].t, s,
+               s / (double)LEARN_SCORE_ONE, ref);
+        CHECK(labs(s - tab[i].want) <= 500);          /* the table, to 0.0005 */
+        CHECK(labs(s - ref) <= 2);                    /* the formula, to 2e-6 */
+    }
+    /* every consistent record against the double formula */
+    for (int t = 0; t <= 20; t++)
+        for (int o = 0; o <= t; o++)
+            for (int age = 0; age <= 70; age += 7) {
+                learn_rec_t r = rec(t, o, 150, TODAY);
+                double w = model_weight(TODAY, TODAY + age) / 65536.0;
+                long s = learn_score_q(&r, TODAY + age);
+                long ref = (long)(wilson_ref(o * w, t * w) * LEARN_SCORE_ONE);
+                CHECK(labs(s - ref) <= 2);
+                CHECK((s > 0) == (o > 0) || (o > 0 && s == 0 && t >= 19));
+            }
+}
+
+static void test_order_rules(void) {
+    learn_rec_t r[4];
+    int order[4];
+    /* a brand-new network: index order, preset 0 first */
+    for (int i = 0; i < 4; i++) r[i] = rec(0, 0, 0, 0);
+    learn_order(r, 4, TODAY, -1, order);
+    CHECK(order[0] == 0 && order[1] == 1 && order[2] == 2 && order[3] == 3);
+    CHECK(learn_best(r, 4, TODAY, -1) == -1);
+    /* a proven preset outranks an untried one, with or without a speed
+     * (a site test records a success without one) and however little weight
+     * its success has left */
+    r[0] = rec(0, 0, 0, 0);
+    r[1] = rec(1, 1, 150, TODAY);
+    learn_order(r, 2, TODAY, -1, order);
+    CHECK(order[0] == 1);
+    r[1] = rec(1, 1, 0, TODAY);
+    learn_order(r, 2, TODAY, -1, order);
+    CHECK(order[0] == 1);
+    r[1] = rec(1, 1, 0, TODAY - 400);
+    learn_order(r, 2, TODAY, -1, order);
+    CHECK(order[0] == 1 && learn_best(r, 2, TODAY, -1) == 1);
+    r[1] = rec(20, 1, 300, TODAY);                   /* 1 of 20: still a success */
+    learn_order(r, 2, TODAY, -1, order);
+    CHECK(order[0] == 1);
+    /* an untried preset outranks one with >= 1 result's weight of failures
+     * and no success; a failure aged below one result counts as untried */
+    r[0] = rec(1, 0, 0, TODAY);
+    r[1] = rec(0, 0, 0, 0);
+    learn_order(r, 2, TODAY, -1, order);
+    CHECK(order[0] == 1);
+    r[0] = rec(1, 0, 0, TODAY - 1);                  /* 0.95 of a failure */
+    learn_order(r, 2, TODAY, -1, order);
+    CHECK(order[0] == 0);
+    r[0] = rec(2, 0, 0, TODAY - 14);                 /* exactly one failure left */
+    learn_order(r, 2, TODAY, -1, order);
+    CHECK(order[0] == 1);
+    /* all four classes in one tier */
+    r[0] = rec(3, 0, 0, TODAY);                      /* failed */
+    r[1] = rec(0, 0, 0, 0);                          /* untried */
+    r[2] = rec(20, 1, 0, TODAY);                     /* worked once, no speed */
+    r[3] = rec(20, 1, 400, TODAY);                   /* worked once, measured */
+    learn_order(r, 4, TODAY, -1, order);
+    CHECK(order[0] == 3 && order[1] == 2 && order[2] == 1 && order[3] == 0);
+    /* a failing incumbent never jumps ahead of an untried preset */
+    learn_order(r, 2, TODAY, 0, order);
+    CHECK(order[0] == 1);
+    /* 1/1 no longer ties with 15/16: different tiers, speed does not help */
+    r[0] = rec(16, 15, 300, TODAY);
+    r[1] = rec(1, 1, 100, TODAY);
+    learn_order(r, 2, TODAY, -1, order);
+    CHECK(order[0] == 0);
+    /* speed counts once: within a tier, speed groups decide; a slower
+     * preset with more evidence does not win by score alone */
+    r[0] = rec(20, 20, 300, TODAY);                  /* 0.952 */
+    r[1] = rec(8, 8, 150, TODAY);                    /* 0.889: same tier, 2x faster */
+    learn_order(r, 2, TODAY, -1, order);
+    CHECK(order[0] == 1);
+    learn_order(r, 2, TODAY, 0, order);              /* incumbent clearly beaten */
+    CHECK(order[0] == 1);
+    r[1].ms = 260;                                   /* not more than 20% faster */
+    learn_order(r, 2, TODAY, 0, order);
+    CHECK(order[0] == 0);
+}
+
+/* A8: a clock set back and then corrected. */
+static void test_clock(void) {
+    const int y2000 = 10957;                         /* 2000-01-01 */
+    learn_rec_t r = rec(20, 20, 150, TODAY), base = rec(20, 20, 150, TODAY);
+    wchar_t out[LEARN_VALUE_CAP], before[LEARN_VALUE_CAP];
+    learn_format(&r, before, LEARN_VALUE_CAP);
+    /* the app starts with the clock in 2000: the record is loaded ... */
+    learn_fix_loaded(&r, y2000);
+    learn_format(&r, out, LEARN_VALUE_CAP);
+    CHECK(r.day == TODAY && !wcscmp(out, before));   /* not rewritten */
+    /* ... one success recorded ... */
+    learn_update(&r, 1, 150, y2000);
+    CHECK(r.day == TODAY);                           /* never backwards */
+    CHECK(r.t100 == 2000 && r.o100 == 2000);
+    /* ... the clock is corrected: the history is all there */
+    CHECK(learn_score_q(&r, TODAY + 1) >= learn_score_q(&base, TODAY + 1));
+    CHECK(learn_score_q(&r, TODAY + 1) > 940000);
+    /* a failure, ageing and the order with the clock behind */
+    learn_update(&r, 0, 0, y2000 + 3);
+    CHECK(r.day == TODAY && r.t100 == 2000 && r.o100 == 1900);
+    learn_age(&r, y2000 + 9);
+    CHECK(r.day == TODAY && r.t100 == 2000);
+    /* a jump far ahead applies at most LEARN_MAX_STEP_AGE days at once:
+     * 20/20 keeps about one result's weight (v2.1: 1/100), so it still
+     * ranks above a single fresh success */
+    {
+        learn_rec_t a = rec(20, 20, 150, TODAY), one = rec(1, 1, 150, TODAY + 5000);
+        learn_update(&a, 1, 150, TODAY + 5000);
+        CHECK(a.t100 == a.o100 && a.t100 >= 190 && a.day == TODAY + 5000);
+        CHECK(learn_score_q(&a, TODAY + 5000) > learn_score_q(&one, TODAY + 5000) + 100000);
+        a = rec(20, 20, 150, TODAY);
+        learn_age(&a, TODAY + 5000);
+        CHECK(a.t100 >= 100 && learn_score_q(&a, TODAY + 5000) >= HALF);
+        /* the jump is capped, ordinary ageing is not: 30 daily steps of 10
+         * days age like 300 days */
+        a = rec(20, 0, 0, TODAY);
+        for (int d = 1; d <= 30; d++) learn_age(&a, TODAY + 10 * d);
+        CHECK(a.t100 <= 2);
+    }
+    /* invalid todays never move the day */
+    r = rec(5, 5, 150, TODAY);
+    learn_update(&r, 1, 150, 0);
+    CHECK(r.day == TODAY);
+    learn_update(&r, 1, 150, -3);
+    CHECK(r.day == TODAY);
+    learn_update(&r, 1, 150, LEARN_MAX_DAY + 1);
+    CHECK(r.day == TODAY);
+    CHECK(learn_score_q(&r, -5) > 0 && learn_score_q(&r, LEARN_MAX_DAY + 7) > 0);
+}
+
+/* A11: a verified fast start counts as a success at most once a day. */
+static void test_fast(void) {
+    learn_rec_t r = rec(4, 4, 150, TODAY - 1), back;
+    wchar_t out[LEARN_VALUE_CAP];
+    CHECK(learn_update_fast(&r, 120, TODAY) == 1);
+    CHECK(r.fast_day == TODAY && r.day == TODAY && r.o100 > 380);
+    {
+        learn_rec_t same = r;
+        CHECK(learn_update_fast(&r, 100, TODAY) == 0);         /* second one today */
+        CHECK(!memcmp(&same, &r, sizeof(r)));                   /* untouched */
+    }
+    /* stored and read back as the seventh field */
+    learn_format(&r, out, LEARN_VALUE_CAP);
+    CHECK(learn_parse(out, &back) == 1 && back.fast_day == TODAY);
+    CHECK(learn_update_fast(&back, 100, TODAY) == 0);
+    CHECK(learn_update_fast(&back, 100, TODAY + 1) == 1 && back.fast_day == TODAY + 1);
+    /* other results do not use up the day, and do not reset it */
+    r = rec(4, 4, 150, TODAY);
+    learn_update(&r, 1, 150, TODAY);
+    CHECK(r.fast_day == 0 && learn_update_fast(&r, 150, TODAY) == 1);
+    learn_update(&r, 0, 0, TODAY);
+    CHECK(r.fast_day == TODAY && learn_update_fast(&r, 150, TODAY) == 0);
+    /* a never-tried preset (fast starts need a success, but be safe) */
+    r = rec(0, 0, 0, 0);
+    CHECK(learn_update_fast(&r, 150, TODAY) == 1 && r.trials == 1 && r.ok == 1);
+    /* no valid day: nothing can be limited, nothing is counted */
+    r = rec(4, 4, 150, TODAY);
+    CHECK(learn_update_fast(&r, 150, 0) == 0 && r.t100 == 400);
+    /* the clock went back: the first fast start of that "day" counts, the
+     * record's day stays */
+    r = rec(4, 4, 150, TODAY);
+    r.fast_day = TODAY;
+    CHECK(learn_update_fast(&r, 150, TODAY - 100) == 1 && r.fast_day == TODAY - 100 && r.day == TODAY);
+    /* a resume every hour for 30 days: 30 successes, not 720 */
+    {
+        learn_rec_t a = rec(0, 0, 0, 0);
+        int n = 0;
+        for (int h = 0; h < 30 * 24; h++) n += learn_update_fast(&a, 150, TODAY + h / 24);
+        CHECK(n == 30);
+    }
+}
+
+/* Damaged values of every kind keep ranking sane. */
+static void test_robust(void) {
+    static const int vals[] = { 0, 1, -1, 99, 100, 101, 1999, 2000, 2001, 20, 21, 60001,
+                                LEARN_MAX_DAY, LEARN_MAX_DAY + 1, 2147483647, -2147483647 - 1 };
+    const int nv = (int)(sizeof(vals) / sizeof(vals[0]));
+    for (int c = 0; c < 40000; c++) {
+        learn_rec_t r[6];
+        int order[6], seen = 0;
+        for (int i = 0; i < 6; i++) {
+            r[i].trials = vals[rnd() % (unsigned)nv];
+            r[i].ok = vals[rnd() % (unsigned)nv];
+            r[i].ms = vals[rnd() % (unsigned)nv];
+            r[i].day = vals[rnd() % (unsigned)nv];
+            r[i].t100 = vals[rnd() % (unsigned)nv];
+            r[i].o100 = vals[rnd() % (unsigned)nv];
+            r[i].fast_day = vals[rnd() % (unsigned)nv];
+        }
+        learn_order(r, 6, TODAY, (int)(rnd() % 8) - 1, order);
+        CHECK(is_perm(order, 6));
+        for (int i = 0; i < 6; i++) {
+            long s = learn_score_q(&r[i], TODAY);
+            learn_rec_t a = r[i];
+            CHECK(score_ok(s));
+            learn_update_fast(&a, vals[rnd() % (unsigned)nv], TODAY);
+            learn_update(&a, (int)(rnd() & 1), vals[rnd() % (unsigned)nv], TODAY);
+            if (!sane(&a)) seen++;
+        }
+        CHECK(seen == 0);
+        {
+            int b = learn_best(r, 6, TODAY, -1);
+            CHECK(b >= -1 && b < 6);
+        }
+    }
+    /* huge stored fields: a record, a sane one, ranked */
+    {
+        learn_rec_t r[2];
+        int order[2];
+        CHECK(learn_parse(L"999999999999,999999999999,999999999999,999999999999,999999999999,999999999999,999999999999", &r[0]) == 1);
+        CHECK(sane(&r[0]) && r[0].fast_day == 0);
+        CHECK(learn_parse(L"-1,0,0,0,0,0,0", &r[1]) == 0);
+        learn_order(r, 2, TODAY, 0, order);
+        CHECK(is_perm(order, 2) && order[0] == 0);
+    }
+}
+
 int main(void) {
+    test_score_table();
+    test_order_rules();
+    test_clock();
+    test_fast();
+    test_robust();
+    test_parse_old_lines();
+    test_forgetting();
     test_parse_compat();
     test_parse_damaged();
     test_parse_fuzz();
