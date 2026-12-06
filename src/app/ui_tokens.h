@@ -96,6 +96,8 @@
 #define TOK_MOTION_DURATION_PAGE                         200        /* motion.duration.page */
 #define TOK_MOTION_DURATION_PROGRESS                     300        /* motion.duration.progress */
 #define TOK_MOTION_DURATION_RESULT                       200        /* motion.duration.result */
+#define TOK_MOTION_DURATION_RESULT_IN                    150        /* motion.duration.result-in */
+#define TOK_MOTION_DURATION_RESULT_OUT                   100        /* motion.duration.result-out */
 #define TOK_MOTION_DURATION_RING_COMPLETE                300        /* motion.duration.ring-complete */
 #define TOK_MOTION_DURATION_SPIN_MAX                     60000      /* motion.duration.spin-max */
 #define TOK_MOTION_DURATION_SPIN_TURN                    1200       /* motion.duration.spin-turn */
