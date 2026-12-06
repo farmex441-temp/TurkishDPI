@@ -93,25 +93,31 @@ glued to it; the following word "ağında" is a separate word).
 | first-run | busy | İlk kurulum | Bu ağ için en iyi yöntem aranıyor. Bir dakika sürebilir. | empty | - | Duraklat |
 | first-run-done | ok | Koruma açık | {ağ} ağında engelli siteler açılıyor. | secondary | info "Windows ile başlasın mı?" + action "Evet" + close | Duraklat |
 | standby | idle (minus) | Engel görünmüyor | {ağ} ağında siteler TurkishDPI olmadan da açılıyor. | secondary "Bir site açılmıyor mu?" | - | Duraklat |
-| paused | paused | Duraklatıldı | Engelli siteler şu an açılmıyor. | empty | - | **Devam et** (accent, play icon) |
-| paused-1h | paused | Duraklatıldı | Kendiliğinden devam etme saati: {ss:dd}. | empty | - | Devam et (accent) |
+| paused | paused | Duraklatıldı | Engelli siteler şu an açılmıyor. | primary "Devam et" | - | **Devam et** (accent, play icon) |
+| paused-1h | paused | Duraklatıldı | Saat {ss:dd} olunca kendiliğinden devam eder. | primary "Devam et" | - | Devam et (accent) |
 | offline | offline | İnternet yok | Bağlantı gelince TurkishDPI kendiliğinden başlar. | empty | - | Duraklat |
 | captive | captive (globe) | Giriş gerekiyor | Bu ağa önce giriş yapmanız gerekiyor. | primary "Giriş sayfasını aç" | - | Duraklat |
 | clock-wrong | clock | Saat yanlış | Bilgisayarın saati yanlış; bu yüzden güvenli siteler açılmıyor. | primary "Saat ayarlarını aç" | - | Duraklat |
-| managed-network | idle (minus); engine stopped | Bu ağda çalışmıyor | Okul ya da kurum ağı bağlantıları kendisi denetliyor olabilir. Bu ağın kurallarına TurkishDPI dokunmaz. | secondary "Raporu kopyala" | - | Duraklat |
-| error-driver | error | Sürücü yüklenemedi | TurkishDPI'ın ağ sürücüsü eksik ya da bozuk. Programı yeniden indirmek sorunu çözer. | primary "Nasıl düzeltilir?" | - | Duraklat |
-| error-antivirus | error | Antivirüs engelledi | Antivirüs programı TurkishDPI'ın sürücüsünü durdurdu. | primary "Nasıl izin verilir?" | - | Duraklat |
+| managed-network | managed (shield-off, warn tone); engine stopped | Bu ağda kapalı | Okul ya da kurum ağı bağlantıları denetliyor olabilir. TurkishDPI bu ağda kapalı kalır. | secondary "Raporu kopyala" | - | none (hidden) |
+| error-driver | error | Sürücü yüklenemedi | TurkishDPI'ın ağ sürücüsü eksik ya da bozuk. Programı yeniden indirmek sorunu çözer. | primary "Nasıl düzeltilir?" | - | none (hidden) |
+| error-antivirus | error | Antivirüs engelledi | Antivirüs programı TurkishDPI'ın sürücüsünü durdurdu. | primary "Nasıl izin verilir?" | - | none (hidden) |
 | error-engine | error | Koruma durdu | Koruma beklenmedik biçimde kapandı. | primary "Yeniden dene" | - | Duraklat |
-| error-no-method | error | Yöntem bulunamadı | {ağ} ağında hiçbir yöntem engelli siteleri açamadı. | primary "Yeniden dene" | - | Duraklat |
-| conflict | question | Çakışan program var | {ad} de aynı işi yapıyor; ikisi birlikte çalışamaz. | primary "{ad} programını durdur" (236) + secondary "Çıkış" (108) | - | Duraklat |
+| error-no-method | error | Yöntem bulunamadı | {ağ} ağında hiçbir yöntem engelli siteleri açamadı. | primary "Yeniden dene" | - | none (hidden) |
+| conflict | question | Çakışan program var | {ad} de aynı işi yapıyor; ikisi birlikte çalışamaz. | primary "{ad} programını durdur" (236) + secondary "TurkishDPI'ı kapat" (108; if it does not fit at 100 %: stacked, both 352) | - | none (hidden) |
 | updated (one-time) | per state | per state | per state | per state | info "Sürüm {x.y.z} yüklendi" + close; fades after 6 s or first click | per state |
 | payment-off | per state | per state | per state | per state | warn "Ödeme koruması kapalı." + action "Aç" | per state |
 | notices-several | per state | per state | per state | per state | highest-severity notice + link "{n} bildirim daha ›" (opens Ayrıntılar) | per state |
 
 Rules:
-- The pause toggle is always in the same place and always present: "Duraklat"
-  (pause icon, neutral) everywhere except paused, where it reads "Devam et" (play
-  icon, accent). Pausing in an error state means "stop retrying".
+- The pause toggle is always in the same place: "Duraklat" (pause icon, neutral)
+  while something runs or is scheduled (active, partial, scanning, first-run,
+  standby, offline, captive, clock-wrong, error-engine with a retry pending); in
+  paused it reads "Devam et" (play icon, accent). It is **hidden** when the engine
+  is stopped and no retry is scheduled (managed-network, error-driver,
+  error-antivirus, error-no-method, conflict): there is nothing to pause, and
+  "Ayrıntılar" keeps its place on the right (decision 16.1).
+- Paused shows a primary "Devam et" in the action slot as well as the footer
+  toggle (decision 16.4): the most important recovery path gets the big target.
 - `{ad}` longer than 9 characters: button text becomes "Diğer programı durdur"
   (the 28-character button limit; the name stays in the sub-line).
 - `{ağ}` longer than 24 characters: ellipsis in the middle ("Kafe Misafir…Kat 2").
@@ -288,7 +294,8 @@ window closes to the tray with the caption's close button, as today).
 
 ## 8. Motion
 
-One clock: `SetTimer(motion.duration.tick = 10 ms)` only while an animation runs;
+One clock: `SetTimer(motion.duration.tick = 16 ms)` only while an animation runs
+(a 10 ms timer really ticks at about 15.6 ms; decision 16.9);
 progress from the high-resolution clock, last frame snaps to the end value; only the
 listed rectangle is invalidated, painted from a cached static layer. Curves:
 `motion.curve.out` = (0.22, 1, 0.36, 1), `motion.curve.in-out` = (0.65, 0, 0.35, 1),
@@ -297,7 +304,7 @@ lerped toward the solid background behind it (no alpha, works with ClearType).
 
 | Transition | Duration token (ms) | Curve | Distance | Repaint rect | Reduced motion |
 |---|---|---|---|---|---|
-| Page push / back | `page` 200 | out | `distance.page` 8 px horizontal (push: incoming from +8; back: from -8), whole pixels | client area | instant |
+| Page push / back | `page` 200 | out | none: crossfade between two cached page bitmaps (`AlphaBlend` on whole bitmaps is safe with ClearType); no 8 px slide (decision 16.9) | client area | instant |
 | Protection turns on (signature, once) | `ring-complete` 300 arc to 360°, then `status` 200 colour busy->ok, then `check-in` 150 check fade | out / in-out / out | - | glyph rect | final check at once |
 | Other status change | `status` 200 | in-out | - | glyph rect | instant |
 | Headline / sub-line swap | `text-out` 100 + `text-in` 150 | out | none (no rise) | headline + sub-line rects | instant |
@@ -368,7 +375,7 @@ cannot be met on one line; the limit here is tighter on purpose.
 | home.standby.sub | {ağ} ağında siteler TurkishDPI olmadan da açılıyor. | 46+{ağ} | 90 | 2 | home |
 | home.paused.head | Duraklatıldı | 12 | 22 | 1 | home, tray header |
 | home.paused.sub | Engelli siteler şu an açılmıyor. | 32 | 90 | 1 | home |
-| home.paused.sub.timed | Kendiliğinden devam etme saati: {ss:dd}. | 38 | 90 | 1 | home |
+| home.paused.sub.timed | Saat {ss:dd} olunca kendiliğinden devam eder. | 43 | 90 | 1 | home |
 | home.offline.head | İnternet yok | 12 | 22 | 1 | home |
 | home.offline.sub | Bağlantı gelince TurkishDPI kendiliğinden başlar. | 49 | 90 | 2 | home |
 | home.captive.head | Giriş gerekiyor | 15 | 22 | 1 | home |
@@ -377,8 +384,8 @@ cannot be met on one line; the limit here is tighter on purpose.
 | home.clock.head | Saat yanlış | 11 | 22 | 1 | home |
 | home.clock.sub | Bilgisayarın saati yanlış; bu yüzden güvenli siteler açılmıyor. | 63 | 90 | 2 | home |
 | home.clock.action | Saat ayarlarını aç | 18 | 28 | 1 | home (primary) |
-| home.managed.head | Bu ağda çalışmıyor | 18 | 22 | 1 | home |
-| home.managed.sub | Okul ya da kurum ağı bağlantıları kendisi denetliyor olabilir. Bu ağın kurallarına TurkishDPI dokunmaz. | **103** | 90 -> exception | 2 (fits at 352 px; 3 reserved) | home; text fixed by plan 2.3; see open question 2 |
+| home.managed.head | Bu ağda kapalı | 14 | 22 | 1 | home |
+| home.managed.sub | Okul ya da kurum ağı bağlantıları denetliyor olabilir. TurkishDPI bu ağda kapalı kalır. | 87 | 90 | 2 | home (decision 16.3; replaces the 103-character sentence) |
 | home.managed.action | Raporu kopyala | 14 | 28 | 1 | home (secondary) |
 | home.err.driver.head | Sürücü yüklenemedi | 18 | 22 | 1 | home |
 | home.err.driver.sub | TurkishDPI'ın ağ sürücüsü eksik ya da bozuk. Programı yeniden indirmek sorunu çözer. | 84 | 90 | 2 | home |
@@ -569,3 +576,65 @@ taskbar + tooltip), tray menus 14:309 (protecting/dark, paused/light), motion sh
 4. Standby headline "Engel görünmüyor" - acceptable, or prefer "Gerek görülmedi"?
 5. Window height: confirm 520 (sub-pages without scrolling, ~9 px spare at
    1366 x 768 / 125 %) over 460.
+
+## 16. Decisions after the design critique (2026-12-06)
+
+An independent critique (Nielsen 28/40; the visuals were judged good, the state
+logic and wording weak) was run on the Figma file. These decisions **override the
+sections above where they differ**; the Figma frames still show the earlier state
+and are to be brought in line by package U3a before any UI code is written.
+The owner has not confirmed them: they are the organiser's defaults.
+
+1. **No "Duraklat" when nothing runs.** Footer-left is hidden in managed-network,
+   error-driver, error-antivirus, error-no-method and conflict (section 2.2 rules).
+2. **"Koruma" means one thing.** "Koruma açık" stays the status headline. The
+   payment setting is renamed everywhere: switch row "Banka sitelerine dokunma"
+   (on by default), merged with the "Dokunulmayacak siteler" row into one row whose
+   caption is "Banka ve ödeme siteleri değiştirilmeden geçer."; the warn notice
+   becomes "Banka siteleri korunmuyor." + action "Aç". The ini key
+   `PaymentProtection` and the engine option keep their names.
+3. **Managed network is its own state, not "broken".** Own glyph (shield with a
+   slash, warn tone; never the grey minus of standby), headline "Bu ağda kapalı",
+   sub-line "Okul ya da kurum ağı bağlantıları denetliyor olabilir. TurkishDPI bu
+   ağda kapalı kalır." (87 characters, inside the 90 limit).
+4. **Paused:** primary "Devam et" in the action slot plus the footer toggle;
+   "1 saat duraklat" stays tray-only. Timed sub-line: "Saat {ss:dd} olunca
+   kendiliğinden devam eder."
+5. **Ayarlar gets its one-line captions back** (12/16, tertiary) under every switch
+   row; rows are 56 px. "Günlüğü aç" moves to Ayrıntılar. "Kaldır…" leaves the
+   footer and becomes the last list row; the footer holds only "Çıkış".
+6. **Balanced two-line wrapping** for headline sub-lines, done in code (measure,
+   then break at the space nearest the middle); never `DT_WORDBREAK` alone, never a
+   single word on the last line.
+7. **Site kontrolü:** after "Bu engel aşılamıyor" the field is focused and selected
+   and one neutral line follows ("Başka bir siteyi deneyebilirsiniz."); "İptal" on
+   the searching card is a 32 px text button at the card's right edge.
+8. **Status glyph:** stroke 4 px (was 3) for the tick/cross/minus; the busy track
+   uses `border.control` at a contrast of at least 2:1 against the background
+   (tokens_check gets this pair). The ring stays a circle in 3.0.0; drawing it as
+   the brand's shield outline is noted as an option for the owner, not done.
+9. **Motion:** 16 ms timer; page change is a crossfade of cached bitmaps, no slide;
+   add two transitions to the table in U3a: busy -> warn/error glyph (ring fades to
+   the state colour, mark fades in, 240 ms) and notice reflow when the count
+   changes (no movement: old notice fades out, new one fades in).
+10. **Layout:** the status group moves down 20 px (glyph centre near 40 % of the
+    client height); the notice slot is anchored just above the footer. Window stays
+    400 x 520.
+11. **Targets:** "{n} bildirim daha ›" is 14 px text with a 40 px target; the
+    notice close button is 32 x 32. The counters line in Ayrıntılar (it said
+    "paket" and "HTTPS") moves into the diagnostic report.
+12. **Brand mark:** neutral cut (the notched shield of 2.1), no white tick, so it
+    never reads as "ok" beside an error ring.
+13. **Kept:** standby headline "Engel görünmüyor".
+14. **Engineering notes for U3b:** pixel-snap 1 px borders and the ring at 125 %
+    (`PixelOffsetModeHalf`); request "Segoe UI Variable Display" by exact family
+    name with "Segoe UI" as the fallback; keep the work-area clamp; the Windows
+    "Text size" setting is honoured only through the DPI path in 3.0.0 (stated as a
+    known limit).
+
+Open questions 1-5 of section 15 are answered by decisions 4, 3, 12, 13 and 10.
+Not reviewed by the critic (Figma rate limit): tray icons and menus, the motion
+sheet, the component state tables (focus rings), every 460 frame, and at full size
+scanning-determinate, first-run, clock-wrong, error-antivirus, error-engine,
+error-no-method, updated, payment-off. There are no high-contrast or 125-200 %
+frames in the file.
