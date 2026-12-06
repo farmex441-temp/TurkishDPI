@@ -97,13 +97,18 @@ int  sys_update_rollback(upd_txn_t *txn, void **self_exe, const char **why);
 int  sys_update_recover(const wchar_t *stage_dir, const wchar_t *running_exe, void **lock_out, const char **why);
 /* At start, before the engine, whatever AutoUpdate says: an install
  * transaction that a killed process left open (journal in the stage folder)
- * is completed (the new version runs: its WinDivert files from the stage) or
- * undone (the old version runs: its WinDivert files put back). 0 nothing to
- * do, 1 completed, 2 undone, 3 journal dropped (unreadable, incomplete, or
- * another folder's and older than UPDPLAN_FOREIGN_JOURNAL_S), 4 another
- * folder's (or exe name's) journal left in place for that copy, -1 not
- * everything could be repaired (tried again next time). Not called in
+ * is completed (the new exe it put in place runs: missing WinDivert files
+ * added from the stage) or undone (the exe it started from runs: the
+ * WinDivert files it moved aside put back) - only when the running exe is
+ * the very file the journal names, and only for files whose identity is the
+ * journaled one (updplan.h, updplan_journal_action / _wd_step). 0 nothing to
+ * do, 1 completed, 2 undone (both: files that were not the journaled ones
+ * left alone and named in what), 3 journal dropped, no file touched
+ * (unusable, 2.1.0's for this folder, or not this exe's and older than
+ * UPDPLAN_JOURNAL_KEEP_S), 4 a journal that is not this exe's left in place,
+ * no file touched, -1 files in use (tried again next time). Not called in
  * --selftest or in a process an update started (updplan_repair_at_start).
+ * Relies on app.c's lock of the running exe (lock_self_exe) being held.
  * what: one line for the log. */
 int  sys_update_repair(const wchar_t *stage_dir, const wchar_t *running_exe, const char **what);
 /* Exit / uninstall: no stage write starts any more (one in progress ends first). */

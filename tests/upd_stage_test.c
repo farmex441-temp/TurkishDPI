@@ -389,10 +389,14 @@ int main(void) {
             EXPECT(holds(g_dir, L"WinDivert.dll", "old dll", 7) && holds(g_dir, L"WinDivert64.sys", "old sys", 7),
                    "the old WinDivert files are back");
         } else {
+            wchar_t p[MAX_PATH];
             installed_this_ver = 0x0009000900090000ull;   /* "this build" is the new version */
-            write_at(g_dir, L"WinDivert64.sys", "old sys", 7);     /* as if this one was not swapped yet */
+            path_join(p, MAX_PATH, g_dir, L"WinDivert64.sys");
+            SetFileAttributesW(p, FILE_ATTRIBUTE_NORMAL);
+            EXPECT(DeleteFileW(p) != 0, "a new file removed by someone");
             rc = sys_update_repair(g_stage, g_exe, &what);
             EXPECT(rc == 1, what);
+            EXPECT(strstr(what, "1 added") != NULL, what);
             EXPECT(holds(g_dir, L"WinDivert64.sys", g_data[2], g_len[2]) &&
                    holds(g_dir, L"WinDivert.dll", g_data[1], g_len[1]), "the new set completed from the stage");
             installed_this_ver = (uint64_t)2 << 48;
@@ -458,7 +462,7 @@ int main(void) {
         EXPECT(sys_update_install_staged(g_stage, (void **)&self, g_exe, &txn, &busy, &why) == 1, why);
         txn_free(txn);
         path_join(jp, MAX_PATH, g_stage, L"journal.txt");
-        /* the same journal, written UPDPLAN_FOREIGN_JOURNAL_S + 1 h ago (the
+        /* the same journal, written UPDPLAN_JOURNAL_KEEP_S + 1 h ago (the
          * updater's own file is read-only for us: rewritten as an admin could) */
         EXPECT(read_plain(g_stage, L"journal.txt", 4096, &txt, &tl), "journal readable");
         if (txt) {
@@ -469,7 +473,7 @@ int main(void) {
             GetSystemTimeAsFileTime(&ft);
             u.LowPart = ft.dwLowDateTime;
             u.HighPart = ft.dwHighDateTime;
-            u.QuadPart -= ((unsigned long long)UPDPLAN_FOREIGN_JOURNAL_S + 3600u) * 10000000ull;
+            u.QuadPart -= ((unsigned long long)UPDPLAN_JOURNAL_KEEP_S + 3600u) * 10000000ull;
             ft.dwLowDateTime = u.LowPart;
             ft.dwHighDateTime = u.HighPart;
             h = CreateFileW(jp, FILE_WRITE_ATTRIBUTES, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
@@ -623,6 +627,165 @@ int main(void) {
         EXPECT(rc == 4, "not this exe's journal: kept");
         if (h2 != INVALID_HANDLE_VALUE) CloseHandle(h2);
         sys_update_unstage(g_stage);
+        rm_tree(g_dir);
+    }
+    g_case = "S3: the journal names the exe, its files and what was moved";
+    {
+        HANDLE self = exe_folder("journal-format");
+        upd_txn_t *txn = NULL;
+        int busy = 0;
+        const char *why = "";
+        unsigned char *txt = NULL, sha[32];
+        size_t tl = 0;
+        updplan_journal_t j;
+        BY_HANDLE_FILE_INFORMATION fi;
+        GetFileInformationByHandle(self, &fi);
+        EXPECT(stage("v9.9.9"), "staged");
+        EXPECT(sys_update_install_staged(g_stage, (void **)&self, g_exe, &txn, &busy, &why) == 1, why);
+        EXPECT(read_plain(g_stage, L"journal.txt", 65536, &txt, &tl), "journal readable");
+        if (txt) txt[tl] = 0;                           /* read_plain allocates one byte more */
+        EXPECT(txt && updplan_journal_parse((const char *)txt, tl, &j) == UPDPLAN_JF_V2, "a valid format 2 journal");
+        if (txt && j.format == UPDPLAN_JF_V2) {
+            /* the read-only lock makes the exe step try twice: one exeaside line */
+            {
+                const char *a = strstr((const char *)txt, "\nexeaside ");
+                EXPECT(a && !strstr(a + 1, "\nexeaside "), "one exeaside line");
+            }
+            EXPECT(!strcmp(j.tag, "v9.9.9") && !strcmp(j.from, "v2.0.0") && !strcmp(j.exe, "TurkishDPI.exe"), "head");
+            EXPECT(j.self.vol == fi.dwVolumeSerialNumber &&
+                   j.self.id == ((uint64_t)fi.nFileIndexHigh << 32 | fi.nFileIndexLow), "self = the running exe's file");
+            sha256_mem("MZ running exe", 14, sha);
+            EXPECT(!memcmp(j.self.sha, sha, 32), "self = the running exe's bytes");
+            sha256_mem(g_pe, g_pe_len, sha);
+            EXPECT(!memcmp(j.newexe.sha, sha, 32), "new = the staged exe's bytes");
+            EXPECT(j.nwd == 2 && !j.wd[0].added && !j.wd[1].added, "two replaced WinDivert files");
+            sha256_mem("old dll", 7, sha);
+            EXPECT(j.wd[0].idx == UPDPLAN_IDX_DLL && !memcmp(j.wd[0].oldf.sha, sha, 32), "the old DLL's bytes");
+            sha256_mem(g_data[1], g_len[1], sha);
+            EXPECT(!memcmp(j.wd[0].newf.sha, sha, 32), "the new DLL's bytes");
+            EXPECT(j.exeaside[0] != 0, "exe aside");
+        }
+        free(txt);
+        if (txn) sys_update_commit(txn);
+        sys_update_unstage(g_stage);
+        rm_tree(g_dir);
+    }
+    /* a transaction killed before the exe step (old exe back under its name),
+     * then something changes in the folder; the old exe starts */
+    for (int k = 0; k < 5; k++) {
+        static const char *names[] = {
+            "S3: the old version runs, the put-aside DLL changed: left alone",
+            "S3: the old version runs, another DLL at the name: left alone",
+            "S3: the old version runs, the DLL's name is empty: put back",
+            "S3: the exe overwritten in place with other bytes: nothing touched",
+            "S3: the new version runs, a WinDivert file replaced by another: left alone",
+        };
+        HANDLE self = exe_folder("journal-s3"), h;
+        upd_txn_t *txn = NULL;
+        int busy = 0, rc;
+        const char *why = "", *what = "";
+        wchar_t jp[MAX_PATH], pat[MAX_PATH], aside[MAX_PATH], p[MAX_PATH];
+        WIN32_FIND_DATAW fd;
+        g_case = names[k];
+        EXPECT(stage("v9.9.9"), "staged");
+        EXPECT(sys_update_install_staged(g_stage, (void **)&self, g_exe, &txn, &busy, &why) == 1, why);
+        txn_free(txn);
+        path_join(jp, MAX_PATH, g_stage, L"journal.txt");
+        if (k < 4) {   /* the old exe back under its name (a kill before the exe step) */
+            path_join(pat, MAX_PATH, g_dir, L"TurkishDPI.exe.*.old");
+            h = FindFirstFileW(pat, &fd);
+            if (h != INVALID_HANDLE_VALUE) {
+                path_join(aside, MAX_PATH, g_dir, fd.cFileName);
+                FindClose(h);
+                MoveFileExW(aside, g_exe, MOVEFILE_REPLACE_EXISTING);
+            }
+        }
+        path_join(pat, MAX_PATH, g_dir, L"WinDivert.dll.*.old");
+        h = FindFirstFileW(pat, &fd);
+        EXPECT(h != INVALID_HANDLE_VALUE, "the old DLL aside");
+        if (h == INVALID_HANDLE_VALUE) { sys_update_unstage(g_stage); rm_tree(g_dir); continue; }
+        FindClose(h);
+        path_join(p, MAX_PATH, g_dir, L"WinDivert.dll");
+        if (k == 0) write_at(g_dir, fd.cFileName, "old dll", 7);          /* same bytes, another file */
+        if (k == 1 || k == 4) write_at(g_dir, L"WinDivert.dll", "user dll", 8);
+        if (k == 2) { SetFileAttributesW(p, FILE_ATTRIBUTE_NORMAL); DeleteFileW(p); }
+        if (k == 3) {   /* the same file (ID), other bytes */
+            DWORD wr;
+            h = CreateFileW(g_exe, GENERIC_WRITE, FILE_SHARE_READ, NULL, TRUNCATE_EXISTING, 0, NULL);
+            EXPECT(h != INVALID_HANDLE_VALUE, "exe opened for writing");
+            if (h != INVALID_HANDLE_VALUE) { WriteFile(h, "MZ other exe", 12, &wr, NULL); CloseHandle(h); }
+        }
+        if (k == 4) installed_this_ver = 0x0009000900090000ull;
+        h = CreateFileW(g_exe, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);   /* the app's lock */
+        rc = sys_update_repair(g_stage, g_exe, &what);
+        printf("  repair rc %d: %s\n", rc, what);
+        switch (k) {
+        case 0:
+            EXPECT(rc == 2 && strstr(what, "left alone") && strstr(what, "WinDivert.dll"), what);
+            EXPECT(holds(g_dir, L"WinDivert.dll", g_data[1], g_len[1]), "the DLL at the name stays");
+            EXPECT(holds(g_dir, fd.cFileName, "old dll", 7), "the changed aside file stays");
+            EXPECT(holds(g_dir, L"WinDivert64.sys", "old sys", 7), "the driver (unchanged aside) put back");
+            break;
+        case 1:
+            EXPECT(rc == 2 && strstr(what, "left alone") && strstr(what, "WinDivert.dll"), what);
+            EXPECT(holds(g_dir, L"WinDivert.dll", "user dll", 8), "the other DLL stays");
+            EXPECT(holds(g_dir, fd.cFileName, "old dll", 7), "the old DLL stays aside");
+            EXPECT(holds(g_dir, L"WinDivert64.sys", "old sys", 7), "the driver put back");
+            break;
+        case 2:
+            EXPECT(rc == 2 && !strstr(what, "left alone") && strstr(what, "2 WinDivert"), what);
+            EXPECT(holds(g_dir, L"WinDivert.dll", "old dll", 7) && holds(g_dir, L"WinDivert64.sys", "old sys", 7),
+                   "both put back");
+            break;
+        case 3:
+            EXPECT(rc == 4, what);
+            EXPECT(holds(g_dir, L"WinDivert.dll", g_data[1], g_len[1]) && holds(g_dir, fd.cFileName, "old dll", 7),
+                   "nothing touched");
+            break;
+        case 4:
+            EXPECT(rc == 1 && strstr(what, "left alone") && strstr(what, "WinDivert.dll"), what);
+            EXPECT(holds(g_dir, L"WinDivert.dll", "user dll", 8), "the other DLL stays");
+            EXPECT(holds(g_dir, L"WinDivert64.sys", g_data[2], g_len[2]), "the new driver stays");
+            break;
+        }
+        EXPECT((GetFileAttributesW(jp) == INVALID_FILE_ATTRIBUTES) == (rc != 4), "journal removed after acting, kept otherwise");
+        installed_this_ver = (uint64_t)2 << 48;
+        if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+        sys_update_unstage(g_stage);
+        rm_tree(g_dir);
+    }
+    g_case = "S3: a 2.1.0 journal for this folder is dropped, nothing touched";
+    {
+        HANDLE self = exe_folder("journal-v1");
+        const char *what = "";
+        char j[1024], d[MAX_PATH * 3];
+        wchar_t real[MAX_PATH * 2], jp[MAX_PATH];
+        HANDLE dh = open_dir_real(g_dir, real, MAX_PATH * 2);
+        CloseHandle(dh);
+        WideCharToMultiByte(CP_UTF8, 0, real, -1, d, sizeof(d), NULL, NULL);
+        write_at(g_dir, L"WinDivert.dll.77.old", "older dll", 9);
+        snprintf(j, sizeof(j), "TurkishDPI update journal 1\ntag v9.9.9\ndir %s\nexe TurkishDPI.exe\n"
+                               "wd WinDivert.dll WinDivert.dll.77.old\nwd WinDivert64.sys -\n", d);
+        CreateDirectoryW(g_stage, NULL);
+        write_at(g_stage, L"journal.txt", j, strlen(j));
+        path_join(jp, MAX_PATH, g_stage, L"journal.txt");
+        EXPECT(sys_update_repair(g_stage, g_exe, &what) == 3, what);
+        printf("  %s\n", what);
+        EXPECT(holds(g_dir, L"WinDivert.dll", "old dll", 7) && holds(g_dir, L"WinDivert64.sys", "old sys", 7) &&
+               holds(g_dir, L"WinDivert.dll.77.old", "older dll", 9), "nothing touched (2.1.0's repair would delete the driver)");
+        EXPECT(GetFileAttributesW(jp) == INVALID_FILE_ATTRIBUTES, "journal dropped");
+        /* the same journal naming another folder: kept for that copy */
+        snprintf(j, sizeof(j), "TurkishDPI update journal 1\ntag v9.9.9\ndir C:\\elsewhere\nexe TurkishDPI.exe\n");
+        write_at(g_stage, L"journal.txt", j, strlen(j));
+        EXPECT(sys_update_repair(g_stage, g_exe, &what) == 4, what);
+        /* a later format: not read, kept */
+        snprintf(j, sizeof(j), "TurkishDPI update journal 3\nwhatever comes later\n");
+        write_at(g_stage, L"journal.txt", j, strlen(j));
+        EXPECT(sys_update_repair(g_stage, g_exe, &what) == 4, what);
+        write_at(g_stage, L"journal.txt", "garbage\n", 8);
+        EXPECT(sys_update_repair(g_stage, g_exe, &what) == 3, what);
+        EXPECT(GetFileAttributesW(jp) == INVALID_FILE_ATTRIBUTES, "garbage dropped");
+        CloseHandle(self);
         rm_tree(g_dir);
     }
     g_case = "commit and rollback close the journal";

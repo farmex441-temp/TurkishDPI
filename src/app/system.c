@@ -1680,25 +1680,21 @@ static int put_back(HANDLE ho, HANDLE dirh, const wchar_t *real, const wchar_t *
 
 /* ---------- the install journal ----------
  * While an install transaction is open, "journal.txt" in the admin-only stage
- * folder says what it is doing, written BEFORE each step:
- *   TurkishDPI update journal 1
- *   tag <the release being installed>
- *   dir <the exe's folder (real path)>
- *   exe <the exe's file name>
- *   wd <WinDivert file> <the name its old file is moved aside to, or "-" when added>
- *   exeaside <the name the running exe is moved aside to>
- * It is removed by commit and rollback and when a failed install has undone
- * itself. A process killed in between (power loss, Task Manager) leaves it;
- * the next start (sys_update_repair, before the engine, whatever AutoUpdate
- * says) then completes the set for the version that runs (it is the new
- * one) or puts the old WinDivert files back (it is the old one). UTF-8,
- * names without spaces (ours never have any). The test build has no stage
- * folder (g_journal_real empty): no journal there. */
+ * folder says what it is doing, rewritten as a whole BEFORE each step (format
+ * 2, updplan.h: tag, from, dir, exe, the running exe's and the new exe's
+ * identity - volume serial, file ID, SHA-256 - then one "wd" line per
+ * WinDivert file with the identities of the file written and of the file
+ * moved aside, then "exeaside"). It is removed by commit and rollback and
+ * when a failed install has undone itself. A process killed in between
+ * (power loss, Task Manager) leaves it; the next start (sys_update_repair,
+ * before the engine, whatever AutoUpdate says) acts on it only for the very
+ * exe it belongs to (updplan_journal_action). The test build without a
+ * stage folder (g_journal_real empty) keeps no journal. */
 #define JOURNAL_NAME L"journal.txt"
 static wchar_t g_journal_dir[MAX_PATH];     /* stage folder, set by sys_update_install_staged */
 static char g_journal_tag[32];
 static wchar_t g_journal_real[MAX_PATH * 2];
-static char g_journal[4096];
+static char g_journal[UPDPLAN_JOURNAL_MAX];
 static size_t g_journal_len;
 
 static int journal_write(void) {
@@ -1716,30 +1712,98 @@ static int journal_write(void) {
     return MoveFileExW(tmp, dst, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
 }
 
-static int journal_line(const char *kind, const wchar_t *a, const wchar_t *b) {
-    char ua[MAX_PATH * 3], ub[MAX_PATH * 3];
-    int n;
-    if (!WideCharToMultiByte(CP_UTF8, 0, a, -1, ua, sizeof(ua), NULL, NULL)) return 0;
-    if (b && !WideCharToMultiByte(CP_UTF8, 0, b, -1, ub, sizeof(ub), NULL, NULL)) return 0;
-    n = snprintf(g_journal + g_journal_len, sizeof(g_journal) - g_journal_len, b ? "%s %s %s\n" : "%s %s\n",
-                 kind, ua, b ? ub : "");
-    if (n < 0 || (size_t)n >= sizeof(g_journal) - g_journal_len) return 0;
-    g_journal_len += (size_t)n;
+/* Appends line[0..n) (one or more complete lines) and writes the journal. */
+static int journal_append(const char *line, size_t n) {
+    if (!g_journal_real[0]) return 1;
+    if (!n || n > sizeof(g_journal) - g_journal_len) return 0;
+    memcpy(g_journal + g_journal_len, line, n);
+    g_journal_len += n;
     return journal_write();
 }
 
-/* Opens the journal for a transaction in folder real, exe base. 0: cannot
- * (then nothing may change). */
-static int journal_begin(const wchar_t *real, const wchar_t *base) {
+/* SHA-256 of an open file's whole content, read from the start (at most
+ * UPD_MAX_ENTRY bytes). */
+static int handle_sha256(HANDLE h, unsigned char sha[32]) {
+    LARGE_INTEGER size, zero;
+    unsigned char *buf;
+    size_t pos = 0, len;
+    int ok;
+    zero.QuadPart = 0;
+    if (!GetFileSizeEx(h, &size) || size.QuadPart < 0 || (unsigned long long)size.QuadPart > UPD_MAX_ENTRY ||
+        !SetFilePointerEx(h, zero, NULL, FILE_BEGIN))
+        return 0;
+    len = (size_t)size.QuadPart;
+    if (!(buf = (unsigned char *)malloc(len ? len : 1))) return 0;
+    while (pos < len) {
+        DWORD want = (DWORD)(len - pos > (1u << 20) ? (1u << 20) : len - pos), got = 0;
+        if (!ReadFile(h, buf + pos, want, &got, NULL) || got != want) { free(buf); return 0; }
+        pos += got;
+    }
+    ok = sha256_mem(buf, len, sha);
+    free(buf);
+    return ok;
+}
+
+static void fid_of(const BY_HANDLE_FILE_INFORMATION *fi, const unsigned char sha[32], updplan_fid_t *f) {
+    f->vol = fi->dwVolumeSerialNumber;
+    f->id = (uint64_t)fi->nFileIndexHigh << 32 | fi->nFileIndexLow;
+    memcpy(f->sha, sha, 32);
+}
+
+/* The identity of a file written from data (fi: its handle's information). */
+static int fid_of_data(const BY_HANDLE_FILE_INFORMATION *fi, const unsigned char *data, size_t len, updplan_fid_t *f) {
+    unsigned char sha[32];
+    if (!sha256_mem(data, len, sha)) return 0;
+    fid_of(fi, sha, f);
+    return 1;
+}
+
+/* The identity of an open file (information + content). */
+static int fid_of_handle(HANDLE h, updplan_fid_t *f) {
+    BY_HANDLE_FILE_INFORMATION fi;
+    unsigned char sha[32];
+    if (!GetFileInformationByHandle(h, &fi) || !handle_sha256(h, sha)) return 0;
+    fid_of(&fi, sha, f);
+    return 1;
+}
+
+static int to_utf8_strict(const wchar_t *w, char *out, int cap) {
+    return WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, w, -1, out, cap, NULL, NULL) > 0;
+}
+
+/* Opens the journal for a transaction in folder real, exe base: self = the
+ * running exe (its lock), new_fi/data/len = the new exe written under a
+ * temporary name (the rename into place keeps its file ID). Everything up to
+ * the "new" line is written at once. 0: cannot (then nothing may change). */
+static int journal_begin(const wchar_t *real, const wchar_t *base, HANDLE self, const BY_HANDLE_FILE_INFORMATION *new_fi,
+                         const unsigned char *data, size_t len) {
+    char ureal[UPDPLAN_JOURNAL_STR], ubase[UPDPLAN_JOURNAL_STR], from[32];
+    updplan_fid_t sf, nf;
+    unsigned long long v = THIS_VERSION();
     HANDLE d;
+    size_t n;
     g_journal_real[0] = 0;
     g_journal_len = 0;
     if (!g_journal_dir[0]) return 1;            /* no stage folder (tests): no journal */
-    if ((d = open_dir_real(g_journal_dir, g_journal_real, MAX_PATH * 2)) == INVALID_HANDLE_VALUE) return 0;
+    snprintf(from, sizeof(from), "v%u.%u.%u", (unsigned)(v >> 48 & 0xFFFF), (unsigned)(v >> 32 & 0xFFFF),
+             (unsigned)(v >> 16 & 0xFFFF));
+    if (!to_utf8_strict(real, ureal, sizeof(ureal)) || !to_utf8_strict(base, ubase, sizeof(ubase)) ||
+        !fid_of_handle(self, &sf) || !fid_of_data(new_fi, data, len, &nf))
+        return 0;
+    n = updplan_journal_head(g_journal, sizeof(g_journal), g_journal_tag, from, ureal, ubase, &sf, &nf);
+    if (!n) return 0;
+    if ((d = open_dir_real(g_journal_dir, g_journal_real, MAX_PATH * 2)) == INVALID_HANDLE_VALUE) {
+        g_journal_real[0] = 0;
+        return 0;
+    }
     CloseHandle(d);
-    g_journal_len = (size_t)snprintf(g_journal, sizeof(g_journal), "TurkishDPI update journal 1\ntag %s\n",
-                                     g_journal_tag[0] ? g_journal_tag : "-");
-    return journal_line("dir", real, NULL) && journal_line("exe", base, NULL);
+    g_journal_len = n;
+    if (!journal_write()) {
+        g_journal_real[0] = 0;
+        g_journal_len = 0;
+        return 0;
+    }
+    return 1;
 }
 
 static void journal_end(void) {
@@ -1763,18 +1827,32 @@ static int pick_aside(const wchar_t *real, const wchar_t *base, wchar_t *out, si
     return 0;
 }
 
-/* rename_aside, with the aside name journaled (kind "wd"/"exeaside") before
- * the rename. Returns the NTSTATUS (>= 0 success). */
-static LONG rename_aside_logged(HANDLE f, HANDLE dirh, const wchar_t *real, const wchar_t *base, const char *kind) {
+/* rename_aside, with the aside name journaled before the rename: a "wd"
+ * line for WinDivert file wd_idx (newf: the file the transaction writes
+ * there, oldf: f, the file moved aside), or with wd_idx < 0 the "exeaside"
+ * line. The line is journaled exactly once: a failed attempt takes it back
+ * (the next line written replaces it), so a retry - or the second attempt of
+ * the exe step after a read-only lock - never repeats a line (a journal with
+ * a repeated line is unusable). Returns the NTSTATUS (>= 0 success). */
+static LONG rename_aside_logged(HANDLE f, HANDLE dirh, const wchar_t *real, const wchar_t *base, int wd_idx,
+                                const updplan_fid_t *newf, const updplan_fid_t *oldf) {
     wchar_t aside[MAX_PATH];
+    char ua[UPDPLAN_JOURNAL_STR], line[UPDPLAN_JOURNAL_STR + 512];
     LONG st = (LONG)0xC0000033L;
+    size_t mark = g_journal_len;
     for (int attempt = 0; attempt < 4; attempt++) {
-        if (!pick_aside(real, base, aside, MAX_PATH)) return st;
-        if (!strcmp(kind, "wd") ? !journal_line("wd", base, aside) : !journal_line("exeaside", aside, NULL))
-            return (LONG)0xC0000001L;   /* STATUS_UNSUCCESSFUL: not journaled, not moved */
+        size_t n;
+        if (!pick_aside(real, base, aside, MAX_PATH)) break;
+        if (!to_utf8_strict(aside, ua, sizeof(ua))) break;
+        n = wd_idx >= 0 ? updplan_journal_wd(line, sizeof(line), wd_idx, ua, newf, oldf)
+                        : updplan_journal_exeaside(line, sizeof(line), ua);
+        g_journal_len = mark;
+        if (!n || !journal_append(line, n)) { st = (LONG)0xC0000001L; break; }   /* not journaled, not moved */
         st = rename_in_st(f, dirh, aside, 0);
-        if (st >= 0 || st != UPD_ST_NAME_COLLISION) return st;
+        if (st >= 0) return st;
+        if (st != UPD_ST_NAME_COLLISION) break;        /* only a name collision is worth another try */
     }
+    g_journal_len = mark;
     return st;
 }
 
@@ -1871,12 +1949,15 @@ static int wd_undo(upd_txn_t *t) {
  * changed; *busy: the old file stayed held (in use) - worth another try
  * later.
  */
-static int wd_place(upd_txn_t *t, const wchar_t *name, int replace, const unsigned char *data, size_t len,
+static int wd_place(upd_txn_t *t, int idx, const wchar_t *name, int replace, const unsigned char *data, size_t len,
                     upd_wd_t *w, int *busy, const char **why) {
     wchar_t tmp[MAX_PATH], path[MAX_PATH], fp[MAX_PATH * 2];
     const wchar_t *real = t->real;
     BY_HANDLE_FILE_INFORMATION fi;
     HANDLE hw, ho = INVALID_HANDLE_VALUE, h;
+    updplan_fid_t nf, of;
+    char line[512];
+    size_t ln;
     int sharing = 0;
     ZeroMemory(w, sizeof(*w));
     w->old_h = w->new_h = INVALID_HANDLE_VALUE;
@@ -1885,15 +1966,22 @@ static int wd_place(upd_txn_t *t, const wchar_t *name, int replace, const unsign
         return 0;
     }
     wcscpy(w->name, name);
-    if ((hw = write_new(real, tmp, data, len, 1)) == INVALID_HANDLE_VALUE || !GetFileInformationByHandle(hw, &w->new_fi)) {
+    memset(&nf, 0, sizeof(nf));
+    memset(&of, 0, sizeof(of));
+    /* the identities go into the journal (none in a test without a stage folder) */
+    if ((hw = write_new(real, tmp, data, len, 1)) == INVALID_HANDLE_VALUE || !GetFileInformationByHandle(hw, &w->new_fi) ||
+        (g_journal_real[0] && !fid_of_data(&w->new_fi, data, len, &nf))) {
         if (hw != INVALID_HANDLE_VALUE) discard(hw);
         *why = "write WinDivert file";
         return 0;
     }
     UPD_HOOK_WD(UPD_STEP_WD_WRITTEN, name);
     if (replace) {
+        /* the old file's identity is taken on the handle that moves it
+         * (sharing only reads: it cannot change until it is aside) */
         ho = open_for_move(path, NULL, WD_BUSY_MS, &sharing);
-        if (ho == INVALID_HANDLE_VALUE || rename_aside_logged(ho, t->dirh, real, name, "wd") < 0) {
+        if (ho == INVALID_HANDLE_VALUE || (g_journal_real[0] && !fid_of_handle(ho, &of)) ||
+            rename_aside_logged(ho, t->dirh, real, name, idx, &nf, &of) < 0) {
             if (ho != INVALID_HANDLE_VALUE) CloseHandle(ho);
             discard(hw);
             if (sharing) *busy = 1;
@@ -1901,7 +1989,7 @@ static int wd_place(upd_txn_t *t, const wchar_t *name, int replace, const unsign
             return 0;
         }
         UPD_HOOK_WD(UPD_STEP_WD_ASIDE, name);
-    } else if (!journal_line("wd", name, L"-")) {
+    } else if (!(ln = updplan_journal_wd(line, sizeof(line), idx, NULL, &nf, NULL)) || !journal_append(line, ln)) {
         discard(hw);
         *why = "journal";
         return 0;
@@ -2069,14 +2157,14 @@ static int upd_install_files(HANDLE *self_exe, const wchar_t *running_exe, unsig
     UPD_HOOK(UPD_STEP_EXE_WRITTEN);
 
     /* the journal first: from here on files change */
-    if (!journal_begin(real, base)) { *why = "journal"; goto out; }
+    if (!journal_begin(real, base, *self_exe, &t->new_fi, t->data[0], t->dlen[0])) { *why = "journal"; goto out; }
 
     /* 4. the WinDivert files, all or nothing */
     for (int i = 0; i < UPD_NITEMS; i++) {
         int r;
         if (action[i] != UPDPLAN_A_REPLACE && action[i] != UPDPLAN_A_ADD) continue;
         item_wname(i, wname, 64);
-        r = wd_place(t, wname, action[i] == UPDPLAN_A_REPLACE, t->data[i], t->dlen[i], &t->wd[t->nwd], busy, why);
+        r = wd_place(t, i, wname, action[i] == UPDPLAN_A_REPLACE, t->data[i], t->dlen[i], &t->wd[t->nwd], busy, why);
         if (r == 1) { t->nwd++; continue; }
         if (r < 0) {
             /* a WinDivert file could not be put back: undo the others, the
@@ -2100,7 +2188,7 @@ static int upd_install_files(HANDLE *self_exe, const wchar_t *running_exe, unsig
     }
 
     /* 5. the running exe moved aside; ho stays open until commit/rollback */
-    st = rename_aside_logged(*self_exe, t->dirh, real, base, "exeaside");
+    st = rename_aside_logged(*self_exe, t->dirh, real, base, -1, NULL, NULL);
     if (st >= 0) {
         ho = *self_exe;                     /* DELETE access (handed back by a failed
                                              * update): no unlocked moment at all */
@@ -2122,7 +2210,7 @@ static int upd_install_files(HANDLE *self_exe, const wchar_t *running_exe, unsig
             }
             goto undo_wd;
         }
-        if (rename_aside_logged(ho, t->dirh, real, base, "exeaside") < 0) {
+        if (rename_aside_logged(ho, t->dirh, real, base, -1, NULL, NULL) < 0) {
             *why = "move running exe aside";
             *self_exe = ho;                 /* reads shared only: a valid lock */
             ho = INVALID_HANDLE_VALUE;
@@ -2640,6 +2728,9 @@ int sys_update_recover(const wchar_t *stage_dir, const wchar_t *running_exe, voi
         *why = "new exe changed after writing";
     }
     if (ok) {
+        /* the failed transaction's journal names files that are not there
+         * any more (the staged exe is a new file): of no use now */
+        journal_end();
         /* WinDivert as the new exe pins it (best effort: the engine refuses
          * mismatching files by itself) */
         for (int i = 0; i < UPD_NITEMS; i++) {
@@ -2721,171 +2812,274 @@ void sys_update_cleanup(const wchar_t *running_exe) {
 }
 
 /* ---------- an install transaction a killed process left open ---------- */
-static int line_next(const char **p, const char *end, char *out, size_t cap) {
-    const char *nl;
-    size_t n;
-    if (*p >= end) return 0;
-    nl = memchr(*p, '\n', (size_t)(end - *p));
-    if (!nl) return 0;
-    n = (size_t)(nl - *p);
-    if (n >= cap) return 0;
-    memcpy(out, *p, n);
-    out[n] = 0;
-    *p = nl + 1;
-    return 1;
+static int fid_same(const updplan_fid_t *a, const updplan_fid_t *b) {
+    return a->vol == b->vol && a->id == b->id && !memcmp(a->sha, b->sha, 32);
 }
 
-/* "<name>.<digits>.old" for exactly this WinDivert name */
-static int aside_of(const wchar_t *aside, const wchar_t *name) {
-    size_t n = wcslen(name);
-    return !_wcsnicmp(aside, name, n) && aside[n] == L'.' && upd_leftover(aside, L"\x01");
+/*
+ * What sits at path (real\name) for the repair, as updplan.h's
+ * UPDPLAN_JS_*: opened without following a link, read + DELETE, sharing only
+ * reads (while it is held nobody can write, rename or delete it), a plain
+ * single-link file at exactly that path; its volume, file ID and SHA-256
+ * compared with newf and oldf (either may be NULL). *held: for NEW and OLD
+ * the open handle, so the step acts on exactly the file that was checked;
+ * otherwise INVALID_HANDLE_VALUE. A folder, a link, a file being deleted or
+ * a larger file are OTHER (never touched); a file held open or that could
+ * not be read is BUSY (tried again at the next start).
+ */
+static int jfile_state(const wchar_t *path, const updplan_fid_t *newf, const updplan_fid_t *oldf, HANDLE *held) {
+    DWORD t0 = GetTickCount();
+    *held = INVALID_HANDLE_VALUE;
+    for (;;) {
+        BY_HANDLE_FILE_INFORMATION fi;
+        LARGE_INTEGER size;
+        wchar_t fp[MAX_PATH * 2];
+        unsigned char sha[32];
+        updplan_fid_t f;
+        int st = UPDPLAN_JS_OTHER;
+        HANDLE h = CreateFileW(path, GENERIC_READ | DELETE | SYNCHRONIZE | FILE_READ_ATTRIBUTES, FILE_SHARE_READ, NULL,
+                               OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+        if (h == INVALID_HANDLE_VALUE) {
+            DWORD e = GetLastError();
+            if (e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND) return UPDPLAN_JS_ABSENT;
+            if (e == ERROR_ACCESS_DENIED) return UPDPLAN_JS_OTHER;     /* a folder, a file being deleted, ... */
+            if (e != ERROR_SHARING_VIOLATION || GetTickCount() - t0 >= ROLLBACK_BUSY_MS) return UPDPLAN_JS_BUSY;
+            Sleep(50);
+            continue;
+        }
+        if (GetFileInformationByHandle(h, &fi) && fi.nNumberOfLinks == 1 &&
+            !(fi.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) &&
+            final_path(h, fp, MAX_PATH * 2) && !_wcsicmp(fp, path) && GetFileSizeEx(h, &size) &&
+            size.QuadPart >= 0 && (unsigned long long)size.QuadPart <= UPD_MAX_ENTRY) {
+            if (!handle_sha256(h, sha)) {
+                st = UPDPLAN_JS_BUSY;
+            } else {
+                fid_of(&fi, sha, &f);
+                if (newf && fid_same(&f, newf)) st = UPDPLAN_JS_NEW;
+                else if (oldf && fid_same(&f, oldf)) st = UPDPLAN_JS_OLD;
+            }
+        }
+        if (st == UPDPLAN_JS_NEW || st == UPDPLAN_JS_OLD) *held = h;
+        else CloseHandle(h);
+        return st;
+    }
 }
 
+/* UPDPLAN_JW_RESTORE: hn (the checked new file at the name) is moved aside
+ * to "<name>.<n>.old" (sys_update_cleanup removes it), then ha (the checked
+ * old file) is renamed to the name - never over anything: if the name was
+ * taken meanwhile, hn goes back if it can and it is tried again later. */
+static int jrestore(HANDLE hn, HANDLE ha, HANDLE dirh, const wchar_t *name) {
+    if (rename_aside(hn, dirh, name) < 0) return 0;
+    if (rename_in(ha, dirh, name, 0)) return 1;
+    rename_in(hn, dirh, name, 0);
+    return 0;
+}
+
+static void jnote(char *list, size_t cap, const char *name) {
+    size_t n = strlen(list);
+    snprintf(list + n, cap - n, "%s%s", n ? ", " : "", name);
+}
+
+/*
+ * The repair at start (updplan.h, "what the repair at start does with a
+ * journal"). Only the exe the journal belongs to - the same folder and exe
+ * name AND the very file journaled as "self" (the transaction stopped before
+ * the exe step, or was undone up to it: roll back) or as "new" (the
+ * transaction put it in place: complete) - changes files, and only files
+ * whose identity (volume, file ID, SHA-256) is the one journaled: an old file
+ * is put back only if it is still the file that was moved aside and the
+ * name holds the file the transaction wrote (or nothing); a missing new file
+ * is added from the verified stage only if its bytes are the journaled
+ * ones; a file the transaction added is never deleted; nothing is renamed
+ * over a name that is taken. Anything else is left alone and named in
+ * *what. A journal that is not this exe's touches nothing and is kept for
+ * UPDPLAN_JOURNAL_KEEP_S, then dropped.
+ */
 int sys_update_repair(const wchar_t *stage_dir, const wchar_t *running_exe, const char **what) {
-    static char msg[160];
+    static char msg[384];
     wchar_t sreal[MAX_PATH * 2], real[MAX_PATH * 2], jdir[MAX_PATH * 2], jexe[MAX_PATH], longp[MAX_PATH], jp[MAX_PATH];
-    unsigned char *txt = NULL;
-    size_t tl = 0;
-    const char *p, *end;
-    const wchar_t *base;
-    char line[MAX_PATH * 4], tag[32] = "";
-    struct { wchar_t name[32], aside[MAX_PATH]; } wd[8];
-    int nwd = 0, rc = 0, ok = 1;
-    uint64_t tag_ver = 0;
+    wchar_t cur[MAX_PATH];
+    unsigned char *txt = NULL, *data[UPD_NITEMS];
+    size_t tl = 0, dlen[UPD_NITEMS];
+    const wchar_t *base = NULL;
+    updplan_journal_t j;
+    updplan_jfacts_t f;
+    updplan_fid_t run;
+    WIN32_FILE_ATTRIBUTE_DATA fa;
+    uint64_t v;
+    char left[160] = "";
+    const char *why_keep = "";
+    int action, rc = 0, retry = 0, added_n = 0, moved_n = 0, stage_loaded = 0, stage_ok = 0;
     HANDLE sdir, dirh = INVALID_HANDLE_VALUE;
     *what = "";
-    jdir[0] = jexe[0] = 0;
+    memset(data, 0, sizeof(data));
+    memset(&f, 0, sizeof(f));
+    memset(&run, 0, sizeof(run));
     if (GetFileAttributesW(stage_dir) == INVALID_FILE_ATTRIBUTES) return 0;   /* the cheap case: nothing ever staged */
     if ((sdir = open_dir_real(stage_dir, sreal, MAX_PATH * 2)) == INVALID_HANDLE_VALUE) return 0;
+    /* a file over UPDPLAN_JOURNAL_MAX is read (up to 64 KiB) only to be
+     * refused by the parser and dropped */
     if (!path_join(jp, MAX_PATH, sreal, JOURNAL_NAME) || GetFileAttributesW(jp) == INVALID_FILE_ATTRIBUTES ||
-        !read_plain(sreal, JOURNAL_NAME, sizeof(g_journal), &txt, &tl)) {
+        !read_plain(sreal, JOURNAL_NAME, 64 * 1024, &txt, &tl)) {
         CloseHandle(sdir);
         return 0;
     }
-    p = (const char *)txt;
-    end = p + tl;
-    if (!line_next(&p, end, line, sizeof(line)) || strcmp(line, "TurkishDPI update journal 1")) ok = 0;
-    while (ok && line_next(&p, end, line, sizeof(line))) {
-        char a[MAX_PATH * 3], b[MAX_PATH * 3];
-        if (!strncmp(line, "tag ", 4)) {
-            /* a tag that does not fit is a broken journal, never a cut one */
-            size_t tn = strlen(line + 4);
-            if (tn >= sizeof(tag)) { ok = 0; break; }
-            memcpy(tag, line + 4, tn + 1);
-        } else if (!strncmp(line, "dir ", 4)) {
-            ok = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, line + 4, -1, jdir, MAX_PATH * 2) > 0;
-        } else if (!strncmp(line, "exe ", 4)) {
-            ok = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, line + 4, -1, jexe, MAX_PATH) > 0;
-        } else if (!strncmp(line, "wd ", 3)) {
-            char *sp = strchr(line + 3, ' ');
-            int idx;
-            size_t bn = 0;
-            if (!sp || nwd >= 8 || (size_t)(sp - (line + 3)) >= sizeof(a) || (bn = strlen(sp + 1)) >= sizeof(b)) {
-                ok = 0;
+    f.format = updplan_journal_parse((const char *)txt, tl, &j);
+    free(txt);
+    if (GetFileAttributesExW(jp, GetFileExInfoStandard, &fa)) {
+        ULARGE_INTEGER w, n;
+        FILETIME nowft;
+        GetSystemTimeAsFileTime(&nowft);
+        w.LowPart = fa.ftLastWriteTime.dwLowDateTime;
+        w.HighPart = fa.ftLastWriteTime.dwHighDateTime;
+        n.LowPart = nowft.dwLowDateTime;
+        n.HighPart = nowft.dwHighDateTime;
+        f.age_s = n.QuadPart >= w.QuadPart ? (int64_t)((n.QuadPart - w.QuadPart) / 10000000ull)
+                                           : -1 - (int64_t)((w.QuadPart - n.QuadPart) / 10000000ull);
+        f.age_known = 1;
+    }
+    /* the journal's folder and exe name, converted exactly (else unusable) */
+    if ((f.format == UPDPLAN_JF_V1 || f.format == UPDPLAN_JF_V2) &&
+        (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, j.dir, -1, jdir, MAX_PATH * 2) <= 0 ||
+         MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, j.exe, -1, jexe, MAX_PATH) <= 0))
+        f.format = UPDPLAN_JF_BAD;
+    /* where this exe runs: its folder (opened, real path) and long name */
+    if ((f.format == UPDPLAN_JF_V1 || f.format == UPDPLAN_JF_V2) && GetLongPathNameW(running_exe, longp, MAX_PATH) &&
+        (base = wcsrchr(longp, L'\\')) != NULL &&
+        (dirh = open_update_dir(running_exe, real, MAX_PATH * 2)) != INVALID_HANDLE_VALUE) {
+        base++;
+        f.same_place = !_wcsicmp(real, jdir) && !_wcsicmp(base, jexe);
+    }
+    /* which file runs: read through the path while app.c's lock on it
+     * (lock_self_exe: no write or delete sharing, checked to be the mapped
+     * image) is held, so the path names the running file */
+    if (f.format == UPDPLAN_JF_V2 && f.same_place) {
+        HANDLE h;
+        int known = 0;
+        if (path_join(cur, MAX_PATH, real, base) &&
+            (h = CreateFileW(cur, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT,
+                             NULL)) != INVALID_HANDLE_VALUE) {
+            known = fid_of_handle(h, &run);
+            CloseHandle(h);
+        }
+        f.exe_is = updplan_journal_exe_is(&j, known, &run);
+        f.ver_from = upd_tag_parse(j.from, &v) && (v & ~0xFFFFull) == (THIS_VERSION() & ~0xFFFFull);
+    }
+    if (f.format == UPDPLAN_JF_V1 || f.format == UPDPLAN_JF_V2)
+        f.ver_tag = upd_tag_parse(j.tag, &v) && (v & ~0xFFFFull) == (THIS_VERSION() & ~0xFFFFull);
+    action = updplan_journal_action(&f);
+
+    if (action == UPDPLAN_JA_ROLLBACK || action == UPDPLAN_JA_COMPLETE) {
+        for (int i = j.nwd - 1; i >= 0; i--) {   /* the order of an undo */
+            const updplan_jwd_t *w = &j.wd[i];
+            wchar_t name[32], path[MAX_PATH], aside[64], ap[MAX_PATH];
+            HANDLE hn = INVALID_HANDLE_VALUE, ha = INVALID_HANDLE_VALUE;
+            int at, as = UPDPLAN_JS_ABSENT, step;
+            item_wname(w->idx, name, 32);
+            if (!name[0] || !path_join(path, MAX_PATH, real, name)) { retry = 1; continue; }
+            at = jfile_state(path, &w->newf, w->added ? NULL : &w->oldf, &hn);
+            if (action == UPDPLAN_JA_ROLLBACK && !w->added) {
+                if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, w->aside, -1, aside, 64) <= 0 ||
+                    !path_join(ap, MAX_PATH, real, aside))
+                    as = UPDPLAN_JS_OTHER;
+                else
+                    as = jfile_state(ap, NULL, &w->oldf, &ha);
+            }
+            step = updplan_journal_wd_step(action, w->added, at, as);
+            switch (step) {
+            case UPDPLAN_JW_RESTORE:
+                if (jrestore(hn, ha, dirh, name)) moved_n++;
+                else retry = 1;
+                break;
+            case UPDPLAN_JW_PUT_BACK:
+                if (rename_in(ha, dirh, name, 0)) moved_n++;
+                else retry = 1;
+                break;
+            case UPDPLAN_JW_CREATE: {
+                unsigned char sha[32];
+                wchar_t tmp[MAX_PATH];
+                HANDLE h;
+                if (!stage_loaded) {
+                    updplan_manifest_t m;
+                    const char *why = "";
+                    STAGE_FILES_LOCK();
+                    stage_ok = stage_read(sreal, &m, data, dlen, &why) && !strcmp(m.tag, j.tag);
+                    STAGE_FILES_UNLOCK();
+                    stage_loaded = 1;
+                }
+                /* only the journaled bytes, from the verified stage */
+                if (!stage_ok || !data[w->idx] || !sha256_mem(data[w->idx], dlen[w->idx], sha) ||
+                    memcmp(sha, w->newf.sha, 32)) {
+                    jnote(left, sizeof(left), UPD_ITEMS[w->idx].name);
+                    break;
+                }
+                if (!wfmt(tmp, MAX_PATH, L"%ls.upd-new", name) ||
+                    (h = write_new(real, tmp, data[w->idx], dlen[w->idx], 1)) == INVALID_HANDLE_VALUE) {
+                    retry = 1;
+                    break;
+                }
+                if (!rename_in(h, dirh, name, 0)) { discard(h); retry = 1; break; }   /* never over anything */
+                CloseHandle(h);
+                added_n++;
                 break;
             }
-            memcpy(a, line + 3, (size_t)(sp - (line + 3)));
-            a[sp - (line + 3)] = 0;
-            memcpy(b, sp + 1, bn + 1);
-            idx = updplan_item_index(a);
-            /* only our own WinDivert names; an aside "<name>.<n>.old" or "-" */
-            ok = idx >= 0 && UPD_ITEMS[idx].kind == UPDPLAN_WINDIVERT &&
-                 MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, a, -1, wd[nwd].name, 32) > 0 &&
-                 MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, b, -1, wd[nwd].aside, MAX_PATH) > 0 &&
-                 (!wcscmp(wd[nwd].aside, L"-") || aside_of(wd[nwd].aside, wd[nwd].name));
-            nwd++;
-        }   /* exeaside: nothing to do - the exe that runs is under the name */
-    }
-    /* a line too long for the buffer (or no final newline) ends the loop
-     * early: never act on a journal that was only read in part */
-    if (ok && p != end) ok = 0;
-    free(txt);
-    /* the journal must describe the folder this exe runs from; a complete
-     * journal that names another folder (or exe name) belongs to another
-     * copy (e.g. one in Downloads while the logon task runs the Program
-     * Files copy): left for that copy's next start while it is recent
-     * (updplan_keep_foreign_journal). It is only ever acted on by a copy
-     * that runs from the folder it names - as at once before - and only an
-     * elevated instance of ours can write the admin-only stage folder. A
-     * stage write or unstage by any copy still clears it with the rest. */
-    if (ok && upd_tag_parse(tag, &tag_ver) && jdir[0] && jexe[0] && GetLongPathNameW(running_exe, longp, MAX_PATH) &&
-        (base = wcsrchr(longp, L'\\')) != NULL &&
-        (dirh = open_update_dir(running_exe, real, MAX_PATH * 2)) != INVALID_HANDLE_VALUE &&
-        (_wcsicmp(real, jdir) || _wcsicmp(base + 1, jexe))) {
-        WIN32_FILE_ATTRIBUTE_DATA fa;
-        FILETIME nowft;
-        int64_t age = 0;
-        int known = 0;
-        if (GetFileAttributesExW(jp, GetFileExInfoStandard, &fa)) {
-            ULARGE_INTEGER w, n;
-            GetSystemTimeAsFileTime(&nowft);
-            w.LowPart = fa.ftLastWriteTime.dwLowDateTime;
-            w.HighPart = fa.ftLastWriteTime.dwHighDateTime;
-            n.LowPart = nowft.dwLowDateTime;
-            n.HighPart = nowft.dwHighDateTime;
-            age = n.QuadPart >= w.QuadPart ? (int64_t)((n.QuadPart - w.QuadPart) / 10000000ull)
-                                           : -1 - (int64_t)((w.QuadPart - n.QuadPart) / 10000000ull);
-            known = 1;
-        }
-        if (updplan_keep_foreign_journal(known, age)) {
-            snprintf(msg, sizeof(msg), "a journal for another folder: left for that copy's next start");
-            rc = 4;
-        } else {
-            snprintf(msg, sizeof(msg), "a journal for another folder, too old: dropped");
-            rc = 3;
-        }
-    } else if (dirh != INVALID_HANDLE_VALUE) {
-        /* dirh is open only when every test above but the last held: the
-         * journal is complete and names this folder and this exe */
-        if ((tag_ver & ~0xFFFFull) == (THIS_VERSION() & ~0xFFFFull)) {
-            /* the new version runs: complete its WinDivert set from the stage */
-            unsigned char *data[UPD_NITEMS];
-            size_t dlen[UPD_NITEMS];
-            updplan_manifest_t m;
-            const char *why = "";
-            STAGE_FILES_LOCK();
-            if (stage_read(sreal, &m, data, dlen, &why) && !strcmp(m.tag, tag)) {
-                for (int i = 0; i < UPD_NITEMS; i++) {
-                    wchar_t wname[64];
-                    if (UPD_ITEMS[i].kind != UPDPLAN_WINDIVERT || !data[i]) continue;
-                    item_wname(i, wname, 64);
-                    if (!replace_file(dirh, real, wname, data[i], dlen[i])) rc = -1;
-                }
-                for (int i = 0; i < UPD_NITEMS; i++) free(data[i]);
-                if (!rc) rc = 1;
-            } else {
-                rc = -1;
+            case UPDPLAN_JW_LEAVE:
+                jnote(left, sizeof(left), UPD_ITEMS[w->idx].name);
+                break;
+            case UPDPLAN_JW_RETRY:
+                retry = 1;
+                break;
+            default:
+                break;
             }
-            STAGE_FILES_UNLOCK();
-            snprintf(msg, sizeof(msg), "the new version %s runs: WinDivert files %s", tag,
-                     rc == 1 ? "completed from the stage" : "could not be completed (stage gone or changed)");
-        } else {
-            /* the old version runs: its WinDivert files come back */
+            if (hn != INVALID_HANDLE_VALUE) CloseHandle(hn);
+            if (ha != INVALID_HANDLE_VALUE) CloseHandle(ha);
+        }
+        for (int i = 0; i < UPD_NITEMS; i++) free(data[i]);
+        if (action == UPDPLAN_JA_ROLLBACK) {
             rc = 2;
-            for (int i = nwd - 1; i >= 0; i--) {
-                wchar_t path[MAX_PATH], ap[MAX_PATH];
-                HANDLE h;
-                if (!path_join(path, MAX_PATH, real, wd[i].name)) { rc = -1; continue; }
-                if (!wcscmp(wd[i].aside, L"-")) {          /* added by the update: removed */
-                    if (!delete_object(path, real, 0)) rc = -1;
-                    continue;
-                }
-                if (!path_join(ap, MAX_PATH, real, wd[i].aside)) { rc = -1; continue; }
-                if (GetFileAttributesW(ap) == INVALID_FILE_ATTRIBUTES) continue;   /* never moved: still in place */
-                h = open_for_move(ap, NULL, ROLLBACK_BUSY_MS, NULL);
-                if (h == INVALID_HANDLE_VALUE || !put_back(h, dirh, real, wd[i].name)) rc = -1;
-                if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+            snprintf(msg, sizeof(msg), "the old version runs (the journaled exe): %d WinDivert file(s) put back", moved_n);
+        } else {
+            rc = 1;
+            snprintf(msg, sizeof(msg), "the new version %s runs (the journaled exe): WinDivert files checked, %d added from the stage",
+                     j.tag, added_n);
+        }
+        if (left[0]) {
+            size_t n = strlen(msg);
+            snprintf(msg + n, sizeof(msg) - n, "; left alone (not what the update wrote or moved there): %s", left);
+        }
+        if (retry) {
+            size_t n = strlen(msg);
+            if (updplan_journal_young(f.age_known, f.age_s)) {
+                rc = -1;
+                snprintf(msg + n, sizeof(msg) - n, "; some files in use: tried again at the next start");
+            } else {
+                rc = 3;
+                snprintf(msg + n, sizeof(msg) - n, "; some files in use, journal too old: dropped");
             }
-            snprintf(msg, sizeof(msg), "the old version runs: %s",
-                     rc == 2 ? "its WinDivert files put back" : "some WinDivert files could not be put back");
         }
     } else {
-        snprintf(msg, sizeof(msg), "an unreadable or incomplete journal (or this exe's folder unknown): dropped");
-        rc = 3;
+        if (f.format == UPDPLAN_JF_BAD) why_keep = "unusable (malformed, or a value that does not fit)";
+        else if (f.format == UPDPLAN_JF_LATER) why_keep = "of a later version";
+        else if (f.format == UPDPLAN_JF_V1 && f.same_place) why_keep = "of 2.1.0 for this folder (never acted on)";
+        else if (f.format == UPDPLAN_JF_V1) why_keep = "of 2.1.0 for another folder or exe name";
+        else if (!f.same_place) why_keep = "for another folder or exe name";
+        else if (f.exe_is == UPDPLAN_JX_UNKNOWN) why_keep = "for this folder, but this exe could not be read";
+        else if (f.exe_is == UPDPLAN_JX_OTHER) why_keep = "for this folder, but of another exe file (another copy)";
+        else why_keep = "for this exe, but its version does not fit";
+        if (action == UPDPLAN_JA_KEEP) {
+            rc = 4;
+            snprintf(msg, sizeof(msg), "a journal %s: left in place, no file touched", why_keep);
+        } else {
+            rc = 3;
+            snprintf(msg, sizeof(msg), "a journal %s%s: dropped, no file touched", why_keep,
+                     f.format == UPDPLAN_JF_BAD || (f.format == UPDPLAN_JF_V1 && f.same_place) ? "" : ", 2 days old or more");
+        }
     }
     if (dirh != INVALID_HANDLE_VALUE) CloseHandle(dirh);
-    /* a failed repair is tried again at the next start; another copy's
-     * journal stays for that copy */
+    /* a repair that could not finish is tried again at the next start; a
+     * journal of another copy stays for it (for a while) */
     if (rc != -1 && rc != 4) delete_object(jp, sreal, 0);
     CloseHandle(sdir);
     *what = msg;
