@@ -184,6 +184,11 @@ typedef struct {
     int rescans_1h;            /* rescans in the last hour: 0, 1, 2-5, >5   */
     int managed_override;      /* tri: the user chose "Yine de çalıştır" here */
     int netkind_runs;          /* diagnosis runs that agreed: 0, 1, 2+      */
+
+    /* 3.0.0 (U3d): the engine's counters since it started (its STATS line),
+       printed as word buckets only, never as numbers */
+    int counters_known;        /* 1 = the engine reported counters          */
+    unsigned long cnt_packets, cnt_https, cnt_http, cnt_dns, cnt_excluded;
 } report_in_t;
 
 /*

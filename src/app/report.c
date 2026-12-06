@@ -102,6 +102,17 @@ static const char *watch_bucket(long m) {
     return m <= 60 ? "11-60" : ">60";
 }
 
+/* engine counters: orders of magnitude in words (rule 7: never 5 digits) */
+static const char *traffic_bucket(unsigned long n) {
+    if (n == 0) return "0";
+    if (n < 100) return "1-99";
+    if (n < 1000) return "100-999";
+    if (n < 10000) return "1 bin-10 bin";
+    if (n < 100000) return "10 bin-100 bin";
+    if (n < 1000000) return "100 bin-1 milyon";
+    return ">1 milyon";
+}
+
 static const char *hops_bucket(long h) {
     if (h <= 0) return "bilinmiyor";
     if (h <= 3) return "yakin";
@@ -378,6 +389,13 @@ static void build_body(sb_t *b, const report_in_t *in) {
     line(b, "sunucu biliniyor", yes_no(in->server_known));
     line(b, "gecikme (motorlu)", speed_bucket(in->lat_with_ms));
     line(b, "gecikme (motorsuz)", speed_bucket(in->lat_without_ms));
+
+    heading(b, "Sayaçlar");
+    line(b, "paket", in->counters_known ? traffic_bucket(in->cnt_packets) : "bilinmiyor");
+    line(b, "https", in->counters_known ? traffic_bucket(in->cnt_https) : "bilinmiyor");
+    line(b, "http", in->counters_known ? traffic_bucket(in->cnt_http) : "bilinmiyor");
+    line(b, "dns", in->counters_known ? traffic_bucket(in->cnt_dns) : "bilinmiyor");
+    line(b, "ödeme (dokunulmadı)", in->counters_known ? traffic_bucket(in->cnt_excluded) : "bilinmiyor");
 
     heading(b, "Ayarlar");
     line(b, "ödeme koruması", yes_no(in->payment_protection));

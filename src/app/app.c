@@ -3726,6 +3726,13 @@ static void report_fill(report_in_t *in) {
         /* engine_start returns OK only after "Filter activated" */
         in->filter_open = report_tri(1, alive);
         in->active_method = alive ? g_running_preset + 1 : 0;
+        /* the engine's counters (STATS) since it started: buckets only */
+        in->counters_known = alive;
+        in->cnt_packets = ui.st_packets;
+        in->cnt_https = ui.st_https;
+        in->cnt_http = ui.st_http;
+        in->cnt_dns = ui.st_dns;
+        in->cnt_excluded = ui.st_excluded;
     }
     in->fast_start = g_fast_preset >= 0;
     for (int p = 0; p < PRESET_COUNT && in->nmethods < REPORT_MAX_METHODS; p++) {
