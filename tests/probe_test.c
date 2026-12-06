@@ -57,9 +57,36 @@ int main(void) {
             diag_facts_t f;
             probe_collect_facts(dh[i], DNS_SERVERS[0].v4, DNS_SERVERS[0].port,
                                 (const char (*)[16])blk, nb, 4000, &f);
-            printf("diag %-22ls -> %-10s (sys dns %d/%d forged, clean %d, tcp %d/%d, https %d)\n",
+            printf("diag %-22ls -> %-10s (sys dns %d/%d forged, clean %d, tcp %d/%d, https %d %s cert 0x%x)\n",
                    dh[i], diag_code(diag_classify(&f)), f.sys_bogus, f.sys_n, f.clean_n,
-                   f.tcp_ok, f.tcp_tried, f.https_ok);
+                   f.tcp_ok, f.tcp_tried, f.https_ok, diag_https_code((diag_https_t)f.https_fail), f.cert_flags);
+        }
+    }
+
+    /* network kind: the real control sites, then (to see each root class and
+     * certificate reason) public test hosts with deliberately broken TLS */
+    {
+        static const wchar_t *ctl[] = { L"www.google.com", L"www.microsoft.com" };
+        static const wchar_t *bad[] = { L"untrusted-root.badssl.com", L"self-signed.badssl.com",
+                                        L"expired.badssl.com", L"wrong.host.badssl.com" };
+        static const char *rootn[] = { "none", "public", "av", "foreign", "unknown" };
+        netkind_facts_t nf;
+        for (int round = 0; round < 2; round++) {
+            const wchar_t *const *hs = round ? bad : ctl;
+            int n = round ? 4 : 2;
+            t = GetTickCount();
+            if (probe_collect_netkind(hs, n, (const char (*)[16])blk, nb, 6000, &nf) != 0) {
+                printf("netkind: cancelled\n");
+                continue;
+            }
+            printf("netkind %s -> %s (captive %d, clock %d, proxy auto %d pac %d manual %d local %d; took %lu ms)\n",
+                   round ? "[broken-TLS test hosts]" : "[control sites]", netkind_code(netkind_classify(&nf)),
+                   nf.captive, nf.clock, nf.proxy_autodetect, nf.proxy_pac, nf.proxy_manual, nf.proxy_local,
+                   GetTickCount() - t);
+            for (int i = 0; i < nf.nctl; i++)
+                printf("  %-26ls https %-7s cert 0x%02x root %-7s av %d dns_poison %d\n", hs[i],
+                       diag_https_code((diag_https_t)nf.ctl[i].https), nf.ctl[i].cert_flags,
+                       rootn[nf.ctl[i].root], nf.ctl[i].av, nf.ctl[i].dns_poison);
         }
     }
     return 0;

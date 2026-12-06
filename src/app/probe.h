@@ -2,6 +2,7 @@
 #define TURKISHDPI_PROBE_H
 #include <windows.h>
 #include "diag.h"
+#include "netkind.h"
 
 #define PROBE_MAX_HOSTS 8
 
@@ -99,10 +100,59 @@ int  probe_normalize_host(const wchar_t *typed, wchar_t *out, size_t cap);
 int  probe_tcp_connect_ms(unsigned long ip, unsigned short port, DWORD timeout_ms);
 /* Facts for diag_classify about one host: the network's and the clean
  * resolver's answers (block_ips: learned block pages), TCP to port 443 of the
- * real addresses, and a full HTTPS request. Returns 0, or PROBE_CANCELLED
- * (the facts are then incomplete and must not be classified). */
+ * real addresses, and a full HTTPS request - with how it failed
+ * (https_fail, cert_flags: a refused certificate is told from a reset or a
+ * time-out). Returns 0, or PROBE_CANCELLED (the facts are then incomplete
+ * and must not be classified). */
 int  probe_collect_facts(const wchar_t *host, const char *clean_v4, unsigned short clean_port,
                          const char (*block_ips)[16], int nblock, DWORD timeout_ms,
                          diag_facts_t *out);
+
+/*
+ * ---- What kind of network is this? (netkind.h classifies the facts) ----
+ *
+ * probe_collect_netkind: meant to run ONLY AFTER A FAILURE (control sites or
+ * a site test failed) - it is not a background check. Cost: at most 5
+ * connections in total (1 plain HTTP GET for the captive-portal check + one
+ * HTTPS HEAD per control site, at most NETKIND_MAX_CTL = 4, never a second
+ * attempt), one UDP DNS query per control site to the network's resolver,
+ * and local reads (the user's proxy settings, Microsoft's root list in HKLM).
+ * All of it in parallel under ONE deadline (timeout_ms); cancellable like
+ * every probe (PROBE_CANCELLED: facts zeroed, nothing to record).
+ *
+ * What it never does: change any setting; use or detect a proxy (every
+ * request is direct, WINHTTP_ACCESS_TYPE_NO_PROXY; no WPAD, no PAC download
+ * or execution); follow a redirect; send cookies or Windows credentials;
+ * ignore a certificate error (a refused certificate is read from the failed
+ * request itself - the handshake stops there, no request is sent - and the
+ * result is never a success); store, log or return a proxy address, a PAC
+ * URL or a certificate name (names are reduced to nk_root_t / a vendor index
+ * inside the probe).
+ *
+ * The control sites' DNS answers count as poisoned when every address is a
+ * bogon or in block_ips (learned block pages, may be NULL with nblock 0).
+ */
+int  probe_collect_netkind(const wchar_t *const *ctl, int nctl, const char (*block_ips)[16], int nblock,
+                           DWORD timeout_ms, netkind_facts_t *out);
+
+/* The captive-portal check alone: one plain HTTP GET of host:port/path, no
+ * proxy, redirects not followed, at most 64 body bytes read. verdict is an
+ * nk_captive_t: OPEN only for status 200 with exactly "Microsoft Connect
+ * Test" as the body, PORTAL for any other answer (redirect, other status,
+ * other body), UNKNOWN for no answer. The server's Date header (parsed with
+ * netkind_http_date) and the system clock when it came, if there was one.
+ * Returns 0 or PROBE_CANCELLED. */
+typedef struct {
+    int verdict;                 /* nk_captive_t */
+    int status;                  /* HTTP status, 0 = no answer */
+    int has_date;
+    long long server_unix, local_unix;
+} probe_captive_t;
+int  probe_captive(const wchar_t *host, unsigned short port, const wchar_t *path, DWORD timeout_ms,
+                   probe_captive_t *out);
+/* Tests only: where probe_collect_netkind's captive check goes (NULL / 0 =
+ * Microsoft's www.msftconnecttest.com:80/connecttest.txt). Not thread safe:
+ * call while no collection runs. */
+void probe_test_captive_target(const wchar_t *host, unsigned short port, const wchar_t *path);
 
 #endif
