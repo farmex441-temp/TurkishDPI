@@ -1427,6 +1427,82 @@ static void test_robust(void) {
     }
 }
 
+/* ---- 3.0.0: "the provider changed its method" (learn_reduce) --------------- */
+static unsigned long long rs2 = 0x9E3779B97F4A7C15ull;
+static unsigned rnd2(void) { rs2 ^= rs2 << 13; rs2 ^= rs2 >> 7; rs2 ^= rs2 << 17; return (unsigned)(rs2 >> 33); }
+
+static void test_reduce(void) {
+    learn_rec_t r, before, plain;
+    long s0, s1;
+    /* a long, good history: cut to 4 results, the rate kept */
+    r = rec(20, 19, 150, TODAY);
+    r.fast_day = TODAY - 1;
+    before = r;
+    s0 = learn_score_q(&r, TODAY);
+    CHECK(learn_reduce(&r, LEARN_REDUCE_T100, TODAY) == 1);
+    CHECK(sane(&r));
+    CHECK(r.t100 == 400 && r.o100 == 380);              /* 19/20 = 380/400 */
+    CHECK(r.ms == 150 && r.day == TODAY && r.fast_day == TODAY - 1);
+    CHECK(r.ok > 0 && r.trials >= r.ok);
+    s1 = learn_score_q(&r, TODAY);
+    CHECK(s1 < s0);                                     /* less evidence: a lower bound lower */
+    /* the next failures now weigh much more than on the long history */
+    plain = before;
+    learn_update(&plain, 0, 0, TODAY);
+    learn_update(&plain, 0, 0, TODAY);
+    learn_update(&r, 0, 0, TODAY);
+    learn_update(&r, 0, 0, TODAY);
+    CHECK(learn_score_q(&r, TODAY) < learn_score_q(&plain, TODAY));
+    CHECK(r.t100 < 600);                                /* 400 x 0.95^2 + 200, grows back slowly */
+    /* already light, or never tried: left exactly as it was */
+    r = rec(3, 3, 120, TODAY);
+    before = r;
+    CHECK(learn_reduce(&r, LEARN_REDUCE_T100, TODAY) == 0);
+    CHECK(!memcmp(&r, &before, sizeof(r)));
+    r = rec(4, 2, 120, TODAY);
+    before = r;
+    CHECK(learn_reduce(&r, LEARN_REDUCE_T100, TODAY) == 0);   /* exactly 400 */
+    CHECK(!memcmp(&r, &before, sizeof(r)));
+    r = rec(0, 0, 0, 0);
+    before = r;
+    CHECK(learn_reduce(&r, LEARN_REDUCE_T100, TODAY) == 0);
+    CHECK(!memcmp(&r, &before, sizeof(r)));
+    /* only failures stay only failures; a single success is not rounded away */
+    r = rec(20, 0, 0, TODAY);
+    CHECK(learn_reduce(&r, LEARN_REDUCE_T100, TODAY) == 1 && r.o100 == 0 && r.ok == 0 && r.t100 == 400 && sane(&r));
+    r = rec(20, 1, 150, TODAY);
+    CHECK(learn_reduce(&r, LEARN_REDUCE_T100, TODAY) == 1 && r.o100 == 20 && r.t100 == 400 && r.ok > 0 && sane(&r));
+    /* an old record is aged first; the day never goes back */
+    r = rec(20, 19, 150, TODAY - 30);
+    CHECK(learn_reduce(&r, LEARN_REDUCE_T100, TODAY) == 1 && sane(&r));
+    CHECK(r.day >= TODAY - 30 && r.day <= TODAY && r.t100 <= 400);
+    r = rec(20, 19, 150, TODAY);
+    CHECK(learn_reduce(&r, LEARN_REDUCE_T100, TODAY - 5) == 1 && r.day == TODAY);   /* clock behind */
+    /* the cap is clamped to 1..2000 */
+    r = rec(20, 19, 150, TODAY);
+    CHECK(learn_reduce(&r, 99999, TODAY) == 0);          /* 2000: nothing to cut */
+    r = rec(20, 19, 150, TODAY);
+    CHECK(learn_reduce(&r, -7, TODAY) == 1 && r.t100 == 1 && sane(&r));
+    /* random histories: always consistent, never heavier than the cap, the
+     * rate of the aged record kept to rounding */
+    for (int k = 0; k < 3000; k++) {
+        learn_rec_t a;
+        int n = 1 + (int)(rnd2() % 60), day = TODAY - (int)(rnd2() % 90), p = 500 + (int)(rnd2() % 501);
+        memset(&r, 0, sizeof(r));
+        for (int i = 0; i < n; i++) learn_update(&r, (int)(rnd2() % 1000) < p, 100 + (int)(rnd2() % 300), day + i / 4);
+        a = r;
+        learn_age(&a, TODAY);
+        if (learn_reduce(&r, LEARN_REDUCE_T100, TODAY)) {
+            long long lhs = (long long)r.o100 * a.t100, rhs = (long long)a.o100 * r.t100;
+            CHECK(sane(&r) && r.t100 <= LEARN_REDUCE_T100 && r.t100 >= LEARN_REDUCE_T100 - 1);
+            CHECK(llabs(lhs - rhs) <= (long long)a.t100 * 2);   /* within 2/100 of a result */
+            CHECK((r.ok > 0) == (a.ok > 0));
+        } else {
+            CHECK(a.t100 <= LEARN_REDUCE_T100);
+        }
+    }
+}
+
 int main(void) {
     test_score_table();
     test_order_rules();
@@ -1451,6 +1527,7 @@ int main(void) {
     test_net_id();
     test_section();
     test_day();
+    test_reduce();   /* last, with its own generator: the other tests' random sequences stay as they were */
     if (fails) {
         printf("%d of %d checks FAILED\n", fails, checks);
         return 1;

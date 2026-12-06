@@ -539,6 +539,23 @@ int smart_record_fast(int preset, int avg_ms) {
     return 1;
 }
 
+/* "The provider changed its method" (ctl_method_changed): this network's
+ * record of preset cut to ~4 effective results (learn_reduce). *t_before /
+ * *t_after (may be NULL): its weight in 1/100 of a result. Returns 1 when it
+ * was reduced (and written), 0 when it was already that light. */
+int smart_reduce(int preset, int *t_before, int *t_after) {
+    int day = today();
+    if (t_before) *t_before = 0;
+    if (t_after) *t_after = 0;
+    if (preset < 0 || preset >= PRESET_COUNT) return 0;
+    init_keys();
+    if (t_before) *t_before = g_stats[preset].t100;
+    if (!learn_reduce(&g_stats[preset], LEARN_REDUCE_T100, day)) return 0;
+    if (t_after) *t_after = g_stats[preset].t100;
+    store_record(preset, day);
+    return 1;
+}
+
 void smart_set_winner(int preset) {
     static wchar_t win[16];
     wchar_t sec[64];

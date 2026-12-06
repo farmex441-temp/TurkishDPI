@@ -26,4 +26,10 @@ int smart_pruned(void);
  * existed) the order has no incumbent (learn_order with -1). */
 void smart_set_winner(int preset);
 
+/* 3.0.0: this network's record of preset reduced to ~4 effective results
+ * (learn_reduce; the decision is ctl_method_changed in app.c). t_before /
+ * t_after (may be NULL): its weight in 1/100 of a result. 1 = reduced and
+ * written, 0 = already that light (nothing written). */
+int smart_reduce(int preset, int *t_before, int *t_after);
+
 #endif

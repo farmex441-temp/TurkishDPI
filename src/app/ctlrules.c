@@ -4,6 +4,7 @@
  * Copyright 2026 TurkishDPI contributors. Apache License 2.0.
  */
 #include "ctlrules.h"
+#include "diag.h"   /* the diag_t values only (no code of diag.c) */
 #include <stddef.h>
 #include <string.h>
 
@@ -109,6 +110,40 @@ int ctl_new_method(int from_scan, int broke, int prev, int p, int same_net) {
 int ctl_first_run(int latched, int same_net, int learned) {
     if (latched >= 0 && same_net) return latched != 0;
     return learned == 0;
+}
+
+int ctl_method_changed(int broke, int same_net, int prev, int other, unsigned failed, unsigned other_open,
+                       int diag) {
+    if (!broke || !same_net || prev < 0 || other < 0 || other == prev) return 0;
+    if (failed == 0) return 0;                       /* prev did not fail again in this scan */
+    if ((failed & ~other_open) != 0) return 0;       /* the other method did not open them all */
+    return diag == 1;                                /* only a name-based block, and only when known */
+}
+
+int ctl_diag_name_based(const int *v, int n) {
+    int unknown = 0;
+    if (n <= 0) return -1;
+    for (int i = 0; i < n; i++) {
+        if (v[i] < 0) unknown = 1;
+        else if (v[i] != DIAG_DNS_POISON && v[i] != DIAG_TLS_BLOCK) return 0;
+    }
+    return unknown ? -1 : 1;
+}
+
+unsigned ctl_fail_mask(const int *opened, const int *counted, int n) {
+    unsigned m = 0;
+    if (n > 32) n = 32;
+    for (int i = 0; i < n; i++)
+        if (counted[i] && !opened[i]) m |= 1u << i;
+    return m;
+}
+
+unsigned ctl_open_mask(const int *opened, int n) {
+    unsigned m = 0;
+    if (n > 32) n = 32;
+    for (int i = 0; i < n; i++)
+        if (opened[i]) m |= 1u << i;
+    return m;
 }
 
 ctl_crash_t ctl_crash_action(int auto_mode, int fails, int running, int preset, int preset_count, int *p_out) {

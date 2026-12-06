@@ -146,6 +146,42 @@ int ctl_scan_stop_known(int known_before, int learned_before, int extra, long sc
 int ctl_new_method(int from_scan, int broke, int prev, int p, int same_net);
 int ctl_first_run(int latched, int same_net, int learned);
 
+/* ---------- "the provider changed its method" (3.0.0, plan 2.5 item 4) ---------- */
+/*
+ * In ONE scan (a scan sequence started because the running method stopped
+ * working):
+ *   broke      the scan was started because the method that ran stopped
+ *              working (app.c why_broke: watchdog, stale partial mode);
+ *   same_net   it runs on the network where that method ran;
+ *   prev       that method (-1 none ran);
+ *   failed     the built-in targets (bit i = target i) that COUNT
+ *              (reach_counts) and did not open in prev's own trial of this
+ *              scan: it "fails again" (0 = prev was not tried in this scan,
+ *              or it opened every counting target);
+ *   other      another method (-1 none yet) whose trial of this scan opened
+ *              every counting target; other_open: the targets it opened;
+ *   diag       ctl_diag_name_based of the failed targets, diagnosed while
+ *              prev's engine ran: 1 every one is a name-based block, 0 not,
+ *              -1 unknown (not run, cancelled, inconclusive).
+ * 1 = reduce prev's record on this network to ~4 effective results
+ * (learn_reduce), nothing else. Every condition is needed: a plain site
+ * outage fails with every method (no other opens the failed targets), an
+ * IP block / dead server / missing name is not name-based, and without a
+ * diagnosis nothing changes (exactly the behaviour before 3.0.0).
+ */
+int ctl_method_changed(int broke, int same_net, int prev, int other, unsigned failed, unsigned other_open,
+                       int diag);
+/* The diagnosis of n failed targets (diag_t values, -1 = not available):
+ * 0 when any is a definite verdict other than DIAG_DNS_POISON / DIAG_TLS_BLOCK
+ * (DIAG_OK - it opened meanwhile -, NO_DNS, IP_BLOCK, CERT), else -1 when any
+ * is unknown (or n <= 0), else 1. */
+int ctl_diag_name_based(const int *v, int n);
+/* Bit i set for each of the first n (<= 32) targets with counted[i] != 0
+ * and opened[i] == 0. */
+unsigned ctl_fail_mask(const int *opened, const int *counted, int n);
+/* Bit i set for each of the first n (<= 32) targets with opened[i] != 0. */
+unsigned ctl_open_mask(const int *opened, int n);
+
 /* ---------- engine crash ---------- */
 /*
  * fails: crashes close together, this one included. Automatic mode: up to 3

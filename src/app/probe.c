@@ -22,6 +22,7 @@
 #include "syslib.h"
 #include "sysdll.h"
 #include "probe.h"
+#include "reach.h"
 #include "dnswire.h"
 #include "netkind.h"
 
@@ -1224,27 +1225,34 @@ static DWORD WINAPI sysdns_worker(LPVOID p) {
     return 0;
 }
 
-/* system_dns_a, or PROBE_CANCELLED (max <= 16) */
-static int system_dns_a_c(const char *name, DWORD flags, unsigned long *ips, int max) {
+/* The query started on its own thread (*th; NULL when it already ran here,
+ * or for the job NULL: no memory - the caller then asks directly). */
+static sysdns_job_t *sysdns_begin(const char *name, DWORD flags, HANDLE *th) {
     sysdns_job_t *j;
-    HANDLE th;
-    int n;
-    if (probe_cancelled()) return PROBE_CANCELLED;
-    if (strlen(name) >= sizeof(j->name)) return -1;
+    *th = NULL;
+    if (strlen(name) >= sizeof(((sysdns_job_t *)0)->name)) return NULL;
     j = (sysdns_job_t *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(sysdns_job_t));
-    if (!j) return system_dns_a(name, flags, ips, max);
+    if (!j) return NULL;
     strcpy(j->name, name);
     j->flags = flags;
     j->refs = 2;
-    th = CreateThread(NULL, 64 * 1024, sysdns_worker, j, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
-    if (!th) {
-        sysdns_worker(j);                    /* no thread: ask here */
-    } else {
-        DWORD w = wait_or_cancel(th, INFINITE);
+    *th = CreateThread(NULL, 64 * 1024, sysdns_worker, j, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
+    if (!*th) sysdns_worker(j);              /* no thread: ask here (it drops the worker's reference) */
+    return j;
+}
+
+#define SYSDNS_TIMED_OUT (-3)
+
+/* Its result after at most ms: the count, -1 (the query failed),
+ * SYSDNS_TIMED_OUT (still running: abandoned) or PROBE_CANCELLED. */
+static int sysdns_end(sysdns_job_t *j, HANDLE th, DWORD ms, unsigned long *ips, int max) {
+    int n;
+    if (th) {
+        DWORD w = wait_or_cancel(th, ms);
         CloseHandle(th);
-        if (w != WAIT_OBJECT_0) {            /* cancelled, or the wait failed: abandon it */
+        if (w != WAIT_OBJECT_0) {            /* cancelled, timed out, or the wait failed: abandon it */
             sysdns_release(j);
-            return w == WAIT_OBJECT_0 + 1 ? PROBE_CANCELLED : -1;
+            return w == WAIT_OBJECT_0 + 1 ? PROBE_CANCELLED : w == WAIT_TIMEOUT ? SYSDNS_TIMED_OUT : -1;
         }
     }
     n = j->n;
@@ -1252,6 +1260,17 @@ static int system_dns_a_c(const char *name, DWORD flags, unsigned long *ips, int
     for (int i = 0; i < n; i++) ips[i] = j->ips[i];
     sysdns_release(j);
     return n;
+}
+
+/* system_dns_a, or PROBE_CANCELLED (max <= 16) */
+static int system_dns_a_c(const char *name, DWORD flags, unsigned long *ips, int max) {
+    sysdns_job_t *j;
+    HANDLE th;
+    if (probe_cancelled()) return PROBE_CANCELLED;
+    if (strlen(name) >= sizeof(j->name)) return -1;
+    j = sysdns_begin(name, flags, &th);
+    if (!j) return system_dns_a(name, flags, ips, max);
+    return sysdns_end(j, th, INFINITE, ips, max);
 }
 
 typedef struct {
@@ -1347,6 +1366,218 @@ int probe_collect_facts(const wchar_t *host, const char *clean_v4, unsigned shor
     if (!cancelled && !out->https_ok)
         out->https_fail = (int)diag_https_class(job.err, job.secflags, &out->cert_flags);
     return cancelled ? PROBE_CANCELLED : 0;
+}
+
+/* ---------- is a built-in target reachable at all? (reach.h classifies) ---------- */
+
+#define REACH_ADDRS     16      /* addresses tried per name (both resolvers together) */
+#define REACH_SYSDNS_MS 3000u   /* the network's resolver, waited for while the clean one is asked */
+#define REACH_CLEAN_MS  1500u   /* per attempt (probe_dns_ms tries twice) */
+#define REACH_TCP_MS    3000u   /* every connection of one name together */
+
+/*
+ * TCP connections to `port` of every address at once under one deadline.
+ * Returns 1 when one was accepted (the rest are dropped at once), 0 when none
+ * was (refused, unreachable, timed out), PROBE_CANCELLED. *tried: addresses
+ * a connection really went out to (a socket that could not be created is not
+ * "tried": the caller cannot call the address dead).
+ */
+static int tcp_connect_any(const unsigned long *ip, int n, unsigned short port, DWORD timeout_ms, int *tried) {
+    SOCKET s[REACH_ADDRS];
+    WSAEVENT ev[REACH_ADDRS];
+    int live[REACH_ADDRS], ok = 0, cancelled = 0;
+    HANDLE cancel = probe_cancel_event();
+    LONGLONG deadline;
+    *tried = 0;
+    if (n > REACH_ADDRS) n = REACH_ADDRS;
+    if (n < 0) n = 0;
+    if (probe_cancelled()) return PROBE_CANCELLED;
+    for (int i = 0; i < n; i++) {
+        struct sockaddr_in sa;
+        s[i] = INVALID_SOCKET;
+        ev[i] = WSA_INVALID_EVENT;
+        live[i] = 0;
+        if (ok) continue;
+        s[i] = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        if (s[i] == INVALID_SOCKET) continue;
+        ev[i] = WSACreateEvent();
+        if (ev[i] == WSA_INVALID_EVENT || WSAEventSelect(s[i], ev[i], FD_CONNECT) != 0) continue;
+        memset(&sa, 0, sizeof(sa));
+        sa.sin_family = AF_INET;
+        sa.sin_port = htons(port);
+        sa.sin_addr.s_addr = ip[i];
+        (*tried)++;
+        if (connect(s[i], (struct sockaddr *)&sa, sizeof(sa)) == 0) ok = 1;
+        else if (WSAGetLastError() == WSAEWOULDBLOCK) live[i] = 1;
+        /* else: refused at once - a failed address */
+    }
+    deadline = qpc_now() + (LONGLONG)timeout_ms * qpc_freq() / 1000;
+    while (!ok && !cancelled) {
+        HANDLE w[REACH_ADDRS + 1];
+        int map[REACH_ADDRS], k = 0;
+        DWORD left, r;
+        for (int i = 0; i < n; i++)
+            if (live[i]) {
+                w[k] = ev[i];
+                map[k] = i;
+                k++;
+            }
+        left = ms_until(deadline);
+        if (k == 0 || left == 0) break;
+        if (cancel) w[k] = cancel;
+        r = WaitForMultipleObjects((DWORD)(k + (cancel ? 1 : 0)), w, FALSE, left);
+        if (cancel && r == WAIT_OBJECT_0 + (DWORD)k) {
+            cancelled = 1;
+        } else if (r < WAIT_OBJECT_0 + (DWORD)k) {
+            int i = map[r - WAIT_OBJECT_0];
+            WSANETWORKEVENTS ne;
+            live[i] = 0;
+            if (WSAEnumNetworkEvents(s[i], ev[i], &ne) == 0 && (ne.lNetworkEvents & FD_CONNECT) &&
+                ne.iErrorCode[FD_CONNECT_BIT] == 0)
+                ok = 1;
+        } else {
+            break;                                   /* time is up, or the wait failed */
+        }
+    }
+    for (int i = 0; i < n; i++) {
+        if (s[i] != INVALID_SOCKET) closesocket(s[i]);
+        if (ev[i] != WSA_INVALID_EVENT) WSACloseEvent(ev[i]);
+    }
+    return cancelled ? PROBE_CANCELLED : ok;
+}
+
+typedef struct {
+    char name[DNSW_MAX_NAME + 2];       /* "" = not a usable name            */
+    char clean_v4[16];
+    unsigned short clean_port;
+    const char (*block_ips)[16];        /* the caller's copy, alive until it returns */
+    int nblock;
+    int control;                        /* 1: the control name's job          */
+    int cancelled;
+    reach_facts_t f;                    /* a target's facts                   */
+    int ctl_clean, ctl_tcp, ctl_done;   /* the control name's                 */
+} reach_job_t;
+
+static int ip_in(const unsigned long *a, int n, unsigned long ip) {
+    for (int i = 0; i < n; i++)
+        if (a[i] == ip) return 1;
+    return 0;
+}
+
+static DWORD WINAPI reach_worker(LPVOID p) {
+    reach_job_t *j = (reach_job_t *)p;
+    unsigned long sys_ip[16], clean_ip[16], try_ip[REACH_ADDRS];
+    int nclean = 0, nsys = 0, nt = 0, tried = 0, r, sys_done = 1;
+    sysdns_job_t *sj = NULL;
+    HANDLE th = NULL;
+    LONGLONG sys_deadline;
+
+    memset(&j->f, 0, sizeof(j->f));
+    if (!j->name[0]) return 0;
+    if (j->control) {
+        /* the clean resolver and the link, in the same round as the targets */
+        r = probe_dns_ms(j->clean_v4, j->clean_port, j->name, REACH_CLEAN_MS, clean_ip, &nclean);
+        if (r == PROBE_CANCELLED) { j->cancelled = 1; return 0; }
+        j->ctl_clean = nclean > 0;
+        if (nclean > 0) {
+            r = tcp_connect_any(clean_ip, nclean < 4 ? nclean : 4, 443, REACH_TCP_MS, &tried);
+            if (r == PROBE_CANCELLED) { j->cancelled = 1; return 0; }
+            j->ctl_tcp = r == 1;
+        }
+        j->ctl_done = 1;
+        return 0;
+    }
+    /* both resolvers at once: the network's on its own thread (the engine is
+     * stopped, so its real answers are seen), the clean one here */
+    sys_deadline = qpc_now() + (LONGLONG)REACH_SYSDNS_MS * qpc_freq() / 1000;
+    sj = sysdns_begin(j->name, 0, &th);
+    r = probe_dns_ms(j->clean_v4, j->clean_port, j->name, REACH_CLEAN_MS, clean_ip, &nclean);
+    if (r == PROBE_CANCELLED) j->cancelled = 1;
+    if (sj) {
+        nsys = sysdns_end(sj, th, j->cancelled ? 0 : ms_until(sys_deadline), sys_ip, 16);
+    } else {
+        nsys = -1;
+        sys_done = 0;                            /* no memory for the job: not asked */
+    }
+    if (nsys == PROBE_CANCELLED) j->cancelled = 1;
+    if (nsys == SYSDNS_TIMED_OUT) sys_done = 0;
+    if (j->cancelled) return 0;
+    if (nsys < 0) nsys = 0;
+    if (nclean < 0) nclean = 0;
+    j->f.sys_n = nsys;
+    j->f.clean_n = nclean;
+    /* every real address of either resolver, once: the clean one's first */
+    for (int i = 0; i < nclean && nt < REACH_ADDRS; i++)
+        if (!ip_in(try_ip, nt, clean_ip[i])) try_ip[nt++] = clean_ip[i];
+    for (int i = 0; i < nsys; i++) {
+        if (dnsw_bogus_ipv4((const unsigned char *)&sys_ip[i]) || in_list(sys_ip[i], j->block_ips, j->nblock))
+            continue;
+        j->f.sys_real++;
+        if (nt < REACH_ADDRS && !ip_in(try_ip, nt, sys_ip[i])) try_ip[nt++] = sys_ip[i];
+    }
+    if (nt > 0) {
+        r = tcp_connect_any(try_ip, nt, 443, REACH_TCP_MS, &tried);
+        if (r == PROBE_CANCELLED) { j->cancelled = 1; return 0; }
+        j->f.naddr = tried;
+        j->f.tcp_ok = r == 1;
+    }
+    /* complete: both resolvers answered or failed in time and every address
+     * was really tried (or one connection was accepted) */
+    j->f.complete = sys_done && (j->f.tcp_ok || tried == nt);
+    return 0;
+}
+
+int probe_reach_many(const wchar_t *const *hosts, int n, const char *clean_v4, unsigned short clean_port,
+                     const char (*block_ips)[16], int nblock, const wchar_t *control, reach_facts_t *out) {
+    reach_job_t job[PROBE_MAX_HOSTS + 1];
+    HANDLE th[PROBE_MAX_HOSTS + 1];
+    int cancelled = 0, ctl_clean = 0, ctl_tcp = 0;
+
+    if (n < 0) n = 0;
+    if (n > PROBE_MAX_HOSTS) n = PROBE_MAX_HOSTS;
+    for (int i = 0; i < n; i++) memset(&out[i], 0, sizeof(out[i]));
+    if (!clean_v4 || strlen(clean_v4) >= sizeof(job[0].clean_v4) || !control) return 0;
+    if (probe_cancelled()) return PROBE_CANCELLED;
+    /* jobs 0..n-1: the targets, job n: the control name */
+    for (int i = 0; i <= n; i++) {
+        const wchar_t *h = i < n ? hosts[i] : control;
+        memset(&job[i], 0, sizeof(job[i]));
+        strcpy(job[i].clean_v4, clean_v4);
+        job[i].clean_port = clean_port;
+        job[i].block_ips = block_ips;
+        job[i].nblock = nblock;
+        job[i].control = i == n;
+        /* normalised names are ASCII: anything else is not asked */
+        if (!h || WideCharToMultiByte(CP_ACP, 0, h, -1, job[i].name, sizeof(job[i].name), NULL, NULL) <= 0)
+            job[i].name[0] = 0;
+        for (size_t k = 0; k < sizeof(job[i].name) && job[i].name[k]; k++)
+            if ((unsigned char)job[i].name[k] >= 0x80 || job[i].name[k] == '?') { job[i].name[0] = 0; break; }
+        th[i] = CreateThread(NULL, 64 * 1024, reach_worker, &job[i], STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
+        if (!th[i]) reach_worker(&job[i]);       /* no thread: run it here */
+    }
+    /* every job ends by its own deadlines (about 6 s) or the cancel signal:
+     * the jobs live in this frame, so each is waited for to its end */
+    for (int i = 0; i <= n; i++)
+        if (th[i]) {
+            WaitForSingleObject(th[i], INFINITE);
+            CloseHandle(th[i]);
+        }
+    for (int i = 0; i <= n; i++)
+        if (job[i].cancelled) cancelled = 1;
+    if (cancelled || probe_cancelled()) {
+        for (int i = 0; i < n; i++) memset(&out[i], 0, sizeof(out[i]));
+        return PROBE_CANCELLED;
+    }
+    if (job[n].ctl_done) {
+        ctl_clean = job[n].ctl_clean;
+        ctl_tcp = job[n].ctl_tcp;
+    }
+    for (int i = 0; i < n; i++) {
+        out[i] = job[i].f;
+        out[i].ctl_clean = ctl_clean;
+        out[i].ctl_tcp = ctl_tcp;
+    }
+    return 0;
 }
 
 /* ---------- facts about the network as a whole (classified in netkind.c) ---------- */

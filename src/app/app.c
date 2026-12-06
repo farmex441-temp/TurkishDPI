@@ -41,6 +41,7 @@
 #include "netgate.h"
 #include "evline.h"
 #include "report.h"
+#include "reach.h"
 
 /* network ids (learn.h) are copied into these without being cut */
 _Static_assert(CTL_NET_LEN >= LEARN_ID_CAP, "ctl_watch_t.net must hold a network id");
@@ -49,6 +50,9 @@ _Static_assert(NETGATE_NET_LEN >= LEARN_ID_CAP, "netgate_t.net must hold a netwo
  * site by its row) */
 _Static_assert(UI_HOST_CAP == CTL_HOST_CAP, "g_ui.target rows must hold a whole list entry");
 _Static_assert(HANDOVER_PAUSE_MAX_MIN == CTL_PAUSE_MAX_MINUTES, "--start-paused-for takes any timed pause");
+/* reach.h tracks every built-in target and stores whole list names */
+_Static_assert(REACH_MAX == PROBE_MAX_HOSTS, "one reach_t per watched row");
+_Static_assert(REACH_HOST_CAP == CTL_HOST_CAP, "a built-in target's name fits a reach entry");
 
 /* ---------- shared state ---------- */
 CRITICAL_SECTION g_lock;
@@ -471,24 +475,271 @@ static int control_ok(void) {
     return control_check(0);
 }
 
+/* ---------- unreachable built-in targets (reach.h; 3.0.0, plan 2.5 item 5) ---------- */
+/*
+ * Controller thread only. g_reach[i] is the state of the built-in target
+ * g_reach_name[i] (= g_targets[i] since the last reach_sync) on network
+ * g_reach_net; g_reach_tick[i]: the last time (GetTickCount64) one of our
+ * probes connected to that name (the 60 s rule), 0 none - in memory only.
+ * The state is stored as ur= in [net_<id>] (reach.h), written only when its
+ * text changes; only built-in target names are ever stored.
+ */
+static unsigned long long now_seconds(void);
+static reach_t g_reach[REACH_MAX];
+static wchar_t g_reach_name[REACH_MAX][REACH_HOST_CAP];
+static ULONGLONG g_reach_tick[REACH_MAX];
+static int g_reach_n = -1;                       /* -1: not loaded yet */
+static wchar_t g_reach_net[LEARN_ID_CAP];
+static wchar_t g_reach_saved[REACH_TEXT_CAP];    /* the ur= text as stored */
+static int g_reach_empty_told;                   /* "nothing to verify" was logged */
+
+static long long reach_now(void) {
+    return learn_unix_from_1601(now_seconds());
+}
+
+static int reach_req_count(void) {
+    int n = 0;
+    if (g_reach_n < 0) return g_ntargets;
+    for (int i = 0; i < g_reach_n; i++) n += reach_counts(&g_reach[i]);
+    return n;
+}
+
+/* g_ui.reach*: the window's copy (app.h) */
+static void reach_publish(void) {
+    int empty = g_reach_n > 0 && reach_req_count() == 0;
+    EnterCriticalSection(&g_lock);
+    for (int i = 0; i < PROBE_MAX_HOSTS; i++) {
+        int out = i < g_reach_n && g_reach[i].state == REACH_OUT;
+        g_ui.reach[i] = !out ? REACH_UI_COUNTS : g_reach[i].kind == REACH_K_NAME ? REACH_UI_NAME : REACH_UI_IP;
+        g_ui.reach_since[i] = out ? g_reach[i].since : 0;
+    }
+    g_ui.reach_empty = empty;
+    LeaveCriticalSection(&g_lock);
+}
+
+/* Loads the state again when the network or the built-in list changed
+ * (stamps follow the names: they are about the site, not the network). */
+static void reach_sync(void) {
+    const wchar_t *net = smart_network_id(), *names[REACH_MAX];
+    ULONGLONG tick[REACH_MAX];
+    wchar_t sec[80];
+    int n = g_ntargets < REACH_MAX ? g_ntargets : REACH_MAX;
+    int same = g_reach_n == n && !wcscmp(g_reach_net, net);
+    for (int i = 0; same && i < n; i++)
+        if (wcscmp(g_reach_name[i], g_targets[i])) same = 0;
+    if (same) return;
+    for (int i = 0; i < n; i++) {
+        tick[i] = 0;
+        for (int j = 0; j < g_reach_n; j++)
+            if (!wcscmp(g_reach_name[j], g_targets[i])) tick[i] = g_reach_tick[j];
+    }
+    for (int i = 0; i < n; i++) {
+        wcsncpy(g_reach_name[i], g_targets[i], REACH_HOST_CAP - 1);
+        g_reach_name[i][REACH_HOST_CAP - 1] = 0;
+        g_reach_tick[i] = tick[i];
+        names[i] = g_reach_name[i];
+    }
+    g_reach_n = n;
+    wcsncpy(g_reach_net, net, LEARN_ID_CAP - 1);
+    g_reach_net[LEARN_ID_CAP - 1] = 0;
+    swprintf(sec, 80, L"net_%ls", g_reach_net);
+    GetPrivateProfileStringW(sec, L"ur", L"", g_reach_saved, REACH_TEXT_CAP, g_ini);
+    reach_parse_list(g_reach_saved, names, n, g_reach);
+    g_reach_empty_told = reach_req_count() == 0;
+    reach_publish();
+}
+
+/* Built-in targets that count now ("nothing to verify" at 0). */
+static int reach_required(void) {
+    reach_sync();
+    return reach_req_count();
+}
+
+static void reach_save(void) {
+    static wchar_t text[REACH_TEXT_CAP];
+    const wchar_t *names[REACH_MAX];
+    wchar_t sec[80];
+    if (g_reach_n <= 0) return;
+    for (int i = 0; i < g_reach_n; i++) names[i] = g_reach_name[i];
+    reach_format_list(names, g_reach, g_reach_n, text, REACH_TEXT_CAP);
+    if (!wcscmp(text, g_reach_saved)) return;
+    swprintf(sec, 80, L"net_%ls", g_reach_net);
+    WritePrivateProfileStringW(sec, L"ur", text[0] ? text : NULL, g_ini);
+    memcpy(g_reach_saved, text, sizeof(g_reach_saved));
+}
+
+/* EV type=reach (format: app.h): one line per change of one target */
+static void reach_ev(int i, int ev, int v, const char *src) {
+    ev_line_t e;
+    if (ev == REACH_EV_NONE) return;
+    ev_begin(&e, "reach");
+    ev_str(&e, "act", reach_ev_code(ev));
+    ev_int(&e, "t", i);
+    ev_str(&e, "v", reach_v_code(v));
+    ev_str(&e, "k", reach_kind_code(g_reach[i].kind));
+    ev_str(&e, "src", src);
+    log_line("%s", ev_end(&e));
+}
+
+/* After any change: store, publish, and tell "nothing to verify" (or its
+ * end) once per change. */
+static void reach_after(const char *src) {
+    int empty = g_reach_n > 0 && reach_req_count() == 0;
+    reach_save();
+    reach_publish();
+    if (empty != g_reach_empty_told) {
+        ev_line_t e;
+        g_reach_empty_told = empty;
+        ev_begin(&e, "reach");
+        ev_str(&e, "act", empty ? "empty" : "verify");
+        ev_str(&e, "src", src);
+        log_line("%s", ev_end(&e));
+        log_line(empty ? "reach: every built-in target is unreachable: nothing to verify, no method's result is recorded"
+                       : "reach: a built-in target counts again: results are recorded again");
+    }
+}
+
+/* A probe round's results for the first n built-in targets (any method or
+ * none): stamps for the 60 s rule; an opened target counts again at once. */
+static void reach_round(const int *opened, int n) {
+    long long now = reach_now();
+    ULONGLONG tick = GetTickCount64();
+    reach_sync();
+    if (n > g_reach_n) n = g_reach_n;
+    for (int i = 0; i < n; i++) g_reach_tick[i] = tick;
+    if (!((unsigned)g_gate_allowed & NK_ALLOW_LEARN)) return;   /* this network's kind: nothing stored */
+    for (int i = 0; i < n; i++) reach_ev(i, reach_seen(&g_reach[i], opened[i], now), REACH_V_NONE, "round");
+    reach_after("round");
+}
+
+/* A cancelled round of the first n built-in targets: no result, but its
+ * connections went out (the 60 s rule). */
+static void reach_stamp(int n) {
+    ULONGLONG tick = GetTickCount64();
+    reach_sync();
+    for (int i = 0; i < n && i < g_reach_n; i++) g_reach_tick[i] = tick;
+}
+
+/* One of our probes connected to host (a site test, a diagnosis). */
+static void reach_touch(const wchar_t *host) {
+    reach_sync();
+    for (int i = 0; i < g_reach_n; i++)
+        if (!_wcsicmp(g_reach_name[i], host)) g_reach_tick[i] = GetTickCount64();
+}
+
+/* What a round of the first n built-in targets is worth (reach_score): the
+ * opened ones; an unreachable target that did not open is neutral. Without
+ * an unreachable target exactly the opened count, as before 3.0.0. */
+static int reach_round_score(const int *opened, int n) {
+    reach_sync();
+    if (n > g_reach_n) n = g_reach_n;
+    return reach_score(opened, g_reach, n, NULL);
+}
+
+/*
+ * The reachability test (reach.h, probe_reach_many): only with the engine
+ * STOPPED (never stopped for it: callers run it where the engine is off
+ * anyway) and only for targets whose test is due and that no probe of ours
+ * touched in the last 60 s. Split in three so it can run beside the block-
+ * page learning: reach_plan (controller), reach_probe (any thread, touches
+ * only the plan), reach_apply (controller).
+ */
+typedef struct {
+    int n, idx[REACH_MAX], r;
+    const wchar_t *hosts[REACH_MAX];   /* g_reach_name rows: unchanged until reach_apply */
+    wchar_t control[REACH_HOST_CAP];
+    char clean[16];
+    unsigned short port;
+    char block[8][16];
+    int nblock;
+    reach_facts_t f[REACH_MAX];
+} reach_plan_t;
+static reach_plan_t g_rplan;
+
+/* 1 when something is to be tested (the plan filled), else 0 */
+static int reach_plan(reach_plan_t *p) {
+    long long now;
+    ULONGLONG tick = GetTickCount64();
+    p->n = 0;
+    p->r = CANCELLED;
+    if (!((unsigned)g_gate_allowed & NK_ALLOW_LEARN) || engine_alive() || g_ncontrol < 1) return 0;
+    reach_sync();
+    now = reach_now();
+    for (int i = 0; i < g_reach_n; i++) {
+        if (!reach_due(&g_reach[i], now) || !reach_quiet(g_reach_tick[i], tick)) continue;
+        p->idx[p->n] = i;
+        p->hosts[p->n] = g_reach_name[i];
+        p->n++;
+    }
+    if (!p->n) return 0;
+    wcsncpy(p->control, g_control[0], REACH_HOST_CAP - 1);
+    p->control[REACH_HOST_CAP - 1] = 0;
+    snprintf(p->clean, sizeof(p->clean), "%s", DNS_SERVERS[g_dns].v4);
+    p->port = DNS_SERVERS[g_dns].port;
+    p->nblock = g_n_block_ips < 0 ? 0 : g_n_block_ips > 8 ? 8 : g_n_block_ips;
+    memcpy(p->block, g_block_ips, sizeof(p->block));
+    return 1;
+}
+
+static DWORD WINAPI reach_probe(LPVOID arg) {
+    reach_plan_t *p = (reach_plan_t *)arg;
+    p->r = probe_reach_many(p->hosts, p->n, p->clean, p->port, (const char (*)[16])p->block, p->nblock,
+                            p->control, p->f);
+    return 0;
+}
+
+/* 0, or CANCELLED (nothing changed) */
+static int reach_apply(const reach_plan_t *p, const char *src) {
+    long long now = reach_now();
+    ULONGLONG tick = GetTickCount64();
+    if (p->r == CANCELLED) {
+        log_line("reach: test interrupted, nothing changed");
+        return CANCELLED;
+    }
+    for (int k = 0; k < p->n; k++) {
+        int i = p->idx[k], v = reach_classify(&p->f[k]);
+        if (i < 0 || i >= g_reach_n) continue;
+        g_reach_tick[i] = tick;          /* it connected (or tried to) just now */
+        log_line("reach: target %d test %s (system dns %d/%d real, clean dns %d, tcp %d/%d, control %d/%d)", i,
+                 reach_v_code(v), p->f[k].sys_real, p->f[k].sys_n, p->f[k].clean_n, p->f[k].tcp_ok, p->f[k].naddr,
+                 p->f[k].ctl_clean, p->f[k].ctl_tcp);
+        reach_ev(i, reach_verdict(&g_reach[i], v, now), v, src);
+    }
+    reach_after(src);
+    return 0;
+}
+
+/* The test at once, if due (the engine must be off already). 0 / CANCELLED. */
+static int reach_test(const char *src) {
+    if (!reach_plan(&g_rplan)) return 0;
+    reach_probe(&g_rplan);
+    return reach_apply(&g_rplan, src);
+}
+
 /* Probes the built-in targets and the user's sites together, updates the UI
  * (every row), returns how many BUILT-IN targets opened (avg_ms: theirs),
  * or CANCELLED (the window keeps the previous results then). The user's
- * sites never count: a dead one cannot make a preset fail. */
+ * sites never count: a dead one cannot make a preset fail. 3.0.0: an
+ * unreachable built-in target (reach.h) that did not open is neutral
+ * (reach_round_score); g_ntargets when none counts ("nothing to verify"). */
 int targets_score(int *avg_ms) {
     const wchar_t *hosts[PROBE_MAX_HOSTS];
-    int ok[PROBE_MAX_HOSTS], ms[PROBE_MAX_HOSTS], score = 0, sum = 0, cnt = 0, n = watch_list(hosts);
+    int ok[PROBE_MAX_HOSTS], ms[PROBE_MAX_HOSTS], opened[PROBE_MAX_HOSTS], sum = 0, cnt = 0, n = watch_list(hosts);
     if (avg_ms) *avg_ms = -1;
     probe_flush_dns_cache();
-    if (probe_https_many(hosts, n, 5000, ok, ms) == CANCELLED) return CANCELLED;
+    if (probe_https_many(hosts, n, 5000, ok, ms) == CANCELLED) {
+        reach_stamp(g_ntargets);
+        return CANCELLED;
+    }
     for (int i = 0; i < g_ntargets; i++) {
-        score += ok[i] != 0;
+        opened[i] = ok[i] != 0;
         if (ok[i] && ms[i] > 0) { sum += ms[i]; cnt++; }
     }
     if (avg_ms) *avg_ms = cnt ? sum / cnt : -1;
     round_keep(ok, ms, g_ntargets);
+    reach_round(opened, g_ntargets);
     set_targets_ui(ok, ms);
-    return score;
+    return reach_round_score(opened, g_ntargets);
 }
 
 typedef struct { int idx, ms; } dns_job_t;
@@ -601,9 +852,18 @@ static int block_ips_stale(void) {
 static int learn_block_ips_if_stale(void) {
     wchar_t sec[80], val[32];
     int n;
+    HANDLE th = NULL;
+    int test;
     if (!block_ips_stale()) { load_block_ips(); return 0; }
     engine_stop();   /* the network's real answers must be seen */
+    /* 3.0.0: the reachability test (reach.h) needs the engine off too: it
+     * runs beside the learning (no stop and no wait of its own) */
+    test = reach_plan(&g_rplan);
+    if (test) th = CreateThread(NULL, 64 * 1024, reach_probe, &g_rplan, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
     n = learn_block_ips();
+    if (th) { WaitForSingleObject(th, INFINITE); CloseHandle(th); }   /* every wait in it is bounded */
+    else if (test && n != CANCELLED) reach_probe(&g_rplan);          /* no thread: after the learning */
+    if (test) reach_apply(&g_rplan, "learn");
     if (n == CANCELLED) {
         log_line("block-page learning interrupted, nothing stored");
         return CANCELLED;
@@ -830,7 +1090,9 @@ static void announce(int p, int score) {
         return;
     }
     g_announce_refused = 0;
-    if (score >= g_ntargets && g_auto && ((unsigned)g_gate_allowed & NK_ALLOW_LEARN)) smart_set_winner(p);
+    /* 3.0.0: not while nothing is verifiable (reach.h): a "full" score then proves nothing */
+    if (score >= g_ntargets && g_auto && ((unsigned)g_gate_allowed & NK_ALLOW_LEARN) && reach_required() > 0)
+        smart_set_winner(p);
     g_preset = p;
     g_last_fatal = 0;
     g_last_score = score;
@@ -1668,6 +1930,8 @@ static int trial_record(int p, int ok, int ms) {
     int rec = 0;
     if (!((unsigned)g_gate_allowed & NK_ALLOW_LEARN))
         log_line("preset %d: not recorded (this network's kind allows no learning)", p);
+    else if (reach_required() == 0)   /* 3.0.0: every built-in target unreachable */
+        log_line("preset %d: not recorded (nothing to verify)", p);
     else if (ctl_trial_record(ok, p, g_wd_failed)) { smart_record(p, ok, ms); rec = 1; }
     else log_line("preset %d: failure already recorded by the watchdog, not counted twice", p);
     if (p == g_wd_failed) g_wd_failed = -1;   /* once */
@@ -1694,6 +1958,109 @@ static void ev_trial(int p, int score, int ms, int link, int rec) {
     ev_int(&e, "ctl", link);
     ev_int(&e, "rec", rec);
     log_line("%s", ev_end(&e));
+}
+
+/* ---------- "the provider changed its method" (3.0.0, plan 2.5 item 4) ---------- */
+/*
+ * One scan's evidence (ctl_method_changed): the built-in targets that count
+ * and did not open in the trial of the method that stopped working (failed),
+ * their diagnosis while that method's engine ran (diag: ctl_diag_name_based,
+ * -1 not known), and another method that opened every counting target
+ * (other, its opened targets in open). done: decided in this scan.
+ */
+typedef struct {
+    unsigned failed, open;
+    int other, diag, done, nd, d[REACH_MAX], fi[REACH_MAX];
+} method_ev_t;
+
+typedef struct {
+    const wchar_t *host;
+    char clean[16];
+    unsigned short port;
+    diag_facts_t f;
+    int r;
+} mdiag_job_t;
+
+static DWORD WINAPI mdiag_thread(LPVOID arg) {
+    mdiag_job_t *j = (mdiag_job_t *)arg;
+    /* g_block_ips: the controller waits for this thread and changes nothing meanwhile */
+    j->r = probe_collect_facts(j->host, j->clean, j->port, (const char (*)[16])g_block_ips, g_n_block_ips, 4000,
+                               &j->f);
+    return 0;
+}
+
+/* Diagnoses the failed targets (all at once). ctl_diag_name_based's value, or
+ * CANCELLED (nothing to conclude). */
+static int method_diag(method_ev_t *m) {
+    mdiag_job_t job[REACH_MAX];
+    HANDLE th[REACH_MAX];
+    int n = 0, cancelled = 0;
+    for (int i = 0; i < g_ntargets && i < REACH_MAX; i++) {
+        if (!(m->failed & (1u << i))) continue;
+        memset(&job[n], 0, sizeof(job[n]));
+        job[n].host = g_targets[i];
+        snprintf(job[n].clean, sizeof(job[n].clean), "%s", DNS_SERVERS[g_dns].v4);
+        job[n].port = DNS_SERVERS[g_dns].port;
+        m->fi[n] = i;
+        th[n] = CreateThread(NULL, 64 * 1024, mdiag_thread, &job[n], STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
+        if (!th[n]) mdiag_thread(&job[n]);
+        n++;
+    }
+    for (int k = 0; k < n; k++)
+        if (th[k]) { WaitForSingleObject(th[k], INFINITE); CloseHandle(th[k]); }   /* bounded by its deadline */
+    m->nd = n;
+    for (int k = 0; k < n; k++) {
+        reach_touch(g_targets[m->fi[k]]);
+        if (job[k].r == CANCELLED) cancelled = 1;
+        m->d[k] = job[k].r == CANCELLED ? -1 : (int)diag_classify(&job[k].f);
+    }
+    if (cancelled || probe_cancelled()) return CANCELLED;
+    return ctl_diag_name_based(m->d, n);
+}
+
+/* After trial p of a scan (its round in g_rnd_*): gathers the evidence and,
+ * once every condition holds, reduces the record of the method that stopped
+ * working. 0, or CANCELLED (the diagnosis gave way to a command). */
+static int method_check(method_ev_t *m, int p, int score) {
+    int opened[REACH_MAX], counted[REACH_MAX], n = g_rnd_n < REACH_MAX ? g_rnd_n : REACH_MAX;
+    if (m->done || !g_scan_broke || g_scan_prev < 0 || wcscmp(g_scan_prev_net, smart_network_id())) return 0;
+    if (!((unsigned)g_gate_allowed & NK_ALLOW_LEARN) || reach_required() == 0) return 0;
+    for (int i = 0; i < n; i++) {
+        opened[i] = g_rnd_ok[i];
+        counted[i] = i < g_reach_n ? reach_counts(&g_reach[i]) : 1;
+    }
+    if (p == g_scan_prev && m->diag < 0 && score < g_ntargets && g_running_preset == p && engine_alive()) {
+        m->failed = ctl_fail_mask(opened, counted, n);
+        if (m->failed) {
+            m->diag = method_diag(m);
+            if (m->diag == CANCELLED) { m->diag = -1; return CANCELLED; }
+            log_line("scan: preset %d failed again, diagnosis of its failed targets: %s", p,
+                     m->diag == 1 ? "name-based block" : m->diag == 0 ? "not name-based" : "unknown");
+        }
+    } else if (p != g_scan_prev && m->other < 0 && score >= g_ntargets) {
+        m->other = p;
+        m->open = ctl_open_mask(opened, n);
+    }
+    if (ctl_method_changed(g_scan_broke, 1, g_scan_prev, m->other, m->failed, m->open, m->diag)) {
+        ev_line_t e;
+        int tb = 0, ta = 0, red, f[REACH_MAX];
+        m->done = 1;
+        red = smart_reduce(g_scan_prev, &tb, &ta);
+        if (!red) ta = tb;
+        for (int k = 0; k < m->nd; k++) f[k] = m->fi[k];
+        ev_begin(&e, "method");
+        ev_str(&e, "act", "reduce");
+        ev_int(&e, "m", g_scan_prev);
+        ev_int(&e, "new", m->other);
+        ev_ints(&e, "f", f, m->nd);
+        ev_ints(&e, "d", m->d, m->nd);
+        ev_frac(&e, "w", tb, ta);
+        log_line("%s", ev_end(&e));
+        log_line("scan: the provider changed its method: preset %d failed again on a name-based block that preset %d "
+                 "opens; its record on this network %s (weight %d -> %d hundredths)", g_scan_prev, m->other,
+                 red ? "was cut to a few results" : "was already that light", tb, ta);
+    }
+    return 0;
 }
 
 /* The diagnostic report's ages and counts (controller thread; 0 = never). */
@@ -1767,7 +2134,10 @@ static void scan_walk(int carry_valid) {
     int order[PRESET_COUNT], best = -1, best_score = -1, best_ms = 0;
     int winner = -1, winner_ms = 0, extra = 0;
     int known_before[PRESET_COUNT], learned_before;
+    method_ev_t mc;
 
+    memset(&mc, 0, sizeof(mc));
+    mc.other = mc.diag = -1;
     g_carry.valid = 0;               /* only for this scan's first trial */
     /* the prelude holds managed / captive / clock networks already; this is
      * the rule itself (netkind_allowed), should a path reach here anyway */
@@ -1800,6 +2170,12 @@ static void scan_walk(int carry_valid) {
         scan_interrupted("block-page learning", -1);
         return;
     }
+    /* 3.0.0: the reachability test where the engine is off anyway (never
+     * stopped for it; reach_plan checks the rest) */
+    if (reach_test("scan") == CANCELLED) {
+        scan_interrupted("reachability test", -1);
+        return;
+    }
     smart_order(order, PRESET_COUNT);
     for (int i = 0; i < PRESET_COUNT; i++) known_before[i] = smart_known(i);
     learned_before = smart_learned_count();
@@ -1826,7 +2202,7 @@ static void scan_walk(int carry_valid) {
         }
         if (es != ENGINE_START_OK) {
             if (engine_fatal()) return;
-            if ((unsigned)g_gate_allowed & NK_ALLOW_LEARN) smart_record(p, 0, 0);
+            if (((unsigned)g_gate_allowed & NK_ALLOW_LEARN) && reach_required() > 0) smart_record(p, 0, 0);
             continue;
         }
         link = -1;
@@ -1854,11 +2230,19 @@ static void scan_walk(int carry_valid) {
             log_line("preset %d score %d/%d avg %d ms", p, score, g_ntargets, ms);
             ev_trial(p, score, ms, link, rec);
         }
+        if (method_check(&mc, p, score) == CANCELLED) {   /* 3.0.0 item 4 */
+            scan_interrupted("diagnosis of the method that stopped working", -1);
+            return;
+        }
         if (winner >= 0) extra++;
         if (score >= g_ntargets) {
             if (winner < 0 || (ms > 0 && ms < winner_ms * 8 / 10)) {
                 winner = p;
                 winner_ms = ms;
+            }
+            if (reach_required() == 0) {   /* nothing to verify: no trial can tell presets apart */
+                log_line("scan: nothing to verify, preset %d kept without exploring", p);
+                break;
             }
             /* Known network and a proven preset works: no need to explore -
              * unless its learned score is below the middle (ctlrules.h):
@@ -1982,6 +2366,7 @@ static int g_health_passes = 0;
 /* 1 when it was recorded */
 static int health_record(int s) {
     if (!((unsigned)g_gate_allowed & NK_ALLOW_LEARN)) return 0;   /* this network's kind: no records */
+    if (reach_required() == 0) return 0;                          /* nothing to verify (3.0.0) */
     if (g_running_preset >= 0 && g_ui.kind != ST_PARTIAL && (!s || ++g_health_passes % 6 == 0)) {
         smart_record(g_running_preset, s, 0);
         return 1;
@@ -2368,6 +2753,7 @@ static site_end_t site_test_run(const wchar_t *raw, int prev) {
     site_result(g_site_again ? L"%ls yeniden test ediliyor…" : L"%ls test ediliyor…", show);
     probe_flush_dns_cache();
     r = probe_https_many(h, 1, 6000, NULL, NULL);
+    reach_touch(host);   /* a built-in name: the 60 s rule (reach.h) */
     if (r == CANCELLED) goto interrupted;
     if (r == 1) {
         site_result(L"✓ %ls açılıyor", show);
@@ -2397,8 +2783,11 @@ static site_end_t site_test_run(const wchar_t *raw, int prev) {
         diag_t d;
         site_result(L"%ls inceleniyor…", show);
         if (probe_collect_facts(host, DNS_SERVERS[g_dns].v4, DNS_SERVERS[g_dns].port,
-                                (const char (*)[16])g_block_ips, g_n_block_ips, 4000, &f) == CANCELLED)
+                                (const char (*)[16])g_block_ips, g_n_block_ips, 4000, &f) == CANCELLED) {
+            reach_touch(host);
             goto interrupted;      /* incomplete facts are never classified */
+        }
+        reach_touch(host);
         d = diag_classify(&f);
         g_site_ev.diag = diag_code(d);
         g_site_ev.https = diag_https_code((diag_https_t)f.https_fail);
@@ -2480,6 +2869,7 @@ static site_end_t site_test_run(const wchar_t *raw, int prev) {
         }
         probe_flush_dns_cache();
         r = probe_https_many(h, 1, 6000, NULL, NULL);
+        reach_touch(host);
         if (r == CANCELLED) goto interrupted;
         if (r != 1) {
             /* the preset, or did the link go down meanwhile? (the presets
@@ -2499,7 +2889,7 @@ static site_end_t site_test_run(const wchar_t *raw, int prev) {
         if (s == CANCELLED) goto interrupted;
         if (s >= g_ntargets) {
             g_site_ev.opened = 1;
-            if ((unsigned)g_gate_allowed & NK_ALLOW_LEARN) smart_record(p, 1, 0);
+            if (((unsigned)g_gate_allowed & NK_ALLOW_LEARN) && reach_required() > 0) smart_record(p, 1, 0);
             site_result(targets_add(host)
                         ? L"✓ %ls açıldı – yöntem değişti ve site hatırlandı"
                         : L"✓ %ls açıldı – yöntem değişti (izleme listesi dolu)", show);
@@ -2542,6 +2932,7 @@ static int site_test_plain(const wchar_t *raw, int managed) {   /* 1: interrupte
                                  : L"%ls test ediliyor (koruma duraklatıldı)…", show);
     probe_flush_dns_cache();
     r = probe_https_many(h, 1, 6000, NULL, NULL);
+    reach_touch(host);
     if (r == CANCELLED) {
         log_line("%s: interrupted by a command", who);
         site_result(L"%ls testi yarıda kesildi", show);
@@ -2795,7 +3186,7 @@ static void restart_running(int interrupted) {
 static int fast_round(int *avg_ms, int *ctl_ok, int *ctl_n) {
     const wchar_t *hosts[PROBE_MAX_HOSTS];
     int ok[PROBE_MAX_HOSTS], ms[PROBE_MAX_HOSTS], rok[PROBE_MAX_HOSTS], rms[PROBE_MAX_HOSTS];
-    int n = 0, score = 0, sum = 0, cnt = 0, nr, nu, nc;
+    int opened[PROBE_MAX_HOSTS], n = 0, sum = 0, cnt = 0, nr, nu, nc;
     ctl_fast_slots(g_ntargets, g_nsites, g_ncontrol, PROBE_MAX_HOSTS, &nr, &nu, &nc);
     for (int i = 0; i < nr; i++) hosts[n++] = g_targets[i];
     for (int i = 0; i < nu; i++) hosts[n++] = g_sites[i];
@@ -2804,14 +3195,18 @@ static int fast_round(int *avg_ms, int *ctl_ok, int *ctl_n) {
     *ctl_n = nc;
     *avg_ms = -1;
     probe_flush_dns_cache();
-    if (probe_https_many(hosts, n, 5000, ok, ms) == CANCELLED) return CANCELLED;
+    if (probe_https_many(hosts, n, 5000, ok, ms) == CANCELLED) {
+        reach_stamp(nr);
+        return CANCELLED;
+    }
     for (int i = 0; i < nr; i++) {
-        score += ok[i] != 0;
+        opened[i] = ok[i] != 0;
         if (ok[i] && ms[i] > 0) { sum += ms[i]; cnt++; }
     }
     for (int i = 0; i < nc; i++) *ctl_ok += ok[nr + nu + i] != 0;
     *avg_ms = cnt ? sum / cnt : -1;
     round_keep(ok, ms, nr);
+    reach_round(opened, nr);   /* 3.0.0 (reach.h), as targets_score */
     /* the window's rows: built-in targets, then the user's sites */
     for (int i = 0; i < g_ntargets + g_nsites && i < PROBE_MAX_HOSTS; i++) {
         int j = i < g_ntargets ? (i < nr ? i : -1) : (i - g_ntargets < nu ? nr + (i - g_ntargets) : -1);
@@ -2819,7 +3214,7 @@ static int fast_round(int *avg_ms, int *ctl_ok, int *ctl_n) {
         rms[i] = j >= 0 ? ms[j] : -1;
     }
     set_targets_ui(rok, rms);
-    return score;
+    return reach_round_score(opened, nr);
 }
 
 /*
@@ -3064,7 +3459,7 @@ static void fast_start_run(why_t trigger) {
         /* one success with its latency - at most once a day (smart.c), so
          * daily restarts cannot make the fast start's preset win the
          * learning by repetition */
-        if ((unsigned)g_gate_allowed & NK_ALLOW_LEARN) {
+        if (((unsigned)g_gate_allowed & NK_ALLOW_LEARN) && reach_required() > 0) {   /* 3.0.0: something to verify */
             rec = smart_record_fast(plan.preset, ms);
             log_line("fast start: success %s", rec ? "recorded" : "not recorded (already today)");
         }

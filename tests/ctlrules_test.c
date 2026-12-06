@@ -16,6 +16,7 @@
 #include <string.h>
 #include <wchar.h>
 #include "ctlrules.h"
+#include "diag.h"   /* the diag_t values (3.0.0 item 4) */
 
 static int fails, checks;
 
@@ -864,7 +865,82 @@ static void test_join(void) {
     CHECK(!ctl_join_hosts(out, 0, l, 3, NULL, NULL), "no room");
 }
 
+/* ---------- 3.0.0: "the provider changed its method" (plan 2.5 item 4) ---------- */
+static void test_method_changed(void) {
+    /* the case it exists for: 1 broke, same network, prev 0 failed targets
+     * 0 and 2, preset 3 opened all three, both name-based */
+    CHECK(ctl_method_changed(1, 1, 0, 3, 0x5u, 0x7u, 1) == 1, "all conditions: reduce");
+    /* every condition is needed */
+    CHECK(!ctl_method_changed(0, 1, 0, 3, 0x5u, 0x7u, 1), "not a broken method (user rescan, network change)");
+    CHECK(!ctl_method_changed(1, 0, 0, 3, 0x5u, 0x7u, 1), "another network");
+    CHECK(!ctl_method_changed(1, 1, -1, 3, 0x5u, 0x7u, 1), "nothing ran before");
+    CHECK(!ctl_method_changed(1, 1, 0, -1, 0x5u, 0x7u, 1), "no other method opened them");
+    CHECK(!ctl_method_changed(1, 1, 0, 0, 0x5u, 0x7u, 1), "the 'other' is the same method");
+    CHECK(!ctl_method_changed(1, 1, 0, 3, 0u, 0x7u, 1), "prev did not fail again (or was not tried)");
+    /* a plain outage: the failed targets fail with every method */
+    CHECK(!ctl_method_changed(1, 1, 0, 3, 0x5u, 0x3u, 1), "the other did not open target 2");
+    CHECK(!ctl_method_changed(1, 1, 0, 3, 0x5u, 0x0u, 1), "the other opened nothing");
+    /* the diagnosis: only a known name-based block */
+    CHECK(!ctl_method_changed(1, 1, 0, 3, 0x5u, 0x7u, 0), "not name-based");
+    CHECK(!ctl_method_changed(1, 1, 0, 3, 0x5u, 0x7u, -1), "unknown diagnosis: as before");
+    CHECK(!ctl_method_changed(1, 1, 0, 3, 0x5u, 0x7u, 2), "no other value counts");
+    /* every combination of the flags: 1 only when all hold */
+    for (int b = 0; b <= 1; b++)
+    for (int s = 0; s <= 1; s++)
+    for (int prev = -1; prev <= 1; prev++)
+    for (int other = -1; other <= 1; other++)
+    for (unsigned f = 0; f < 8; f++)
+    for (unsigned o = 0; o < 8; o++)
+    for (int d = -1; d <= 1; d++) {
+        int want = b && s && prev >= 0 && other >= 0 && other != prev && f && !(f & ~o) && d == 1;
+        CHECK(ctl_method_changed(b, s, prev, other, f, o, d) == want, "combination %d %d %d %d %u %u %d", b, s, prev,
+              other, f, o, d);
+    }
+}
+
+static void test_diag_name_based(void) {
+    int v[4];
+    v[0] = DIAG_DNS_POISON; v[1] = DIAG_TLS_BLOCK;
+    CHECK(ctl_diag_name_based(v, 2) == 1, "poison + tls: name-based");
+    v[0] = DIAG_TLS_BLOCK;
+    CHECK(ctl_diag_name_based(v, 1) == 1, "tls alone");
+    /* an IP block, a dead server, a missing name, a certificate problem, or a
+     * target that opened meanwhile: never */
+    {
+        static const int no[] = { DIAG_IP_BLOCK, DIAG_NO_DNS, DIAG_CERT, DIAG_OK };
+        for (size_t k = 0; k < sizeof(no) / sizeof(no[0]); k++) {
+            v[0] = DIAG_DNS_POISON; v[1] = no[k];
+            CHECK(ctl_diag_name_based(v, 2) == 0, "verdict %d among name-based ones: 0", no[k]);
+            v[0] = no[k]; v[1] = -1;
+            CHECK(ctl_diag_name_based(v, 2) == 0, "verdict %d with an unknown one: still 0", no[k]);
+        }
+    }
+    /* unknown (not run, cancelled) */
+    v[0] = DIAG_DNS_POISON; v[1] = -1;
+    CHECK(ctl_diag_name_based(v, 2) == -1, "one unknown: unknown");
+    CHECK(ctl_diag_name_based(v, 0) == -1, "nothing diagnosed: unknown");
+    CHECK(ctl_diag_name_based(v, -3) == -1, "negative count: unknown");
+}
+
+static void test_method_masks(void) {
+    int opened[40], counted[40];
+    for (int i = 0; i < 40; i++) { opened[i] = i % 3 == 0; counted[i] = i % 2 == 0; }
+    /* targets 0..5: opened 0,3; counted 0,2,4 -> failed 2,4 */
+    CHECK(ctl_fail_mask(opened, counted, 6) == ((1u << 2) | (1u << 4)), "fail mask");
+    CHECK(ctl_open_mask(opened, 6) == ((1u << 0) | (1u << 3)), "open mask");
+    CHECK(ctl_fail_mask(opened, counted, 0) == 0 && ctl_open_mask(opened, -1) == 0, "empty");
+    /* an unreachable (not counted) target that did not open is not a failure */
+    opened[1] = 0; counted[1] = 0;
+    CHECK(!(ctl_fail_mask(opened, counted, 2) & 2u), "not counted: not failed");
+    /* at most 32 bits, no shift past the width */
+    CHECK(ctl_fail_mask(opened, counted, 40) == ctl_fail_mask(opened, counted, 32), "cut at 32");
+    CHECK(ctl_open_mask(opened, 40) == ctl_open_mask(opened, 32), "cut at 32");
+}
+
 int main(void) {
+    test_method_changed();
+    test_diag_name_based();
+    test_method_masks();
     test_pause_cmd();
     test_pause_due();
     test_pause_wall();

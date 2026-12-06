@@ -3,6 +3,7 @@
 #include <windows.h>
 #include "diag.h"
 #include "netkind.h"
+struct reach_facts;   /* reach.h (not included here: ui.c has a reach_t of its own) */
 
 #define PROBE_MAX_HOSTS 8
 
@@ -107,6 +108,18 @@ int  probe_tcp_connect_ms(unsigned long ip, unsigned short port, DWORD timeout_m
 int  probe_collect_facts(const wchar_t *host, const char *clean_v4, unsigned short clean_port,
                          const char (*block_ips)[16], int nblock, DWORD timeout_ms,
                          diag_facts_t *out);
+/* 3.0.0: the reachability test of up to PROBE_MAX_HOSTS built-in targets
+ * (reach.h: the caller has STOPPED the engine and checked the 60 s rule).
+ * Per target, all targets and the control name in parallel: the network's
+ * resolver (system, cache bypassed, at most 3 s) and the clean one (2 x 1.5 s)
+ * at once, then a TCP connection to port 443 of EVERY distinct real address
+ * either gave (block_ips and bogus addresses left out, at most 16, all at
+ * once, 3 s; no TLS, no data); the control name: the clean resolver, then
+ * TCP to up to 4 of its addresses (ctl_clean / ctl_tcp of every target).
+ * About 6 s at most. Returns 0, or PROBE_CANCELLED (out zeroed: nothing to
+ * classify). Names that are not ASCII are not asked (complete = 0). */
+int  probe_reach_many(const wchar_t *const *hosts, int n, const char *clean_v4, unsigned short clean_port,
+                      const char (*block_ips)[16], int nblock, const wchar_t *control, struct reach_facts *out);
 
 /*
  * ---- What kind of network is this? (netkind.h classifies the facts) ----
