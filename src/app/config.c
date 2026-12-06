@@ -78,7 +78,7 @@ static BOOL ini_set_int(const wchar_t *key, int v) {
  * touched. Returns the count; out[] points into buf.
  */
 static int load_hosts(wchar_t *buf, size_t cap, const wchar_t **out, int max, const char *list) {
-    wchar_t raw[LIST_CAP], host[128];
+    wchar_t raw[LIST_CAP], host[CTL_HOST_CAP];   /* the longest list entry (ctlrules.h) */
     size_t used = 0;
     int k = 0, invalid = 0, full = 0, dup = 0;
     wchar_t *p = raw;
@@ -96,7 +96,7 @@ static int load_hosts(wchar_t *buf, size_t cap, const wchar_t **out, int max, co
         tok = p;
         while (*p && *p != L',' && *p != L' ' && *p != L';') p++;
         if (*p) *p++ = 0;
-        if (!probe_normalize_host(tok, host, 128)) { invalid++; continue; }
+        if (!probe_normalize_host(tok, host, CTL_HOST_CAP)) { invalid++; continue; }
         for (int j = 0; j < k; j++)
             if (!wcscmp(out[j], host)) seen = 1;
         if (seen) { dup++; continue; }
@@ -202,30 +202,10 @@ void config_save(void) {
         }
 }
 
-/* The list joined with ',' without `skip` (NULL: none), plus `add` (NULL:
- * none). 0 when it would not fit (never saved truncated). */
-static int join_hosts(wchar_t *out, size_t cap, const wchar_t *const *list, int n, const wchar_t *skip,
-                      const wchar_t *add) {
-    size_t used = 0;
-    out[0] = 0;
-    for (int i = 0; i <= n; i++) {
-        const wchar_t *h = i < n ? list[i] : add;
-        size_t len;
-        if (!h || (skip && !wcscmp(h, skip))) continue;
-        len = wcslen(h);
-        if (used + len + 2 > cap) return 0;
-        if (used) out[used++] = L',';
-        memcpy(out + used, h, len * sizeof(wchar_t));
-        used += len;
-        out[used] = 0;
-    }
-    return 1;
-}
-
+/* Lists are joined with ctl_join_hosts (0 when it would not fit: never
+ * saved truncated); names compare with ctl_host_eq. */
 static int host_in(const wchar_t *const *list, int n, const wchar_t *host) {
-    for (int i = 0; i < n; i++)
-        if (!wcscmp(list[i], host)) return 1;
-    return 0;
+    return ctl_host_find(list, n, host) >= 0;
 }
 
 /* host: as probe_normalize_host gives it; the lists hold the same form.
@@ -235,7 +215,7 @@ int targets_add(const wchar_t *host) {
     wchar_t buf[LIST_CAP];
     if (host_in(g_targets, g_ntargets, host) || host_in(g_sites, g_nsites, host)) return 1;
     if (g_ntargets + g_nsites >= PROBE_MAX_HOSTS) return 0;
-    if (!join_hosts(buf, LIST_CAP, g_sites, g_nsites, NULL, host)) return 0;
+    if (!ctl_join_hosts(buf, LIST_CAP, g_sites, g_nsites, NULL, host)) return 0;
     if (!WritePrivateProfileStringW(L"TurkishDPI", L"Sites", buf, g_ini)) {
         log_line("config: the new site could not be saved (error %lu)", GetLastError());
         return 0;
@@ -246,29 +226,52 @@ int targets_add(const wchar_t *host) {
     return 1;
 }
 
-/* Removes one of the user's sites (from Sites= and, when a 2.1.0 ini still
- * lists it there, from Targets=). 1 removed, 0 not a user site / not saved.
- * Built-in targets cannot be removed this way. */
-int targets_remove(const wchar_t *host) {
-    wchar_t buf[LIST_CAP];
-    if (!host_in(g_sites, g_nsites, host)) {
-        if (host_in(g_targets, g_ntargets, host)) log_line("config: a built-in target cannot be removed");
-        return 0;
+/*
+ * Removes one of the user's sites (from Sites= and, when an older ini still
+ * lists it there, from Targets=). host: the name the UI sent, normalised by
+ * the caller (ctl_site_remove_kind: the exact name, case-insensitive; the
+ * window's rows hold whole names, CTL_HOST_CAP). Only these two
+ * keys are written, and only when the site is a user site. The window's rows
+ * are refreshed (targets_reload keeps the other rows' results). removed (cap
+ * characters, may be NULL): the full name of the removed site.
+ * Returns TARGETS_RM_* (app_int.h). Built-in targets are never removed.
+ */
+int targets_remove(const wchar_t *host, wchar_t *removed, size_t cap) {
+    wchar_t buf[LIST_CAP], name[CTL_HOST_CAP];
+    int idx;
+    if (removed && cap) removed[0] = 0;
+    switch (ctl_site_remove_kind(host, g_targets, g_ntargets, g_sites, g_nsites, &idx)) {
+    case CTL_RM_BUILTIN:
+        log_line("config: a built-in target cannot be removed");
+        return TARGETS_RM_BUILTIN;
+    case CTL_RM_ABSENT:
+        log_line("config: site to remove is not a watched site (nothing changed)");
+        return TARGETS_RM_ABSENT;
+    default:
+        break;
     }
-    /* Targets= first: once Sites= no longer lists it, an entry left in
-     * Targets= would become a required target. The other way round a
-     * failure leaves it a user site. */
-    if (host_in(g_t_raw, g_nt_raw, host) &&
-        (!join_hosts(buf, LIST_CAP, g_t_raw, g_nt_raw, host, NULL) ||
+    /* the name as the list holds it (the request may differ in case); g_sites changes
+     * with the reload below */
+    wcsncpy(name, g_sites[idx], CTL_HOST_CAP - 1);
+    name[CTL_HOST_CAP - 1] = 0;
+    /* Targets= first: an entry left there would make it a user site again
+     * (ctl_split_targets reads every other name in Targets= as one). The
+     * other way round a failure leaves it a user site. */
+    if (host_in(g_t_raw, g_nt_raw, name) &&
+        (!ctl_join_hosts(buf, LIST_CAP, g_t_raw, g_nt_raw, name, NULL) ||
          !WritePrivateProfileStringW(L"TurkishDPI", L"Targets", buf, g_ini))) {
         log_line("config: the site could not be removed (Targets not saved)");
-        return 0;
+        return TARGETS_RM_FAILED;
     }
-    if (!join_hosts(buf, LIST_CAP, g_sites, g_nsites, host, NULL) ||
+    if (!ctl_join_hosts(buf, LIST_CAP, g_sites, g_nsites, name, NULL) ||
         !WritePrivateProfileStringW(L"TurkishDPI", L"Sites", buf, g_ini))
         log_line("config: Sites could not be saved");
     targets_reload(1, NULL);
-    if (host_in(g_sites, g_nsites, host) || host_in(g_targets, g_ntargets, host)) return 0;
+    if (host_in(g_sites, g_nsites, name) || host_in(g_targets, g_ntargets, name)) return TARGETS_RM_FAILED;
     log_line("removed a user site (%d site(s) now)", g_nsites);
-    return 1;
+    if (removed && cap) {
+        wcsncpy(removed, name, cap - 1);
+        removed[cap - 1] = 0;
+    }
+    return TARGETS_RM_DONE;
 }
