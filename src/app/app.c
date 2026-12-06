@@ -33,6 +33,7 @@
 #include "system.h"
 #include "engine.h"
 #include "startplan.h"
+#include "ctlrules.h"
 #include "smart.h"
 #include "handover.h"
 #include "updplan.h"
@@ -87,6 +88,16 @@ static int g_abort_preset = -1;       /* preset of an interrupted restart (SCAN_
  * cleared when the command is popped; finish_interrupted_scan needs it). */
 static LONG g_abort_kind_saved;
 static int g_last_score = -1;         /* score that put us in ST_PARTIAL */
+/* Partial mode's way out (ctl_health): watchdog checks in a row that were
+ * not better than g_last_score, when partial mode was entered (or last
+ * rescanned), and how many rescans for staleness ended partial again. */
+static int g_partial_streak, g_partial_rescans;
+static int g_partial_rescan_pending;   /* the scan running now is such a rescan */
+static ULONGLONG g_partial_since;
+/* The preset whose confirmed watchdog failure was just recorded (-1 none):
+ * the rescan / manual start that follows does not record its failed trial
+ * of that preset a second time (ctl_trial_record). */
+static int g_wd_failed = -1;
 static long g_last_fatal = 0;         /* last driver error that was announced */
 static wchar_t g_site_req[256];
 int g_dns = 0, g_running_preset = -1, g_quiet_start = 0;
@@ -108,20 +119,46 @@ void set_state(state_kind_t k, const wchar_t *status, const wchar_t *detail) {
     ui_refresh();
 }
 
+/* Every watched host: the built-in targets first, then the user's sites
+ * (config.c keeps the total within PROBE_MAX_HOSTS). Returns the count. */
+static int watch_list(const wchar_t **out) {
+    int n = 0;
+    for (int i = 0; i < g_ntargets && n < PROBE_MAX_HOSTS; i++) out[n++] = g_targets[i];
+    for (int i = 0; i < g_nsites && n < PROBE_MAX_HOSTS; i++) out[n++] = g_sites[i];
+    return n;
+}
+
 void set_targets_ui(const int *ok, const int *ms) {
-    int sum = 0, cnt = 0;
+    const wchar_t *names[PROBE_MAX_HOSTS];
+    int sum = 0, cnt = 0, n = watch_list(names);
     EnterCriticalSection(&g_lock);
-    g_ui.ntargets = g_ntargets;
-    for (int i = 0; i < g_ntargets; i++) {
-        wcsncpy(g_ui.target[i], g_targets[i], 63);
+    g_ui.ntargets = n;
+    for (int i = 0; i < n; i++) {
+        wcsncpy(g_ui.target[i], names[i], 63);
         g_ui.target[i][63] = 0;
         g_ui.target_ok[i] = ok ? ok[i] : -1;
         g_ui.target_ms[i] = ms ? ms[i] : -1;
-        if (ok && ok[i] && ms && ms[i] > 0) { sum += ms[i]; cnt++; }
+        /* the speed line: the built-in targets, as the learning measures it */
+        if (i < g_ntargets && ok && ok[i] > 0 && ms && ms[i] > 0) { sum += ms[i]; cnt++; }
     }
     g_ui.avg_ms = cnt ? sum / cnt : -1;
     LeaveCriticalSection(&g_lock);
     ui_refresh();
+}
+
+void targets_ui_keep(const wchar_t *mark) {
+    const wchar_t *names[PROBE_MAX_HOSTS];
+    wchar_t old[PROBE_MAX_HOSTS][64];
+    int ook[PROBE_MAX_HOSTS], oms[PROBE_MAX_HOSTS], ok[PROBE_MAX_HOSTS], ms[PROBE_MAX_HOSTS], nold;
+    int n = watch_list(names);
+    EnterCriticalSection(&g_lock);
+    nold = g_ui.ntargets < 0 ? 0 : g_ui.ntargets > PROBE_MAX_HOSTS ? PROBE_MAX_HOSTS : g_ui.ntargets;
+    memcpy(old, g_ui.target, sizeof(old));
+    memcpy(ook, g_ui.target_ok, sizeof(ook));
+    memcpy(oms, g_ui.target_ms, sizeof(oms));
+    LeaveCriticalSection(&g_lock);
+    ctl_keep_rows((const wchar_t (*)[64])old, ook, oms, nold, names, n, mark, ok, ms);
+    set_targets_ui(ok, ms);
 }
 
 int notify(const wchar_t *title, const wchar_t *text) {
@@ -257,16 +294,20 @@ static int control_ok(void) {
     return control_check(0);
 }
 
-/* Probes all target sites, updates the UI, returns how many opened, or
- * CANCELLED (the window keeps the previous results then). */
+/* Probes the built-in targets and the user's sites together, updates the UI
+ * (every row), returns how many BUILT-IN targets opened (avg_ms: theirs),
+ * or CANCELLED (the window keeps the previous results then). The user's
+ * sites never count: a dead one cannot make a preset fail. */
 int targets_score(int *avg_ms) {
-    int ok[PROBE_MAX_HOSTS], ms[PROBE_MAX_HOSTS], score, sum = 0, cnt = 0;
+    const wchar_t *hosts[PROBE_MAX_HOSTS];
+    int ok[PROBE_MAX_HOSTS], ms[PROBE_MAX_HOSTS], score = 0, sum = 0, cnt = 0, n = watch_list(hosts);
     if (avg_ms) *avg_ms = -1;
     probe_flush_dns_cache();
-    score = probe_https_many(g_targets, g_ntargets, 5000, ok, ms);
-    if (score == CANCELLED) return CANCELLED;
-    for (int i = 0; i < g_ntargets; i++)
+    if (probe_https_many(hosts, n, 5000, ok, ms) == CANCELLED) return CANCELLED;
+    for (int i = 0; i < g_ntargets; i++) {
+        score += ok[i] != 0;
         if (ok[i] && ms[i] > 0) { sum += ms[i]; cnt++; }
+    }
     if (avg_ms) *avg_ms = cnt ? sum / cnt : -1;
     set_targets_ui(ok, ms);
     return score;
@@ -525,6 +566,20 @@ static void notify_state(state_kind_t kind, const wchar_t *title, const wchar_t 
     notify(title, text);
 }
 
+/* Partial mode entered (or entered again by a rescan): the streak and the
+ * clock start over; a rescan for staleness that ends partial again makes
+ * the next one wait longer (ctl_health). */
+static void partial_entered(void) {
+    g_partial_streak = 0;
+    g_partial_since = GetTickCount64();
+    g_partial_rescans = g_partial_rescan_pending ? g_partial_rescans + 1 : 0;
+    g_partial_rescan_pending = 0;
+}
+
+static void partial_left(void) {
+    g_partial_streak = g_partial_rescans = g_partial_rescan_pending = 0;
+}
+
 /*
  * A decision is in force. A full success in automatic mode also makes p the
  * learning's incumbent (smart_set_winner): the preset the controller really
@@ -534,6 +589,8 @@ static void notify_state(state_kind_t kind, const wchar_t *title, const wchar_t 
  * toggle, the deferred DNS switch, an engine restart after a crash). Not in
  * manual mode: there p is the user's choice, not something learned, and it
  * would bias the automatic order after a switch back.
+ * "Every target" means every built-in target (g_ntargets): the user's sites
+ * never decide. Partial mode's bookkeeping starts here (partial_entered).
  */
 static void announce(int p, int score) {
     wchar_t d[160];
@@ -541,6 +598,8 @@ static void announce(int p, int score) {
     g_preset = p;
     g_last_fatal = 0;
     g_last_score = score;
+    if (score >= g_ntargets) partial_left();
+    else partial_entered();
     EnterCriticalSection(&g_lock);
     g_ui.driver_err = 0;
     g_ui.app_err = 0;
@@ -552,7 +611,8 @@ static void announce(int p, int score) {
     wcsncpy(g_ui.reason, g_reason_text, 63);
     g_ui.reason[63] = 0;
     LeaveCriticalSection(&g_lock);
-    log_line("decision: preset %d (%d/%d) reason=%s", p, score, g_ntargets, g_reason_code);
+    log_line("decision: preset %d (%d/%d) reason=%s%s", p, score, g_ntargets, g_reason_code,
+             score >= g_ntargets ? "" : g_partial_rescans ? ", partial again after a rescan" : "");
     if (score >= g_ntargets) {
         set_state(ST_ACTIVE, L"Koruma aktif", d);
         notify_state(ST_ACTIVE, L"TurkishDPI aktif", PRESETS[p].name);
@@ -855,6 +915,7 @@ static void manual_start(int p);
  * so it is not probed twice (and recorded once, by the scan, as always). */
 static struct {
     int valid, preset, score, ms;
+    int link;                     /* a control site opened in that round */
     DWORD pid;
     char args[sizeof(g_running_args)];
 } g_carry;
@@ -989,6 +1050,44 @@ static void show_restarting(int p) {
 
 static void scan_walk(int carry_valid);
 
+/*
+ * A trial (or the check of a started preset) opened no built-in target: is
+ * that the preset or the link? The control sites with the engine, and when
+ * they fail too, again without it (ctl_zero_trial). Returns 1 the link works
+ * (the failure is the preset's; the engine may have been stopped to find
+ * out), 0 the link is down - the state is "offline" (polled every 30 s), the
+ * engine stopped and nothing is to be recorded - or CANCELLED.
+ */
+static int trial_link_ok(void) {
+    int on, off = -1;
+    ctl_trial_t v;
+    on = control_check(1);
+    if (on == CANCELLED) return CANCELLED;
+    v = ctl_zero_trial(on, off);
+    if (v == CTL_TRIAL_CHECK_OFF) {
+        engine_stop();
+        off = control_check(1);
+        if (off == CANCELLED) return CANCELLED;
+        v = ctl_zero_trial(on, off);
+    }
+    if (v == CTL_TRIAL_LINK_DOWN) {
+        log_line("trial: no target and no control site opened, with or without the engine: link down, "
+                 "nothing recorded");
+        set_state(ST_OFFLINE, L"İnternet bağlantısı yok", L"Bağlantı gelince otomatik başlayacak");
+        return 0;
+    }
+    if (off > 0) log_line("trial: control sites open only without the engine: the preset broke every connection");
+    return 1;
+}
+
+/* Records a trial's result unless it is the failure the watchdog has just
+ * recorded for that preset (ctl_trial_record). */
+static void trial_record(int p, int ok, int ms) {
+    if (ctl_trial_record(ok, p, g_wd_failed)) smart_record(p, ok, ms);
+    else log_line("preset %d: failure already recorded by the watchdog, not counted twice", p);
+    if (p == g_wd_failed) g_wd_failed = -1;   /* once */
+}
+
 /* Start of a full scan (before its prelude): resets and the reason line. */
 static void scan_begin(void) {
     g_fast_preset = -1;              /* a scan decides from here on ...       */
@@ -1050,7 +1149,7 @@ static void scan_walk(int carry_valid) {
     learned_before = smart_learned_count();
 
     for (int k = 0; k < PRESET_COUNT; k++) {
-        int p = order[k], score, ms, es;
+        int p = order[k], score, ms, es, link;
         wchar_t st[64];
         if (cmd_pending()) {
             scan_interrupted("between trials", -1);
@@ -1074,10 +1173,12 @@ static void scan_walk(int carry_valid) {
             smart_record(p, 0, 0);
             continue;
         }
+        link = -1;
         if (carry_valid && p == g_carry.preset && engine_pid() == g_carry.pid &&
             !strcmp(g_running_args, g_carry.args)) {
             score = g_carry.score;   /* same preset, same engine process, same arguments */
             ms = g_carry.ms;
+            if (g_carry.link) link = 1;   /* that round's control sites opened */
             log_line("preset %d: result of the fast start's check used", p);
         } else {
             score = targets_score(&ms);
@@ -1087,7 +1188,12 @@ static void scan_walk(int carry_valid) {
             scan_interrupted("trial", -1);
             return;
         }
-        smart_record(p, score >= g_ntargets, ms);
+        if (score == 0 && link < 0) {      /* nothing opened: the preset, or the link? */
+            link = trial_link_ok();
+            if (link == CANCELLED) { scan_interrupted("link check after a failed trial", -1); return; }
+            if (!link) return;             /* offline: nothing recorded for this or any later preset */
+        }
+        trial_record(p, score >= g_ntargets, ms);
         log_line("preset %d score %d/%d avg %d ms", p, score, g_ntargets, ms);
         if (winner >= 0) extra++;
         if (score >= g_ntargets) {
@@ -1152,6 +1258,8 @@ static void scan_walk(int carry_valid) {
             int s = targets_score(NULL);
             if (s == CANCELLED) { scan_interrupted("fallback check", -1); return; }
             g_last_score = s;                      /* the watchdog compares against this */
+            partial_entered();
+            log_line("scan: no preset opened every target, preset %d kept at %d/%d", g_preset, s, g_ntargets);
             set_state(ST_PARTIAL, L"Çalışan profil bulunamadı", PRESETS[g_preset].name);
         } else if (engine_fatal()) {
             return;                                /* it already explained itself */
@@ -1172,21 +1280,57 @@ static void scan_walk(int carry_valid) {
  */
 static int g_health_passes = 0;
 
-static void health_record(int s) {
-    if (g_running_preset >= 0 && g_ui.kind != ST_PARTIAL && (!s || ++g_health_passes % 6 == 0))
+/* 1 when it was recorded */
+static int health_record(int s) {
+    if (g_running_preset >= 0 && g_ui.kind != ST_PARTIAL && (!s || ++g_health_passes % 6 == 0)) {
         smart_record(g_running_preset, s, 0);
+        return 1;
+    }
+    return 0;
 }
 
-/* 1 healthy, 0 not, CANCELLED (nothing recorded) */
-static int health_ok(int record) {
-    int score, need, s;
-    if (g_running_preset >= 0 && !engine_alive()) return 0;
+static int network_change_pending(void);
+
+/*
+ * One health check: the built-in targets through the running engine, judged
+ * by ctl_health (partial mode included). Returns a ctl_health_t, or
+ * CANCELLED (nothing concluded). streak_out: the partial streak after this
+ * check (only kept by the watchdog), score_out: built-in targets open.
+ */
+static int health_eval(int *streak_out, int *score_out) {
+    int score;
+    ULONGLONG age;
+    unsigned long since;
+    *streak_out = g_partial_streak;
+    *score_out = 0;
+    if (g_running_preset >= 0 && !engine_alive()) return CTL_HEALTH_FAIL;
     score = targets_score(NULL);
     if (score == CANCELLED) return CANCELLED;
-    /* In partial mode some target is out of reach for every preset (often an
-     * IP block). Only getting worse than that is a reason to rescan. */
-    need = (g_ui.kind == ST_PARTIAL && g_last_score >= 0) ? g_last_score : g_ntargets;
-    s = score >= need;
+    *score_out = score;
+    age = (GetTickCount64() - g_partial_since) / 1000u;
+    since = age > 0xFFFFFFFFull ? 0xFFFFFFFFul : (unsigned long)age;
+    return ctl_health(g_ui.kind == ST_PARTIAL && g_last_score >= 0, g_last_score, score, g_ntargets,
+                      g_partial_streak, g_partial_rescans, since, streak_out);
+}
+
+/* Partial mode, and every built-in target opens again: back to "active"
+ * with the preset that runs (announce: the state, the incumbent, a balloon
+ * since the kind of state changes). 0 when nothing runs to announce. */
+static int partial_recovered(int score) {
+    if (g_running_preset < 0) return 0;
+    log_line("partial mode: every built-in target opens again with preset %d (%d/%d), active", g_running_preset,
+             score, g_ntargets);
+    announce(g_running_preset, score);
+    return 1;
+}
+
+/* For a network change's check: 1 healthy, 0 not, CANCELLED (nothing
+ * recorded). A stale partial state counts as not healthy (a start follows). */
+static int health_ok(int record) {
+    int st, score, h = health_eval(&st, &score), s;
+    if (h == CANCELLED) return CANCELLED;
+    if (h == CTL_HEALTH_FULL) { partial_recovered(score); return 1; }
+    s = h == CTL_HEALTH_OK;
     if (record) health_record(s);
     return s;
 }
@@ -1195,39 +1339,76 @@ static int health_ok(int record) {
  * Watchdog check with a second strike: one failed probe round (a target site
  * having a bad minute, a lost packet) is not worth a rescan that interrupts
  * every connection. A failure is re-checked after a short pause; only a
- * repeated failure counts. Returns 1 healthy, 0 failed twice, -1 interrupted
- * by a command or exit (the caller simply goes back to its loop).
+ * repeated failure counts. Returns 1 healthy (or back to active from
+ * partial mode), 0 failed twice, WATCHDOG_STALE partial mode was not better
+ * for too long (ctl_health: a rescan without a recorded failure), -1
+ * interrupted by a command, exit or a network change (the caller goes back
+ * to its loop, which handles the change: nothing is recorded here then).
  */
 #define WATCHDOG_RECHECK_MS 20000
+#define WATCHDOG_STALE 2
+
+static int watchdog_verdict(int h, int st, int score, int second) {
+    switch (h) {
+    case CTL_HEALTH_FULL:              /* nothing to announce without an engine: still fine */
+        partial_recovered(score);
+        return 1;
+    case CTL_HEALTH_STALE:
+        log_line("watchdog: partial result %d/%d not better for %d check(s) in a row or for %lu min "
+                 "(after %d such rescan(s)): rescan", score, g_ntargets, g_partial_streak + 1,
+                 (unsigned long)((GetTickCount64() - g_partial_since) / 60000u), g_partial_rescans);
+        g_partial_streak = 0;
+        return WATCHDOG_STALE;
+    case CTL_HEALTH_OK:
+        if (second) log_line("watchdog: transient failure, second check passed");
+        if (st) log_line("watchdog: partial result %d/%d not better, %d check(s) in a row", score, g_ntargets, st);
+        g_partial_streak = st;
+        if (network_change_pending()) log_line("watchdog: network change pending, success not recorded");
+        else health_record(1);
+        return 1;
+    default:
+        return -2;   /* CTL_HEALTH_FAIL: the caller goes on */
+    }
+}
 
 static int watchdog_check(void) {
-    HANDLE w[2];
+    HANDLE w[3];
     DWORD r;
-    int h, c;
-    h = health_ok(0);
+    int h, c, st, score;
+    h = health_eval(&st, &score);
     if (h == CANCELLED) return -1;
-    if (h) { health_record(1); return 1; }
+    if ((h = watchdog_verdict(h, st, score, 0)) != -2) return h;
     if (g_running_preset >= 0 && !engine_alive()) return 0;   /* no point waiting */
     log_line("watchdog: first check failed, re-checking in %d s", WATCHDOG_RECHECK_MS / 1000);
     w[0] = g_quit_event;
     w[1] = g_cmd_event;
-    r = WaitForMultipleObjects(2, w, FALSE, WATCHDOG_RECHECK_MS);
+    w[2] = g_net_event;   /* manual-reset: left set for the controller loop */
+    r = WaitForMultipleObjects(3, w, FALSE, WATCHDOG_RECHECK_MS);
     if (r == WAIT_OBJECT_0 + 1) SetEvent(g_cmd_event);   /* auto-reset: give it back */
-    if (r != WAIT_TIMEOUT || g_quitting) return -1;
-    h = health_ok(0);
-    if (h == CANCELLED) return -1;
-    if (h) {
-        log_line("watchdog: transient failure, second check passed");
-        health_record(1);
-        return 1;
+    if (r == WAIT_OBJECT_0 + 2 && !g_quitting) {
+        log_line("watchdog: network change during the re-check, handled as one; nothing recorded");
+        return -1;
     }
-    /* only a confirmed failure counts against the preset, and only when the
-     * link itself works (the caller then waits offline; it reuses this
-     * result, control_check) */
+    if (r != WAIT_TIMEOUT || g_quitting) return -1;
+    h = health_eval(&st, &score);
+    if (h == CANCELLED) return -1;
+    if ((h = watchdog_verdict(h, st, score, 1)) != -2) return h;
+    /* only a confirmed failure counts against the preset, only when the link
+     * itself works (the caller then waits offline; it reuses this result,
+     * control_check) and only on the network it was seen on: a change that
+     * waits to be identified would put it into the previous network's
+     * statistics - the loop handles that change instead */
+    if (network_change_pending()) {
+        log_line("watchdog: failed twice, but a network change is pending: handled as one, nothing recorded");
+        return -1;
+    }
     c = control_ok();
     if (c == CANCELLED) return -1;
-    if (c) health_record(0);
-    else log_line("watchdog: control sites unreachable too, not recorded against the preset");
+    if (ctl_record_confirmed_fail(c, network_change_pending())) {
+        if (health_record(0)) g_wd_failed = g_running_preset;
+    } else if (!c) {
+        log_line("watchdog: control sites unreachable too, not recorded against the preset");
+    }
     return 0;
 }
 
@@ -1252,7 +1433,20 @@ static void manual_start(int p) {
     }
     score = targets_score(&ms);
     if (score == CANCELLED) { scan_interrupted("check of the started preset", -1); return; }
-    smart_record(p, score >= g_ntargets, ms);
+    if (score == 0) {                  /* nothing opened: the preset, or the link? */
+        int link = trial_link_ok();
+        if (link == CANCELLED) { scan_interrupted("link check of the started preset", -1); return; }
+        if (!link) return;             /* offline: nothing recorded */
+        if (g_running_preset != p) {   /* stopped for the check: the user's preset runs again */
+            es = ENGINE_TRY(p);
+            if (es == ENGINE_START_CANCELLED) { scan_interrupted("engine start of the chosen preset", -1); return; }
+            if (es != ENGINE_START_OK) {
+                if (!engine_fatal()) set_state(ST_ERROR, L"Başlatılamadı", PRESETS[p].name);
+                return;
+            }
+        }
+    }
+    trial_record(p, score >= g_ntargets, ms);
     announce(p, score);
 }
 
@@ -1284,17 +1478,30 @@ typedef enum {
     SITE_NO_NET,       /* control sites unreachable                              */
     SITE_INTERRUPTED,  /* a command (or exit) came during the preset search      */
     SITE_NOT_FOUND,    /* every preset tried, none opened it                     */
-    SITE_SETTLED       /* a preset was announced, or a driver error was shown    */
+    SITE_SETTLED,      /* a preset was announced, or a driver error was shown    */
+    SITE_OFFLINE       /* the link went down during the preset search: shown as
+                          offline, engine stopped, nothing recorded           */
 } site_end_t;
 
+/* A network change seen but not identified yet: identify it before anything
+ * is recorded or announced, or it would go into the previous network's
+ * section (the loop still handles the change afterwards). */
+static void identify_if_changed(const char *who) {
+    if (!network_change_pending()) return;
+    log_line("%s: a network change is pending, network identified first", who);
+    network_identify();
+    if (g_dns_hybrid) load_block_ips();   /* this network's, not the last one's */
+}
+
 /* "Site testi": check one site; if blocked, look for a preset that opens it
- * together with the existing targets, then remember the site. */
+ * together with every built-in target, then remember it as a user site. */
 static site_end_t site_test_run(const wchar_t *raw, int prev) {
     wchar_t host[128];
     const wchar_t *h[1], *show;
     int order[PRESET_COUNT], r;
 
     if (!probe_normalize_host(raw, host, 128)) { site_result(L"Geçersiz adres: %ls", raw); return SITE_UNTOUCHED; }
+    identify_if_changed("site test");
     show = site_display(raw, host);
     h[0] = host;
     site_result(g_site_again ? L"%ls yeniden test ediliyor…" : L"%ls test ediliyor…", show);
@@ -1371,7 +1578,20 @@ static site_end_t site_test_run(const wchar_t *raw, int prev) {
         probe_flush_dns_cache();
         r = probe_https_many(h, 1, 6000, NULL, NULL);
         if (r == CANCELLED) goto interrupted;
-        if (r != 1) continue;
+        if (r != 1) {
+            /* the preset, or did the link go down meanwhile? (the presets
+             * after this one would all "fail" for nothing) */
+            int link = trial_link_ok();
+            if (link == CANCELLED) goto interrupted;
+            if (!link) {
+                log_line("site test: link lost after %d of %d presets", k + 1, PRESET_COUNT);
+                site_result(L"İnternet bağlantısı kesildi, %ls testi yarıda kaldı", show);
+                return SITE_OFFLINE;
+            }
+            continue;
+        }
+        /* a hit counts only if every built-in target still opens with it
+         * (the user's sites are shown, never deciding) */
         s = targets_score(NULL);
         if (s == CANCELLED) goto interrupted;
         if (s >= g_ntargets) {
@@ -1476,15 +1696,18 @@ static void finish_interrupted_scan_ex(int report_first) {
  * once. Nothing goes into the learning statistics (a restart is not a
  * trial; announce only marks the incumbent, as the restart would have). A
  * preset that does not start again, or no longer opens every target in
- * automatic mode, falls back to the full scan.
+ * automatic mode, falls back to the full scan. The same rule restarts the
+ * preset that ran after an engine crash in automatic mode (ctl_crash_action).
  */
-static void restart_redo(int p) {
+static void restart_checked(int p, int crash) {
     int es, s;
-    log_line("scan: finishing the interrupted restart of preset %d", p);
     InterlockedExchange(&g_scan_aborted, 0);
     show_restarting(p);
     es = ENGINE_TRY(p);
-    if (es == ENGINE_START_CANCELLED) { scan_interrupted_restart("engine restart (finishing)", p); return; }
+    if (es == ENGINE_START_CANCELLED) {
+        scan_interrupted_restart(crash ? "engine restart after a crash" : "engine restart (finishing)", p);
+        return;
+    }
     if (es != ENGINE_START_OK) {
         if (engine_fatal()) return;
         log_line("scan: preset %d did not start again, full scan", p);
@@ -1492,13 +1715,21 @@ static void restart_redo(int p) {
         return;
     }
     s = targets_score(NULL);
-    if (s == CANCELLED) { scan_interrupted_restart("check after the restart (finishing)", p); return; }
+    if (s == CANCELLED) {
+        scan_interrupted_restart(crash ? "check after a crash restart" : "check after the restart (finishing)", p);
+        return;
+    }
     if (startplan_restart_kept(s, g_ntargets, g_auto)) {
         announce(p, s);
         return;
     }
     log_line("scan: restarted preset %d opened %d/%d, full scan", p, s, g_ntargets);
     auto_scan();
+}
+
+static void restart_redo(int p) {
+    log_line("scan: finishing the interrupted restart of preset %d", p);
+    restart_checked(p, 0);
 }
 
 /* Runs a site test and leaves one consistent state for every way it ends:
@@ -1573,6 +1804,12 @@ static site_end_t site_test(const wchar_t *raw) {
          * the interrupted scan (if any) is over */
         InterlockedExchange(&g_scan_aborted, 0);
         break;
+    case SITE_OFFLINE:
+        /* offline is shown and the engine stopped (trial_link_ok); the
+         * controller polls the link and starts again when it is back - also
+         * in place of a scan we interrupted */
+        InterlockedExchange(&g_scan_aborted, 0);
+        break;
     }
     return end;
 }
@@ -1589,6 +1826,7 @@ static void restart_running(int interrupted) {
     /* mid-scan the running preset is only a candidate */
     if (g_running_preset >= 0 && !interrupted) {
         int p = g_running_preset, es;
+        identify_if_changed("restart for the setting");   /* announce marks the incumbent */
         show_restarting(p);
         es = ENGINE_TRY(p);
         if (es == ENGINE_START_OK) {
@@ -1613,25 +1851,37 @@ static void restart_running(int interrupted) {
 /*
  * One probe round for the fast start: the targets and the control sites
  * together (no extra round), through the engine just started. Shows the
- * targets in the window like targets_score. Returns the targets that opened,
- * or CANCELLED.
+ * targets in the window like targets_score. Returns the built-in targets
+ * that opened, or CANCELLED. The slots (ctl_fast_slots): always room for
+ * two control sites; the user's sites only fill what is left (a site that
+ * did not fit is shown as not checked).
  */
 static int fast_round(int *avg_ms, int *ctl_ok, int *ctl_n) {
     const wchar_t *hosts[PROBE_MAX_HOSTS];
-    int ok[PROBE_MAX_HOSTS], ms[PROBE_MAX_HOSTS], n = 0, score = 0, sum = 0, cnt = 0;
-    for (int i = 0; i < g_ntargets && n < PROBE_MAX_HOSTS; i++) hosts[n++] = g_targets[i];
-    *ctl_ok = *ctl_n = 0;
-    for (int i = 0; i < g_ncontrol && n < PROBE_MAX_HOSTS; i++) { hosts[n++] = g_control[i]; (*ctl_n)++; }
+    int ok[PROBE_MAX_HOSTS], ms[PROBE_MAX_HOSTS], rok[PROBE_MAX_HOSTS], rms[PROBE_MAX_HOSTS];
+    int n = 0, score = 0, sum = 0, cnt = 0, nr, nu, nc;
+    ctl_fast_slots(g_ntargets, g_nsites, g_ncontrol, PROBE_MAX_HOSTS, &nr, &nu, &nc);
+    for (int i = 0; i < nr; i++) hosts[n++] = g_targets[i];
+    for (int i = 0; i < nu; i++) hosts[n++] = g_sites[i];
+    for (int i = 0; i < nc; i++) hosts[n++] = g_control[i];
+    *ctl_ok = 0;
+    *ctl_n = nc;
     *avg_ms = -1;
     probe_flush_dns_cache();
     if (probe_https_many(hosts, n, 5000, ok, ms) == CANCELLED) return CANCELLED;
-    for (int i = 0; i < g_ntargets; i++) {
+    for (int i = 0; i < nr; i++) {
         score += ok[i] != 0;
         if (ok[i] && ms[i] > 0) { sum += ms[i]; cnt++; }
     }
-    for (int i = 0; i < *ctl_n; i++) *ctl_ok += ok[g_ntargets + i] != 0;
+    for (int i = 0; i < nc; i++) *ctl_ok += ok[nr + nu + i] != 0;
     *avg_ms = cnt ? sum / cnt : -1;
-    set_targets_ui(ok, ms);
+    /* the window's rows: built-in targets, then the user's sites */
+    for (int i = 0; i < g_ntargets + g_nsites && i < PROBE_MAX_HOSTS; i++) {
+        int j = i < g_ntargets ? (i < nr ? i : -1) : (i - g_ntargets < nu ? nr + (i - g_ntargets) : -1);
+        rok[i] = j >= 0 ? ok[j] : -1;
+        rms[i] = j >= 0 ? ms[j] : -1;
+    }
+    set_targets_ui(rok, rms);
     return score;
 }
 
@@ -1756,6 +2006,7 @@ static void fast_start(why_t trigger) {
     g_carry.preset = plan.preset;
     g_carry.score = score;
     g_carry.ms = ms;
+    g_carry.link = cok > 0;
     g_carry.pid = engine_pid();
     memcpy(g_carry.args, g_running_args, sizeof(g_carry.args));
     log_line("fast start: preset %d did not open every target, full scan", plan.preset);
@@ -2343,9 +2594,10 @@ static DWORD WINAPI controller(LPVOID unused) {
         }
         if (r == WAIT_OBJECT_0) continue;   /* the command event without a command */
         if (have_eng && r == WAIT_OBJECT_0 + 3) {
-            /* manual mode: always the user's preset (the crashed one may have
-             * been a candidate of a scan or site test) */
-            int p = g_auto && g_running_preset >= 0 ? g_running_preset : g_preset;
+            /* ctl_crash_action: automatic mode restarts what ran under the
+             * restart rule (kept only if every built-in target opens, else
+             * the full scan); manual mode starts the user's preset again */
+            int running = g_running_preset, p;
             DWORD now = GetTickCount();
             cancel_reset_if_idle();
             set_activity("engine restart");
@@ -2355,10 +2607,23 @@ static DWORD WINAPI controller(LPVOID unused) {
             /* crashes count only when they come close together */
             fails = (last_crash && now - last_crash < 10u * 60000u) ? fails + 1 : 1;
             last_crash = now;
-            if (fails <= 3) manual_start(p);
-            else if (g_auto) { fails = 0; auto_scan(); }
-            else set_state(ST_ERROR, L"Motor sürekli kapanıyor",
-                           L"Günlüğe bakın veya Otomatik moda geçin");
+            switch (ctl_crash_action(g_auto, fails, running, g_preset, PRESET_COUNT, &p)) {
+            case CTL_CRASH_RESTART:
+                log_line("engine restart: preset %d (crash %d), kept only if every target opens", p, fails);
+                identify_if_changed("engine restart");
+                restart_checked(p, 1);
+                break;
+            case CTL_CRASH_MANUAL:
+                manual_start(p);
+                break;
+            case CTL_CRASH_SCAN:
+                fails = 0;
+                auto_scan();
+                break;
+            default:
+                set_state(ST_ERROR, L"Motor sürekli kapanıyor", L"Günlüğe bakın veya Otomatik moda geçin");
+                break;
+            }
             continue;
         }
         /* watchdog */
@@ -2378,15 +2643,27 @@ static DWORD WINAPI controller(LPVOID unused) {
         {
             int h, c;
             set_activity("watchdog");
+            g_wd_failed = -1;
             h = watchdog_check();
-            if (h < 0) continue;              /* a command or exit came first */
-            if (!h) {
-                log_line("watchdog: health check failed twice");
+            if (h < 0) continue;              /* a command, exit or network change came first */
+            if (h != 1) {
+                if (h == WATCHDOG_STALE) log_line("watchdog: partial mode not better, rescanning");
+                else log_line("watchdog: health check failed twice");
                 set_reason(WHY_WATCHDOG);
                 c = control_ok();             /* the watchdog's own result, if fresh */
-                if (c == CANCELLED) continue;
-                if (c) { if (g_auto) auto_scan(); else manual_start(g_preset); }
-                else { engine_stop(); set_state(ST_OFFLINE, L"İnternet bağlantısı yok", L""); }
+                if (c == CANCELLED) { g_wd_failed = -1; continue; }
+                if (c) {
+                    /* a stale partial state's rescan counts for its backoff
+                     * (announce / partial_entered); the watchdog's recorded
+                     * failure is not counted again by the trial (trial_record) */
+                    g_partial_rescan_pending = h == WATCHDOG_STALE;
+                    if (g_auto) auto_scan(); else manual_start(g_preset);
+                    g_partial_rescan_pending = 0;
+                } else {
+                    engine_stop();
+                    set_state(ST_OFFLINE, L"İnternet bağlantısı yok", L"");
+                }
+                g_wd_failed = -1;
             }
             continue;
         }

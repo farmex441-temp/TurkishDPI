@@ -9,13 +9,43 @@
 #include <stdio.h>
 #include <string.h>
 #include <wchar.h>
+#include <limits.h>
 #include "app_int.h"
 #include "presets.h"
+#include "ctlrules.h"
 
-static wchar_t g_targets_buf[512] = L"discord.com,www.roblox.com,www.wattpad.com";
+/*
+ * Two target lists (ctl_split_targets has the rule):
+ *   Targets=  the built-in control targets: they alone decide whether a
+ *             preset works (scan winner, watchdog, site test);
+ *   Sites=    the user's sites ("Sitelerim"): learned by a site test (or
+ *             written by hand), probed and shown, never deciding.
+ * An ini without Sites= (2.1.0 and older) keeps working unchanged: every
+ * Targets= entry that is not a built-in default is a user site. The ini is
+ * only written when a site is added or removed: Sites= then gets the whole
+ * user list; Targets= is left as it is (a 2.1.0 started later still finds
+ * its list), except that a removed site is taken out of it too.
+ */
+#define BUILTIN_TARGETS L"discord.com,www.roblox.com,www.wattpad.com"
+static const wchar_t *const BUILTIN[] = { L"discord.com", L"www.roblox.com", L"www.wattpad.com" };
+#define NBUILTIN ((int)(sizeof(BUILTIN) / sizeof(BUILTIN[0])))
+/* required targets: room for 2 control sites in the fast start's round */
+#define MAX_REQUIRED (PROBE_MAX_HOSTS - 2)
+#define LIST_CAP 512
+static wchar_t g_targets_buf[LIST_CAP] = BUILTIN_TARGETS;
+static wchar_t g_sites_buf[LIST_CAP];
 static wchar_t g_control_buf[256] = L"www.google.com,www.microsoft.com";
-const wchar_t *g_targets[PROBE_MAX_HOSTS], *g_control[PROBE_MAX_HOSTS];
-int g_ntargets, g_ncontrol;
+static const wchar_t *g_t_raw[PROBE_MAX_HOSTS];   /* Targets= as loaded (normalised) */
+static int g_nt_raw;
+const wchar_t *g_targets[PROBE_MAX_HOSTS], *g_sites[PROBE_MAX_HOSTS], *g_control[PROBE_MAX_HOSTS];
+int g_ntargets, g_nsites, g_ncontrol;
+
+/* config_save's keys and the values the ini holds (as loaded or last
+ * written): only a changed value is written */
+static const wchar_t *const SAVE_KEYS[] = { L"Auto", L"Preset", L"Dns", L"PaymentProtection", L"DnsHybrid",
+                                            L"WatchdogMinutes", L"AutoUpdate" };
+#define NSAVE ((int)(sizeof(SAVE_KEYS) / sizeof(SAVE_KEYS[0])))
+static int g_saved[NSAVE];
 
 /* ---------- config ---------- */
 int ini_int(const wchar_t *key, int def) {
@@ -32,141 +62,211 @@ void ini_set_str(const wchar_t *key, const wchar_t *v) {
     WritePrivateProfileStringW(L"TurkishDPI", key, v, g_ini);
 }
 
-static void ini_set_int(const wchar_t *key, int v) {
+static BOOL ini_set_int(const wchar_t *key, int v) {
     wchar_t b[16];
     swprintf(b, 16, L"%d", v);
-    WritePrivateProfileStringW(L"TurkishDPI", key, b, g_ini);
-}
-
-static int split_hosts(wchar_t *buf, const wchar_t **out) {
-    /* Portable tokenizer: wcstok's signature differs between msvcrt and ucrt. */
-    int n = 0;
-    wchar_t *p = buf;
-    while (*p && n < PROBE_MAX_HOSTS) {
-        while (*p == L',' || *p == L' ' || *p == L';') *p++ = 0;
-        if (!*p) break;
-        out[n++] = p;
-        while (*p && *p != L',' && *p != L' ' && *p != L';') p++;
-    }
-    return n;
+    return WritePrivateProfileStringW(L"TurkishDPI", key, b, g_ini);
 }
 
 /*
  * The list in buf (as read from the ini) with every entry in the form the
  * probes use (probe_normalize_host: lower case, punycode, no scheme/path),
- * invalid entries and duplicates (in any spelling) dropped with a log line.
- * Rewritten in place; the ini itself is not touched (targets_add writes the
- * normalised list when it adds a site). Returns the count; out[] points
- * into buf.
+ * invalid entries, duplicates (in any spelling) and entries beyond max
+ * dropped with a log line. Rewritten in place; the ini itself is not
+ * touched. Returns the count; out[] points into buf.
  */
-static int load_hosts(wchar_t *buf, size_t cap, const wchar_t **out, const char *list) {
-    wchar_t raw[512], host[128];
-    const wchar_t *tok[PROBE_MAX_HOSTS * 2];
+static int load_hosts(wchar_t *buf, size_t cap, const wchar_t **out, int max, const char *list) {
+    wchar_t raw[LIST_CAP], host[128];
     size_t used = 0;
-    int n, k = 0, dropped = 0, dup = 0;
-    wcsncpy(raw, buf, 511);
-    raw[511] = 0;
-    {   /* tokens of the raw copy (more than fit, so the extras are seen) */
-        wchar_t *p = raw;
-        n = 0;
-        while (*p && n < PROBE_MAX_HOSTS * 2) {
-            while (*p == L',' || *p == L' ' || *p == L';') *p++ = 0;
-            if (!*p) break;
-            tok[n++] = p;
-            while (*p && *p != L',' && *p != L' ' && *p != L';') p++;
-        }
-    }
+    int k = 0, invalid = 0, full = 0, dup = 0;
+    wchar_t *p = raw;
+    wcsncpy(raw, buf, LIST_CAP - 1);
+    raw[LIST_CAP - 1] = 0;
     buf[0] = 0;
-    for (int i = 0; i < n && k < PROBE_MAX_HOSTS; i++) {
+    /* Portable tokenizer (wcstok's signature differs between msvcrt and
+     * ucrt); every token is looked at, so the extras are counted too. */
+    while (*p) {
+        const wchar_t *tok;
         size_t len;
         int seen = 0;
-        if (!probe_normalize_host(tok[i], host, 128)) { dropped++; continue; }
+        while (*p == L',' || *p == L' ' || *p == L';') *p++ = 0;
+        if (!*p) break;
+        tok = p;
+        while (*p && *p != L',' && *p != L' ' && *p != L';') p++;
+        if (*p) *p++ = 0;
+        if (!probe_normalize_host(tok, host, 128)) { invalid++; continue; }
         for (int j = 0; j < k; j++)
             if (!wcscmp(out[j], host)) seen = 1;
         if (seen) { dup++; continue; }
         len = wcslen(host);
-        if (used + len + 1 >= cap) { dropped++; continue; }
+        if (k >= max || used + len + 1 >= cap) { full++; continue; }
         memcpy(buf + used, host, (len + 1) * sizeof(wchar_t));
         out[k++] = buf + used;
         used += len + 1;                  /* entries stay separate strings */
     }
-    if (dropped) log_line("config: %d %s entr%s dropped (not a valid site name, or no room)", dropped, list,
-                          dropped == 1 ? "y" : "ies");
+    if (invalid) log_line("config: %d %s entr%s dropped (not a valid site name)", invalid, list,
+                          invalid == 1 ? "y" : "ies");
+    if (full) log_line("config: %d %s entr%s dropped (no room: at most %d)", full, list, full == 1 ? "y" : "ies",
+                       max);
     if (dup) log_line("config: %d duplicate %s entr%s dropped", dup, list, dup == 1 ? "y" : "ies");
     return k;
 }
 
-static void targets_reload(void) {
-    GetPrivateProfileStringW(L"TurkishDPI", L"Targets", g_targets_buf, g_targets_buf,
-                             sizeof(g_targets_buf) / sizeof(wchar_t), g_ini);
-    g_ntargets = load_hosts(g_targets_buf, sizeof(g_targets_buf) / sizeof(wchar_t), g_targets, "Targets");
-    if (g_ntargets == 0) {   /* an empty list would make every preset "work" */
-        wcscpy(g_targets_buf, L"discord.com,www.roblox.com,www.wattpad.com");
-        g_ntargets = split_hosts(g_targets_buf, g_targets);
-    }
-    set_targets_ui(NULL, NULL);
+/* Reads Targets= and Sites= and splits them (ctl_split_targets). keep: the
+ * window's rows keep their results (a site was added or removed; mark: the
+ * row to show as opening), else they start unknown. */
+static void targets_reload(int keep, const wchar_t *mark) {
+    const wchar_t *s_raw[PROBE_MAX_HOSTS];
+    int ns = 0, has_sites;
+    ctl_split_t o;
+    wcscpy(g_targets_buf, BUILTIN_TARGETS);
+    GetPrivateProfileStringW(L"TurkishDPI", L"Targets", g_targets_buf, g_targets_buf, LIST_CAP, g_ini);
+    g_nt_raw = load_hosts(g_targets_buf, LIST_CAP, g_t_raw, PROBE_MAX_HOSTS, "Targets");
+    /* a missing key reads as the default \x01, an empty one as "" */
+    GetPrivateProfileStringW(L"TurkishDPI", L"Sites", L"\x01", g_sites_buf, LIST_CAP, g_ini);
+    has_sites = !(g_sites_buf[0] == 1 && g_sites_buf[1] == 0);
+    if (has_sites) ns = load_hosts(g_sites_buf, LIST_CAP, s_raw, PROBE_MAX_HOSTS, "Sites");
+    else g_sites_buf[0] = 0;
+    ctl_split_targets(g_t_raw, g_nt_raw, s_raw, ns, has_sites, BUILTIN, NBUILTIN, MAX_REQUIRED, PROBE_MAX_HOSTS,
+                      g_targets, g_sites, &o);
+    g_ntargets = o.nreq;
+    g_nsites = o.nuser;
+    if (o.fallback) log_line("config: no built-in target left in Targets, the defaults are used");
+    if (o.dropped_req) log_line("config: %d Targets entr%s dropped (at most %d)", o.dropped_req,
+                                o.dropped_req == 1 ? "y" : "ies", MAX_REQUIRED);
+    if (o.dropped_user) log_line("config: %d user site%s dropped (at most %d sites in all)", o.dropped_user,
+                                 o.dropped_user == 1 ? "" : "s", PROBE_MAX_HOSTS);
+    log_line("config: %d built-in target(s), %d user site(s)%s", g_ntargets, g_nsites,
+             has_sites ? "" : " (no Sites key yet)");
+    if (keep) targets_ui_keep(mark);
+    else set_targets_ui(NULL, NULL);
 }
 
 void config_load(void) {
-    g_auto = ini_int(L"Auto", 1) != 0;
-    g_preset = ini_int(L"Preset", 0);
+    g_saved[0] = ini_int(L"Auto", 1);
+    g_auto = g_saved[0] != 0;
+    g_saved[1] = g_preset = ini_int(L"Preset", 0);
     if (g_preset < 0 || g_preset >= PRESET_COUNT) g_preset = 0;
-    g_dns = ini_int(L"Dns", 0);
+    g_saved[2] = g_dns = ini_int(L"Dns", 0);
     if (g_dns < 0 || g_dns >= DNS_SERVER_COUNT) g_dns = 0;
-    g_payment_protect = ini_int(L"PaymentProtection", 1) != 0;
+    g_saved[3] = ini_int(L"PaymentProtection", 1);
+    g_payment_protect = g_saved[3] != 0;
     g_payment_shown = g_payment_protect;   /* before the UI and the controller exist */
-    g_dns_hybrid = ini_int(L"DnsHybrid", 1) != 0;
-    g_watchdog_min = ini_int(L"WatchdogMinutes", 10);
+    g_saved[4] = ini_int(L"DnsHybrid", 1);
+    g_dns_hybrid = g_saved[4] != 0;
+    g_saved[5] = g_watchdog_min = ini_int(L"WatchdogMinutes", 10);
     if (g_watchdog_min < 1) g_watchdog_min = 1;
     if (g_watchdog_min > 240) g_watchdog_min = 240;   /* minutes * 60000 must fit a DWORD */
     GetPrivateProfileStringW(L"TurkishDPI", L"Control", g_control_buf, g_control_buf,
                              sizeof(g_control_buf) / sizeof(wchar_t), g_ini);
-    g_ncontrol = load_hosts(g_control_buf, sizeof(g_control_buf) / sizeof(wchar_t), g_control, "Control");
+    g_ncontrol = load_hosts(g_control_buf, sizeof(g_control_buf) / sizeof(wchar_t), g_control, PROBE_MAX_HOSTS,
+                            "Control");
     if (g_ncontrol == 0) {   /* no control site = "offline" forever */
         wcscpy(g_control_buf, L"www.google.com,www.microsoft.com");
-        g_ncontrol = split_hosts(g_control_buf, g_control);
+        g_ncontrol = load_hosts(g_control_buf, sizeof(g_control_buf) / sizeof(wchar_t), g_control, PROBE_MAX_HOSTS,
+                                "Control");
     }
     /* a 2.0.2 ini has no AutoUpdate: on */
-    g_auto_update = ini_int(L"AutoUpdate", 1) != 0;
-    g_ui.hybrid = g_dns_hybrid;
-    targets_reload();
-}
-
-void config_save(void) {
-    ini_set_int(L"Auto", g_auto);
-    ini_set_int(L"Preset", g_preset);
-    ini_set_int(L"Dns", g_dns);
-    ini_set_int(L"PaymentProtection", g_payment_protect);
-    ini_set_int(L"DnsHybrid", g_dns_hybrid);
-    ini_set_int(L"WatchdogMinutes", g_watchdog_min);
-    ini_set_int(L"AutoUpdate", g_auto_update);
-}
-
-/* host: as probe_normalize_host gives it; the list holds the same form. */
-int targets_add(const wchar_t *host) {
-    wchar_t buf[512];
-    for (int i = 0; i < g_ntargets; i++)
-        if (!wcscmp(g_targets[i], host)) return 1;
-    if (g_ntargets >= PROBE_MAX_HOSTS) return 0;
-    buf[0] = 0;
-    {
-        size_t used = 0, need;
-        for (int i = 0; i < g_ntargets; i++) {
-            need = wcslen(g_targets[i]) + 1;
-            if (used + need >= 512) return 0;
-            memcpy(buf + used, g_targets[i], (need - 1) * sizeof(wchar_t));
-            buf[used + need - 1] = L',';
-            used += need;
-        }
-        need = wcslen(host);
-        if (used + need >= 512) return 0;   /* would not fit: do not save it truncated */
-        memcpy(buf + used, host, need * sizeof(wchar_t));
-        buf[used + need] = 0;
+    g_saved[6] = ini_int(L"AutoUpdate", 1);
+    g_auto_update = g_saved[6] != 0;
+    /* a key the ini does not have yet is written by the first save (as
+     * before: the file shows every setting), then only when it changes */
+    for (int i = 0; i < NSAVE; i++) {
+        wchar_t v[4];
+        GetPrivateProfileStringW(L"TurkishDPI", SAVE_KEYS[i], L"\x01", v, 4, g_ini);
+        if (v[0] == 1 && v[1] == 0) g_saved[i] = INT_MIN;   /* never a real value */
     }
-    WritePrivateProfileStringW(L"TurkishDPI", L"Targets", buf, g_ini);
-    wcscpy(g_targets_buf, buf);
-    g_ntargets = split_hosts(g_targets_buf, g_targets);
-    log_line("learned new target site");
-    set_targets_ui(NULL, NULL);
+    g_ui.hybrid = g_dns_hybrid;
+    targets_reload(0, NULL);
+}
+
+/* Writes the settings that differ from what the ini holds (as loaded or
+ * last written) and the ones it does not have yet: nothing when nothing
+ * changed. */
+void config_save(void) {
+    int now[NSAVE];
+    unsigned mask;
+    now[0] = g_auto;
+    now[1] = g_preset;
+    now[2] = g_dns;
+    now[3] = g_payment_protect;
+    now[4] = g_dns_hybrid;
+    now[5] = g_watchdog_min;
+    now[6] = g_auto_update;
+    mask = ctl_changed_mask(g_saved, now, NSAVE);
+    for (int i = 0; i < NSAVE; i++)
+        if ((mask >> i) & 1u) {
+            if (ini_set_int(SAVE_KEYS[i], now[i])) g_saved[i] = now[i];   /* a failed write is tried again */
+        }
+}
+
+/* The list joined with ',' without `skip` (NULL: none), plus `add` (NULL:
+ * none). 0 when it would not fit (never saved truncated). */
+static int join_hosts(wchar_t *out, size_t cap, const wchar_t *const *list, int n, const wchar_t *skip,
+                      const wchar_t *add) {
+    size_t used = 0;
+    out[0] = 0;
+    for (int i = 0; i <= n; i++) {
+        const wchar_t *h = i < n ? list[i] : add;
+        size_t len;
+        if (!h || (skip && !wcscmp(h, skip))) continue;
+        len = wcslen(h);
+        if (used + len + 2 > cap) return 0;
+        if (used) out[used++] = L',';
+        memcpy(out + used, h, len * sizeof(wchar_t));
+        used += len;
+        out[used] = 0;
+    }
+    return 1;
+}
+
+static int host_in(const wchar_t *const *list, int n, const wchar_t *host) {
+    for (int i = 0; i < n; i++)
+        if (!wcscmp(list[i], host)) return 1;
+    return 0;
+}
+
+/* host: as probe_normalize_host gives it; the lists hold the same form.
+ * Adds it to the user's sites (Sites=). 1 added or already watched (as a
+ * built-in target or a site), 0 no room / not saved. */
+int targets_add(const wchar_t *host) {
+    wchar_t buf[LIST_CAP];
+    if (host_in(g_targets, g_ntargets, host) || host_in(g_sites, g_nsites, host)) return 1;
+    if (g_ntargets + g_nsites >= PROBE_MAX_HOSTS) return 0;
+    if (!join_hosts(buf, LIST_CAP, g_sites, g_nsites, NULL, host)) return 0;
+    if (!WritePrivateProfileStringW(L"TurkishDPI", L"Sites", buf, g_ini)) {
+        log_line("config: the new site could not be saved (error %lu)", GetLastError());
+        return 0;
+    }
+    targets_reload(1, host);
+    if (!host_in(g_sites, g_nsites, host)) return 0;
+    log_line("learned new user site (%d site(s) now)", g_nsites);
+    return 1;
+}
+
+/* Removes one of the user's sites (from Sites= and, when a 2.1.0 ini still
+ * lists it there, from Targets=). 1 removed, 0 not a user site / not saved.
+ * Built-in targets cannot be removed this way. */
+int targets_remove(const wchar_t *host) {
+    wchar_t buf[LIST_CAP];
+    if (!host_in(g_sites, g_nsites, host)) {
+        if (host_in(g_targets, g_ntargets, host)) log_line("config: a built-in target cannot be removed");
+        return 0;
+    }
+    /* Targets= first: once Sites= no longer lists it, an entry left in
+     * Targets= would become a required target. The other way round a
+     * failure leaves it a user site. */
+    if (host_in(g_t_raw, g_nt_raw, host) &&
+        (!join_hosts(buf, LIST_CAP, g_t_raw, g_nt_raw, host, NULL) ||
+         !WritePrivateProfileStringW(L"TurkishDPI", L"Targets", buf, g_ini))) {
+        log_line("config: the site could not be removed (Targets not saved)");
+        return 0;
+    }
+    if (!join_hosts(buf, LIST_CAP, g_sites, g_nsites, host, NULL) ||
+        !WritePrivateProfileStringW(L"TurkishDPI", L"Sites", buf, g_ini))
+        log_line("config: Sites could not be saved");
+    targets_reload(1, NULL);
+    if (host_in(g_sites, g_nsites, host) || host_in(g_targets, g_ntargets, host)) return 0;
+    log_line("removed a user site (%d site(s) now)", g_nsites);
     return 1;
 }

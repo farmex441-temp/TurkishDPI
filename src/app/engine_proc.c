@@ -519,6 +519,7 @@ int engine_start(int preset, int dns) {
 
     EnterCriticalSection(&g_lock);
     g_ui.driver_err = 0;   /* an old driver error must not label a new failure */
+    g_ui.app_err = 0;      /* nor an old start error of the app's own (JOB/IMAGE/SPAWN) */
     LeaveCriticalSection(&g_lock);
     /* nor make engine_fatal() stop on a failure before the engine ran */
     InterlockedExchange(&g_engine_err, 0);
