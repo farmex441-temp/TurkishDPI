@@ -39,7 +39,13 @@ gated in `do_click`/`command`; own window class so the real app never finds it;
 runs without admin via `__COMPAT_LAYER=RunAsInvoker`; scenarios in
 `preview_fill` - 2.2.0 added `managed`, `captive`, `clock`; `--report` opens the
 "Tanı raporu" window with a sample `report_build` text, with `--shot` only that
-window is captured; more developer options - `--workarea`, `--hc`, `--churn`, `--pv-*`, `--sim-*` -
+window is captured; 3.0.0 work in progress (branch `wp/u3a-ui-infra`, not
+released) added `--theme dark|light|system` (default dark), `--reduced-motion`,
+`--full-motion`, `--no-cache` (paint without the static layer; a shot must be
+byte-identical either way), `--from S[,PAGE[,THEME[,SCALE]]]` and `--race S2`
+(stale-layer checks with `--shot`), `--layout-report` (clipped texts and
+overlapping controls on stdout, exit 2 if any) and `--sim-motion out.txt`; more
+developer options - `--workarea`, `--hc`, `--churn`, `--pv-*`, `--sim-*` -
 are documented above the preview code in ui.c; they open windows, so do not run
 them while the owner is using the machine).
 
@@ -177,7 +183,17 @@ src/app/            the app (controller, UI, probes, learning)
                     read status, details, site results and the banner; tray
                     icon (NOTIFYICON_VERSION_4); the modal "Tanı raporu"
                     window (WM_REPORT, "Panoya kopyala"); --ui-preview; never
-                    blocks on the controller
+                    blocks on the controller. 3.0.0 WIP (U3a): dark and light
+                    palettes from ui_tokens.h (Windows app mode, re-checked on
+                    WM_SETTINGCHANGE "ImmersiveColorSet", show and activation;
+                    high contrast wins), one 16 ms motion timer only while
+                    something moves (switch knob, spinner), the page's static
+                    layer cached in a bitmap
+  ui_tokens.h       GENERATED from docs/design/tokens.json by
+                    tools/gen_ui_tokens.py (`--check` exits 1 when stale); never
+                    edit by hand
+  motion.c/.h       pure: easing (cubic bezier), motion_t progress/value,
+                    colour lerp, spinner cycle and frame cap; unit tested
   sysdll.c/.h       winhttp.dll + iphlpapi.dll resolved at run time from
                     System32 (not linked), SetDefaultDllDirectories;
                     `sysdll_winhttp_tls` turns on TLS 1.2 on Windows 7/8.0;
@@ -246,7 +262,7 @@ src/engine/         the packet engine
   syslib.h          load_system_dll / load_dll_path: System32-only loading
                     that also works on Windows 7 without KB2533623
 tests/              unit tests (no admin), listed in .github/scripts/build-tests.sh
-                    (31): core/test_{proto,tcpdpi,udpdpi,rawscope}.c (Shroudly's,
+                    (32): core/test_{proto,tcpdpi,udpdpi,rawscope}.c (Shroudly's,
                     strategy parts removed), exclude, dns, dnswire, diag, learn,
                     startplan, ctlrules (named controller scenarios), netkind
                     (verdict tables, parsers), netgate (gate state machine),
@@ -261,7 +277,7 @@ tests/              unit tests (no admin), listed in .github/scripts/build-tests
                     real processes), pfcopy (logon-task copy/plan rules),
                     upd_swap (the updater's install half), upd_stage (staging, manifest, journal),
                     updplan, handover (against stand-in processes), uictl,
-                    tray (traypolicy.h)
+                    tray (traypolicy.h), motion (easing, progress, frame cap)
                     _test.c. Not in the list: windivert_hash_test.c (DLL +
                     driver pinning, stand-in DLL, never the driver; run by its own
                     CI step); manual tools: probe_test.c (network/latency/
@@ -282,7 +298,8 @@ tools/              see tools/README.md (written for the elevated scripts'
                     screenshots/, plus `-ReportScenarios` shots of the "Tanı
                     raporu" window; bmp_to_png.py converts; smoke.ps1 reads its
                     -Scenarios default), tokens_check.py (WCAG contrast of
-                    docs/design/tokens.json), make_icons.py
+                    docs/design/tokens.json), gen_ui_tokens.py (tokens.json ->
+                    src/app/ui_tokens.h, `--check`), make_icons.py
                     (src/app/res/*.ico + assets/logo.png, Pillow: flat shield,
                     tray shields coloured by state, uncompressed BMP frames)
 docs/design/        UI audit, design system, screens, preview plan; V3-SPEC.md
@@ -914,7 +931,7 @@ follow; releases never use it, and the CI tag guard reads the unchanged
 `-fdata-sections` (GNU ld then stored ~0.9 MB of zeros in `.data`).
 
 Unit tests: the one list of tests lives in `.github/scripts/build-tests.sh`
-(31 tests since 2.2.0; `<exe>|<sources>|<flags>|<libs>` per line, `-Wall -Wextra
+(31 tests in 2.2.0, 32 with motion_test on the 3.0.0 work; `<exe>|<sources>|<flags>|<libs>` per line, `-Wall -Wextra
 -Werror`, the same script for the native, cross (-static, x64/x86) and
 sanitizer builds; the Linux sanitizer job's `TEST_ONLY` in build.yml lists the
 tests without Windows headers - add a new pure test there too):
@@ -1020,6 +1037,14 @@ likewise first ran in CI only.
   only gathers inputs and acts. Every review round of 2.2.0 found its bugs in
   sequences (flapping, a result landing on another network, a dead preset
   reviving), not in single steps.
+- UI colours (3.0.0 WIP) come only from the tokens (`ui_tokens.h` via
+  `palette_t`): no literal `RGB(` in ui.c outside `sys_color` (the simulated
+  high-contrast tables) and `mix`; change tokens.json, then run
+  `python -I tools/gen_ui_tokens.py` and `python -I tools/tokens_check.py`.
+  Every change of what the page paints must reach `cache_drop()` /
+  `page_invalidate()` (the static layer also repaints itself when the
+  `g_ui` state it was painted from differs); prove it with `--shot` against
+  `--no-cache` (`--from`, `--race`).
 - **Never call `announce` without the preset's engine running.** An engine
   state ("active"/"partial") must never be shown without that engine:
   `announce` refuses (`g_running_preset != p || !engine_alive()`), logs
