@@ -150,6 +150,7 @@ void engine_args_decide(const engine_args *a, int exclude_on, decide_ctx *d) {
     d->dns6 = a->dns6;
     d->dns4_port = from_be16(a->dns4_port);
     d->dns6_port = from_be16(a->dns6_port);
+    d->dns_hybrid = engine_args_hybrid(a);
     d->dcfg.split = a->cfg.split;
     d->dcfg.desync_mode = a->cfg.desync_mode;
     d->dcfg.split_pos = a->split_pos;

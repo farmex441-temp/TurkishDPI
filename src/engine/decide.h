@@ -54,6 +54,7 @@ typedef struct {
     int no_decoy;            /* never a TCP decoy */
     int dns4, dns6;          /* a clean resolver for that family */
     uint16_t dns4_port, dns6_port;   /* host order */
+    int dns_hybrid;          /* the hybrid race is on (engine_args_hybrid): DNS answers are judged */
     desync_cfg dcfg;
     int exclude;             /* payment exclusion active */
     policy_name_fn name_listed;
@@ -61,7 +62,14 @@ typedef struct {
     /* state */
     uint16_t ipid;           /* IP id of the next crafted IPv4 segment */
     udp_flow_table flows;    /* Discord voice flows that got their decoys */
+    /* "Reset distance" notes (decide_result.rst_note): how many were asked
+     * for, and the last pair; all zero = none yet (a zeroed context is a
+     * valid one) */
+    int rst_notes, rst_last_blocker, rst_last_server;
 } decide_ctx;
+
+/* At most this many "Reset distance" notes per engine run. */
+#define DECIDE_RST_NOTES 4
 
 /* Resets the state of d (IP id, UDP flows) and of the core tables. */
 void decide_reset(decide_ctx *d);
@@ -91,7 +99,20 @@ typedef struct {
     int recompute;           /* REWRITE: send it with the TCP checksum flag clear (the driver
                                 recomputes the checksum: a large-send segment, decide.c) */
     int xfull;               /* the translation table was full: this ClientHello is not record-split */
+    /* DROP of a forged reset whose distance is worth a note: rst_note set,
+     * rst_blocker_hops estimated from the reset's own TTL / hop limit
+     * (decide_hops_guess), rst_server_hops the server's distance from its
+     * SYN-ACK when the hop table has it (only with --autottl and decoys:
+     * otherwise SYN-ACKs are not diverted), -1 unknown. Set only when the
+     * pair differs from the last one noted, at most DECIDE_RST_NOTES times
+     * per context. No address is involved. */
+    int rst_note, rst_blocker_hops, rst_server_hops;
 } decide_result;
+
+/* Hops a packet came from its TTL / hop limit: the nearest common initial
+ * value at or above it (64, 128, 255) minus the value. -1 for 0 (no
+ * estimate). An estimate: a sender may start from any value. */
+int decide_hops_guess(int ttl);
 
 /* Decides what happens to one packet. pkt may be changed in place (REWRITE).
  * now_ms: a millisecond clock; tick: a 32-bit tick (UDP decoy seeds). */
