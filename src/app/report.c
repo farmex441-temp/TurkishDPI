@@ -239,6 +239,7 @@ static void build_body(sb_t *b, const report_in_t *in) {
 
     heading(b, "Durum");
     line(b, "durum", pick(T_STATE, NELEM(T_STATE), in->state));
+    line(b, "doğrulanamıyor", tri(in->unverified));
     sb_put(b, "neden kodu: ");
     if (in->reason >= 0 && in->reason <= 63) sb_num(b, in->reason);
     else sb_put(b, "?");

@@ -146,13 +146,15 @@ static void test_rows(void) {
     in.current = 1;                    /* never shown while busy */
     us_map(&in, &o);
     SAME(o.ver_label, L"Güncellemeler denetleniyor…");
-    SAME(o.ver_name, L"Güncellemeler denetleniyor…: Denetle, bekleniyor");
+    SAME(o.ver_name, L"Güncellemeler denetleniyor…, bekleyin");   /* no verb it does not perform */
+    CHECK(!wcsstr(o.ver_name, L"Denetle"), "busy name names no action");
     CHECK(o.ver_busy && o.ver_act == US_VA_NONE, "checking: inert, still a button");
     in.upd = UH_UPD_BUSY;              /* downloading, installing or re-checking: as home says it */
     in.tag = L"v3.0.1";
     us_map(&in, &o);
     SAME(o.ver_label, L"Güncelleniyor: v3.0.1…");
-    SAME(o.ver_name, L"Güncelleniyor: v3.0.1…: Denetle, bekleniyor");
+    SAME(o.ver_name, L"Güncelleniyor: v3.0.1…, bekleyin");
+    CHECK(!wcsstr(o.ver_name, L"Denetle"), "busy name names no action");
     CHECK(o.ver_busy && o.ver_act == US_VA_NONE, "busy: inert");
     in.tag = L"v12.10.11";
     us_map(&in, &o);

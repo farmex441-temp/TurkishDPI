@@ -77,6 +77,7 @@ static void fill_realistic(report_in_t *in) {
     in->rescans_1h = 1; in->managed_override = REPORT_TRI_NO; in->netkind_runs = 2;
     in->counters_known = 1;
     in->cnt_packets = 18432; in->cnt_https = 812; in->cnt_http = 37; in->cnt_dns = 655;
+    in->unverified = REPORT_TRI_NO;
 }
 
 static const char GOLDEN[] =
@@ -90,6 +91,7 @@ static const char GOLDEN[] =
     "\r\n"
     "== Durum ==\r\n"
     "durum: aktif\r\n"
+    "do\xC4\x9Frulanam\xC4\xB1yor: hayir\r\n"
     "neden kodu: 12\r\n"
     "mod: otomatik\r\n"
     "duraklat\xC4\xB1ld\xC4\xB1: hayir\r\n"
@@ -326,6 +328,23 @@ static void test_basic(void) {
         n = report_build(&r, out, sizeof(out));
         CHECK(n > 0 && strstr(out, "dokunulmad") == NULL && strstr(out, "Saya\xC3\xA7lar") != NULL);
         CHECK(strstr(out, "dns: 100-999\r\n\r\n== Ayarlar ==") != NULL);   /* dns is the section's last line */
+    }
+    /* L2: the unverified flag - unknown until set, then yes / no, and an
+     * out-of-range value prints "?" */
+    {
+        static const struct { int v; const char *want; } U[] = {
+            { REPORT_TRI_UNKNOWN, "do\xC4\x9Frulanam\xC4\xB1yor: bilinmiyor\r\n" },
+            { REPORT_TRI_NO, "do\xC4\x9Frulanam\xC4\xB1yor: hayir\r\n" },
+            { REPORT_TRI_YES, "do\xC4\x9Frulanam\xC4\xB1yor: evet\r\n" },
+            { 7, "do\xC4\x9Frulanam\xC4\xB1yor: ?\r\n" } };
+        report_in_t r;
+        fill_realistic(&r);
+        for (size_t k = 0; k < sizeof(U) / sizeof(U[0]); k++) {
+            r.unverified = U[k].v;
+            n = report_build(&r, out, sizeof(out));
+            CHECK(n > 0 && strstr(out, U[k].want) != NULL && report_selfcheck(out) == 0);
+            CHECK(strstr(out, "durum: aktif\r\ndo\xC4\x9Frulanam") != NULL);   /* right under the state */
+        }
     }
     /* driver codes: listed ones print, others diger */
     in.driver_error = 1920; n = report_build(&in, out, sizeof(out));

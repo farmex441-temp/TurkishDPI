@@ -10,6 +10,7 @@
 #define TURKISHDPI_APP_H
 #include <windows.h>
 #include "probe.h"
+#include "uisite.h"
 
 #define WM_TRAY    (WM_APP + 1)
 #define WM_STATUS  (WM_APP + 2)
@@ -57,7 +58,8 @@ enum { NOTE_NONE = 0, NOTE_CAPTIVE = 1, NOTE_CLOCK = 2 };
  * type=site     a site test: [plain=<paused|managed> for the check without
  *               the engine, no diagnosis] diag=<diag_code> https=<diag_https_code>
  *               cert=<DIAG_CERT_* bits, hex> tried=<presets tried>
- *               out=<opens|untouched|nonet|interrupted|notfound|settled|offline|gated>
+ *               out=<opens|untouched|nonet|interrupted|notfound|settled|offline|gated|restored|cancelled>
+ *               (cancelled: "İptal" before the test began; diag=- https=- tried=0)
  * type=netkind  a network-kind run: src=<prelude|h1|network|trial|site|recheck>
  *               run=<n on this network> v=<netkind_code> hint=<bits, hex>
  *               ok=<control sites answered>/<asked> act=<netgate_act_code>
@@ -77,6 +79,19 @@ enum { NOTE_NONE = 0, NOTE_CAPTIVE = 1, NOTE_CLOCK = 2 };
  *               cfwhy= ggwhy=<ok|connect|timeout|trust|name|date|http|size|
  *               malformed|forged|cancel|local> (dohm_why_code). No address,
  *               no name.
+ * type=reach    (3.0.0, reach.h) a built-in target's reachability changed:
+ *               act=<pending|out|recheck|back|cleared|clock> t=<target index>
+ *               v=<ip|name|open|none: the verdict, or "none" when a probe
+ *               round decided> k=<ip|name|none: the kind it has now>
+ *               src=<learn|scan|round> (learn: with block-page learning, scan:
+ *               before a scan's first trial, round: a probe round);
+ *               act=empty when every built-in target became unreachable
+ *               ("nothing to verify": no result is recorded), act=verify
+ *               when one counts again
+ * type=method   (3.0.0) "the provider changed its method" (ctl_method_changed):
+ *               act=reduce m=<the method that stopped working> new=<the one
+ *               that opened its failed targets> f=<failed target indexes>
+ *               d=<their diag_t values> w=<t100 before>/<after>
  */
 
 /* CMD_PAUSE / CMD_RESUME are explicit, chosen by the UI from its state
@@ -98,7 +113,10 @@ enum { CMD_NONE, CMD_RESCAN, CMD_SELECT, CMD_AUTO, CMD_PAUSE, CMD_RESUME,
        CMD_SITE_REMOVE   /* internal: post_site_remove (arg: its request slot) */,
        CMD_AUTOSTART_OFFERED /* 3.0.0 home: the first-run "Windows ile başlasın mı?" was
                               * answered (Evet or closed): ini AutostartOffered=1, never
-                              * offered again on this installation */ };
+                              * offered again on this installation */,
+       CMD_SITE_CANCEL   /* 3.0.0 Site kontrolü: "İptal" / Esc / Geri while a site test
+                          * runs or waits for its repeat: the test ends, the state it
+                          * found is restored (site_test), the result is SR_CANCELLED */ };
 /* controller -> UI: the diagnostic report is ready (app_report_take); no
  * pointer travels in the message, any other sender finds nothing to take */
 #define WM_REPORT (WM_APP + 4)
@@ -198,10 +216,28 @@ typedef struct {
     int first_run;              /* the scan in progress began with nothing learned on this network:
                                  * latched when its search begins, kept until that scan ends */
     int autostart_offered;      /* ini AutostartOffered: the first-run offer was answered once */
+    /* 3.0.0 Site kontrolü (uisite.h): set with every site_result line */
+    int site_code;              /* SR_* of the last site test */
+    int site_verdict;           /* diag_t + 1 of its diagnosis, 0 none */
+    int site_pos, site_total;   /* SR_SEARCHING: method pos of total */
+    unsigned site_seq;          /* +1 when a site test begins (the UI's pending card ends) */
+    wchar_t site_host[UI_HOST_CAP];   /* the name being / last tested */
     int st_known;               /* 3.0.0: the running engine's first STATS line has arrived (st_* are real) */
     int update_current;         /* 3.0.0: the last completed update check said "up to date"; cleared when a
                                  * check starts or a newer release is known (update.c) */
+    /* 3.0.0 L2 (reach.h; not painted yet): per built-in row (i < nreq)
+     * REACH_UI_*: 0 counts, 1 unreachable - no TCP connection to any address
+     * (IP-level block or server down), 2 unreachable - the name does not
+     * exist; reach_since[i]: Unix seconds when it was marked (0 none).
+     * Rows i >= nreq (the user's sites) are always 0. reach_empty: every
+     * built-in target is unreachable - "nothing to verify", no method's
+     * result is recorded. Written by the controller under g_lock. */
+    int reach[PROBE_MAX_HOSTS];
+    long long reach_since[PROBE_MAX_HOSTS];
+    int reach_empty;
 } ui_state_t;
+
+enum { REACH_UI_COUNTS = 0, REACH_UI_IP = 1, REACH_UI_NAME = 2 };
 
 /* g_ui.phase: what a busy state is doing (home shows "k / n" only in PH_SCAN) */
 enum { PH_NONE = 0,

@@ -92,7 +92,7 @@ typedef struct {
     const wchar_t *ver_btn;     /* "Denetle", "Güncelle", "Şimdi kur", "Yeniden dene" */
     int ver_busy;               /* a check, download or install runs: the button is inert (ver_act
                                  * US_VA_NONE) but keeps its focus, drawn as disabled */
-    wchar_t ver_name[96];       /* "Sürüm 3.0.0 · güncel: Denetle"; busy: "...: Denetle, bekleniyor" */
+    wchar_t ver_name[96];       /* "Sürüm 3.0.0 · güncel: Denetle"; busy: "Güncelleniyor: v3.0.1…, bekleyin" */
     wchar_t ver_mirror[200];    /* the label, and why an update failed */
 } us_out_t;
 

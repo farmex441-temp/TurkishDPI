@@ -243,6 +243,129 @@ int main(void) {
     CHECK(!tray_shell_class(L"Shell_Tray"), "no partial match");
     CHECK(!tray_shell_class(L""), "empty class");
 
+    /* ---- the menu's items (3.0.0) ---- */
+    {
+        tray_item_t it[TRAY_MENU_MAX];
+        static const int run[] = { TRAY_IT_OPEN, TRAY_IT_SEP, TRAY_IT_PAUSE, TRAY_IT_PAUSE_1H, TRAY_IT_SITE,
+                                   TRAY_IT_SEP, TRAY_IT_EXIT };
+        static const int paused[] = { TRAY_IT_OPEN, TRAY_IT_SEP, TRAY_IT_RESUME, TRAY_IT_SITE, TRAY_IT_SEP,
+                                      TRAY_IT_EXIT };
+        static const int timed[] = { TRAY_IT_OPEN, TRAY_IT_SEP, TRAY_IT_INFO, TRAY_IT_RESUME, TRAY_IT_SITE,
+                                     TRAY_IT_SEP, TRAY_IT_EXIT };
+        static const int none[] = { TRAY_IT_OPEN, TRAY_IT_SEP, TRAY_IT_SITE, TRAY_IT_SEP, TRAY_IT_EXIT };
+        int n, ok;
+
+        n = tray_menu_items(TRAY_FOOT_PAUSE, NULL, it, TRAY_MENU_MAX);
+        ok = n == 7;
+        for (int i = 0; ok && i < n; i++) ok = it[i].what == run[i];
+        CHECK(ok, "running: Aç / - / Duraklat / 1 saat duraklat / site / - / Çıkış");
+        CHECK(!wcscmp(it[0].label, L"Aç") && it[0].flags == TRAY_F_DEFAULT, "Aç is the default item");
+        CHECK(!wcscmp(it[2].label, L"Duraklat") && !wcscmp(it[3].label, L"1 saat duraklat"), "pause labels");
+        CHECK(!wcscmp(it[4].label, L"Bir siteyi kontrol et…") && !wcscmp(it[6].label, L"Çıkış"), "site, exit labels");
+        ok = 1;
+        for (int i = 1; i < n; i++) ok &= it[i].flags == 0;
+        CHECK(ok, "only Aç is default, nothing else grayed while running");
+        n = tray_menu_items(TRAY_FOOT_PAUSE, L"14:30", it, TRAY_MENU_MAX);
+        CHECK(n == 7 && it[2].what == TRAY_IT_PAUSE, "a deadline without a pause shows no info line");
+
+        n = tray_menu_items(TRAY_FOOT_RESUME, L"", it, TRAY_MENU_MAX);
+        ok = n == 6;
+        for (int i = 0; ok && i < n; i++) ok = it[i].what == paused[i];
+        CHECK(ok && !wcscmp(it[2].label, L"Devam et"), "paused: Devam et, no 1 saat duraklat, no info line");
+
+        n = tray_menu_items(TRAY_FOOT_RESUME, L"14:30", it, TRAY_MENU_MAX);
+        ok = n == 7;
+        for (int i = 0; ok && i < n; i++) ok = it[i].what == timed[i];
+        CHECK(ok, "timed pause: the info line before Devam et");
+        CHECK(!wcscmp(it[2].label, L"Saat 14:30 olunca devam eder") && it[2].flags == TRAY_F_GRAYED,
+              "timed pause: grayed deadline line, no suffix glued to the time");
+
+        n = tray_menu_items(TRAY_FOOT_NONE, L"14:30", it, TRAY_MENU_MAX);
+        ok = n == 5;
+        for (int i = 0; ok && i < n; i++) ok = it[i].what == none[i];
+        CHECK(ok, "nothing runs (managed, driver error, conflict): no pause items");
+
+        n = tray_menu_items(TRAY_FOOT_PAUSE, NULL, it, 3);
+        CHECK(n == 3 && it[2].what == TRAY_IT_PAUSE, "never more than max items");
+        /* every menu: exactly one default item, first; Çıkış last after a separator; no two separators adjacent */
+        for (int f = TRAY_FOOT_NONE; f <= TRAY_FOOT_RESUME; f++)
+            for (int t = 0; t < 2; t++) {
+                int defaults = 0, adj = 0;
+                n = tray_menu_items(f, t ? L"09:05" : NULL, it, TRAY_MENU_MAX);
+                for (int i = 0; i < n; i++) {
+                    defaults += (it[i].flags & TRAY_F_DEFAULT) != 0;
+                    if (i > 0 && it[i].what == TRAY_IT_SEP && it[i - 1].what == TRAY_IT_SEP) adj++;
+                }
+                CHECK(defaults == 1 && it[0].what == TRAY_IT_OPEN && n >= 3 && it[n - 1].what == TRAY_IT_EXIT &&
+                      it[n - 2].what == TRAY_IT_SEP && !adj, "menu shape");
+            }
+    }
+
+    /* ---- L2: "Doğrulanamıyor" (the method runs, nothing verifies it) ---- */
+    {
+        wchar_t t[128];
+        tray_item_t it[TRAY_MENU_MAX];
+        int n;
+        CHECK(tray_icon_pick(TRAY_ICON_OK, 1) == TRAY_ICON_WARN, "unverified: the warn icon, not ok");
+        CHECK(tray_icon_pick(TRAY_ICON_OK, 0) == TRAY_ICON_OK, "verified: ok");
+        for (int b = TRAY_ICON_APP; b <= TRAY_ICON_WARN; b++)
+            if (b != TRAY_ICON_OK) CHECK(tray_icon_pick(b, 1) == b && tray_icon_pick(b, 0) == b, "other icons stay");
+        /* the tooltip carries home's headline for it, never "Koruma açık" */
+        tray_tooltip(L"Doğrulanamıyor", L"Ev Wi-Fi", NULL, t, 128);
+        CHECK(!wcscmp(t, L"TurkishDPI · Doğrulanamıyor · Ev Wi-Fi"), "unverified tooltip");
+        CHECK(!wcsstr(t, L"Koruma açık") && !wcsstr(t, L"aktif"), "unverified tooltip: no success words");
+        /* the menu: the method runs, so home's footer offers pause - the same
+         * items as active, none of them claims success */
+        n = tray_menu_items(TRAY_FOOT_PAUSE, NULL, it, TRAY_MENU_MAX);
+        CHECK(n == 7 && it[0].what == TRAY_IT_OPEN && it[2].what == TRAY_IT_PAUSE && it[3].what == TRAY_IT_PAUSE_1H &&
+              it[4].what == TRAY_IT_SITE && it[6].what == TRAY_IT_EXIT, "unverified menu: Aç, Duraklat, 1 saat, site, Çıkış");
+        for (int i = 0; i < n; i++)
+            CHECK(!wcsstr(it[i].label, L"Koruma") && !wcsstr(it[i].label, L"aktif"), "unverified menu: no success words");
+    }
+
+    /* ---- the tooltip ---- */
+    {
+        wchar_t t[128];
+        tray_tooltip(L"Koruma açık", L"Ev Wi-Fi", NULL, t, 128);
+        CHECK(!wcscmp(t, L"TurkishDPI · Koruma açık · Ev Wi-Fi"), "tooltip with the network");
+        tray_tooltip(L"İnternet yok", NULL, NULL, t, 128);
+        CHECK(!wcscmp(t, L"TurkishDPI · İnternet yok"), "tooltip without a network");
+        tray_tooltip(L"İnternet yok", L"", L"", t, 128);
+        CHECK(!wcscmp(t, L"TurkishDPI · İnternet yok"), "tooltip with empty parts");
+        tray_tooltip(L"Duraklatıldı", L"Ev Wi-Fi", L"14:30", t, 128);
+        CHECK(!wcscmp(t, L"TurkishDPI · Duraklatıldı · Saat 14:30 olunca devam eder"), "tooltip in a timed pause");
+        {
+            wchar_t net[300];
+            for (int i = 0; i < 299; i++) net[i] = L'a';
+            net[299] = 0;
+            tray_tooltip(L"Koruma açık", net, NULL, t, 128);
+            CHECK(wcslen(t) == 127 && t[126] == L'…' && !wcsncmp(t, L"TurkishDPI · Koruma açık · aaa", 30),
+                  "a long network name is cut with an ellipsis inside 127 characters");
+            tray_tooltip(L"Koruma açık", net, NULL, t, 20);
+            CHECK(wcslen(t) == 19, "a small buffer is never overrun");
+            /* a surrogate pair (an emoji in the network's name) at the cut:
+             * the prefix is 27 characters, so net[99] lands on t[126] */
+            for (int at = 96; at <= 101; at++) {
+                int lone = 0, n;
+                for (int i = 0; i < 299; i++) net[i] = L'a';
+                net[at] = (wchar_t)0xD83D;
+                net[at + 1] = (wchar_t)0xDE00;
+                tray_tooltip(L"Koruma açık", net, NULL, t, 128);
+                n = (int)wcslen(t);
+                for (int i = 0; i < n; i++) {
+                    int hi = t[i] >= 0xD800 && t[i] <= 0xDBFF, lo = t[i] >= 0xDC00 && t[i] <= 0xDFFF;
+                    if (hi && !(i + 1 < n && t[i + 1] >= 0xDC00 && t[i + 1] <= 0xDFFF)) lone = 1;
+                    if (lo && !(i > 0 && t[i - 1] >= 0xD800 && t[i - 1] <= 0xDBFF)) lone = 1;
+                }
+                if (lone || n < 126 || n > 127 || t[n - 1] != L'…') printf("  pair at net[%d]: %d characters\n", at, n);
+                CHECK(!lone && n >= 126 && n <= 127 && t[n - 1] == L'…',
+                      "a surrogate pair at the cut: never half of it, ends in an ellipsis");
+            }
+        }
+        tray_tooltip(L"Koruma açık", L"x", NULL, t, 1);
+        CHECK(t[0] == 0, "one character: empty");
+    }
+
     printf("%d checks, %d failed\n", g_n, g_fail);
     return g_fail ? 1 : 0;
 }

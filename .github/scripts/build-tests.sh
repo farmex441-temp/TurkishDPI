@@ -77,9 +77,11 @@ evline_test|tests/evline_test.c src/app/evline.c|-Isrc/app|-
 motion_test|tests/motion_test.c src/app/motion.c|-Isrc/app|-
 uihome_test|tests/uihome_test.c src/app/uihome.c|-Isrc/app|-
 uidetails_test|tests/uidetails_test.c src/app/uidetails.c src/app/uihome.c|-Isrc/app|-
+uisite_test|tests/uisite_test.c src/app/uisite.c src/app/uihome.c src/app/dnswire.c|-Isrc/app|-
 uisettings_test|tests/uisettings_test.c src/app/uisettings.c src/app/uidetails.c src/app/uihome.c|-Isrc/app|-
 m1_test|tests/m1_test.c src/app/dohm.c src/app/dnswire.c|-Isrc/app -Itests|-
 dohreq_test|tests/dohreq_test.c src/app/dohreq.c src/app/dohm.c src/app/probe.c src/app/dnswire.c src/app/sysdll.c src/app/diag.c src/app/netkind.c|-Isrc/app -Isrc/engine|-lws2_32 -ladvapi32
+reach_test|tests/reach_test.c src/app/reach.c|-Isrc/app|-
 "
 
 mkdir -p "$OUT"

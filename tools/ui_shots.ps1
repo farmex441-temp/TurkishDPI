@@ -24,6 +24,12 @@
 
     powershell -ExecutionPolicy Bypass -File tools\ui_shots.ps1 -Pages details -Scroll end -Scenarios details-many
 
+  -SiteScenarios: the Site kontrolü page (--page site) for each "site-*" scenario at
+  100 % (and at every scale in -Scales for those in -FullScaleScenarios), named
+  <scenario>-site[-hc-..][-unthemed]@<percent>.png; -SiteScenarios "" takes none:
+
+    powershell -ExecutionPolicy Bypass -File tools\ui_shots.ps1 -Scenarios "" -SiteScenarios site-step1,site-blocked -FullScaleScenarios site-blocked
+
   -ReportScenarios: for each, the "Tanı raporu" window alone ("--report --shot", a
   sample report_build text) at 100 %, named <scenario>-report[-hc-..][-unthemed]@100.png.
   -ReportScenarios "" takes none.
@@ -32,7 +38,7 @@ param(
     [string]$Exe = "build\x86_64\TurkishDPI.exe",
     [string]$Out = "docs\design\screenshots\after",
     [double[]]$Scales = @(1, 1.25, 1.5, 2),
-    [string[]]$Scenarios = @("active", "active-long", "active-new-method", "active-learned", "partial",
+    [string[]]$Scenarios = @("active", "active-long", "active-new-method", "active-learned", "active-unverified", "partial",
                              "scanning", "scanning-indeterminate", "scanning-long", "starting",
                              "restarting", "site-search",
                              "first-run", "first-run-later", "first-run-done", "first-run-offered", "standby",
@@ -52,10 +58,14 @@ param(
                              "settings-upd-current", "settings-upd-checking", "settings-upd-downloading",
                              "settings-upd-offer", "settings-upd-staged", "settings-upd-failed", "settings-upd-checkfail",
                              "mysites-0", "mysites-1", "mysites-5", "mysites-removing", "mysites-untried",
-                             "mysites-max", "uninstall"),
+                             "mysites-max", "uninstall", "uninstall-armed"),
     [string[]]$Pages = @("home"),
     [string[]]$FullScaleScenarios = @("active", "active-long"),
     [string[]]$ReportScenarios = @("active"),
+    [string[]]$SiteScenarios = @("site-empty", "site-checking", "site-step1", "site-step9", "site-ok", "site-fixed",
+                                 "site-full", "site-blocked", "site-noaddr", "site-notfound", "site-cert",
+                                 "site-held", "site-longname", "site-longname-busy", "site-invalid",
+                                 "site-empty-error", "site-paused"),
     [string]$Scroll = "",
     [ValidateSet("", "black", "white", "system")][string]$HighContrast = "",
     [switch]$Unthemed
@@ -66,6 +76,7 @@ $Scenarios = @($Scenarios | ForEach-Object { $_ -split "," } | Where-Object { $_
 $Pages = @($Pages | ForEach-Object { $_ -split "," } | Where-Object { $_ })
 $FullScaleScenarios = @($FullScaleScenarios | ForEach-Object { $_ -split "," } | Where-Object { $_ })
 $ReportScenarios = @($ReportScenarios | ForEach-Object { $_ -split "," } | Where-Object { $_ })
+$SiteScenarios = @($SiteScenarios | ForEach-Object { $_ -split "," } | Where-Object { $_ })
 $Scales = @($Scales | ForEach-Object { "$_" -split "," } | Where-Object { $_ } |
             ForEach-Object { [double]::Parse($_, [Globalization.CultureInfo]::InvariantCulture) })
 $root = Split-Path -Parent $PSScriptRoot
@@ -76,26 +87,28 @@ New-Item -ItemType Directory -Force $tmp | Out-Null
 $env:__COMPAT_LAYER = "RunAsInvoker"   # preview needs no elevation
 $failed = 0
 try {
-    foreach ($s in $Scenarios) {
-        foreach ($p in $Pages) {
-            $sc = if ($FullScaleScenarios -contains $s) { $Scales } else { @(1) }
-            foreach ($k in $sc) {
-                $pct = [int][math]::Round($k * 100)
-                $hcTag = $(if ($HighContrast) { "-hc-$HighContrast" } else { "" }) + $(if ($Unthemed) { "-unthemed" } else { "" }) +
-                         $(if ($Scroll) { "-scroll-$Scroll" } else { "" })
-                $name = if ($p -eq "home" -or $p -eq "status") { "$s$hcTag@$pct" } else { "$s-$p$hcTag@$pct" }
-                $bmp = Join-Path $tmp "$name.bmp"
-                $kArg = $k.ToString([Globalization.CultureInfo]::InvariantCulture)
-                $a = @("--ui-preview", $s, "--scale", $kArg, "--page", $p, "--shot", "`"$bmp`"")
-                if ($HighContrast) { $a += @("--hc", $HighContrast) }
-                if ($Unthemed) { $a += "--sim-unthemed" }
-                if ($Scroll) { $a += @("--scroll", $Scroll) }
-                $proc = Start-Process -FilePath $Exe -Wait -PassThru -NoNewWindow -ArgumentList $a
-                if ($proc.ExitCode -ne 0) { Write-Warning "$name exit $($proc.ExitCode)"; $failed++; continue }
-                & python -I tools\bmp_to_png.py $bmp (Join-Path $Out "$name.png")
-                if ($LASTEXITCODE -ne 0) { Write-Warning "$name convert failed"; $failed++ }
-                else { Write-Host "ok  $name" }
-            }
+    $jobs = @()
+    foreach ($s in $Scenarios) { foreach ($p in $Pages) { $jobs += ,@($s, $p) } }
+    foreach ($s in $SiteScenarios) { $jobs += ,@($s, "site") }
+    foreach ($j in $jobs) {
+        $s = $j[0]; $p = $j[1]
+        $sc = if ($FullScaleScenarios -contains $s) { $Scales } else { @(1) }
+        foreach ($k in $sc) {
+            $pct = [int][math]::Round($k * 100)
+            $hcTag = $(if ($HighContrast) { "-hc-$HighContrast" } else { "" }) + $(if ($Unthemed) { "-unthemed" } else { "" }) +
+                     $(if ($Scroll) { "-scroll-$Scroll" } else { "" })
+            $name = if ($p -eq "home" -or $p -eq "status") { "$s$hcTag@$pct" } else { "$s-$p$hcTag@$pct" }
+            $bmp = Join-Path $tmp "$name.bmp"
+            $kArg = $k.ToString([Globalization.CultureInfo]::InvariantCulture)
+            $a = @("--ui-preview", $s, "--scale", $kArg, "--page", $p, "--shot", "`"$bmp`"")
+            if ($HighContrast) { $a += @("--hc", $HighContrast) }
+            if ($Unthemed) { $a += "--sim-unthemed" }
+            if ($Scroll) { $a += @("--scroll", $Scroll) }
+            $proc = Start-Process -FilePath $Exe -Wait -PassThru -NoNewWindow -ArgumentList $a
+            if ($proc.ExitCode -ne 0) { Write-Warning "$name exit $($proc.ExitCode)"; $failed++; continue }
+            & python -I tools\bmp_to_png.py $bmp (Join-Path $Out "$name.png")
+            if ($LASTEXITCODE -ne 0) { Write-Warning "$name convert failed"; $failed++ }
+            else { Write-Host "ok  $name" }
         }
     }
     # the diagnostic report window (--report with --shot captures only that window)

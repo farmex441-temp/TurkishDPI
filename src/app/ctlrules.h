@@ -146,6 +146,66 @@ int ctl_scan_stop_known(int known_before, int learned_before, int extra, long sc
 int ctl_new_method(int from_scan, int broke, int prev, int p, int same_net);
 int ctl_first_run(int latched, int same_net, int learned);
 
+/* ---------- "the provider changed its method" (3.0.0, plan 2.5 item 4) ---------- */
+/*
+ * In ONE scan (a scan sequence started because the running method stopped
+ * working):
+ *   broke      the scan was started because the method that ran stopped
+ *              working (app.c why_broke: watchdog, stale partial mode);
+ *   same_net   it runs on the network where that method ran;
+ *   prev       that method (-1 none ran);
+ *   failed     the built-in targets (bit i = target i) that COUNT
+ *              (reach_counts) and did not open in prev's own trial of this
+ *              scan: it "fails again" (0 = prev was not tried in this scan,
+ *              or it opened every counting target);
+ *   other      another method (-1 none yet) whose trial of this scan opened
+ *              every counting target; other_open: the targets it opened;
+ *   diag       ctl_diag_name_based of the failed targets, diagnosed while
+ *              prev's engine ran: 1 every one is a name-based block, 0 not,
+ *              -1 unknown (not run, cancelled, inconclusive).
+ * 1 = reduce prev's record on this network to ~4 effective results
+ * (learn_reduce), nothing else. Every condition is needed: a plain site
+ * outage fails with every method (no other opens the failed targets), an
+ * IP block / dead server / missing name is not name-based, and without a
+ * diagnosis nothing changes (exactly the behaviour before 3.0.0).
+ */
+int ctl_method_changed(int broke, int same_net, int prev, int other, unsigned failed, unsigned other_open,
+                       int diag);
+/* The diagnosis of one failed target, as app.c's method_diag gathers it
+ * (one diagnosis, at most CTL_DIAG_DEADLINE_MS in total, prev's engine on). */
+#define CTL_DIAG_DEADLINE_MS  4500
+#define CTL_DIAG_GAP_MS       2000  /* two timed-out attempts this far apart (as really started) */
+#define CTL_DIAG_GAP_SLACK_MS 100   /* ...less this much: thread start-up and timer granularity */
+typedef struct {
+    int verdict;      /* diag_t of diag_classify, -1 = not available (timed out, cancelled) */
+    int forged;       /* the network's resolver gave a bogus / block-page address (sys_bogus > 0) */
+    int https_fail;   /* diag_https_t of the first HTTPS attempt */
+    int timeouts;     /* HTTPS attempts of the target that ended in DIAG_HTTPS_TIMEOUT (0..2) */
+    int gap_ms;       /* between the real starts of the two attempts (QueryPerformanceCounter) */
+    int ctl_tls;      /* the control site completed TLS (an HTTPS answer) in the same diagnosis */
+} ctl_diag_t;
+/* Is ONE target's failure a name-based block? 1 yes, 0 no, -1 unknown:
+ *   verdict < 0                       -> -1
+ *   DIAG_DNS_POISON                   -> 1 only with a forged answer (a resolver
+ *                                        that merely failed is not poisoning)
+ *   DIAG_TLS_BLOCK + DIAG_HTTPS_RESET -> 1 (an injected reset)
+ *   DIAG_TLS_BLOCK + DIAG_HTTPS_TIMEOUT -> 1 only when the control site
+ *                                        completed TLS in the same diagnosis and
+ *                                        the target timed out in two attempts at
+ *                                        least CTL_DIAG_GAP_MS - CTL_DIAG_GAP_SLACK_MS
+ *                                        apart (one slow or recovering server is
+ *                                        not a block)
+ *   anything else (OTHER, CONNECT, NAME, CERT, IP_BLOCK, NO_DNS, OK) -> 0 */
+int ctl_diag_one(const ctl_diag_t *d);
+/* All n failed targets: 0 when any is 0, else -1 when any is -1 (or n <= 0),
+ * else 1. */
+int ctl_diag_name_based(const ctl_diag_t *v, int n);
+/* Bit i set for each of the first n (<= 32) targets with counted[i] != 0
+ * and opened[i] == 0. */
+unsigned ctl_fail_mask(const int *opened, const int *counted, int n);
+/* Bit i set for each of the first n (<= 32) targets with opened[i] != 0. */
+unsigned ctl_open_mask(const int *opened, int n);
+
 /* ---------- engine crash ---------- */
 /*
  * fails: crashes close together, this one included. Automatic mode: up to 3

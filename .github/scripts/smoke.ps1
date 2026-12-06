@@ -166,6 +166,9 @@ foreach ($w in 'x64', 'x86') {
     $jobs.Add([pscustomobject]@{ Scenario = 'notices-several'; Page = 'settings'; Report = $false })
     $jobs.Add([pscustomobject]@{ Scenario = 'active'; Page = 'site'; Report = $false })
     $jobs.Add([pscustomobject]@{ Scenario = 'active-long'; Page = 'site'; Report = $false })       # a long result
+    $jobs.Add([pscustomobject]@{ Scenario = 'site-step1'; Page = 'site'; Report = $false })        # U3e: searching card, bar, "Iptal"
+    $jobs.Add([pscustomobject]@{ Scenario = 'site-blocked'; Page = 'site'; Report = $false })      # U3e: blocked card + next hint
+    $jobs.Add([pscustomobject]@{ Scenario = 'site-invalid'; Page = 'site'; Report = $false })      # U3e: the field's error line
     $jobs.Add([pscustomobject]@{ Scenario = 'active'; Page = 'settings'; Report = $false })
     $jobs.Add([pscustomobject]@{ Scenario = 'updated'; Page = 'settings'; Report = $false })          # four switches + the update line
     $jobs.Add([pscustomobject]@{ Scenario = 'autoupdate-off'; Page = 'settings'; Report = $false })
@@ -261,10 +264,11 @@ foreach ($w in 'x64', 'x86') {
                      @('mysites-5', 'P4,TAB,ENTER,ENTER,ENTER,WAIT1500',
                        @('^WAIT1500 .* rows=4 ', 'ignored=2'), @()),
                      @('mysites-5', 'P2,CLICK220,CLICK412,WAIT800,CLICK412',
-                       @('click: BLOCKED id=412 \(not armed yet\)', 'click: ran id=412'), @()),
+                       @('click: BLOCKED id=412 \(not armed yet\)', 'click: ran id=412',
+                         '^CLICK412 .*un_ok_look=disabled', '^WAIT800 .*un_ok_look=armed'), @()),
                      @('mysites-5', 'P4,BKSP,RBKSP', @('^RBKSP +page=2 '), @('^RBKSP +page=0 ')),
                      @('settings-upd-current', 'P2,FOCUS401,ENTER,ENTER',
-                       @('^ENTER .*focus id=401 .*bekleniyor.* ver_stale=1'), @('^ENTER +page=0 ')))) {
+                       @('^ENTER .*focus id=401 .*, bekleyin.* ver_stale=1'), @('^ENTER +page=0 ')))) {
         $out = Join-Path $shotDir ("keys-u3d-" + ($k[1] -replace '[^A-Z0-9]', '') + ".txt")
         $code = Invoke-Timed $exe "--ui-preview $($k[0]) --sim-keys $($k[1]) `"$out`"" 60 $null
         if ($code -ne 0 -or -not (Test-Path $out)) { Fail "${w}: --sim-keys $($k[1]) exit code $code"; continue }
@@ -274,6 +278,54 @@ foreach ($w in 'x64', 'x86') {
         foreach ($m in $k[3]) { if ($lines -match $m) { $bad++; Write-Host "unexpected: $m" } }
         if ($bad) { Fail "${w}: --sim-keys $($k[1]): not as V3-SPEC sections 4 and 7 say"; $lines | Write-Host }
         else { Write-Host "ok  $w sim-keys $($k[1])" }
+    }
+
+    # Site kontrolu (U3e, V3-SPEC 5 and 7): Esc cancels a running check, a
+    # second Esc goes back; a blocked / certificate result selects an untouched
+    # field and leaves a field being typed in alone; a refused name keeps the
+    # focus in the field with its error line; Backspace in the field never
+    # leaves the page; a busy "Kontrol et" keeps the focus and Enter on it
+    # stays on the page; "Iptal" hands its focus to the field; Sitelerim's
+    # "Site ekle..." opens the page with the field focused and back returns.
+    # Per case: scenario, page argument, keys, lines that must appear, lines
+    # that must not.
+    foreach ($k in @(@('site-empty', ' --page site', 'T=discord.com,ENTER,ESC,ESC',
+                       @('^ENTER .*busy=1 .*checkbtn=inert', '^ESC +page=3 .*card=none busy=0', '^ESC +page=0 '), @()),
+                     @('site-empty', ' --page site', 'T=discord.com,ENTER,WAIT,TAB,ENDB',
+                       @('^ENDB .*focus id=100 .*sel=0-11 '), @()),
+                     @('site-empty', ' --page site', 'T=discord.com,ENTER,WAIT,T=rob,ENDC',
+                       @("^ENDC .*field='rob' sel=0-0 "), @()),
+                     @('site-empty', ' --page site', 'T=discord,ENTER',
+                       @("^ENTER .*focus id=100 .*card=none .*err='Bu bir site adresi"), @()),
+                     @('site-empty', ' --page site', 'T=ab,BKSP,RBKSP', @('^RBKSP +page=3 focus id=100 '), @('^R?BKSP +page=0 ')),
+                     @('site-empty', ' --page site', 'T=discord.com,TAB,ENTER,ENTER',
+                       @('^ENTER +page=3 focus id=222 .*checkbtn=inert'), @('^ENTER +page=0 ')),
+                     @('site-step1', ' --page site', 'CLICK231', @('^CLICK231 +page=3 focus id=100 .*card=none'), @()),
+                     @('mysites-5', '', 'P4,CLICK410,ESC',
+                       @('^CLICK410 +page=3 focus id=100 ', '^ESC +page=4 '), @()))) {
+        $out = Join-Path $shotDir ("keys-u3e-" + ($k[2] -replace '[^A-Z0-9]', '') + ".txt")
+        $code = Invoke-Timed $exe "--ui-preview $($k[0])$($k[1]) --sim-keys $($k[2]) `"$out`"" 60 $null
+        if ($code -ne 0 -or -not (Test-Path $out)) { Fail "${w}: --sim-keys $($k[2]) exit code $code"; continue }
+        $lines = @(Get-Content $out -Encoding UTF8)
+        $bad = 0
+        foreach ($m in $k[3]) { if (-not ($lines -match $m)) { $bad++; Write-Host "missing: $m" } }
+        foreach ($m in $k[4]) { if ($lines -match $m) { $bad++; Write-Host "unexpected: $m" } }
+        if ($bad) { Fail "${w}: --sim-keys $($k[2]): not as V3-SPEC sections 5 and 7 say"; $lines | Write-Host }
+        else { Write-Host "ok  $w sim-keys $($k[2])" }
+    }
+    # the tray menu (U3e): its items for a running and a timed-pause state
+    foreach ($t in @(@('active', @('Duraklat +id=1008', '1 saat duraklat +id=1015', 'id=1007 +default', 'id=1016')),
+                     @('paused-1h', @('olunca devam eder id=0 +grayed', 'Devam et +id=1008', 'resume item: Devam et')),
+                     # L2: nothing verifies the method - home's headline in the tooltip (ASCII pattern: this file has no BOM)
+                     @('active-unverified', @('^tooltip: TurkishDPI . Do.rulanam.yor . ', 'Duraklat +id=1008')))) {
+        $out = Join-Path $shotDir "tray-$($t[0]).txt"
+        $code = Invoke-Timed $exe "--ui-preview $($t[0]) --sim-tray `"$out`"" 60 $null
+        if ($code -ne 0 -or -not (Test-Path $out)) { Fail "${w}: --sim-tray $($t[0]) exit code $code"; continue }
+        $lines = @(Get-Content $out -Encoding UTF8)
+        $bad = 0
+        foreach ($m in $t[1]) { if (-not ($lines -match $m)) { $bad++; Write-Host "missing: $m" } }
+        if ($bad) { Fail "${w}: --sim-tray $($t[0]): menu not as V3-SPEC section 10 says"; $lines | Write-Host }
+        else { Write-Host "ok  $w sim-tray $($t[0])" }
     }
     Write-Host '::endgroup::'
 }

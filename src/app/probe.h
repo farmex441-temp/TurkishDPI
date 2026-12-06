@@ -3,6 +3,7 @@
 #include <windows.h>
 #include "diag.h"
 #include "netkind.h"
+struct reach_facts;   /* reach.h (not included here: ui.c has a reach_t of its own) */
 
 #define PROBE_MAX_HOSTS 8
 
@@ -107,6 +108,35 @@ int  probe_tcp_connect_ms(unsigned long ip, unsigned short port, DWORD timeout_m
 int  probe_collect_facts(const wchar_t *host, const char *clean_v4, unsigned short clean_port,
                          const char (*block_ips)[16], int nblock, DWORD timeout_ms,
                          diag_facts_t *out);
+/* 3.0.0: the reachability test of up to PROBE_MAX_HOSTS built-in targets
+ * (reach.h: the caller has STOPPED the engine and checked the 60 s rule).
+ * Per target, all targets and the control name in parallel: the network's
+ * resolver (system, cache bypassed, at most 3 s) and the clean one (2 x 1.5 s)
+ * at once, then a TCP connection to port 443 of EVERY distinct real address
+ * either gave (block_ips and bogus addresses left out, at most 16, all at
+ * once, 3 s; no TLS, no data); the control name: the clean resolver, then
+ * TCP to up to 4 of its addresses (ctl_clean / ctl_tcp of every target).
+ * Bounded by budget_ms from its own start: then it sets stop (the caller's
+ * manual-reset event, watched like the cancel signal by every wait of the
+ * test) and joins its jobs; stop NULL: no budget (every job runs to its own
+ * deadlines, about 5.5 s). Returns 0 - out[i].finished tells which targets'
+ * tests ran to their end (the others are zeroed and must not be used) -,
+ * PROBE_REACH_NOT_RUN (no usable clean DNS server or control name: nothing
+ * was sent, out zeroed) or PROBE_CANCELLED (a command or exit: out zeroed).
+ * Names that are not ASCII are not asked (complete = 0). */
+#define PROBE_REACH_NOT_RUN (-2)
+int  probe_reach_many(const wchar_t *const *hosts, int n, const char *clean_v4, unsigned short clean_port,
+                      const char (*block_ips)[16], int nblock, const wchar_t *control, HANDLE stop,
+                      DWORD budget_ms, struct reach_facts *out);
+/* probe_dns_ms, plus nx: 1 when the server's own answer said the name does not
+ * exist (NXDOMAIN) or has no A record (NODATA); 0 for an answer with
+ * addresses, a time-out, a lost packet or another error code (SERVFAIL,
+ * REFUSED, ...). */
+int  probe_dns_ms_nx(const char *server_v4, unsigned short port, const char *name, DWORD timeout_ms,
+                     unsigned long *addrs, int *naddrs, int *nx);
+/* One HTTPS request (probe_https's retry rule) that keeps how it failed:
+ * 1 opened, 0 failed (*fail: diag_https_t), PROBE_CANCELLED. */
+int  probe_https_class(const wchar_t *host, DWORD timeout_ms, int *fail);
 
 /*
  * ---- What kind of network is this? (netkind.h classifies the facts) ----
