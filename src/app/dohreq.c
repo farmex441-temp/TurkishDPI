@@ -33,7 +33,7 @@ const dohreq_ep_t DOHREQ_EP[2] = {
 
 /* our own failure codes inside ctx->err (application range, never WinHTTP's) */
 #define DOHREQ_ERR_NAME  0x20000201ul
-#define DOHREQ_ERR_TRUST 0x20000202ul
+#define DOHREQ_ERR_LOCAL 0x20000202ul   /* no certificate could be read */
 
 #define RD_MAX (DOHM_BODY_CAP + 1)
 
@@ -44,7 +44,9 @@ typedef struct {
     volatile LONG err;
     volatile LONG secflags;
     volatile LONG rd_done, rd_len;
-    LONGLONG connecting, sending;
+    /* QPC stamps: written by a callback thread, read by the worker; 64-bit,
+     * so only through interlocked calls (a plain access can tear on x86) */
+    volatile LONGLONG connecting, sending;
     HINTERNET volatile req;        /* the request handle until someone takes it to close it */
     const char *cert_name;         /* the check in SENDING_REQUEST; NULL = none */
     volatile LONG reached_send, cert_read, name_ok, aborted;
@@ -52,9 +54,23 @@ typedef struct {
 } dctx_t;
 
 static volatile LONG g_live;
+static volatile LONG g_fail_secflags;   /* tests: the security-flags option fails */
 
 long dohreq_test_live(void) {
     return (long)g_live;
+}
+
+void dohreq_test_fail_secflags(int on) {
+    InterlockedExchange(&g_fail_secflags, on ? 1 : 0);
+}
+
+static LONGLONG stamp_get(volatile LONGLONG *p) {
+    return InterlockedCompareExchange64(p, 0, 0);
+}
+
+/* the first stamp wins */
+static void stamp_once(volatile LONGLONG *p, LONGLONG v) {
+    InterlockedCompareExchange64(p, v, 0);
 }
 
 static LONGLONG qpc_now(void) {
@@ -136,17 +152,17 @@ static void CALLBACK status_cb(HINTERNET h, DWORD_PTR ctx, DWORD status, LPVOID 
     if (!c) return;
     switch (status) {
     case WINHTTP_CALLBACK_STATUS_CONNECTING_TO_SERVER:
-        if (!c->connecting) c->connecting = qpc_now();
+        stamp_once(&c->connecting, qpc_now());
         break;
     case WINHTTP_CALLBACK_STATUS_SENDING_REQUEST:
-        if (!c->sending) c->sending = qpc_now();
+        stamp_once(&c->sending, qpc_now());
         InterlockedExchange(&c->reached_send, 1);
         if (c->cert_name && !cert_check(h, c)) {
             /* Not the DoH host (or no certificate): the query must not leave.
              * Report first, then close: after the close WinHTTP may drop its
              * reference at once, and the worker may already have dropped its
              * own - nothing touches c after WinHttpCloseHandle. */
-            InterlockedExchange(&c->err, (LONG)(c->cert_read ? DOHREQ_ERR_NAME : DOHREQ_ERR_TRUST));
+            InterlockedExchange(&c->err, (LONG)(c->cert_read ? DOHREQ_ERR_NAME : DOHREQ_ERR_LOCAL));
             InterlockedExchange(&c->aborted, 1);
             InterlockedExchange(&c->state, -1);
             {
@@ -222,7 +238,7 @@ static int wait_read(dctx_t *c, LONGLONG deadline, unsigned long *err) {
 
 static dohm_why_t why_of_err(unsigned long err, unsigned long secflags) {
     if (err == DOHREQ_ERR_NAME) return DOHM_NAME;
-    if (err == DOHREQ_ERR_TRUST) return DOHM_TRUST;
+    if (err == DOHREQ_ERR_LOCAL) return DOHM_LOCAL;
     return dohm_map_error(err, secflags);
 }
 
@@ -246,11 +262,11 @@ static void post_until(const dohreq_ep_t *ep, LONGLONG deadline, dohreq_result_t
     if (ep->secure && !ep->cert_name) { out->why = DOHM_TRUST; return; }   /* never HTTPS without the name check */
     if (probe_cancelled()) { out->why = DOHM_CANCEL; return; }
     if (left == 0) return;
-    if (!sysdll_init()) { out->why = DOHM_CONNECT; return; }
+    if (!sysdll_init()) { out->why = DOHM_LOCAL; return; }        /* winhttp.dll not loadable */
     qlen = dnsw_build_query(q, sizeof(q), DOHM_QNAME, 0);   /* id 0 (RFC 8484), A, RD, no EDNS */
     if (qlen <= 0) { out->why = DOHM_MALFORMED; return; }
     ctx = ctx_new();
-    if (!ctx) { out->why = DOHM_CONNECT; return; }
+    if (!ctx) { out->why = DOHM_LOCAL; return; }                  /* out of memory */
     ctx->cert_name = ep->cert_name;
 
     /* the probes' generic agent: nothing names TurkishDPI */
@@ -274,6 +290,9 @@ static void post_until(const dohreq_ep_t *ep, LONGLONG deadline, dohreq_result_t
     r = WinHttpOpenRequest(cn, L"POST", L"/dns-query", NULL, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES,
                            (ep->secure ? WINHTTP_FLAG_SECURE : 0) | WINHTTP_FLAG_REFRESH);
     if (!r) { err = GetLastError(); goto out; }
+    /* in ctx->req at once, so every failure below closes it at out (the
+     * callback can only take it once the request was sent) */
+    InterlockedExchangePointer((PVOID volatile *)&ctx->req, r);
     {
         DWORD_PTR cv = (DWORD_PTR)ctx;
         InterlockedIncrement(&ctx->refs);          /* WinHTTP's, until HANDLE_CLOSING */
@@ -295,13 +314,12 @@ static void post_until(const dohreq_ep_t *ep, LONGLONG deadline, dohreq_result_t
         /* the host is an IP literal: WinHTTP's own name check cannot pass;
          * the name is checked in SENDING_REQUEST instead. Nothing else. */
         DWORD sec = SECURITY_FLAG_IGNORE_CERT_CN_INVALID;
-        if (!WinHttpSetOption(r, WINHTTP_OPTION_SECURITY_FLAGS, &sec, sizeof(sec))) {
-            err = GetLastError();
+        if (g_fail_secflags || !WinHttpSetOption(r, WINHTTP_OPTION_SECURITY_FLAGS, &sec, sizeof(sec))) {
+            err = g_fail_secflags ? ERROR_INVALID_PARAMETER : GetLastError();
             goto out;
         }
     }
-    /* from here on the callback may close r: it lives in ctx->req */
-    InterlockedExchangePointer((PVOID volatile *)&ctx->req, r);
+    /* from here on the callback may close r (it lives in ctx->req) */
     if (!WinHttpSendRequest(r, HDRS, (DWORD)-1L, q, (DWORD)qlen, (DWORD)qlen, (DWORD_PTR)ctx)) {
         err = ctx->aborted ? (unsigned long)ctx->err : GetLastError();
         goto out;
@@ -364,7 +382,10 @@ out:
     out->cert_read = (int)ctx->cert_read;
     out->name_ok = (int)ctx->name_ok;
     out->aborted = ctx->aborted != 0;
-    if (ctx->connecting && ctx->sending) out->tls_ms = (int)((ctx->sending - ctx->connecting) * 1000 / qpc_freq());
+    {
+        LONGLONG c0 = stamp_get(&ctx->connecting), s0 = stamp_get(&ctx->sending);
+        if (c0 && s0) out->tls_ms = (int)((s0 - c0) * 1000 / qpc_freq());
+    }
     out->total_ms = (int)((qpc_now() - t0) * 1000 / qpc_freq());
     if (res == PROBE_CANCELLED) {
         out->why = DOHM_CANCEL;

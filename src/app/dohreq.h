@@ -13,7 +13,7 @@
  * server certificate (WINHTTP_OPTION_SERVER_CERT_CONTEXT) must name the DoH
  * host (dohm_cert_name_ok), otherwise the request handle is closed right
  * there, before the query is sent (why = name; no readable certificate:
- * trust). The body is read up to DOHM_BODY_CAP + 1 bytes.
+ * local - Windows 7/8.1 may not hand it over, D1 5.4). The body is read up to DOHM_BODY_CAP + 1 bytes.
  *
  * Bounds: one total deadline for everything (no blocking WinHTTP call: the
  * handles are asynchronous and closed at the deadline), and the probes'
@@ -57,7 +57,7 @@ typedef struct {
 } dohreq_result_t;
 
 /* One POST of the fixed query to ep, until total_ms. *out is always filled.
- * Needs sysdll_init. */
+ * Calls sysdll_init itself (not loadable: why = local). */
 void dohreq_post(const dohreq_ep_t *ep, DWORD total_ms, dohreq_result_t *out);
 
 /* n (<= 2) endpoints in parallel under ONE deadline of total_ms. Returns 0,
@@ -68,5 +68,9 @@ int dohreq_measure(const dohreq_ep_t *ep, int n, DWORD total_ms, dohreq_result_t
 /* Tests only: request contexts still allocated (freed after WinHTTP's last
  * callback, HANDLE_CLOSING). */
 long dohreq_test_live(void);
+
+/* Tests only: 1 makes setting the security flags of an HTTPS request fail
+ * (after the request handle and its context exist), 0 back to normal. */
+void dohreq_test_fail_secflags(int on);
 
 #endif

@@ -139,6 +139,7 @@ int g_watchdog_min = 10;
 int g_dns_hybrid = 1;          /* DnsHybrid in the ini */
 char g_block_ips[8][16];       /* block-page answers learned on this network */
 int g_n_block_ips = 0;
+static wchar_t g_block_ips_net[64];   /* the network g_block_ips were loaded for */
 static wchar_t g_rival_notified[48];
 
 /*
@@ -552,18 +553,20 @@ static int pick_dns(void) {
     return 0;
 }
 
-/* M1 (m1.h): after every completed pick_dns round. Its result changes
- * nothing here: the scan goes on exactly as without it. */
-static int route_up(void);
+/* M1 (m1.h): after every completed pick_dns round, udp_clean_ok only (no
+ * traffic of its own); the DoH contact is left pending for this network and
+ * made by dohm_deferred once the scan has ended. The self-test does neither
+ * the contact nor any M1 write to the ini. */
+static int g_dohm_due;                 /* controller thread: a DoH contact is pending */
+static wchar_t g_dohm_net[64];         /* ... for this network                        */
+
 static void m1_note(int best) {
-    m1_in_t m;
-    m.best = best;
-    m.gate_ok = m1_allowed(&g_gate);
-    m.parental = m1_parental(g_nk_last.valid, g_nk_last.kind, &g_nk_last.f);
-    m.route = route_up();
-    m.learn = ((unsigned)g_gate_allowed & NK_ALLOW_LEARN) != 0;
-    m.net = smart_network_id();
-    (void)m1_after_pick_dns(&m);
+    int learn = ((unsigned)g_gate_allowed & NK_ALLOW_LEARN) != 0;
+    m1_note_udp(smart_network_id(), best, learn && !g_selftest);
+    if (g_selftest) return;
+    wcsncpy(g_dohm_net, smart_network_id(), 63);
+    g_dohm_net[63] = 0;
+    g_dohm_due = 1;
 }
 
 /* Learns which addresses this network's resolver answers blocked names with
@@ -640,6 +643,8 @@ static void load_block_ips(void) {
     wchar_t sec[80], key[8], val[32];
     swprintf(sec, 80, L"net_%ls", smart_network_id());
     g_n_block_ips = 0;
+    wcsncpy(g_block_ips_net, smart_network_id(), 63);
+    g_block_ips_net[63] = 0;
     for (int i = 0; i < 8; i++) {
         char a[16];
         struct in_addr tmp;
@@ -3184,6 +3189,37 @@ static int network_change_pending(void) {
     return 0;
 }
 
+/* M1's DoH contact (m1_doh_contact), pending since a pick_dns round. Runs
+ * from the controller loop only: never inside a scan, so it cannot delay the
+ * first preset trial, and only while the chosen preset's engine runs (the
+ * requests go out the way the user's own traffic does). Without an engine
+ * (standby, error, paused) it stays pending; a later scan on another network
+ * replaces it. */
+static int dohm_same_net(const wchar_t *net) {
+    return wcscmp(smart_network_id(), net) == 0 && !network_change_pending();
+}
+
+static void dohm_deferred(void) {
+    m1_in_t m;
+    if (!g_dohm_due) return;
+    if (wcscmp(smart_network_id(), g_dohm_net) != 0) {
+        g_dohm_due = 0;
+        log_line("dohm: not measured (network changed since the scan)");
+        return;
+    }
+    if (g_paused || g_running_preset < 0 || !engine_alive()) return;   /* stays pending */
+    g_dohm_due = 0;
+    memset(&m, 0, sizeof(m));
+    m.net = g_dohm_net;
+    m.gate_ok = m1_allowed(&g_gate);
+    m.parental = m1_parental(g_nk_last.valid, g_nk_last.kind, &g_nk_last.f);
+    m.route = route_up();
+    m.learn = ((unsigned)g_gate_allowed & NK_ALLOW_LEARN) != 0;
+    m.engine = 1;
+    m.same_net = dohm_same_net;
+    if (m1_doh_contact(&m) == M1_CANCEL) g_dohm_due = 1;   /* a command came: a later pass */
+}
+
 static void deferred_run(void) {
     if (g_deferred & DEF_AUTOSTART) {
         /* sys_install_copy + schtasks can take seconds: never started once
@@ -3740,10 +3776,14 @@ static void report_fill(report_in_t *in) {
 
     in->dns_hybrid = g_dns_hybrid != 0;
     in->dns_resolver = g_dns >= 0 && g_dns < DNS_SERVER_COUNT ? g_dns + 1 : 0;
-    in->dns_block_count = g_n_block_ips;
     /* M1: the system resolver's forgery is known from the learned block
-     * pages (discord.com, M1's name, is one of the learning's canaries) */
-    if (g_n_block_ips > 0) in->dns_forged = REPORT_TRI_YES;
+     * pages (discord.com, M1's name, is one of the learning's canaries) -
+     * only those loaded for this network: after a network change they are
+     * the previous network's until the next scan loads them again */
+    if (wcscmp(g_block_ips_net, smart_network_id()) == 0) {
+        in->dns_block_count = g_n_block_ips;
+        if (g_n_block_ips > 0) in->dns_forged = REPORT_TRI_YES;
+    }
     m1_report(smart_network_id(), &in->udp_clean_ok, &in->doh_ok);
 
     {
@@ -3924,6 +3964,16 @@ static DWORD WINAPI controller(LPVOID unused) {
             set_activity("deferred work");
             deferred_run();
             if (g_quitting) return 0;
+        }
+        /* M1's DoH contact: after the other deferred work, on the same terms */
+        if (g_dohm_due && !g_deferred && !g_conflict_wait && !cmd_pending() && !network_change_pending() &&
+            !g_paused && g_running_preset >= 0 && engine_alive()) {
+            cancel_reset_if_idle();
+            set_activity("dns check");
+            dohm_deferred();
+            if (g_quitting) return 0;
+        } else if (g_dohm_due && wcscmp(smart_network_id(), g_dohm_net) != 0) {
+            dohm_deferred();                   /* drops it: no traffic */
         }
         set_activity(NULL);
         /* The invariant: "Bu ağda kapalı" is shown only while the gate holds

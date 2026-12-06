@@ -20,7 +20,8 @@
 static SRWLOCK g_m1_lock = SRWLOCK_INIT;
 static struct {
     wchar_t net[64];
-    int udp, doh;              /* tri-states; doh 0 = not measured this session */
+    int udp, doh;              /* tri-states */
+    int doh_set;               /* doh was measured this session (it may be 0) */
 } g_m1;
 
 static unsigned long long now_s(void) {
@@ -51,32 +52,70 @@ static void ini_put_tri(const wchar_t *sec, const wchar_t *key, int v) {
     WritePrivateProfileStringW(sec, key, b, g_ini);
 }
 
-static void remember(const wchar_t *net, int udp, int doh) {
+static void remember_udp(const wchar_t *net, int udp) {
     AcquireSRWLockExclusive(&g_m1_lock);
     if (wcscmp(g_m1.net, net) != 0) {
         wcsncpy(g_m1.net, net, 63);
         g_m1.net[63] = 0;
+        g_m1.doh_set = 0;
         g_m1.doh = 0;
     }
     g_m1.udp = udp;
-    if (doh) g_m1.doh = doh;
     ReleaseSRWLockExclusive(&g_m1_lock);
 }
 
-int m1_after_pick_dns(const m1_in_t *in) {
-    wchar_t sec[96], val[32];
+static void remember_doh(const wchar_t *net, int doh) {
+    AcquireSRWLockExclusive(&g_m1_lock);
+    if (wcscmp(g_m1.net, net) == 0) {          /* m1_note_udp came first for this network */
+        g_m1.doh = doh;
+        g_m1.doh_set = 1;
+    }
+    ReleaseSRWLockExclusive(&g_m1_lock);
+}
+
+static int ini_small(const wchar_t *sec, const wchar_t *key, int lo, int hi) {
+    int v = (int)GetPrivateProfileIntW(sec, key, 0, g_ini);
+    return v < lo ? lo : v > hi ? hi : v;
+}
+
+static void ini_put_time(const wchar_t *sec, const wchar_t *key, unsigned long long t) {
+    wchar_t v[32];
+    _ui64tow(t, v, 10);
+    WritePrivateProfileStringW(sec, key, v, g_ini);
+}
+
+/* one endpoint's EV tri-state: a local failure says nothing about the network */
+static int ep_tri(dohm_why_t w) {
+    if (w == DOHM_OK) return DOHM_TRI_YES;
+    if (w == DOHM_LOCAL || w == DOHM_CANCEL) return DOHM_TRI_UNKNOWN;
+    return DOHM_TRI_NO;
+}
+
+void m1_note_udp(const wchar_t *net, int best, int store) {
+    wchar_t sec[96];
+    int udp = dohm_udp_tri(best);
+    if (!net || !net[0]) return;
+    remember_udp(net, udp);
+    if (!store) return;
+    section(net, sec, 96);
+    ini_put_tri(sec, L"du", udp);
+}
+
+int m1_doh_contact(const m1_in_t *in) {
+    wchar_t net[64], sec[96], val[32];
     char a[32];
-    int udp = dohm_udp_tri(in->best), doh, i;
     unsigned long long last = 0, now = now_s();
-    int have = 0;
+    int have, i, udp = 0;
     dohm_gate_t g;
+    dohm_outcome_t o;
     dohreq_result_t r[2];
     ev_line_t e;
 
-    if (!in->net || !in->net[0]) return 0;
-    section(in->net, sec, 96);
-    remember(in->net, udp, 0);
-    if (in->learn) ini_put_tri(sec, L"du", udp);
+    if (!in || !in->net || !in->net[0]) return M1_SKIPPED;
+    /* the network this contact belongs to, fixed now */
+    wcsncpy(net, in->net, 63);
+    net[63] = 0;
+    section(net, sec, 96);
 
     GetPrivateProfileStringW(sec, L"dm", L"", val, 32, g_ini);
     for (i = 0; i < 31 && val[i]; i++) a[i] = val[i] > 0 && val[i] < 0x80 ? (char)val[i] : '?';
@@ -86,34 +125,52 @@ int m1_after_pick_dns(const m1_in_t *in) {
     g.enabled = ini_int(L"DohMeasure", 1) != 0;
     g.gate_ok = in->gate_ok;
     g.parental = in->parental;
-    g.net_known = _wcsicmp(in->net, L"unknown") != 0;
+    g.net_known = _wcsicmp(net, L"unknown") != 0;
     g.route = in->route;
     g.due = dohm_due(now, have, last);
     g.can_store = in->learn;
-    if (!dohm_should_contact(&g)) return 0;
+    if (!dohm_should_contact(&g)) return M1_SKIPPED;
 
     if (dohreq_measure(DOHREQ_EP, 2, DOHM_DEADLINE_MS, r) != 0) {
         log_line("dohm: interrupted, nothing stored");
-        return -1;
+        return M1_CANCEL;
     }
-    doh = dohm_fold(r[0].why, r[1].why);
-    remember(in->net, udp, doh);
-    /* the time first: whatever the outcome, the next contact is a day away */
-    _ui64tow(now, val, 10);
-    WritePrivateProfileStringW(sec, L"dm", val, g_ini);
-    ini_put_tri(sec, L"dd", doh);
+    if (in->same_net && !in->same_net(net)) {
+        log_line("dohm: the network changed during the measurement, result discarded");
+        return M1_DISCARD;
+    }
+    dohm_outcome(r[0].why, r[1].why, ini_small(sec, L"dt", 0, 9), now, &o);
+    if (!o.store) {                             /* cancelled after all */
+        log_line("dohm: interrupted, nothing stored");
+        return M1_CANCEL;
+    }
+    remember_doh(net, o.doh);
+    /* the time first: whatever the outcome, the next contact is a day (after
+     * a time-out: an hour) away */
+    ini_put_time(sec, L"dm", o.dm_s);
+    ini_put_tri(sec, L"dd", o.doh);
+    _snwprintf(val, 31, L"%d", o.streak);
+    val[31] = 0;
+    WritePrivateProfileStringW(sec, L"dt", val, g_ini);
+
+    AcquireSRWLockShared(&g_m1_lock);
+    if (wcscmp(g_m1.net, net) == 0) udp = g_m1.udp;
+    ReleaseSRWLockShared(&g_m1_lock);
+    if (!udp) udp = ini_tri(sec, L"du");
 
     /* codes and numbers only: no address, no name, no answer */
     ev_begin(&e, "dohm");
     ev_int(&e, "udp", udp);
-    ev_int(&e, "cf", r[0].why == DOHM_OK ? DOHM_TRI_YES : DOHM_TRI_NO);
-    ev_int(&e, "gg", r[1].why == DOHM_OK ? DOHM_TRI_YES : DOHM_TRI_NO);
+    ev_int(&e, "eng", in->engine ? 1 : 0);
+    ev_int(&e, "cf", ep_tri(r[0].why));
+    ev_int(&e, "gg", ep_tri(r[1].why));
+    ev_int(&e, "doh", o.doh);
     ev_int(&e, "cfms", r[0].total_ms);
     ev_int(&e, "ggms", r[1].total_ms);
     ev_str(&e, "cfwhy", dohm_why_code(r[0].why));
     ev_str(&e, "ggwhy", dohm_why_code(r[1].why));
     log_line("%s", ev_end(&e));
-    return 1;
+    return M1_DONE;
 }
 
 void m1_report(const wchar_t *net, int *udp_clean_ok, int *doh_ok) {
@@ -125,12 +182,12 @@ void m1_report(const wchar_t *net, int *udp_clean_ok, int *doh_ok) {
     if (wcscmp(g_m1.net, net) == 0) {
         mine = 1;
         udp = g_m1.udp;
-        doh = g_m1.doh;
+        doh = g_m1.doh_set ? g_m1.doh : -1;
     }
     ReleaseSRWLockShared(&g_m1_lock);
     section(net, sec, 96);
     if (!mine || !udp) udp = ini_tri(sec, L"du");
-    if (!mine || !doh) doh = ini_tri(sec, L"dd");
+    if (!mine || doh < 0) doh = ini_tri(sec, L"dd");
     *udp_clean_ok = udp;
     /* switched off: no DoH result is claimed, also not an older one */
     *doh_ok = ini_int(L"DohMeasure", 1) != 0 ? doh : 0;

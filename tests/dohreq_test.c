@@ -327,7 +327,9 @@ static void test_abort_in_callback(void) {
         srv_t v;
         DWORD took;
         dohreq_result_t r = one(SV_OK, "dns.google", 3000, &v, &took);
-        CHECK(r.why == DOHM_TRUST, "abort: why %s err %lu", dohm_why_code(r.why), r.err);
+        /* no certificate to read (plain HTTP): what Windows 7/8.1 may do -
+         * a local failure, never "no" */
+        CHECK(r.why == DOHM_LOCAL, "abort: why %s err %lu", dohm_why_code(r.why), r.err);
         CHECK(r.reached_send == 1 && r.cert_read == 0 && r.aborted == 1, "abort facts: reached %d cert %d aborted %d",
               r.reached_send, r.cert_read, r.aborted);
         CHECK(v.accepted >= 1, "the connection was made (%ld)", v.accepted);
@@ -345,6 +347,29 @@ static void test_https_needs_name(void) {
     CHECK(r.why == DOHM_TRUST && !r.reached_send, "HTTPS without a name: refused before connecting");
     dohreq_post(NULL, 1000, &r);
     CHECK(r.why == DOHM_CONNECT, "NULL endpoint");
+}
+
+/* A failure after the request handle and its context exist, before the
+ * send (the security-flags option): the handle is closed and the context
+ * freed (S2), and nothing reaches the server. */
+static void test_early_failure_frees(void) {
+    srv_t v;
+    HANDLE th = srv_start(&v, SV_OK);
+    dohreq_ep_t ep = { L"127.0.0.1", 0, 1, "dns.google" };
+    dohreq_result_t r;
+    ep.port = v.port;
+    CHECK(live_drain(), "before: %ld live", dohreq_test_live());
+    dohreq_test_fail_secflags(1);
+    for (int i = 0; i < 20; i++) {
+        dohreq_post(&ep, 1000, &r);
+        CHECK(r.why == DOHM_CONNECT && r.err == ERROR_INVALID_PARAMETER && !r.reached_send,
+              "early failure: why %s err %lu", dohm_why_code(r.why), r.err);
+    }
+    dohreq_test_fail_secflags(0);
+    CHECK(live_drain(), "early failure: request contexts freed (%ld live)", dohreq_test_live());
+    Sleep(50);
+    CHECK(v.bytes == 0, "early failure: nothing sent (%ld bytes)", v.bytes);
+    srv_stop(&v, th);
 }
 
 static void test_parallel(void) {
@@ -379,6 +404,7 @@ int main(void) {
     test_cancel();
     test_abort_in_callback();
     test_https_needs_name();
+    test_early_failure_frees();
     test_parallel();
     CHECK(live_drain(), "request contexts freed (%ld live)", dohreq_test_live());
     WSACleanup();

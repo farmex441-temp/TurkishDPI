@@ -16,6 +16,7 @@ import sys
 import zipfile
 import zlib
 import io
+import re
 
 
 def u16(v): return struct.pack(">H", v & 0xFFFF)
@@ -138,6 +139,20 @@ def write(outdir, target, seeds):
     for i, s in enumerate(seeds):
         with open(os.path.join(d, "seed-%03d.bin" % i), "wb") as f:
             f.write(s)
+
+
+def dohcert_vectors():
+    """The CERT_* arrays of tests/dohcert_vectors.h, as bytes, in file order."""
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "dohcert_vectors.h")
+    with open(path, encoding="ascii") as f:
+        text = f.read()
+    out = []
+    for m in re.finditer(r"static const unsigned char CERT_\w+\[(\d+)\] = \{([^}]*)\};", text):
+        b = bytes(int(x, 16) for x in re.findall(r"0x([0-9a-fA-F]{2})", m.group(2)))
+        if len(b) != int(m.group(1)):
+            raise ValueError("dohcert_vectors.h: length mismatch")
+        out.append(b)
+    return out
 
 
 def main():
@@ -330,6 +345,12 @@ def main():
           bytes([2]) + cert(b"dns.google", [b"dns.google", b"*.dns.google.com"]),
           bytes([2]) + cert(b"cloudflare-dns.com", None), bytes([2]) + cert(b"x", [b"dns.google\x00x"]),
           bytes([3]) + b"dns.google", bytes([3]) + b"*.dns.google", bytes([3]) + b"DNS.Google"]
+    # the eleven real certificates of tests/dohcert_vectors.h (OpenSSL-made), mode 2
+    certs = dohcert_vectors()
+    if len(certs) != 11:
+        print("expected 11 certificates in dohcert_vectors.h, found %d" % len(certs), file=sys.stderr)
+        return 1
+    dw += [bytes([2]) + c for c in certs]
     write(out, "fuzz_dnswire", dw)
 
     total = sum(len(fs) for _, _, fs in os.walk(out))

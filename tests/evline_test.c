@@ -75,13 +75,16 @@ static void test_exact(void) {
     /* type=dohm (M1, app.h): the line m1.c writes, at its longest */
     ev_begin(&e, "dohm");
     ev_int(&e, "udp", 2);
+    ev_int(&e, "eng", 1);
     ev_int(&e, "cf", 1);
     ev_int(&e, "gg", 2);
+    ev_int(&e, "doh", 2);
     ev_int(&e, "cfms", 2999);
     ev_int(&e, "ggms", 143);
     ev_str(&e, "cfwhy", "malformed");
     ev_str(&e, "ggwhy", "ok");
-    CHECK(!strcmp(ev_end(&e), "EV type=dohm udp=2 cf=1 gg=2 cfms=2999 ggms=143 cfwhy=malformed ggwhy=ok"),
+    CHECK(!strcmp(ev_end(&e),
+                  "EV type=dohm udp=2 eng=1 cf=1 gg=2 doh=2 cfms=2999 ggms=143 cfwhy=malformed ggwhy=ok"),
           "dohm: %s", e.buf);
     CHECK(well_formed(e.buf) && !e.cut, "dohm well formed, not cut");
 

@@ -66,12 +66,17 @@ enum { NOTE_NONE = 0, NOTE_CAPTIVE = 1, NOTE_CLOCK = 2 };
  *               again while paused), or act=timeout late=<s after the
  *               deadline> held=<1 the conflict question still holds the start>
  * type=dohm     M1's encrypted-DNS measurement (m1.h; at most once a day per
- *               network, only when its DoH contacts were made):
+ *               network, after a scan, only when its DoH contacts were made
+ *               and their result stored):
  *               udp=<0|1|2 a clean UDP resolver answered truthfully>
- *               cf=<1|2> gg=<1|2> (Cloudflare / Google: 2 a valid answer)
+ *               eng=<0|1 the engine ran during the contact>
+ *               cf=<0|1|2> gg=<0|1|2> (Cloudflare / Google: 2 a valid
+ *               answer, 0 could not be measured locally)
+ *               doh=<0|1|2 what was stored as doh_ok (dohm_outcome)>
  *               cfms=<n> ggms=<n> (ms each request took, success or not)
  *               cfwhy= ggwhy=<ok|connect|timeout|trust|name|date|http|size|
- *               malformed|forged|cancel> (dohm_why_code). No address, no name.
+ *               malformed|forged|cancel|local> (dohm_why_code). No address,
+ *               no name.
  */
 
 /* CMD_PAUSE / CMD_RESUME are explicit, chosen by the UI from its state

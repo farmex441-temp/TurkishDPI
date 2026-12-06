@@ -9,7 +9,7 @@
 
 const char *dohm_why_code(dohm_why_t w) {
     static const char *const C[DOHM_WHY_COUNT] = {
-        "ok", "connect", "timeout", "trust", "name", "date", "http", "size", "malformed", "forged", "cancel"
+        "ok", "connect", "timeout", "trust", "name", "date", "http", "size", "malformed", "forged", "cancel", "local"
     };
     return (int)w >= 0 && w < DOHM_WHY_COUNT ? C[w] : "?";
 }
@@ -44,7 +44,42 @@ int dohm_parse_time(const char *s, unsigned long long *out) {
 int dohm_fold(dohm_why_t cf, dohm_why_t gg) {
     if (cf == DOHM_CANCEL || gg == DOHM_CANCEL) return DOHM_TRI_UNKNOWN;
     if (cf == DOHM_OK || gg == DOHM_OK) return DOHM_TRI_YES;
+    if (cf == DOHM_LOCAL || gg == DOHM_LOCAL) return DOHM_TRI_UNKNOWN;
     return DOHM_TRI_NO;
+}
+
+void dohm_outcome(dohm_why_t cf, dohm_why_t gg, int streak, unsigned long long now_s, dohm_outcome_t *out) {
+    const unsigned long long back = DOHM_INTERVAL_S - DOHM_RETRY_S;
+    if (!out) return;
+    if (streak < 0) streak = 0;
+    if (streak > 1) streak = 1;
+    out->store = 1;
+    out->doh = DOHM_TRI_NO;
+    out->dm_s = now_s;
+    out->streak = 0;
+    if (cf == DOHM_CANCEL || gg == DOHM_CANCEL) {
+        out->store = 0;
+        out->doh = DOHM_TRI_UNKNOWN;
+        out->streak = streak;
+        return;
+    }
+    if (cf == DOHM_OK || gg == DOHM_OK) {
+        out->doh = DOHM_TRI_YES;
+        return;
+    }
+    if (cf == DOHM_LOCAL || gg == DOHM_LOCAL) {
+        out->doh = DOHM_TRI_UNKNOWN;
+        out->streak = streak;
+        return;
+    }
+    if (cf == DOHM_TIMEOUT || gg == DOHM_TIMEOUT) {
+        if (streak >= 1) return;                        /* the second in a row: NO */
+        out->doh = DOHM_TRI_UNKNOWN;
+        out->dm_s = now_s >= back ? now_s - back : 0;
+        out->streak = 1;
+        return;
+    }
+    /* both failed definitely: NO, streak 0 */
 }
 
 int dohm_udp_tri(int best) {

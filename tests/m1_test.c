@@ -86,7 +86,9 @@ static void test_fold(void) {
     for (int a = 0; a < DOHM_WHY_COUNT; a++)
         for (int b = 0; b < DOHM_WHY_COUNT; b++) {
             int want = a == DOHM_CANCEL || b == DOHM_CANCEL ? DOHM_TRI_UNKNOWN
-                     : a == DOHM_OK || b == DOHM_OK ? DOHM_TRI_YES : DOHM_TRI_NO;
+                     : a == DOHM_OK || b == DOHM_OK         ? DOHM_TRI_YES
+                     : a == DOHM_LOCAL || b == DOHM_LOCAL   ? DOHM_TRI_UNKNOWN
+                                                            : DOHM_TRI_NO;
             CHECK(dohm_fold((dohm_why_t)a, (dohm_why_t)b) == want, "fold %d %d", a, b);
         }
     CHECK(dohm_udp_tri(0) == DOHM_TRI_YES && dohm_udp_tri(5) == DOHM_TRI_YES, "udp yes");
@@ -95,7 +97,7 @@ static void test_fold(void) {
 
 static void test_codes(void) {
     static const char *const want[] = { "ok", "connect", "timeout", "trust", "name", "date", "http", "size",
-                                        "malformed", "forged", "cancel" };
+                                        "malformed", "forged", "cancel", "local" };
     CHECK(sizeof(want) / sizeof(want[0]) == DOHM_WHY_COUNT, "code count");
     for (int i = 0; i < DOHM_WHY_COUNT; i++) {
         const char *c = dohm_why_code((dohm_why_t)i);
@@ -103,6 +105,132 @@ static void test_codes(void) {
         for (const char *p = c; *p; p++) CHECK(*p >= 'a' && *p <= 'z', "code %s: a-z only", c);
     }
     CHECK(!strcmp(dohm_why_code(DOHM_WHY_COUNT), "?") && !strcmp(dohm_why_code((dohm_why_t)-1), "?"), "out of range");
+}
+
+/* the definite failures: one of them on both sides is NO at once */
+static int definite(int w) {
+    return w != DOHM_OK && w != DOHM_TIMEOUT && w != DOHM_CANCEL && w != DOHM_LOCAL;
+}
+
+#define NOW 13400000000ull   /* a 2025 time in seconds since 1601 */
+
+static void test_outcome_table(void) {
+    for (int a = 0; a < DOHM_WHY_COUNT; a++)
+        for (int b = 0; b < DOHM_WHY_COUNT; b++)
+            for (int st = -1; st <= 3; st++) {
+                dohm_outcome_t o;
+                int s1 = st < 0 ? 0 : st > 1 ? 1 : st;
+                memset(&o, 0x55, sizeof(o));
+                dohm_outcome((dohm_why_t)a, (dohm_why_t)b, st, NOW, &o);
+                if (a == DOHM_CANCEL || b == DOHM_CANCEL) {
+                    CHECK(!o.store, "outcome %d %d: cancel stores nothing", a, b);
+                    continue;
+                }
+                CHECK(o.store == 1, "outcome %d %d %d: stored", a, b, st);
+                if (a == DOHM_OK || b == DOHM_OK) {
+                    CHECK(o.doh == DOHM_TRI_YES && o.dm_s == NOW && o.streak == 0, "outcome %d %d %d: yes", a, b, st);
+                } else if (a == DOHM_LOCAL || b == DOHM_LOCAL) {
+                    CHECK(o.doh == DOHM_TRI_UNKNOWN && o.dm_s == NOW && o.streak == s1,
+                          "outcome %d %d %d: local -> unknown, a day, streak kept", a, b, st);
+                } else if (a == DOHM_TIMEOUT || b == DOHM_TIMEOUT) {
+                    if (s1 == 0)
+                        CHECK(o.doh == DOHM_TRI_UNKNOWN && o.dm_s == NOW - (DAY - DOHM_RETRY_S) && o.streak == 1,
+                              "outcome %d %d %d: first time-out -> unknown, an hour", a, b, st);
+                    else
+                        CHECK(o.doh == DOHM_TRI_NO && o.dm_s == NOW && o.streak == 0,
+                              "outcome %d %d %d: second time-out -> no", a, b, st);
+                } else {
+                    CHECK(definite(a) && definite(b), "outcome %d %d: both definite", a, b);
+                    CHECK(o.doh == DOHM_TRI_NO && o.dm_s == NOW && o.streak == 0, "outcome %d %d %d: no at once", a, b,
+                          st);
+                }
+            }
+    {
+        dohm_outcome_t o;
+        dohm_outcome(DOHM_TIMEOUT, DOHM_TIMEOUT, 0, 100, &o);   /* a clock near 1601 */
+        CHECK(o.store && o.dm_s == 0 && o.streak == 1, "retry stamp never wraps");
+        dohm_outcome(DOHM_TIMEOUT, DOHM_TIMEOUT, 0, 0, NULL);  /* no crash */
+    }
+}
+
+/* One network over time: what is stored (dm, dd, dt) and when the next
+ * contact is due, as m1.c does it. */
+typedef struct {
+    int have, dd, dt;
+    unsigned long long dm;
+} net_t;
+
+static int run(net_t *n, unsigned long long now, dohm_why_t cf, dohm_why_t gg) {
+    dohm_outcome_t o;
+    if (!dohm_due(now, n->have, n->dm)) return -1;   /* no contact */
+    dohm_outcome(cf, gg, n->dt, now, &o);
+    if (!o.store) return 0;
+    n->have = 1;
+    n->dm = o.dm_s;
+    n->dd = o.doh;
+    n->dt = o.streak;
+    return 1;
+}
+
+static void test_outcome_sequences(void) {
+    net_t n;
+    const unsigned long long H = 3600ull;
+
+    /* ok */
+    memset(&n, 0, sizeof(n));
+    CHECK(run(&n, NOW, DOHM_OK, DOHM_TIMEOUT) == 1 && n.dd == DOHM_TRI_YES && n.dt == 0, "seq ok");
+    CHECK(run(&n, NOW + H, DOHM_OK, DOHM_OK) == -1, "seq ok: not again within the day");
+    CHECK(run(&n, NOW + DAY, DOHM_OK, DOHM_OK) == 1, "seq ok: due after a day");
+
+    /* timeout -> timeout: unknown, an hour later NO */
+    memset(&n, 0, sizeof(n));
+    CHECK(run(&n, NOW, DOHM_TIMEOUT, DOHM_TIMEOUT) == 1 && n.dd == DOHM_TRI_UNKNOWN && n.dt == 1, "seq t: unknown");
+    CHECK(run(&n, NOW + H - 1, DOHM_TIMEOUT, DOHM_TIMEOUT) == -1, "seq t: not before the hour");
+    CHECK(run(&n, NOW + H, DOHM_TIMEOUT, DOHM_CONNECT) == 1 && n.dd == DOHM_TRI_NO && n.dt == 0, "seq t t: no");
+    CHECK(n.dm == NOW + H, "seq t t: a day from the second");
+    CHECK(run(&n, NOW + H + DAY - 1, DOHM_OK, DOHM_OK) == -1 && run(&n, NOW + H + DAY, DOHM_OK, DOHM_OK) == 1 &&
+          n.dd == DOHM_TRI_YES, "seq t t: then a day");
+
+    /* timeout -> ok */
+    memset(&n, 0, sizeof(n));
+    run(&n, NOW, DOHM_CONNECT, DOHM_TIMEOUT);
+    CHECK(n.dd == DOHM_TRI_UNKNOWN && n.dt == 1, "seq t ok: unknown first");
+    CHECK(run(&n, NOW + H, DOHM_TIMEOUT, DOHM_OK) == 1 && n.dd == DOHM_TRI_YES && n.dt == 0, "seq t ok: yes");
+    /* a later single time-out starts over: unknown, not no */
+    CHECK(run(&n, NOW + H + DAY, DOHM_TIMEOUT, DOHM_TIMEOUT) == 1 && n.dd == DOHM_TRI_UNKNOWN && n.dt == 1,
+          "seq t ok t: unknown again");
+
+    /* timeout -> definite */
+    memset(&n, 0, sizeof(n));
+    run(&n, NOW, DOHM_TIMEOUT, DOHM_TIMEOUT);
+    CHECK(run(&n, NOW + 2 * H, DOHM_TRUST, DOHM_NAME) == 1 && n.dd == DOHM_TRI_NO && n.dt == 0, "seq t def: no");
+
+    /* definite at once */
+    memset(&n, 0, sizeof(n));
+    CHECK(run(&n, NOW, DOHM_FORGED, DOHM_HTTP) == 1 && n.dd == DOHM_TRI_NO && n.dt == 0 && n.dm == NOW, "seq def");
+
+    /* local: unknown, a day, the streak is kept */
+    memset(&n, 0, sizeof(n));
+    run(&n, NOW, DOHM_TIMEOUT, DOHM_TIMEOUT);
+    CHECK(run(&n, NOW + H, DOHM_LOCAL, DOHM_TIMEOUT) == 1 && n.dd == DOHM_TRI_UNKNOWN && n.dt == 1 && n.dm == NOW + H,
+          "seq t local: unknown, a day, streak kept");
+    CHECK(run(&n, NOW + H + DAY, DOHM_TIMEOUT, DOHM_TIMEOUT) == 1 && n.dd == DOHM_TRI_NO, "seq t local t: no");
+
+    /* cancel: nothing stored, still due */
+    memset(&n, 0, sizeof(n));
+    CHECK(run(&n, NOW, DOHM_CANCEL, DOHM_OK) == 0 && !n.have, "seq cancel: nothing");
+    CHECK(run(&n, NOW, DOHM_OK, DOHM_OK) == 1, "seq cancel: still due");
+
+    /* clock set back: after a time-out stamp, and after a normal one */
+    memset(&n, 0, sizeof(n));
+    run(&n, NOW, DOHM_TIMEOUT, DOHM_TIMEOUT);
+    CHECK(run(&n, NOW - (DAY - DOHM_RETRY_S) - 1, DOHM_TIMEOUT, DOHM_TIMEOUT) == 1 && n.dd == DOHM_TRI_NO,
+          "seq t, clock back: due, second time-out -> no");
+    memset(&n, 0, sizeof(n));
+    run(&n, NOW, DOHM_OK, DOHM_OK);
+    CHECK(run(&n, NOW - 10, DOHM_TIMEOUT, DOHM_TIMEOUT) == 1 && n.dd == DOHM_TRI_UNKNOWN &&
+          n.dm == NOW - 10 - (DAY - DOHM_RETRY_S), "seq ok, clock back: due once, time-out -> unknown");
+    CHECK(run(&n, NOW - 10 + H, DOHM_OK, DOHM_OK) == 1 && n.dd == DOHM_TRI_YES, "seq clock back: an hour later");
 }
 
 static void test_map(void) {
@@ -336,6 +464,8 @@ int main(void) {
     test_parse();
     test_gate();
     test_fold();
+    test_outcome_table();
+    test_outcome_sequences();
     test_codes();
     test_map();
     test_response();

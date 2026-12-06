@@ -33,7 +33,7 @@ typedef enum {
     DOHM_OK = 0,        /* status 200 and a valid answer                        */
     DOHM_CONNECT,       /* no connection, reset, refused, any other transport error */
     DOHM_TIMEOUT,       /* the deadline passed                                  */
-    DOHM_TRUST,         /* WinHTTP refused the chain, or no certificate could be read */
+    DOHM_TRUST,         /* WinHTTP refused the chain                            */
     DOHM_NAME,          /* the certificate does not name the DoH host           */
     DOHM_DATE,          /* WinHTTP: certificate expired or not yet valid        */
     DOHM_HTTP,          /* an HTTP status other than 200                        */
@@ -41,11 +41,15 @@ typedef enum {
     DOHM_MALFORMED,     /* not a valid answer to our question (dnsw_check_answer) */
     DOHM_FORGED,        /* an answer with a bogus / block-page address          */
     DOHM_CANCEL,        /* the controller's cancel signal: nothing is recorded  */
+    DOHM_LOCAL,         /* could not be measured on this computer: winhttp.dll /
+                           crypt32.dll not loadable, no memory, or the server
+                           certificate could not be read (Windows 7/8.1, D1 5.4).
+                           Says nothing about the network: never "no"           */
     DOHM_WHY_COUNT
 } dohm_why_t;
 
 /* "ok", "connect", "timeout", "trust", "name", "date", "http", "size",
- * "malformed", "forged", "cancel"; "?" out of range. */
+ * "malformed", "forged", "cancel", "local"; "?" out of range. */
 const char *dohm_why_code(dohm_why_t w);
 
 /*
@@ -83,8 +87,37 @@ int dohm_should_contact(const dohm_gate_t *g);
 int dohm_parse_time(const char *s, unsigned long long *out);
 
 /* The two operators' results -> doh_ok: YES when at least one is OK;
- * UNKNOWN when either was cancelled (nothing may be recorded then); else NO. */
+ * UNKNOWN when either was cancelled (nothing may be recorded then) or, with
+ * neither OK, when either could not be measured locally (DOHM_LOCAL); else NO.
+ * (What is stored is dohm_outcome's decision, which also handles time-outs.) */
 int dohm_fold(dohm_why_t cf, dohm_why_t gg);
+
+/* after a contact that only timed out, the next one comes this much later */
+#define DOHM_RETRY_S 3600ull
+
+/*
+ * What one finished contact stores (D1 4.6, revised after review 2026-12-07).
+ * streak: consecutive contacts on this network that ended with neither
+ * request OK and at least one time-out (ini dt=, 0 when missing).
+ *  - either CANCEL: store nothing (store = 0);
+ *  - either OK: doh YES, dm = now, streak 0;
+ *  - neither OK, either LOCAL: doh UNKNOWN, dm = now (again in a day), streak
+ *    unchanged (a local failure says nothing about the network);
+ *  - neither OK, a TIMEOUT: the first such contact stores doh UNKNOWN with
+ *    dm = now - (DOHM_INTERVAL_S - DOHM_RETRY_S), so it is due again in an
+ *    hour, streak + 1; the second one in a row stores NO, dm = now, streak 0;
+ *  - both failed definitely (connect, trust, name, date, http, size,
+ *    malformed, forged): NO at once, dm = now, streak 0.
+ * A negative or huge streak counts as 0 / 1. now_s below the retry offset
+ * (a clock near 1601) stores 0, which dohm_due treats as long past.
+ */
+typedef struct {
+    int store;                  /* 1 write dm/dd/dt, 0 nothing at all (cancelled) */
+    int doh;                    /* the tri-state to store as dd                    */
+    unsigned long long dm_s;    /* the time to store as dm                         */
+    int streak;                 /* the new dt                                       */
+} dohm_outcome_t;
+void dohm_outcome(dohm_why_t cf, dohm_why_t gg, int streak, unsigned long long now_s, dohm_outcome_t *out);
 
 /* udp_clean_ok from the last pick_dns round: best >= 0 -> YES, else NO. */
 int dohm_udp_tri(int best);
