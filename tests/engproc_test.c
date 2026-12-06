@@ -117,8 +117,16 @@ wchar_t g_dir[MAX_PATH], g_exe[MAX_PATH];
 HANDLE g_self_exe = INVALID_HANDLE_VALUE;
 HANDLE g_job;
 volatile LONG g_quitting;
-int g_running_preset = -1, g_dns_hybrid = 1, g_n_block_ips = 1, g_payment_protect = 1;
-char g_block_ips[8][16] = { "195.175.254.2" };
+int g_running_preset = -1, g_dns_hybrid = 1, g_payment_protect = 1;
+/* app.c's accessor: this network's learned block pages (one, known) */
+int block_ips_get(char out[8][16], int *known) {
+    if (known) *known = 1;
+    if (out) {
+        memset(out, 0, 8 * 16);
+        strcpy(out[0], "195.175.254.2");
+    }
+    return 1;
+}
 CRITICAL_SECTION g_lock;
 ui_state_t g_ui;
 

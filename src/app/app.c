@@ -140,8 +140,12 @@ static void pause_forget(void) {
 int g_dns = 0, g_running_preset = -1, g_quiet_start = 0;
 int g_watchdog_min = 10;
 int g_dns_hybrid = 1;          /* DnsHybrid in the ini */
-char g_block_ips[8][16];       /* block-page answers learned on this network */
-int g_n_block_ips = 0;
+/* block-page answers learned on a network: read only through block_ips_get
+ * (app_int.h), which reloads them when the network changed */
+static char g_block_ips[8][16];
+static int g_n_block_ips = 0;
+static wchar_t g_block_ips_net[LEARN_ID_CAP];   /* the network id they belong to ("" = none loaded) */
+static int g_block_ips_known;                   /* that network's learning has run (ini "bt") */
 static wchar_t g_rival_notified[48];
 
 /*
@@ -721,8 +725,13 @@ static int reach_plan(reach_plan_t *p) {
     p->control[REACH_HOST_CAP - 1] = 0;
     snprintf(p->clean, sizeof(p->clean), "%s", DNS_SERVERS[g_dns].v4);
     p->port = DNS_SERVERS[g_dns].port;
-    p->nblock = g_n_block_ips < 0 ? 0 : g_n_block_ips > 8 ? 8 : g_n_block_ips;
-    memcpy(p->block, g_block_ips, sizeof(p->block));
+    {
+        int known;
+        p->nblock = block_ips_get(p->block, &known);
+        /* not known for this network: no answer of the system resolver can be
+         * told from a block page, so none is used (probe_reach_many, -1) */
+        if (!known) p->nblock = -1;
+    }
     return 1;
 }
 
@@ -958,6 +967,7 @@ static int learn_block_ips_if_stale(void) {
      * hour instead of a day, so a passing DNS problem is not remembered. */
     _ui64tow(now_seconds() - (n > 0 ? 0 : BLOCK_IP_RELEARN_S - 3600ull), val, 10);
     WritePrivateProfileStringW(sec, L"bt", val, g_ini);
+    load_block_ips();   /* known now ("bt" written), for this network */
     return 0;
 }
 
@@ -967,6 +977,10 @@ static void load_block_ips(void) {
     wchar_t sec[80], key[8], val[32];
     swprintf(sec, 80, L"net_%ls", smart_network_id());
     g_n_block_ips = 0;
+    wcsncpy(g_block_ips_net, smart_network_id(), LEARN_ID_CAP - 1);
+    g_block_ips_net[LEARN_ID_CAP - 1] = 0;
+    GetPrivateProfileStringW(sec, L"bt", L"", val, 32, g_ini);
+    g_block_ips_known = val[0] != 0;
     for (int i = 0; i < 8; i++) {
         char a[16];
         struct in_addr tmp;
@@ -981,6 +995,18 @@ static void load_block_ips(void) {
     g_ui.n_block_ips = g_n_block_ips;
     g_ui.hybrid = g_dns_hybrid;
     LeaveCriticalSection(&g_lock);
+}
+
+int block_ips_get(char out[8][16], int *known) {
+    int n;
+    if (wcscmp(g_block_ips_net, smart_network_id())) load_block_ips();   /* another network: its own list */
+    n = g_block_ips_known ? (g_n_block_ips < 0 ? 0 : g_n_block_ips > 8 ? 8 : g_n_block_ips) : 0;
+    if (known) *known = g_block_ips_known;
+    if (out) {
+        memset(out, 0, 8 * 16);
+        memcpy(out, g_block_ips, (size_t)n * 16);
+    }
+    return n;
 }
 
 /*
@@ -1754,8 +1780,11 @@ static int netkind_run(const char *src, int confirming) {
     int same, nok;
     netgate_act_t a;
     ev_line_t e;
-    if (probe_collect_netkind(NETKIND_CTL, NETKIND_NCTL, (const char (*)[16])g_block_ips, g_n_block_ips, 5000,
-                              &f) == CANCELLED) {
+    char blk[8][16];
+    /* this network's block pages only; none known: bogus addresses alone mark
+     * a control site poisoned, as on a first run */
+    int nblk = block_ips_get(blk, NULL);
+    if (probe_collect_netkind(NETKIND_CTL, NETKIND_NCTL, (const char (*)[16])blk, nblk, 5000, &f) == CANCELLED) {
         log_line("netkind: run interrupted (%s), no verdict", src);
         return CANCELLED;
     }
@@ -2172,7 +2201,7 @@ static DWORD WINAPI mdiag_thread(LPVOID arg) {
     return 0;
 }
 
-static mdiag_job_t *mdiag_new(int kind, const wchar_t *host, LONGLONG t0) {
+static mdiag_job_t *mdiag_new(int kind, const wchar_t *host, LONGLONG t0, const char (*blk)[16], int nblk) {
     mdiag_job_t *j = (mdiag_job_t *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(mdiag_job_t));
     if (!j) return NULL;
     j->refs = 2;                         /* the thread's and the controller's */
@@ -2181,8 +2210,8 @@ static mdiag_job_t *mdiag_new(int kind, const wchar_t *host, LONGLONG t0) {
     wcsncpy(j->host, host, REACH_HOST_CAP - 1);
     snprintf(j->clean, sizeof(j->clean), "%s", DNS_SERVERS[g_dns].v4);
     j->port = DNS_SERVERS[g_dns].port;
-    j->nblock = g_n_block_ips < 0 ? 0 : g_n_block_ips > 8 ? 8 : g_n_block_ips;
-    memcpy(j->block, g_block_ips, sizeof(j->block));
+    j->nblock = nblk < 0 ? 0 : nblk > 8 ? 8 : nblk;
+    memcpy(j->block, blk, sizeof(j->block));
     j->t0 = t0;
     return j;
 }
@@ -2195,13 +2224,30 @@ static int method_diag(method_ev_t *m) {
     int nj = 0, nt = 0, n = 0, done = 0, cancelled = 0, netchg = 0, failed = 0;
     ULONGLONG deadline = GetTickCount64() + CTL_DIAG_DEADLINE_MS;
     LONGLONG t0 = mdiag_qpc();
+    char blk[8][16];
+    int known, nblk = block_ips_get(blk, &known);
+    if (!known) {
+        /* this network's block pages are not known: a forged answer cannot
+         * be told from a real one, so no verdict can say "name-based" or
+         * "not": unknown, nothing reduced */
+        for (int i = 0; i < g_ntargets && i < REACH_MAX; i++) {
+            if (!(m->failed & (1u << i))) continue;
+            memset(&m->dd[n], 0, sizeof(m->dd[n]));
+            m->dd[n].verdict = -1;
+            m->d[n] = -1;
+            m->fi[n++] = i;
+        }
+        m->nd = n;
+        log_line("scan: diagnosis skipped, this network's block pages are not known (nothing reduced)");
+        return -1;
+    }
     for (int i = 0; i < g_ntargets && i < REACH_MAX; i++) {
         if (!(m->failed & (1u << i))) continue;
         m->fi[n++] = i;
-        job[nj++] = mdiag_new(MDIAG_FACTS, g_targets[i], t0);
-        job[nj++] = mdiag_new(MDIAG_RETRY, g_targets[i], t0);
+        job[nj++] = mdiag_new(MDIAG_FACTS, g_targets[i], t0, (const char (*)[16])blk, nblk);
+        job[nj++] = mdiag_new(MDIAG_RETRY, g_targets[i], t0, (const char (*)[16])blk, nblk);
     }
-    job[nj++] = g_ncontrol > 0 ? mdiag_new(MDIAG_CONTROL, g_control[0], t0) : NULL;
+    job[nj++] = g_ncontrol > 0 ? mdiag_new(MDIAG_CONTROL, g_control[0], t0, (const char (*)[16])blk, nblk) : NULL;
     for (int k = 0; k < nj; k++) {
         HANDLE h = NULL;
         if (job[k]) {
@@ -3065,8 +3111,10 @@ static site_end_t site_test_run(const wchar_t *raw, int prev) {
         diag_facts_t f;
         diag_t d;
         site_result(SR_CHECKING, L"%ls inceleniyor…", show);
+        char blk[8][16];
+        int nblk = block_ips_get(blk, NULL);   /* this network's (none known: bogus addresses only) */
         if (probe_collect_facts(host, DNS_SERVERS[g_dns].v4, DNS_SERVERS[g_dns].port,
-                                (const char (*)[16])g_block_ips, g_n_block_ips, 4000, &f) == CANCELLED) {
+                                (const char (*)[16])blk, nblk, 4000, &f) == CANCELLED) {
             reach_touch(host);
             goto interrupted;      /* incomplete facts are never classified */
         }
@@ -4421,7 +4469,7 @@ static void report_fill(report_in_t *in) {
 
     in->dns_hybrid = g_dns_hybrid != 0;
     in->dns_resolver = g_dns >= 0 && g_dns < DNS_SERVER_COUNT ? g_dns + 1 : 0;
-    in->dns_block_count = g_n_block_ips;
+    in->dns_block_count = block_ips_get(NULL, NULL);   /* this network's; 0 when none known */
 
     {
         int alive = g_running_preset >= 0 && engine_alive();

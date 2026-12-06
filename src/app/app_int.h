@@ -17,8 +17,14 @@ extern volatile LONG g_quitting;
 extern int g_dns, g_running_preset, g_quiet_start;
 extern int g_watchdog_min;
 extern int g_dns_hybrid;
-extern char g_block_ips[8][16];
-extern int g_n_block_ips;
+/* The learned block-page addresses of the CURRENT network (app.c): copies
+ * up to 8 into out and returns the count; *known (may be NULL): 1 when the
+ * list belongs to this network and its learning has run here (an ini "bt"
+ * time exists), 0 when nothing is known for this network - then the count
+ * is 0, and a reader must treat "forged?" as unknown, never as "no". The
+ * list is (re)loaded from the ini when the network id differs from the one
+ * it was loaded for (g_block_ips_net). Controller thread only. */
+int block_ips_get(char out[8][16], int *known);
 /* app.c: state updates (worker thread -> UI), probing, exit */
 void set_state(state_kind_t k, const wchar_t *status, const wchar_t *detail);
 /* ok/ms: one entry per watched host, the built-in targets (g_targets) first,
