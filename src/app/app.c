@@ -45,6 +45,10 @@
 /* network ids (learn.h) are copied into these without being cut */
 _Static_assert(CTL_NET_LEN >= LEARN_ID_CAP, "ctl_watch_t.net must hold a network id");
 _Static_assert(NETGATE_NET_LEN >= LEARN_ID_CAP, "netgate_t.net must hold a network id");
+/* a row of g_ui.target holds any watched host whole (site removal names a
+ * site by its row) */
+_Static_assert(UI_HOST_CAP == CTL_HOST_CAP, "g_ui.target rows must hold a whole list entry");
+_Static_assert(HANDOVER_PAUSE_MAX_MIN == CTL_PAUSE_MAX_MINUTES, "--start-paused-for takes any timed pause");
 
 /* ---------- shared state ---------- */
 CRITICAL_SECTION g_lock;
@@ -121,6 +125,14 @@ static int g_rm_used[CMD_QUEUE];
  * restarted app does not stay paused without its timer). */
 static ctl_pause_t g_pause;
 static volatile LONG g_pause_timed;
+
+/* A resume ends the timer at once (the loop's next pass would too; this
+ * also drops the other threads' mirror before the start runs). */
+static void pause_forget(void) {
+    g_pause.timed = 0;
+    g_pause.deadline = 0;
+    InterlockedExchange(&g_pause_timed, 0);
+}
 int g_dns = 0, g_running_preset = -1, g_quiet_start = 0;
 int g_watchdog_min = 10;
 int g_dns_hybrid = 1;          /* DnsHybrid in the ini */
@@ -179,8 +191,8 @@ void set_targets_ui(const int *ok, const int *ms) {
     g_ui.ntargets = n;
     g_ui.nreq = g_ntargets < n ? g_ntargets : n;
     for (int i = 0; i < n; i++) {
-        wcsncpy(g_ui.target[i], names[i], 63);
-        g_ui.target[i][63] = 0;
+        wcsncpy(g_ui.target[i], names[i], UI_HOST_CAP - 1);   /* list names fit whole */
+        g_ui.target[i][UI_HOST_CAP - 1] = 0;
         g_ui.target_ok[i] = ok ? ok[i] : -1;
         g_ui.target_ms[i] = ms ? ms[i] : -1;
         /* the speed line: the built-in targets, as the learning measures it */
@@ -193,7 +205,7 @@ void set_targets_ui(const int *ok, const int *ms) {
 
 void targets_ui_keep(const wchar_t *mark) {
     const wchar_t *names[PROBE_MAX_HOSTS];
-    wchar_t old[PROBE_MAX_HOSTS][64];
+    wchar_t old[PROBE_MAX_HOSTS][UI_HOST_CAP];
     int ook[PROBE_MAX_HOSTS], oms[PROBE_MAX_HOSTS], ok[PROBE_MAX_HOSTS], ms[PROBE_MAX_HOSTS], nold;
     int n = watch_list(names);
     EnterCriticalSection(&g_lock);
@@ -202,7 +214,7 @@ void targets_ui_keep(const wchar_t *mark) {
     memcpy(ook, g_ui.target_ok, sizeof(ook));
     memcpy(oms, g_ui.target_ms, sizeof(oms));
     LeaveCriticalSection(&g_lock);
-    ctl_keep_rows((const wchar_t (*)[64])old, ook, oms, nold, names, n, mark, ok, ms);
+    ctl_keep_rows((const wchar_t (*)[CTL_HOST_CAP])old, ook, oms, nold, names, n, mark, ok, ms);
     set_targets_ui(ok, ms);
 }
 
@@ -3117,6 +3129,7 @@ static int held_while_conflict(LONG cmd, LONG arg) {
     case CMD_RESUME:
         if (g_paused) {
             g_paused = 0;
+            pause_forget();
             log_line("resumed (start still held: conflicting service)");
             set_state(ST_STARTING, CONFLICT_STATUS, CONFLICT_DETAIL);
         }
@@ -3251,7 +3264,7 @@ static void site_retry_drop(LONG cmd);
  * command; returns it, 0 when that test was of the removed site (dropped: a
  * repeat would add the site again when a preset opens it). */
 static int site_remove_command(LONG slot, int site_waiting) {
-    wchar_t raw[256], host[128], removed[128];
+    wchar_t raw[256], host[CTL_HOST_CAP], removed[CTL_HOST_CAP];
     const wchar_t *name;
     int r;
     raw[0] = 0;
@@ -3261,15 +3274,15 @@ static int site_remove_command(LONG slot, int site_waiting) {
         g_rm_used[slot] = 0;
     }
     LeaveCriticalSection(&g_lock);
-    /* the add path's form; a cut row name may not normalise: then as sent
-     * (it only ever matches a watched name) */
-    name = probe_normalize_host(raw, host, 128) ? host : raw;
-    r = targets_remove(name, removed, 128);
+    /* the add path's form (the row holds it whole already); a text that
+     * does not normalise is compared as sent - it matches no watched name */
+    name = probe_normalize_host(raw, host, CTL_HOST_CAP) ? host : raw;
+    r = targets_remove(name, removed, CTL_HOST_CAP);
     log_line("site remove: %s", r == TARGETS_RM_DONE ? "removed" : r == TARGETS_RM_BUILTIN ? "refused (built-in)"
                                 : r == TARGETS_RM_ABSENT ? "not watched, nothing changed" : "not saved");
     if (r == TARGETS_RM_DONE && site_waiting) {
-        wchar_t th[128];
-        if (probe_normalize_host(g_site_retry, th, 128) && ctl_host_eq(th, removed)) {
+        wchar_t th[CTL_HOST_CAP];
+        if (probe_normalize_host(g_site_retry, th, CTL_HOST_CAP) && ctl_host_eq(th, removed)) {
             site_retry_drop(CMD_SITE_REMOVE);
             return 0;
         }
@@ -3686,6 +3699,15 @@ static DWORD WINAPI controller(LPVOID unused) {
         g_deferred |= DEF_AUTOSTART;
     }
     cancel_reset_if_idle();
+    /* the previous version was in a timed pause (--start-paused-for N): the
+     * same timer as CMD_PAUSE_FOR, N minutes from now (pause_until, the EV
+     * line, the resume at the end); with the conflict question open it runs
+     * too, and shows once the state is ST_PAUSED */
+    if (g_paused && g_hargs.start_paused_for > 0) {
+        ctl_pause_cmd(&g_pause, 0, 1, (long)g_hargs.start_paused_for, GetTickCount64());
+        log_line("start: timed pause handed over, %d minute(s) left", g_hargs.start_paused_for);
+        ev_pause("start", g_hargs.start_paused_for, 0, 0);
+    }
     if (g_conflict_wait) {
         /* quiet start, conflicting service: nothing starts (and nothing is
          * recorded) next to it until the question is answered */
@@ -3696,6 +3718,7 @@ static DWORD WINAPI controller(LPVOID unused) {
          * (--start-paused): paused it stays, as if nothing happened */
         log_line("start: paused (as before the update)");
         set_state(ST_PAUSED, L"Duraklatıldı", L"Açmak için düğmeye basın");
+        pause_ui_sync();
     } else {
         set_activity("startup");
         startup_start();
@@ -3810,8 +3833,15 @@ static DWORD WINAPI controller(LPVOID unused) {
                               log_line("conflicting-service question answered");
                               if (!g_conflict_wait) break;
                               InterlockedExchange(&g_conflict_wait, 0);
-                              if (g_paused) log_line("paused meanwhile: protection starts on resume");
-                              else startup_start();
+                              if (g_paused) {
+                                  /* paused before the answer (a start after an
+                                   * update with --start-paused[-for]): the window
+                                   * said "Çakışan hizmet bulundu" until now */
+                                  log_line("paused meanwhile: protection starts on resume");
+                                  set_state(ST_PAUSED, L"Duraklatıldı", L"Açmak için düğmeye basın");
+                              } else {
+                                  startup_start();
+                              }
                               break;
             case CMD_RESCAN:  g_paused = 0; set_reason(WHY_USER_RESCAN); auto_scan(); break;
             case CMD_AUTO:    g_auto = 1; g_paused = 0; config_save();
@@ -3848,6 +3878,7 @@ static DWORD WINAPI controller(LPVOID unused) {
                                   break;
                               }
                               g_paused = 0;
+                              pause_forget();
                               log_line("resumed");
                               set_reason(WHY_RESUME_PAUSE);
                               if (g_auto) auto_start(WHY_RESUME_PAUSE); else manual_start(g_preset);
@@ -4113,6 +4144,10 @@ int app_controller_idle(void) {
  * new process would start paused WITHOUT the timer (it is not persisted). */
 int app_update_blocked(void) {   /* controller thread */
     return g_deferred || network_change_pending() || g_site_retry_on || g_pause_timed;
+}
+
+long app_pause_minutes_left(void) {   /* controller thread */
+    return ctl_pause_left_minutes(&g_pause, g_paused, GetTickCount64());
 }
 
 unsigned post_cmd_if_idle(LONG cmd, LONG arg) {

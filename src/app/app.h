@@ -104,6 +104,10 @@ enum { UPD_UI_OFFER = 0,       /* one-click mode: "Yeni sürüm hazır" + "Günc
        UPD_UI_FAILED = 2,      /* update_why says why; "Yeniden dene"              */
        UPD_UI_STAGED = 3 };    /* automatic: waits for a quiet moment; "Şimdi kur" */
 
+/* Characters of one row's host name with its terminator: every watched name
+ * fits whole (ctlrules.h CTL_HOST_CAP; app.c checks they are equal). */
+#define UI_HOST_CAP 128
+
 typedef struct {
     state_kind_t kind;
     wchar_t status[128];        /* one line headline              */
@@ -116,7 +120,7 @@ typedef struct {
     int nreq;                   /* the first nreq rows are the built-in targets
                                  * (they decide); the rest are the user's sites */
     int net_note;               /* NOTE_* with ST_OFFLINE */
-    wchar_t target[PROBE_MAX_HOSTS][64];
+    wchar_t target[PROBE_MAX_HOSTS][UI_HOST_CAP];   /* whole normalised names, never cut */
     int target_ok[PROBE_MAX_HOSTS];    /* -1 unknown, 0 fail, 1 ok */
     int target_ms[PROBE_MAX_HOSTS];
     int avg_ms;                 /* average TCP+TLS set-up time        */

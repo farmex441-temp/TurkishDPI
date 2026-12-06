@@ -171,13 +171,13 @@ void ctl_split_targets(const wchar_t *const *t, int nt, const wchar_t *const *s,
     out->nuser = nu;
 }
 
-void ctl_keep_rows(const wchar_t (*old_names)[64], const int *old_ok, const int *old_ms, int nold,
+void ctl_keep_rows(const wchar_t (*old_names)[CTL_HOST_CAP], const int *old_ok, const int *old_ms, int nold,
                    const wchar_t *const *names, int n, const wchar_t *mark, int *ok, int *ms) {
     for (int i = 0; i < n; i++) {
         int j;
         ok[i] = ms[i] = -1;
         for (j = 0; j < nold; j++)
-            if (!wcsncmp(old_names[j], names[i], 63)) break;
+            if (!wcsncmp(old_names[j], names[i], CTL_HOST_CAP - 1)) break;   /* whole names */
         if (j < nold) {
             ok[i] = old_ok[j];
             ms[i] = old_ms[j];
@@ -248,24 +248,28 @@ unsigned long long ctl_pause_wall_keep(unsigned long long shown, unsigned long l
     return computed;
 }
 
+long ctl_pause_left_minutes(const ctl_pause_t *p, int paused, unsigned long long now) {
+    unsigned long long left, m;
+    if (!paused || !p->timed) return 0;
+    left = p->deadline > now ? p->deadline - now : 0;
+    m = left / 60000ull + (left % 60000ull != 0);
+    if (m < CTL_PAUSE_MIN_MINUTES) m = CTL_PAUSE_MIN_MINUTES;
+    if (m > CTL_PAUSE_MAX_MINUTES) m = CTL_PAUSE_MAX_MINUTES;
+    return (long)m;
+}
+
 /* ---------- removing a user site ---------- */
 static wchar_t ascii_lower(wchar_t c) {
     return c >= L'A' && c <= L'Z' ? (wchar_t)(c - L'A' + L'a') : c;
 }
 
-/* n < 0: whole strings; else the first n characters */
-static int host_eq_n(const wchar_t *a, const wchar_t *b, long n) {
-    for (long i = 0; n < 0 || i < n; i++) {
+int ctl_host_eq(const wchar_t *a, const wchar_t *b) {
+    if (!a || !b) return 0;
+    for (size_t i = 0;; i++) {
         wchar_t x = ascii_lower(a[i]), y = ascii_lower(b[i]);
         if (x != y) return 0;
         if (!x) return 1;
     }
-    return 1;
-}
-
-int ctl_host_eq(const wchar_t *a, const wchar_t *b) {
-    if (!a || !b) return 0;
-    return host_eq_n(a, b, -1);
 }
 
 int ctl_host_find(const wchar_t *const *list, int n, const wchar_t *host) {
@@ -274,37 +278,14 @@ int ctl_host_find(const wchar_t *const *list, int n, const wchar_t *host) {
     return -1;
 }
 
-/* exact match, else (a name of exactly CTL_ROW_CHARS) the one host it is
- * the start of; -1 none, -2 ambiguous */
-static int row_find(const wchar_t *const *list, int n, const wchar_t *host) {
-    int at = ctl_host_find(list, n, host), hits = 0;
-    if (at >= 0) return at;
-    if (wcslen(host) != CTL_ROW_CHARS) return -1;
-    for (int i = 0; i < n; i++)
-        if (wcslen(list[i]) > CTL_ROW_CHARS && host_eq_n(list[i], host, CTL_ROW_CHARS)) {
-            at = i;
-            hits++;
-        }
-    return hits == 1 ? at : hits ? -2 : -1;
-}
-
 ctl_rm_t ctl_site_remove_kind(const wchar_t *host, const wchar_t *const *req, int nreq,
                               const wchar_t *const *user, int nuser, int *idx) {
-    int u, r;
+    int u;
     *idx = -1;
     if (!host || !host[0]) return CTL_RM_ABSENT;
-    /* an exact name first (a built-in one wins: removing it is refused) */
+    /* exact names only; a built-in one wins (removing it is refused) */
     if (ctl_host_find(req, nreq, host) >= 0) return CTL_RM_BUILTIN;
-    if ((u = ctl_host_find(user, nuser, host)) >= 0) {
-        *idx = u;
-        return CTL_RM_USER;
-    }
-    /* a cut row name: only when exactly one host of both lists starts so */
-    r = row_find(req, nreq, host);
-    u = row_find(user, nuser, host);
-    if (r == -2 || u == -2 || (r >= 0 && u >= 0)) return CTL_RM_ABSENT;
-    if (r >= 0) return CTL_RM_BUILTIN;
-    if (u < 0) return CTL_RM_ABSENT;
+    if ((u = ctl_host_find(user, nuser, host)) < 0) return CTL_RM_ABSENT;
     *idx = u;
     return CTL_RM_USER;
 }

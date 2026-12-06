@@ -78,7 +78,7 @@ static BOOL ini_set_int(const wchar_t *key, int v) {
  * touched. Returns the count; out[] points into buf.
  */
 static int load_hosts(wchar_t *buf, size_t cap, const wchar_t **out, int max, const char *list) {
-    wchar_t raw[LIST_CAP], host[128];
+    wchar_t raw[LIST_CAP], host[CTL_HOST_CAP];   /* the longest list entry (ctlrules.h) */
     size_t used = 0;
     int k = 0, invalid = 0, full = 0, dup = 0;
     wchar_t *p = raw;
@@ -96,7 +96,7 @@ static int load_hosts(wchar_t *buf, size_t cap, const wchar_t **out, int max, co
         tok = p;
         while (*p && *p != L',' && *p != L' ' && *p != L';') p++;
         if (*p) *p++ = 0;
-        if (!probe_normalize_host(tok, host, 128)) { invalid++; continue; }
+        if (!probe_normalize_host(tok, host, CTL_HOST_CAP)) { invalid++; continue; }
         for (int j = 0; j < k; j++)
             if (!wcscmp(out[j], host)) seen = 1;
         if (seen) { dup++; continue; }
@@ -229,15 +229,15 @@ int targets_add(const wchar_t *host) {
 /*
  * Removes one of the user's sites (from Sites= and, when an older ini still
  * lists it there, from Targets=). host: the name the UI sent, normalised by
- * the caller when it could be (ctl_site_remove_kind: case-insensitive, a row
- * name cut at 63 characters matches the one site it starts). Only these two
+ * the caller (ctl_site_remove_kind: the exact name, case-insensitive; the
+ * window's rows hold whole names, CTL_HOST_CAP). Only these two
  * keys are written, and only when the site is a user site. The window's rows
  * are refreshed (targets_reload keeps the other rows' results). removed (cap
  * characters, may be NULL): the full name of the removed site.
  * Returns TARGETS_RM_* (app_int.h). Built-in targets are never removed.
  */
 int targets_remove(const wchar_t *host, wchar_t *removed, size_t cap) {
-    wchar_t buf[LIST_CAP], name[128];
+    wchar_t buf[LIST_CAP], name[CTL_HOST_CAP];
     int idx;
     if (removed && cap) removed[0] = 0;
     switch (ctl_site_remove_kind(host, g_targets, g_ntargets, g_sites, g_nsites, &idx)) {
@@ -250,10 +250,10 @@ int targets_remove(const wchar_t *host, wchar_t *removed, size_t cap) {
     default:
         break;
     }
-    /* the full name (the request may be a cut row name); g_sites changes
+    /* the name as the list holds it (the request may differ in case); g_sites changes
      * with the reload below */
-    wcsncpy(name, g_sites[idx], 127);
-    name[127] = 0;
+    wcsncpy(name, g_sites[idx], CTL_HOST_CAP - 1);
+    name[CTL_HOST_CAP - 1] = 0;
     /* Targets= first: an entry left there would make it a user site again
      * (ctl_split_targets reads every other name in Targets= as one). The
      * other way round a failure leaves it a user site. */

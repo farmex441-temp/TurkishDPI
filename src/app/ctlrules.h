@@ -166,13 +166,23 @@ void ctl_split_targets(const wchar_t *const *t, int nt, const wchar_t *const *s,
                        const wchar_t **req, const wchar_t **user, ctl_split_t *out);
 
 /*
+ * Room for one watched host name with its terminator, everywhere a list
+ * entry is produced or held: config.c's load_hosts normalises every Targets=
+ * / Sites= entry into CTL_HOST_CAP characters (probe_normalize_host refuses
+ * a name that does not fit), so no list entry is longer than
+ * CTL_HOST_CAP - 1 = 127 characters, and g_ui.target's rows (app.h,
+ * UI_HOST_CAP, checked equal in app.c) hold every one of them uncut.
+ */
+#define CTL_HOST_CAP 128
+
+/*
  * The window's result rows after the list changed (a site was learned or
  * removed): a row keeps its result when its host was shown before (old
- * names as the window holds them: at most 63 characters), a new row is
- * unknown (-1), and the row of `mark` (NULL: none) is "opens" (1, its
- * latency kept if known).
+ * names as the window holds them: whole names), a new row is unknown (-1),
+ * and the row of `mark` (NULL: none) is "opens" (1, its latency kept if
+ * known).
  */
-void ctl_keep_rows(const wchar_t (*old_names)[64], const int *old_ok, const int *old_ms, int nold,
+void ctl_keep_rows(const wchar_t (*old_names)[CTL_HOST_CAP], const int *old_ok, const int *old_ms, int nold,
                    const wchar_t *const *names, int n, const wchar_t *mark, int *ok, int *ms);
 
 /* Bit i set when now[i] differs from saved[i] (n <= 32): config_save
@@ -256,6 +266,16 @@ unsigned long long ctl_pause_wall(const ctl_pause_t *p, int paused, unsigned lon
                                   unsigned long long now_utc);
 unsigned long long ctl_pause_wall_keep(unsigned long long shown, unsigned long long computed);
 
+/*
+ * The minutes a timed pause still has, for an update's hand-over
+ * (--start-paused-for N): the time left rounded UP to whole minutes (the
+ * new process never resumes before the old deadline), at least 1 (a
+ * deadline that passed during the install is a minute more, not a pause
+ * without an end) and at most CTL_PAUSE_MAX_MINUTES. 0 when not paused or
+ * untimed (then a plain --start-paused, as before).
+ */
+long ctl_pause_left_minutes(const ctl_pause_t *p, int paused, unsigned long long now);
+
 /* ---------- removing a user site ("Sitelerim": sil, 3.0.0) ---------- */
 /* Host names compare equal ignoring ASCII case (the lists hold
  * probe_normalize_host's form: lower case, punycode - pure ASCII). */
@@ -264,19 +284,16 @@ int ctl_host_eq(const wchar_t *a, const wchar_t *b);
 int ctl_host_find(const wchar_t *const *list, int n, const wchar_t *host);
 
 /*
- * Which watched host a removal request names. host: the name as the UI has
- * it, normalised by the caller when it can be. A row's name in g_ui is cut
- * at CTL_ROW_CHARS (63) characters: a name of exactly that length also
- * matches the one host whose first 63 characters it is (two such hosts:
- * ambiguous, nothing is removed).
+ * Which watched host a removal request names. host: the whole name as the
+ * UI's row holds it (g_ui.target rows are never cut, CTL_HOST_CAP),
+ * normalised by the caller. Only an exact, ASCII-case-insensitive match
+ * counts - never a prefix.
  *   a built-in required target  -> BUILTIN (never removed; checked first, so
  *                                a name in both lists - never the case after
  *                                ctl_split_targets - is not removed)
  *   a user site                 -> USER, *idx its index in user[]
- *   none / ambiguous            -> ABSENT (a no-op that still answers)
- * Exact names are matched before cut ones.
+ *   none                        -> ABSENT (a no-op that still answers)
  */
-#define CTL_ROW_CHARS 63
 typedef enum { CTL_RM_ABSENT, CTL_RM_BUILTIN, CTL_RM_USER } ctl_rm_t;
 ctl_rm_t ctl_site_remove_kind(const wchar_t *host, const wchar_t *const *req, int nreq,
                               const wchar_t *const *user, int nuser, int *idx);

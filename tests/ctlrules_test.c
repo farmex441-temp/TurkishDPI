@@ -483,38 +483,42 @@ static void test_split(void) {
 
 /* ---------- A10 ---------- */
 static void test_rows(void) {
-    wchar_t old[8][64];
+    wchar_t old[8][CTL_HOST_CAP];
     int ook[8] = { 1, 0, 1 }, oms[8] = { 120, -1, 300 }, ok[8], ms[8];
     const wchar_t *names[] = { L"discord.com", L"www.roblox.com", L"www.wattpad.com", L"new.com" };
     wcscpy(old[0], L"discord.com");
     wcscpy(old[1], L"www.roblox.com");
     wcscpy(old[2], L"www.wattpad.com");
-    ctl_keep_rows((const wchar_t (*)[64])old, ook, oms, 3, names, 4, L"new.com", ok, ms);
+    ctl_keep_rows((const wchar_t (*)[CTL_HOST_CAP])old, ook, oms, 3, names, 4, L"new.com", ok, ms);
     CHECK(ok[0] == 1 && ms[0] == 120 && ok[1] == 0 && ok[2] == 1 && ms[2] == 300, "rows kept");
     CHECK(ok[3] == 1 && ms[3] == -1, "new site marked open");
     /* a removed row disappears, the others keep their place in the new list */
     {
         const wchar_t *n2[] = { L"www.wattpad.com", L"discord.com" };
-        ctl_keep_rows((const wchar_t (*)[64])old, ook, oms, 3, n2, 2, NULL, ok, ms);
+        ctl_keep_rows((const wchar_t (*)[CTL_HOST_CAP])old, ook, oms, 3, n2, 2, NULL, ok, ms);
         CHECK(ok[0] == 1 && ms[0] == 300 && ok[1] == 1 && ms[1] == 120, "reordered");
     }
     /* unknown host, no mark */
     {
         const wchar_t *n3[] = { L"x.com" };
-        ctl_keep_rows((const wchar_t (*)[64])old, ook, oms, 3, n3, 1, NULL, ok, ms);
+        ctl_keep_rows((const wchar_t (*)[CTL_HOST_CAP])old, ook, oms, 3, n3, 1, NULL, ok, ms);
         CHECK(ok[0] == -1 && ms[0] == -1, "unknown row");
     }
-    /* a long name: the window keeps 63 characters */
+    /* long names: rows hold them whole, so two names that differ only
+     * after 63 characters keep their own results */
     {
-        wchar_t lng[80];
-        const wchar_t *n4[1];
-        for (int i = 0; i < 70; i++) lng[i] = L'a';
-        lng[70] = 0;
-        wcsncpy(old[0], lng, 63);
-        old[0][63] = 0;
-        n4[0] = lng;
-        ctl_keep_rows((const wchar_t (*)[64])old, ook, oms, 1, n4, 1, NULL, ok, ms);
-        CHECK(ok[0] == 1 && ms[0] == 120, "long name matched");
+        wchar_t l1[80], l2[80];
+        const wchar_t *n4[2];
+        for (int i = 0; i < 70; i++) l1[i] = L'a';
+        l1[70] = 0;
+        wcscpy(l2, l1);
+        l2[66] = L'b';
+        wcscpy(old[0], l1);
+        wcscpy(old[1], l2);
+        n4[0] = l2;
+        n4[1] = l1;
+        ctl_keep_rows((const wchar_t (*)[CTL_HOST_CAP])old, ook, oms, 2, n4, 2, NULL, ok, ms);
+        CHECK(ok[0] == 0 && ms[0] == -1 && ok[1] == 1 && ms[1] == 120, "long names matched whole");
     }
 }
 
@@ -702,59 +706,128 @@ static void test_pause_wall(void) {
     CHECK(ctl_pause_wall_keep(0, utc) == utc, "from 0 taken");
 }
 
+/* the minutes an update's hand-over passes on (--start-paused-for N) */
+static void test_pause_left(void) {
+    ctl_pause_t p = { 0, 0 };
+    unsigned long long t0 = 123456ull;
+    CHECK(ctl_pause_left_minutes(&p, 1, t0) == 0, "untimed: 0 (plain --start-paused)");
+    ctl_pause_cmd(&p, 0, 1, 60, t0);
+    CHECK(ctl_pause_left_minutes(&p, 0, t0) == 0, "not paused: 0");
+    CHECK(ctl_pause_left_minutes(&p, 1, t0) == 60, "all of it");
+    CHECK(ctl_pause_left_minutes(&p, 1, t0 + 1) == 60, "rounded up: 59:59.999 -> 60");
+    CHECK(ctl_pause_left_minutes(&p, 1, t0 + MIN_MS) == 59, "a whole minute later: 59");
+    CHECK(ctl_pause_left_minutes(&p, 1, t0 + 59 * MIN_MS + 1) == 1, "the last minute: 1");
+    CHECK(ctl_pause_left_minutes(&p, 1, p.deadline - 1) == 1, "1 ms left: 1");
+    CHECK(ctl_pause_left_minutes(&p, 1, p.deadline) == 1, "at the deadline: still 1, never 0");
+    CHECK(ctl_pause_left_minutes(&p, 1, p.deadline + 10 * MIN_MS) == 1, "passed during the install: 1");
+    /* never earlier than the old deadline: N minutes from any moment before
+     * it end at or after it */
+    for (unsigned long long now = t0; now < p.deadline; now += 7919) {
+        long m = ctl_pause_left_minutes(&p, 1, now);
+        if (m < 1 || m > 1440 || now + (unsigned long long)m * MIN_MS < p.deadline ||
+            now + (unsigned long long)(m - 1) * MIN_MS >= p.deadline) {
+            CHECK(0, "rounding at %llu: %ld", now - t0, m);
+            break;
+        }
+    }
+    /* the longest: 1440, and a timer set the same moment hands over 1440 */
+    ctl_pause_cmd(&p, 1, 1, 1440, t0);
+    CHECK(ctl_pause_left_minutes(&p, 1, t0) == 1440, "longest");
+    p.deadline = t0 + 5000ull * MIN_MS;   /* cannot happen; clamped anyway */
+    CHECK(ctl_pause_left_minutes(&p, 1, t0) == 1440, "clamped to 1440");
+    /* what the new process does with N: the same timer as CMD_PAUSE_FOR */
+    {
+        ctl_pause_t q = { 0, 0 };
+        unsigned long w;
+        CHECK(ctl_pause_cmd(&q, 0, 1, 37, 5ull) == CTL_PCMD_PAUSE && q.deadline == 5ull + 37 * MIN_MS &&
+              ctl_pause_due(&q, 1, 0, 0, 5ull + 37 * MIN_MS, &w, NULL) == CTL_PDUE_RESUME, "handed over timer runs out");
+    }
+}
+
 /* ---------- removing a user site (3.0.0) ---------- */
+/* What a row of g_ui.target holds for a list name: set_targets_ui's copy
+ * (app.c), into a row of the real width. */
+static void row_of(wchar_t *row, const wchar_t *name) {
+    wcsncpy(row, name, CTL_HOST_CAP - 1);
+    row[CTL_HOST_CAP - 1] = 0;
+}
+
 static void test_remove(void) {
     static const wchar_t *const req[] = { L"discord.com", L"www.roblox.com" };
-    wchar_t long1[80], long2[80], cut[64];
+    wchar_t x63[80], y[90], dot[90], d1[90], d2[90], row[CTL_HOST_CAP], cut[64], longest[CTL_HOST_CAP];
     const wchar_t *user[4];
     int idx;
-    /* 70-character names sharing their first 63 */
-    wmemset(long1, L'a', 70);
-    long1[70] = 0;
-    wcscpy(long1 + 66, L".com");
-    wcscpy(long2, long1);
-    long2[65] = L'b';
-    wcsncpy(cut, long1, 63);
-    cut[63] = 0;
     user[0] = L"wikipedia.org";
     user[1] = L"www.wattpad.com";   /* a built-in default that is a user site here */
-    user[2] = long1;
-    CHECK(ctl_site_remove_kind(L"wikipedia.org", req, 2, user, 3, &idx) == CTL_RM_USER && idx == 0, "user");
-    CHECK(ctl_site_remove_kind(L"WikiPedia.ORG", req, 2, user, 3, &idx) == CTL_RM_USER && idx == 0,
+    CHECK(ctl_site_remove_kind(L"wikipedia.org", req, 2, user, 2, &idx) == CTL_RM_USER && idx == 0, "user");
+    CHECK(ctl_site_remove_kind(L"WikiPedia.ORG", req, 2, user, 2, &idx) == CTL_RM_USER && idx == 0,
           "case-insensitive");
-    CHECK(ctl_site_remove_kind(L"www.wattpad.com", req, 2, user, 3, &idx) == CTL_RM_USER && idx == 1,
+    CHECK(ctl_site_remove_kind(L"www.wattpad.com", req, 2, user, 2, &idx) == CTL_RM_USER && idx == 1,
           "a default that is not required is a user site");
-    CHECK(ctl_site_remove_kind(L"discord.com", req, 2, user, 3, &idx) == CTL_RM_BUILTIN && idx == -1, "built-in");
-    CHECK(ctl_site_remove_kind(L"DISCORD.COM", req, 2, user, 3, &idx) == CTL_RM_BUILTIN, "built-in any case");
-    CHECK(ctl_site_remove_kind(L"example.com", req, 2, user, 3, &idx) == CTL_RM_ABSENT && idx == -1, "absent");
-    CHECK(ctl_site_remove_kind(L"", req, 2, user, 3, &idx) == CTL_RM_ABSENT, "empty");
-    CHECK(ctl_site_remove_kind(NULL, req, 2, user, 3, &idx) == CTL_RM_ABSENT, "NULL");
-    CHECK(ctl_site_remove_kind(L"wikipedia.or", req, 2, user, 3, &idx) == CTL_RM_ABSENT, "a prefix is not a match");
+    CHECK(ctl_site_remove_kind(L"discord.com", req, 2, user, 2, &idx) == CTL_RM_BUILTIN && idx == -1, "built-in");
+    CHECK(ctl_site_remove_kind(L"DISCORD.COM", req, 2, user, 2, &idx) == CTL_RM_BUILTIN, "built-in any case");
+    CHECK(ctl_site_remove_kind(L"example.com", req, 2, user, 2, &idx) == CTL_RM_ABSENT && idx == -1, "absent");
+    CHECK(ctl_site_remove_kind(L"", req, 2, user, 2, &idx) == CTL_RM_ABSENT, "empty");
+    CHECK(ctl_site_remove_kind(NULL, req, 2, user, 2, &idx) == CTL_RM_ABSENT, "NULL");
+    CHECK(ctl_site_remove_kind(L"wikipedia.or", req, 2, user, 2, &idx) == CTL_RM_ABSENT, "a prefix is not a match");
     CHECK(ctl_site_remove_kind(L"wikipedia.org", req, 2, user, 0, &idx) == CTL_RM_ABSENT, "no user sites");
-    /* the row name cut at 63 characters: the one site it starts */
-    CHECK(ctl_site_remove_kind(cut, req, 2, user, 3, &idx) == CTL_RM_USER && idx == 2, "cut row name");
-    CHECK(ctl_site_remove_kind(long1, req, 2, user, 3, &idx) == CTL_RM_USER && idx == 2, "full long name");
-    /* two sites start so: ambiguous, nothing removed */
-    user[3] = long2;
-    CHECK(ctl_site_remove_kind(cut, req, 2, user, 4, &idx) == CTL_RM_ABSENT && idx == -1, "ambiguous cut");
-    CHECK(ctl_site_remove_kind(long2, req, 2, user, 4, &idx) == CTL_RM_USER && idx == 3, "exact still works");
-    /* a cut name that starts a built-in and a user site: nothing */
-    {
-        const wchar_t *r2[1] = { long2 };
-        const wchar_t *u2[1] = { long1 };
-        CHECK(ctl_site_remove_kind(cut, r2, 1, u2, 1, &idx) == CTL_RM_ABSENT, "cut: built-in and user");
-        CHECK(ctl_site_remove_kind(cut, r2, 1, u2, 0, &idx) == CTL_RM_BUILTIN, "cut: built-in only");
-    }
+
+    /* review case (a): X is exactly 63 characters, Y = X + more. "sil" on
+     * Y's row must remove Y (with 64-character rows the row read X, and X
+     * was removed) */
+    wmemset(x63, L'a', 59);
+    wcscpy(x63 + 59, L".com");                 /* 63 characters */
+    wcscpy(y, x63);
+    wcscat(y, L".tr");                         /* 66 characters, starts with X */
+    user[2] = x63;
+    user[3] = y;
+    CHECK(wcslen(x63) == 63 && wcslen(y) == 66, "case (a) lengths");
+    row_of(row, y);
+    CHECK(!wcscmp(row, y), "case (a): the row holds Y whole");
+    CHECK(ctl_site_remove_kind(row, req, 2, user, 4, &idx) == CTL_RM_USER && idx == 3, "case (a): Y removed, not X");
+    row_of(row, x63);
+    CHECK(ctl_site_remove_kind(row, req, 2, user, 4, &idx) == CTL_RM_USER && idx == 2, "case (a): X is X");
+    /* review case (b): the 63rd character is '.' - a 63-character row ended
+     * in '.', normalisation dropped it and nothing ever matched */
+    wmemset(dot, L'b', 62);
+    dot[62] = L'.';
+    wcscpy(dot + 63, L"example.com");          /* 74 characters, '.' is the 63rd */
+    user[2] = dot;
+    row_of(row, dot);
+    CHECK(!wcscmp(row, dot) && row[62] == L'.', "case (b): the row holds the whole name");
+    CHECK(ctl_site_remove_kind(row, req, 2, user, 3, &idx) == CTL_RM_USER && idx == 2, "case (b): removable");
+    /* two names differing only after position 63: each removes itself, and
+     * their common 63-character start removes neither */
+    wmemset(d1, L'c', 70);
+    wcscpy(d1 + 70, L".com");
+    wcscpy(d2, d1);
+    d2[68] = L'd';
+    user[2] = d1;
+    user[3] = d2;
+    wcsncpy(cut, d1, 63);
+    cut[63] = 0;
+    row_of(row, d1);
+    CHECK(ctl_site_remove_kind(row, req, 2, user, 4, &idx) == CTL_RM_USER && idx == 2, "after 63: first");
+    row_of(row, d2);
+    CHECK(ctl_site_remove_kind(row, req, 2, user, 4, &idx) == CTL_RM_USER && idx == 3, "after 63: second");
+    CHECK(ctl_site_remove_kind(cut, req, 2, user, 4, &idx) == CTL_RM_ABSENT && idx == -1,
+          "after 63: the common start is no match");
+    /* the longest list entry (CTL_HOST_CAP - 1 characters) fits a row whole */
+    wmemset(longest, L'e', CTL_HOST_CAP - 5);
+    wcscpy(longest + CTL_HOST_CAP - 5, L".com");
+    user[2] = longest;
+    row_of(row, longest);
+    CHECK(wcslen(row) == CTL_HOST_CAP - 1 && ctl_site_remove_kind(row, req, 2, user, 3, &idx) == CTL_RM_USER &&
+          idx == 2, "longest name");
+
     /* a name in both lists (never after ctl_split_targets): not removed */
     {
         const wchar_t *u3[1] = { L"discord.com" };
         CHECK(ctl_site_remove_kind(L"discord.com", req, 2, u3, 1, &idx) == CTL_RM_BUILTIN, "both: refused");
     }
-    /* a cut name shorter or longer than 63 is never a prefix match */
-    CHECK(ctl_site_remove_kind(L"aaaaaaaaaa", req, 2, user, 3, &idx) == CTL_RM_ABSENT, "short prefix");
     CHECK(ctl_host_eq(L"A.b", L"a.B") && !ctl_host_eq(L"a.b", L"a.bc") && !ctl_host_eq(NULL, L"a"),
           "host_eq");
-    CHECK(ctl_host_find(user, 3, L"WWW.WATTPAD.COM") == 1 && ctl_host_find(user, 3, L"x") == -1, "host_find");
+    CHECK(ctl_host_find(user, 2, L"WWW.WATTPAD.COM") == 1 && ctl_host_find(user, 2, L"x") == -1, "host_find");
 }
 
 static void test_join(void) {
@@ -776,6 +849,7 @@ int main(void) {
     test_pause_cmd();
     test_pause_due();
     test_pause_wall();
+    test_pause_left();
     test_remove();
     test_join();
     test_scan_stop();

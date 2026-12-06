@@ -47,6 +47,10 @@ void app_protection_restart(void);
 /* Controller: an automatic install now would interrupt work: an
  * interrupted start, deferred work or a network change waits. */
 int  app_update_blocked(void);
+/* Controller: the minutes a timed pause still has (ctl_pause_left_minutes,
+ * 1..1440), 0 when not paused or untimed: an update's hand-over passes them
+ * on as --start-paused-for N (3.0.0). */
+long app_pause_minutes_left(void);
 
 /* log.c */
 extern CRITICAL_SECTION g_log_lock;
