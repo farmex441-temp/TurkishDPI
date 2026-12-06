@@ -47,7 +47,21 @@
 
 #define LEARN_MAX_TRIALS   20      /* weighted history bound (0.95 forgetting: t100 <= 2000) */
 #define LEARN_HALF_LIFE    14      /* days after which an unrefreshed result weighs half */
-#define LEARN_MAX_STEP_AGE 60      /* most days of calendar ageing applied in one step */
+/* Most days of calendar ageing applied in one step (and in a score): the
+ * weight never drops below 0.5^(61/14) = 3197/65536 = 0.0488. 61, not 60:
+ * the smallest cap at which a full history of failures (2000/100, the bound)
+ * ages below one result (2000 * 0.0488 = 97.6 < 100; at 60: 102.5), so an
+ * entirely stale failure record returns to "no evidence" (learn_class)
+ * instead of staying "failed" until it is tried again. A full history of
+ * successes keeps 0.98 of a result: one jump cannot erase it. */
+#define LEARN_MAX_STEP_AGE 61
+/* Wilson score below which a record that also carries at least one result's
+ * weight of failures no longer counts as "worked" (learn_class): 0.01, i.e.
+ * LEARN_TIER / 10. Numbers: one success aged to the cap scores 0.0465 and
+ * 1 of 20 scores 0.019 (both above: real, if weak, evidence of working);
+ * 20 successes followed by 300 failures over 100 days leave o100 = 5 of
+ * t100 = 1554 in v2.2's first draft, 0.00014 (below: a dead preset). */
+#define LEARN_SCORE_FLOOR  (LEARN_TIER / 10)
 #define LEARN_MAX_MS       60000   /* a stored speed above this is damaged: clamped */
 #define LEARN_DAY_NONE     0       /* "no day stored" (records of v2.0.x) */
 #define LEARN_MAX_DAY      200000  /* year 2517; a larger day is damaged: ignored */
@@ -70,7 +84,8 @@ typedef struct {
 /* Parses a stored value into a safe record (counts in range, ok <= trials).
  * Returns 0 when the value is empty or not a record (*r = never tried; the
  * caller leaves such a key alone), 1 for a record, 2 for a record carrying a
- * later version's fields (not rewritten on load). */
+ * later version's fields or a seventh field that is not a valid day (fs = 0;
+ * not rewritten on load). */
 int learn_parse(const wchar_t *s, learn_rec_t *r);
 
 /* Canonical text "trials,ok,ms,day,t100,o100" (",fs" appended when fast_day
@@ -113,24 +128,35 @@ double learn_score(const learn_rec_t *r, int today);   /* the same / 1e6 */
 /* 1 when the preset was ever tried on this network (ageing never resets it). */
 int learn_known(const learn_rec_t *r, int today);
 
+/* Evidence class of a record today (the order inside a tier, the incumbent,
+ * learn_best):
+ *   WORKED  a success that still weighs (o100 > 0) and either a score of at
+ *           least LEARN_SCORE_FLOOR or less than one result's weight of
+ *           failures (a faded success with nothing against it);
+ *   FAILED  at least one result's weight of failures and no success worth
+ *           the floor;
+ *   NONE    the rest: never tried, or everything faded below one result.
+ * A success never moves a record to a later class (WORKED < NONE < FAILED). */
+enum { LEARN_CLASS_WORKED = 0, LEARN_CLASS_NONE = 1, LEARN_CLASS_FAILED = 2 };
+int learn_class(const learn_rec_t *r, int today);
+
 /* ---- presets ------------------------------------------------------------ */
 
 /* Best-first order of n (<= LEARN_MAX_PRESETS) presets:
  *  1. reliability tiers: the most reliable remaining preset (learn_score_q)
  *     and every preset within LEARN_TIER of it form one tier, which comes
  *     before the rest;
- *  2. inside a tier, presets with a success that still weighs and a measured
- *     speed come first, in speed groups: the fastest remaining one and every
- *     preset at most 25% slower (the fastest is not more than 20% faster)
- *     form a group; inside a group, index order;
- *  3. then the rest of the tier, in three classes, each in the hand-tuned
- *     index order: presets with a success but no measured speed; presets
- *     without evidence (never tried, or less than one result's weight of
- *     failures left); presets with at least one result's weight of failures
- *     and no success. So a new network gets the index order, a proven preset
- *     comes before an untried one, and an untried one before a failing one.
+ *     A FAILED record (learn_class) ranks with score 0.
+ *  2. inside a tier, WORKED presets with a measured speed come first, in
+ *     speed groups: the fastest remaining one and every preset at most 25%
+ *     slower (the fastest is not more than 20% faster) form a group; inside
+ *     a group, index order;
+ *  3. then the rest of the tier by class, each in the hand-tuned index
+ *     order: WORKED without a measured speed, NONE, FAILED. So a new network
+ *     gets the index order, and over the whole order no NONE preset comes
+ *     before a WORKED one and no FAILED preset before any other.
  *  4. The incumbent (the preset in use, -1 = none) is moved to the front when
- *     it has a success that still weighs, is in the first tier and no preset
+ *     it is WORKED, is in the first tier and no preset
  *     of the first tier is more than 20% faster than it. So a challenger
  *     takes the lead only by being more than 20% faster (or clearly more
  *     reliable), and the old leader gets it back only the same way: between
@@ -138,8 +164,9 @@ int learn_known(const learn_rec_t *r, int today);
  * n <= 0 does nothing; n above the bound is cut to it (order[] past it untouched). */
 void learn_order(const learn_rec_t *recs, int n, int today, int incumbent, int *order);
 
-/* First preset of learn_order if it has a success here that still weighs
- * (o100 > 0), else -1. Calendar ageing alone keeps a success when successes
+/* First preset of learn_order if it is WORKED (learn_class), else -1. A
+ * preset that keeps failing drops to -1 once its successes no longer reach
+ * LEARN_SCORE_FLOOR; calendar ageing alone keeps a success when successes
  * were at least half of the results. */
 int learn_best(const learn_rec_t *recs, int n, int today, int incumbent);
 

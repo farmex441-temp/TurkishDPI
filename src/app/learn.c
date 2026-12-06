@@ -11,10 +11,15 @@
  * 0.5^(age / LEARN_HALF_LIFE) in units of 1/65536: a table for one half-life,
  * one right shift per further half-life. Non-increasing in age (the table's
  * last entry, 34431, is above the next period's first, 32768). The age is
- * capped at LEARN_MAX_STEP_AGE, so the weight never drops below 3360 (0.051):
+ * capped at LEARN_MAX_STEP_AGE, so the weight never drops below 3197 (0.0488):
  * one clock jump cannot erase a record. */
 #define W_ONE 65536
-#define W_FORGET 62259           /* 0.95: every new result's factor for the old ones */
+/* 0.95: every new result's factor for the old ones. 62260 = 0.950012, a
+ * hair above 0.95 (62259 is a hair below), so that rounding successes down
+ * still gives 0.95 * 100 = 95 and 0.95 * 2000 = 1900 exactly: a stream of
+ * successes reaches t100 = 2000, and the bound holds (t <= 2000 gives at
+ * most 1900.52 -> 1900, plus 100). */
+#define W_FORGET 62260
 static const int W_TAB[LEARN_HALF_LIFE] = {
     65536, 62370, 59358, 56490, 53761, 51165, 48693, 46341, 44102, 41972, 39945, 38015, 36179, 34431
 };
@@ -130,7 +135,13 @@ int learn_parse(const wchar_t *s, learn_rec_t *r) {
                 v = 0;
             }
         }
-        fast = v > LEARN_MAX_DAY ? 0 : (int)v;
+        if (v < 1 || v > LEARN_MAX_DAY) {
+            /* field 7 is reserved for fs: 0 or an impossible day is "no
+             * fast-start day", but the value is not ours to rewrite */
+            more = 1;
+            v = 0;
+        }
+        fast = (int)v;
     }
     if (f[1] > f[0]) f[1] = f[0];
     if (f[0] > LEARN_MAX_TRIALS) {                      /* keep the ratio */
@@ -199,19 +210,27 @@ static int aged(int x, long long w) {
     return (int)((x * w + W_ONE / 2) >> 16);
 }
 
-/* Both counts multiplied by w / 65536, each rounded (the ratio is kept,
- * nothing grows); a record never ages to "untried". */
+/* Both counts multiplied by w / 65536 (the ratio is kept, nothing grows); a
+ * record never ages to "untried". Failures are rounded to nearest (a half
+ * failure is not lost), successes are rounded DOWN: with rounding to
+ * nearest, 0.95 * x rounds back to x for x <= 10, so a preset that fails
+ * forever would keep a success of a few hundredths for good (the first v2.2
+ * draft: o100 = 5 after 20 successes and 300 failures). Rounded down, every
+ * success count shrinks by at least one per result until it reaches 0.
+ * (Small failure counts may stick at <= 10 hundredths the same way; that is
+ * far below one result and never counts as evidence: learn_class.) */
 static void scale(learn_rec_t *r, long long w) {
     int o, f;
     if (w == W_ONE) return;
-    o = aged(r->o100, w);
+    o = (int)((r->o100 * w) >> 16);
     f = aged(r->t100 - r->o100, w);
-    if (o + f == 0) {
-        /* aged to nothing: keep 1/100 of the larger side, so the record
-         * stays "tried" without turning a success into a failure */
-        if (r->o100 >= r->t100 - r->o100) o = 1;
-        else f = 1;
-    }
+    /* Successes that were at least half of the results keep 1/100 (the
+     * record does not turn from "worked" into "failed" by ageing alone; a
+     * preset that keeps failing has more failures than that, so nothing
+     * sticks); otherwise a record aged to nothing keeps 1/100 of a failure
+     * and stays "tried". */
+    if (o == 0 && r->o100 > 0 && r->o100 >= r->t100 - r->o100) o = 1;
+    if (o + f == 0) f = 1;
     r->o100 = o;
     r->t100 = o + f;
     whole(r, r->ok > 0);
@@ -318,14 +337,35 @@ int learn_known(const learn_rec_t *r, int today) {
     return clampi(r->trials, 0, LEARN_MAX_TRIALS) > 0;
 }
 
-/* ---- order ------------------------------------------------------------------ */
+/* ---- evidence class ------------------------------------------------------- */
 
-/* Classes for the rest of a tier (learn.h, learn_order 3). */
-enum { CLS_WORKED = 0, CLS_NO_EVIDENCE = 1, CLS_FAILED = 2 };
+/* r normalised, w its weight today, s its Wilson score (learn.h, learn_class):
+ *  worked: a success that still weighs (o100 > 0) and either a score of at
+ *          least LEARN_SCORE_FLOOR or less than one result's weight of
+ *          failures (a faded success with nothing against it is still a
+ *          success: "proven before untried");
+ *  failed: at least one result's weight of failures and no success worth
+ *          the floor;
+ *  none:   the rest (never tried, or every result faded below one). */
+static int classify(const learn_rec_t *r, long long w, long s) {
+    int failures = (long long)(r->t100 - r->o100) * w >= 100LL * W_ONE;
+    if (r->o100 > 0 && (s >= LEARN_SCORE_FLOOR || !failures)) return LEARN_CLASS_WORKED;
+    return failures ? LEARN_CLASS_FAILED : LEARN_CLASS_NONE;
+}
+
+int learn_class(const learn_rec_t *rin, int today) {
+    learn_rec_t r = *rin;
+    long long w;
+    norm(&r);
+    w = weight(age_of(&r, today));
+    return classify(&r, w, wilson(r.o100 * w, r.t100 * w));
+}
+
+/* ---- order ------------------------------------------------------------------ */
 
 void learn_order(const learn_rec_t *recs, int n, int today, int incumbent, int *order) {
     long score[LEARN_MAX_PRESETS], top = -1;
-    int ms[LEARN_MAX_PRESETS];                 /* 0 = no success or not measured */
+    int ms[LEARN_MAX_PRESETS];                 /* 0 = not "worked" or not measured */
     unsigned char left[LEARN_MAX_PRESETS], in_tier[LEARN_MAX_PRESETS], cls[LEARN_MAX_PRESETS];
     int k = 0;
 
@@ -337,11 +377,11 @@ void learn_order(const learn_rec_t *recs, int n, int today, int incumbent, int *
         norm(&r);
         w = weight(age_of(&r, today));
         score[i] = wilson(r.o100 * w, r.t100 * w);
-        /* norm: o100 > 0 only with ok > 0 */
-        if (r.o100 > 0) cls[i] = CLS_WORKED;
-        else if ((long long)r.t100 * w >= 100LL * W_ONE) cls[i] = CLS_FAILED;
-        else cls[i] = CLS_NO_EVIDENCE;
-        ms[i] = cls[i] == CLS_WORKED ? r.ms : 0;
+        cls[i] = (unsigned char)classify(&r, w, score[i]);
+        /* a failed record ranks with score 0 (it is below the floor anyway):
+         * so it can never share a tier with a worked one above an untried one */
+        if (cls[i] == LEARN_CLASS_FAILED) score[i] = 0;
+        ms[i] = cls[i] == LEARN_CLASS_WORKED ? r.ms : 0;
         left[i] = 1;
         if (score[i] > top) top = score[i];
     }
@@ -366,7 +406,7 @@ void learn_order(const learn_rec_t *recs, int n, int today, int incumbent, int *
                 }
         }
         /* 3. the rest of the tier by class, each in index order */
-        for (int c = CLS_WORKED; c <= CLS_FAILED; c++)
+        for (int c = LEARN_CLASS_WORKED; c <= LEARN_CLASS_FAILED; c++)
             for (int i = 0; i < n; i++)
                 if (in_tier[i] && cls[i] == c) {
                     order[k++] = i;
@@ -375,7 +415,7 @@ void learn_order(const learn_rec_t *recs, int n, int today, int incumbent, int *
     }
     /* 4. the incumbent keeps the lead unless clearly beaten */
     if (incumbent >= 0 && incumbent < n && order[0] != incumbent &&
-        cls[incumbent] == CLS_WORKED && score[incumbent] >= top - LEARN_TIER) {
+        cls[incumbent] == LEARN_CLASS_WORKED && score[incumbent] >= top - LEARN_TIER) {
         int beaten = 0, pos = 0;
         if (ms[incumbent] > 0)
             for (int i = 0; i < n; i++)
@@ -392,12 +432,9 @@ void learn_order(const learn_rec_t *recs, int n, int today, int incumbent, int *
 
 int learn_best(const learn_rec_t *recs, int n, int today, int incumbent) {
     int order[LEARN_MAX_PRESETS];
-    learn_rec_t r;
     if (n <= 0) return -1;
     learn_order(recs, n, today, incumbent, order);
-    r = recs[order[0]];
-    norm(&r);
-    return r.o100 > 0 ? order[0] : -1;
+    return learn_class(&recs[order[0]], today) == LEARN_CLASS_WORKED ? order[0] : -1;
 }
 
 int learn_count_known(const learn_rec_t *recs, int n, int today) {
