@@ -128,6 +128,13 @@ static void override_and_netchange(void) {
     CHECK(!netgate_managed(&g) && g.phase == NG_IDLE, "no state");
     /* the same network again (identified again): override kept */
     CHECK(netgate_net(&g, L"school", 1) == 1 && g.override_on, "same net");
+    /* F5: an override held only in memory (its ini write failed, or kept
+     * in memory on purpose) survives a re-identification that reads 0 */
+    CHECK(netgate_net(&g, L"school", 0) == 1 && g.override_on, "memory override kept");
+    CHECK(netgate_result(&g, NET_MANAGED_INTERCEPT, 0, 0) == NG_ACT_OVERRIDDEN, "still overridden");
+    /* ... but not on another network, nor back on the first one after it */
+    CHECK(netgate_net(&g, L"home", 0) == 0 && !g.override_on, "other net: no override");
+    CHECK(netgate_net(&g, L"school", 0) == 0 && !g.override_on, "back: memory override gone");
     /* a stored override read for a managed network ends the state */
     g = fresh(L"school");
     netgate_result(&g, NET_MANAGED_INTERCEPT, 0, 0);
@@ -182,7 +189,30 @@ static void codes(void) {
         CHECK(strcmp(netgate_act_code((netgate_act_t)a), "?") != 0, "code %d", a);
 }
 
+static void issuer_groups(void) {
+    unsigned long long ids[6] = { 0xAAull, 0, 0xBBull, 0xAAull, 0xCCull, 0xBBull };
+    int g[6], want[6] = { 1, 0, 2, 1, 3, 2 };
+    netgate_issuer_groups(ids, 6, g);
+    for (int i = 0; i < 6; i++) CHECK(g[i] == want[i], "group %d: %d want %d", i, g[i], want[i]);
+    {   /* all unseen, and n = 0 writes nothing */
+        unsigned long long z[3] = { 0, 0, 0 };
+        int h[3] = { 9, 9, 9 };
+        netgate_issuer_groups(z, 3, h);
+        CHECK(h[0] == 0 && h[1] == 0 && h[2] == 0, "no certificate: 0");
+        h[0] = 7;
+        netgate_issuer_groups(z, 0, h);
+        CHECK(h[0] == 7, "n = 0");
+    }
+    {   /* the same id everywhere: one group; first seen later still numbers from 1 */
+        unsigned long long s[4] = { 0, 0x1234567890ull, 0x1234567890ull, 0x1234567890ull };
+        int h[4];
+        netgate_issuer_groups(s, 4, h);
+        CHECK(h[0] == 0 && h[1] == 1 && h[2] == 1 && h[3] == 1, "one group");
+    }
+}
+
 int main(void) {
+    issuer_groups();
     school_intercept();
     home_odd_once();
     proxy_state();

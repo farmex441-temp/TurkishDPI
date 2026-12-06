@@ -74,7 +74,9 @@ typedef enum {
 void netgate_reset(netgate_t *g);
 /* The state's network. A different id than the stored one resets the state
  * (returns 0); the same id (or none stored yet) keeps it (returns 1). The
- * override flag the caller read for this network is stored either way. */
+ * override flag the caller read for this network is added (OR): on the same
+ * network an override already held in memory is never cleared (its ini
+ * write may have failed, or it is kept in memory only on purpose). */
 int netgate_net(netgate_t *g, const wchar_t *net, int override_on);
 /* One verdict (cancelled runs are never passed in). confirming: this is the
  * confirmation run after NG_ACT_CONFIRM. n_ok: control sites that answered. */
@@ -99,6 +101,11 @@ const char *netgate_act_code(netgate_act_t a);   /* stable short name for the lo
  * logged-in user's settings and are treated as absent (MANAGED_PROXY then
  * cannot fire; the proxy hints neither). */
 void netgate_scrub_proxy(netkind_facts_t *f, int same_user);
+/* The diagnostic report's issuer groups (report_site_t.issuer_group): an id
+ * of 0 (no certificate seen) gives 0; equal non-zero ids get the same number
+ * 1, 2, ... in order of first appearance. The ids (hashes) themselves never
+ * leave memory. n >= 0; groups has n slots. */
+void netgate_issuer_groups(const unsigned long long *ids, int n, int *groups);
 /* Control sites that answered (https == DIAG_HTTPS_OK). */
 int netgate_ok_count(const netkind_facts_t *f);
 

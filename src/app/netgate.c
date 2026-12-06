@@ -17,7 +17,9 @@ int netgate_net(netgate_t *g, const wchar_t *net, int override_on) {
     if (!same) netgate_reset(g);
     wcsncpy(g->net, net, NETGATE_NET_LEN - 1);
     g->net[NETGATE_NET_LEN - 1] = 0;
-    g->override_on = override_on != 0;
+    /* never clears an override held in memory on the same network (one whose
+     * ini write failed, or one kept in memory on purpose) */
+    g->override_on = g->override_on || override_on != 0;
     if (g->override_on && g->phase != NG_IDLE) {   /* the override ends a managed state */
         g->phase = NG_IDLE;
         g->kind = NET_UNKNOWN;
@@ -142,6 +144,17 @@ const char *netgate_act_code(netgate_act_t a) {
 void netgate_scrub_proxy(netkind_facts_t *f, int same_user) {
     if (same_user == 1) return;
     f->proxy_autodetect = f->proxy_pac = f->proxy_manual = f->proxy_local = f->proxy_unknown = 0;
+}
+
+void netgate_issuer_groups(const unsigned long long *ids, int n, int *groups) {
+    int next = 1;
+    for (int i = 0; i < n; i++) {
+        groups[i] = 0;
+        if (!ids[i]) continue;
+        for (int j = 0; j < i; j++)
+            if (ids[j] == ids[i]) { groups[i] = groups[j]; break; }
+        if (!groups[i]) groups[i] = next++;
+    }
 }
 
 int netgate_ok_count(const netkind_facts_t *f) {
