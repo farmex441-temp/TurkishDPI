@@ -9,6 +9,10 @@
  * ("id >= ID_TAB0 && id <= ID_EXIT") was created and drawn but every click,
  * Space, Enter and UIA Invoke on it was ignored.
  *
+ * Pages (docs/design/V3-SPEC.md sections 2-5): home is the root; Ayrıntılar,
+ * Ayarlar and Site kontrolü are pushed on top of it and have the back button
+ * (PG_PUSHED: on every pushed page, never on home).
+ *
  * Copyright 2026 TurkishDPI contributors. Apache License 2.0.
  */
 #ifndef TURKISHDPI_UICTL_H
@@ -17,43 +21,52 @@
 #define UICTL_BASE_W 400
 #define UICTL_BASE_H 520
 
-enum { PG_STATUS, PG_DETAILS, PG_SETTINGS, PG_ALL = -1 };
-enum { K_TAB, K_RING, K_PRIMARY, K_SECONDARY, K_SMALL, K_LINK, K_TOGGLE, K_BANNER, K_DANGER,
-       K_PAYLINE };
+enum { PG_HOME, PG_DETAILS, PG_SETTINGS, PG_SITE, PG_COUNT, PG_ALL = -1, PG_PUSHED = -2 };
+/* K_ICON: icon button (gear, back; hit 40, visual 32); K_TEXT: text button
+ * (h32, optional 16 px icon); K_MORE: the "n bildirim daha ›" link (accent
+ * text, 40 px band); K_NOTICE_ACT / K_CLOSE: the notice's action and close
+ * buttons (drawn on the notice's tint) */
+enum { K_ICON, K_PRIMARY, K_SECONDARY, K_SMALL, K_LINK, K_TOGGLE, K_DANGER, K_TEXT, K_MORE, K_NOTICE_ACT,
+       K_CLOSE };
 
 /* The ids in creation (= Tab) order are the order of UICTL_LIST below; the
  * numbers only have to be unique. --press / --focus take an offset from
- * ID_TAB0. */
-enum { ID_TAB0 = 200, ID_TAB1, ID_TAB2, ID_POWER, ID_ACTION, ID_BANNER, ID_PAYLINE,
-       ID_CHANGE, ID_RESCAN, ID_TEST,
+ * ID_BACK. ui.c moves the back button behind "Kontrol et" on the site page
+ * (section 7: field -> Kontrol et -> back there). */
+enum { ID_BACK = 200, ID_ACTION, ID_ACTION2, ID_N_ACT, ID_N_CLOSE, ID_MORE, ID_PAUSE, ID_DETAILS, ID_GEAR,
+       ID_CHANGE, ID_RESCAN,
        ID_T_AUTO, ID_T_START, ID_T_PAY, ID_T_UPD, ID_L_LOG, ID_L_INI, ID_L_AV, ID_L_GH,
-       ID_REPORT, ID_UNINSTALL, ID_EXIT, ID_CTL_END };
+       ID_REPORT, ID_UNINSTALL, ID_EXIT, ID_TEST, ID_CTL_END };
 
-/* X(id, page, kind, x, y, w, h): logical px; hit areas >= 32 px tall;
- * tabs/small buttons draw a smaller shape; the site-test row (ID_TEST) is
- * moved by layout() below the target rows. */
+/* X(id, page, kind, x, y, w, h): logical px; hit areas >= 32 px tall.
+ * Moved or sized by ui.c at run time (their entries are the nominal place):
+ * ID_ACTION (352 wide with one button, 236 next to ID_ACTION2), the notice's
+ * buttons (right-aligned in the notice), ID_MORE, ID_PAUSE and ID_DETAILS
+ * (width from their text; ID_DETAILS keeps its right edge at 384). */
 #define UICTL_LIST(X) \
-    X(ID_TAB0,      PG_ALL,      K_TAB,       150,  12,  66, 32) \
-    X(ID_TAB1,      PG_ALL,      K_TAB,       216,  12,  88, 32) \
-    X(ID_TAB2,      PG_ALL,      K_TAB,       304,  12,  70, 32) \
-    X(ID_BANNER,    PG_STATUS,   K_BANNER,     24,  60, 352, 36) \
-    X(ID_POWER,     PG_STATUS,   K_RING,      128, 104, 144, 144) \
-    X(ID_ACTION,    PG_STATUS,   K_SECONDARY,  80, 440, 240, 36) \
-    X(ID_PAYLINE,   PG_STATUS,   K_PAYLINE,    24, 484, 352, 32) \
-    X(ID_CHANGE,    PG_DETAILS,  K_SMALL,     288,  58,  88, 32) \
-    X(ID_RESCAN,    PG_DETAILS,  K_SMALL,     256, 188, 120, 32) \
-    X(ID_TEST,      PG_DETAILS,  K_PRIMARY,   288, 300,  88, 32) \
-    X(ID_T_AUTO,    PG_SETTINGS, K_TOGGLE,     24,  60, 352, 56) \
-    X(ID_T_START,   PG_SETTINGS, K_TOGGLE,     24, 116, 352, 56) \
-    X(ID_T_PAY,     PG_SETTINGS, K_TOGGLE,     24, 172, 352, 56) \
-    X(ID_T_UPD,     PG_SETTINGS, K_TOGGLE,     24, 228, 352, 56) \
-    X(ID_L_LOG,     PG_SETTINGS, K_LINK,       24, 294, 172, 32) \
-    X(ID_L_INI,     PG_SETTINGS, K_LINK,      204, 294, 172, 32) \
-    X(ID_L_AV,      PG_SETTINGS, K_LINK,       24, 326, 172, 32) \
-    X(ID_L_GH,      PG_SETTINGS, K_LINK,      204, 326, 172, 32) \
-    X(ID_REPORT,    PG_SETTINGS, K_SMALL,     288, 362,  88, 32) \
-    X(ID_UNINSTALL, PG_SETTINGS, K_DANGER,     24, 474, 180, 36) \
-    X(ID_EXIT,      PG_SETTINGS, K_SECONDARY, 276, 474, 100, 36)
+    X(ID_BACK,      PG_PUSHED,   K_ICON,         8,   4,  40, 40) \
+    X(ID_ACTION,    PG_HOME,     K_SECONDARY,   24, 326, 236, 40) \
+    X(ID_ACTION2,   PG_HOME,     K_SECONDARY,  268, 326, 108, 40) \
+    X(ID_N_ACT,     PG_HOME,     K_NOTICE_ACT, 272, 383,  56, 32) \
+    X(ID_N_CLOSE,   PG_HOME,     K_CLOSE,      336, 383,  32, 32) \
+    X(ID_MORE,      PG_HOME,     K_MORE,        24, 423, 200, 40) \
+    X(ID_PAUSE,     PG_HOME,     K_TEXT,        16, 476, 120, 32) \
+    X(ID_DETAILS,   PG_HOME,     K_TEXT,       284, 476, 100, 32) \
+    X(ID_GEAR,      PG_HOME,     K_ICON,       344,   4,  40, 40) \
+    X(ID_CHANGE,    PG_DETAILS,  K_SMALL,      288,  58,  88, 32) \
+    X(ID_RESCAN,    PG_DETAILS,  K_SMALL,      256, 188, 120, 32) \
+    X(ID_T_AUTO,    PG_SETTINGS, K_TOGGLE,      24,  52, 352, 56) \
+    X(ID_T_START,   PG_SETTINGS, K_TOGGLE,      24, 108, 352, 56) \
+    X(ID_T_PAY,     PG_SETTINGS, K_TOGGLE,      24, 164, 352, 56) \
+    X(ID_T_UPD,     PG_SETTINGS, K_TOGGLE,      24, 220, 352, 56) \
+    X(ID_L_LOG,     PG_SETTINGS, K_LINK,        24, 286, 172, 32) \
+    X(ID_L_INI,     PG_SETTINGS, K_LINK,       204, 286, 172, 32) \
+    X(ID_L_AV,      PG_SETTINGS, K_LINK,        24, 318, 172, 32) \
+    X(ID_L_GH,      PG_SETTINGS, K_LINK,       204, 318, 172, 32) \
+    X(ID_REPORT,    PG_SETTINGS, K_SMALL,      288, 354,  88, 32) \
+    X(ID_UNINSTALL, PG_SETTINGS, K_DANGER,      24, 474, 180, 36) \
+    X(ID_EXIT,      PG_SETTINGS, K_SECONDARY,  276, 474, 100, 36) \
+    X(ID_TEST,      PG_SITE,     K_PRIMARY,    288,  64,  88, 32)
 
 #define UICTL_CASE_(id, page, kind, x, y, w, h) case id:
 /* 1 if id is one of the window's controls: the ONLY test the dispatcher
@@ -65,6 +78,12 @@ static inline int uictl_known(int id) {
     default:
         return 0;
     }
+}
+
+/* 1 if a control of page `cp` (a PG_* value or PG_ALL / PG_PUSHED) is on
+ * page p */
+static inline int uictl_on_page(int cp, int p) {
+    return cp == p || cp == PG_ALL || (cp == PG_PUSHED && p != PG_HOME);
 }
 
 #endif

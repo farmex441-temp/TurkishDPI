@@ -9,7 +9,7 @@
   -HighContrast black|white|system adds "--hc <value>" (the forced high-contrast
   palette; the Windows theme is not touched) and "-hc-<value>" to every name:
 
-    powershell -ExecutionPolicy Bypass -File tools\ui_shots.ps1 -HighContrast black -Pages status,details,settings
+    powershell -ExecutionPolicy Bypass -File tools\ui_shots.ps1 -HighContrast black -Pages home,details,settings,site
 
   -Unthemed adds "--sim-unthemed" (visual styles off for the preview process only, as
   on Windows 7 Classic / High Contrast) and "-unthemed" to every name; the pictures
@@ -23,14 +23,17 @@ param(
     [string]$Exe = "build\x86_64\TurkishDPI.exe",
     [string]$Out = "docs\design\screenshots\after",
     [double[]]$Scales = @(1, 1.25, 1.5, 2),
-    [string[]]$Scenarios = @("active", "active-long", "partial", "scanning", "first-run", "standby",
+    [string[]]$Scenarios = @("active", "active-long", "active-new-method", "active-learned", "partial",
+                             "scanning", "scanning-indeterminate", "scanning-long", "starting",
+                             "first-run", "first-run-done", "standby",
                              "paused", "offline", "captive", "clock", "managed",
-                             "error-driver", "error-av", "error-engine", "error-noprofile",
+                             "error-driver", "error-av", "error-engine", "error-engine-fatal", "error-noprofile",
+                             "notices-several", "conflict-named",
                              "banner-update", "banner-updating", "banner-update-failed", "banner-update-staged",
                              "banner-update-rolledback", "banner-update-checking", "banner-proxy",
                              "banner-rival", "banner-multi", "manual", "payment-off", "conflict",
                              "autostart-unknown", "updated", "autoupdate-off"),
-    [string[]]$Pages = @("status"),
+    [string[]]$Pages = @("home"),
     [string[]]$FullScaleScenarios = @("active", "active-long"),
     [string[]]$ReportScenarios = @("active"),
     [ValidateSet("", "black", "white", "system")][string]$HighContrast = "",
@@ -58,7 +61,7 @@ try {
             foreach ($k in $sc) {
                 $pct = [int][math]::Round($k * 100)
                 $hcTag = $(if ($HighContrast) { "-hc-$HighContrast" } else { "" }) + $(if ($Unthemed) { "-unthemed" } else { "" })
-                $name = if ($p -eq "status") { "$s$hcTag@$pct" } else { "$s-$p$hcTag@$pct" }
+                $name = if ($p -eq "home" -or $p -eq "status") { "$s$hcTag@$pct" } else { "$s-$p$hcTag@$pct" }
                 $bmp = Join-Path $tmp "$name.bmp"
                 $kArg = $k.ToString([Globalization.CultureInfo]::InvariantCulture)
                 $a = @("--ui-preview", $s, "--scale", $kArg, "--page", $p, "--shot", "`"$bmp`"")

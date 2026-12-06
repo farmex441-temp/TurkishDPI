@@ -32,7 +32,7 @@ and run every synthetic packet class of `filtercase.c` through
 `WinDivertHelperEvalFilter`; needs WinDivert.dll, never the driver, no admin;
 exit 0 valid, 1 filter too long, 2 bad option, 3 filter rejected, 4 DLL not
 usable, 5 a packet class diverted wrongly; CI's smoke job runs it for every
-preset), `--ui-preview <scenario> [--scale F] [--page status|details|settings]
+preset), `--ui-preview <scenario> [--scale F] [--page home|details|settings|site]
 [--focus N] [--shot out.bmp] [--report]` (developer tool, not in `--help`: the
 window with mock `g_ui` data, no data folder/engine/network/tray, every action
 gated in `do_click`/`command`; own window class so the real app never finds it;
@@ -44,7 +44,16 @@ released) added `--theme dark|light|system` (default dark), `--reduced-motion`,
 `--full-motion`, `--no-cache` (paint without the static layer; a shot must be
 byte-identical either way), `--from S[,PAGE[,THEME[,SCALE]]]` and `--race S2`
 (stale-layer checks with `--shot`), `--layout-report` (clipped texts and
-overlapping controls on stdout, exit 2 if any) and `--sim-motion out.txt`; more
+overlapping controls on stdout, exit 2 if any) and `--sim-motion out.txt`; U3b
+(branch `wp/u3b-home`) made home the root page (`--page home`, `status` still
+accepted; `site` = Site kontrolü), `--focus`/`--press N` count from `ID_BACK`,
+added the scenarios `active-new-method`, `active-learned`, `starting`,
+`scanning-indeterminate`, `scanning-long`, `first-run-done`, `error-engine`
+(now the retry row; the old one is `error-engine-fatal`), `notices-several`,
+`conflict-named` (+ the spec's names `clock-wrong`, `managed-network`,
+`error-antivirus`, `error-no-method` as aliases), `--sim-keys` keys `BACK`
+(Alt+Left), `CTRLK`, `CTRLCOMMA`, `F5`, `P0`-`P3`, and `--sim-motion` lines for
+every home transition and the page crossfade; more
 developer options - `--workarea`, `--hc`, `--churn`, `--pv-*`, `--sim-*` -
 are documented above the preview code in ui.c; they open windows, so do not run
 them while the owner is using the machine).
@@ -174,8 +183,22 @@ src/app/            the app (controller, UI, probes, learning)
                     tls_block / ip_block / cert) and diag_https_class; pure C,
                     no Win32, unit tested
   traypolicy.h      pure: what a WM_TRAY callback may do (header only)
-  ui.c              400x520 dark window, pages Durum / Ayrıntılar / Ayarlar
-                    (docs/design/), GDI+ flat API + GDI text; clickable items
+  ui.c              400x520 window (docs/design/V3-SPEC.md), 3.0.0 WIP (U3b):
+                    home is the root page (app bar with the brand mark and the
+                    gear, status glyph, headline, balanced sub-line, action
+                    slot, notice + "n bildirim daha", footer pause /
+                    Ayrıntılar), everything it shows from uihome.c;
+                    Ayrıntılar, Ayarlar and Site kontrolü are pushed pages
+                    (app bar with back; Esc / Alt+Left back, Ctrl+K, Ctrl+,,
+                    F5; focus returns to the opener; 200 ms crossfade of the
+                    two page pictures in an overlay child, own DIB blend);
+                    Ayrıntılar / Ayarlar keep their 2.x content; the live
+                    layer (glyph, texts, notice, outside focus rings) is drawn
+                    over the cached static layer on every paint; home's
+                    animations (signature ring -> check, status, settle,
+                    progress, text swap, notice in/out/swap, one-time note,
+                    still-trying) on the one motion timer;
+                    GDI+ flat API + GDI text; clickable items
                     are native BUTTONs (owner-drawn push buttons, switches as
                     BS_3STATE check boxes, tabs as BS_RADIOBUTTON, painted by
                     the app in every theme state); painted text is mirrored
@@ -192,6 +215,10 @@ src/app/            the app (controller, UI, probes, learning)
   ui_tokens.h       GENERATED from docs/design/tokens.json by
                     tools/gen_ui_tokens.py (`--check` exits 1 when stale); never
                     edit by hand
+  uihome.c/.h       pure: controller state -> home (glyph, tone, headline,
+                    sub-line, action slot, footer, notices by severity, "n
+                    bildirim daha"), V3-SPEC 2.2 one row per state; balanced
+                    line break (uh_wrap), middle ellipsis; unit tested
   motion.c/.h       pure: easing (cubic bezier), motion_t progress/value,
                     colour lerp, spinner cycle and frame cap; unit tested
   sysdll.c/.h       winhttp.dll + iphlpapi.dll resolved at run time from
@@ -262,7 +289,7 @@ src/engine/         the packet engine
   syslib.h          load_system_dll / load_dll_path: System32-only loading
                     that also works on Windows 7 without KB2533623
 tests/              unit tests (no admin), listed in .github/scripts/build-tests.sh
-                    (32): core/test_{proto,tcpdpi,udpdpi,rawscope}.c (Shroudly's,
+                    (33): core/test_{proto,tcpdpi,udpdpi,rawscope}.c (Shroudly's,
                     strategy parts removed), exclude, dns, dnswire, diag, learn,
                     startplan, ctlrules (named controller scenarios), netkind
                     (verdict tables, parsers), netgate (gate state machine),
@@ -277,7 +304,8 @@ tests/              unit tests (no admin), listed in .github/scripts/build-tests
                     real processes), pfcopy (logon-task copy/plan rules),
                     upd_swap (the updater's install half), upd_stage (staging, manifest, journal),
                     updplan, handover (against stand-in processes), uictl,
-                    tray (traypolicy.h), motion (easing, progress, frame cap)
+                    tray (traypolicy.h), motion (easing, progress, frame cap),
+                    uihome (one case per row of the home table)
                     _test.c. Not in the list: windivert_hash_test.c (DLL +
                     driver pinning, stand-in DLL, never the driver; run by its own
                     CI step); manual tools: probe_test.c (network/latency/
@@ -931,7 +959,7 @@ follow; releases never use it, and the CI tag guard reads the unchanged
 `-fdata-sections` (GNU ld then stored ~0.9 MB of zeros in `.data`).
 
 Unit tests: the one list of tests lives in `.github/scripts/build-tests.sh`
-(31 tests in 2.2.0, 32 with motion_test on the 3.0.0 work; `<exe>|<sources>|<flags>|<libs>` per line, `-Wall -Wextra
+(31 tests in 2.2.0, 33 with motion_test and uihome_test on the 3.0.0 work; `<exe>|<sources>|<flags>|<libs>` per line, `-Wall -Wextra
 -Werror`, the same script for the native, cross (-static, x64/x86) and
 sanitizer builds; the Linux sanitizer job's `TEST_ONLY` in build.yml lists the
 tests without Windows headers - add a new pure test there too):
