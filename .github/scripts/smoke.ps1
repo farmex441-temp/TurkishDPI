@@ -20,7 +20,9 @@
     - H5: pages built lazily (--lazy, as a --tray start builds them on the
       first show) give the same picture and children as built at once; the
       tray menu works before the page exists; --realize-report shows a
-      tray-only window without GDI+, controls or fonts
+      tray-only window without GDI+, controls or fonts; a 1 s slower
+      build-up changes nothing; an unknown argument list ("--lazy
+      --ui-preview active") exits 2 within 1 s
   Not run on purpose: --help (message box), --selftest and --engine with real
   arguments (they would open the WinDivert driver on the elevated runner).
 #>
@@ -352,6 +354,15 @@ foreach ($w in 'x64', 'x86') {
         elseif ((Get-FileHash $nt).Hash -ne (Get-FileHash $lt).Hash) { Fail "${w}: $name children differ when built lazily" }
         else { Write-Host "ok  $w ${name}: same picture and children built lazily" }
     }
+    # a slow first show (1 s longer build-up): what counts from the page's
+    # first show ("Kaldır" armed a double-click time later) counts from the
+    # end of the build-up, so the picture is still the one built at once
+    $n = Join-Path $shotDir 'lazy-uninstall-uninstall-themelight-normal.bmp'
+    $l = Join-Path $shotDir 'lazy-uninstall-slow.bmp'
+    $c2 = Invoke-Timed $exe "--ui-preview uninstall --page uninstall --theme light --lazy --realize-delay 1000 --shot `"$l`"" 60 $null
+    if ($c2 -ne 0 -or -not (Test-Path $n)) { Fail "${w}: lazy uninstall with a slow build-up: exit code $c2" }
+    elseif ((Get-FileHash $n).Hash -ne (Get-FileHash $l).Hash) { Fail "${w}: lazy uninstall differs after a slow build-up" }
+    else { Write-Host "ok  $w lazy uninstall after a slow build-up" }
     # the tray's menu and tooltip before the page exists (exit 5: something built it)
     foreach ($s in 'active', 'paused-1h', 'error-driver') {
         $n = Join-Path $shotDir "lazy-tray-$s-normal.txt"; $l = Join-Path $shotDir "lazy-tray-$s-lazy.txt"
@@ -374,6 +385,13 @@ foreach ($w in 'x64', 'x86') {
     } elseif ($real[0] -notmatch ' realized=1 gdiplus_started=1 gdiplus_dll=1 controls=[1-9]') {
         Fail "${w}: the realized window lacks its content: $($real[0])"
     } else { Write-Host "ok  $w realize-report" }
+    # an argument list none of our callers writes is refused before anything
+    # starts (startplan_args): exit 2 at once, never a real start - here a
+    # preview flag put before --ui-preview
+    $out = Join-Path $shotDir 'refused-args.txt'
+    $code = Invoke-Timed $exe '--lazy --ui-preview active' 1 $out
+    if ($code -ne 2) { Fail "${w}: '--lazy --ui-preview active' exit code $code (want 2 within 1 s)" }
+    else { Write-Host "ok  $w unknown arguments refused" }
     Write-Host '::endgroup::'
 }
 

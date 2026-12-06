@@ -189,6 +189,88 @@ int main(void) {
                 }
             }
 
+    /* --- the command line: every form a caller of ours passes starts, the
+     * rest is refused (a mistyped developer command must never become a real
+     * start) --- */
+    {
+        static const struct { const char *who; const char *args[12]; startargs_t want; } cases[] = {
+            /* valid forms, by who passes them */
+            { "user: no arguments",                 { NULL }, STARTARGS_APP },
+            { "logon task 1.0.0-3.x",              { "--tray", NULL }, STARTARGS_APP },
+            { "engine child",                       { "--engine", "--stop-on-stdin-eof", "-5", "--dns-addr", "1.1.1.1", NULL }, STARTARGS_ENGINE },
+            { "engine help",                        { "--engine", "--help", NULL }, STARTARGS_ENGINE },
+            { "help",                               { "--help", NULL }, STARTARGS_HELP },
+            { "help -h",                            { "-h", "x", NULL }, STARTARGS_HELP },
+            { "help /?",                            { "/?", NULL }, STARTARGS_HELP },
+            { "preview",                            { "--ui-preview", "active", "--lazy", "--shot", "a.bmp", NULL }, STARTARGS_PREVIEW },
+            { "selftest",                           { "--selftest", NULL }, STARTARGS_SELFTEST },
+            { "update 2.0.1/2.0.2: shown",          { NULL }, STARTARGS_APP },
+            { "update 2.0.1/2.0.2: hidden",         { "--tray", NULL }, STARTARGS_APP },
+            { "update 2.1.0: shown",                { "--updated-from", "2.1.0", "--ready-event", "0x1A4", "--instance-mutex", "0x2C8", NULL }, STARTARGS_APP },
+            { "update 2.1.0: tray",                 { "--tray", "--updated-from", "2.1.0", "--ready-event", "0x1A4", "--instance-mutex", "0x2C8", NULL }, STARTARGS_APP },
+            { "update 2.1.0: tray paused",          { "--tray", "--start-paused", "--updated-from", "2.1.0", "--ready-event", "0x1A4", "--instance-mutex", "0x2C8", NULL }, STARTARGS_APP },
+            { "update 2.1.0: paused",               { "--start-paused", "--updated-from", "2.1.0", "--ready-event", "0x1A4", NULL }, STARTARGS_APP },
+            { "update 3.0: timed pause",            { "--tray", "--start-paused", "--start-paused-for", "1440", "--updated-from", "3.0.0", "--ready-event", "0xFFFFFFFC", "--instance-mutex", "0x4", NULL }, STARTARGS_APP },
+            { "update 3.0: timed pause, shown",     { "--start-paused", "--start-paused-for", "1", "--updated-from", "3.0.0", "--ready-event", "0xabc", NULL }, STARTARGS_APP },
+            { "recovery start (broken)",            { "--tray", "--updated-from", "2.1.0", "--ready-event", "0x1A4", "--instance-mutex", "0x2C8", NULL }, STARTARGS_APP },
+            { "pause-for without N",                { "--start-paused-for", NULL }, STARTARGS_APP },
+            { "pause-for before an option",         { "--start-paused-for", "--tray", NULL }, STARTARGS_APP },
+            /* refused */
+            { "preview flag first (the incident)",  { "--lazy", "--ui-preview", "active", NULL }, STARTARGS_REFUSE },
+            { "preview not first",                  { "--tray", "--ui-preview", "active", NULL }, STARTARGS_REFUSE },
+            { "preview flag alone",                 { "--shot", "x.bmp", NULL }, STARTARGS_REFUSE },
+            { "selftest not first",                 { "--tray", "--selftest", NULL }, STARTARGS_REFUSE },
+            { "selftest with more",                 { "--selftest", "--tray", NULL }, STARTARGS_REFUSE },
+            { "engine not first",                   { "--tray", "--engine", NULL }, STARTARGS_REFUSE },
+            { "help not first",                     { "--tray", "--help", NULL }, STARTARGS_REFUSE },
+            { "unknown option",                     { "--trayy", NULL }, STARTARGS_REFUSE },
+            { "stray word",                         { "C:\\file.txt", NULL }, STARTARGS_REFUSE },
+            { "empty word",                         { "", NULL }, STARTARGS_REFUSE },
+            { "case differs",                       { "--TRAY", NULL }, STARTARGS_REFUSE },
+            { "updated-from missing",               { "--updated-from", NULL }, STARTARGS_REFUSE },
+            { "updated-from letters",               { "--updated-from", "2.1.0-rc1", NULL }, STARTARGS_REFUSE },
+            { "updated-from empty",                 { "--updated-from", "", NULL }, STARTARGS_REFUSE },
+            { "updated-from 16 chars",              { "--updated-from", "1234567890123456", NULL }, STARTARGS_REFUSE },
+            { "ready-event missing",                { "--ready-event", NULL }, STARTARGS_REFUSE },
+            { "ready-event decimal",                { "--ready-event", "420", NULL }, STARTARGS_REFUSE },
+            { "ready-event zero",                   { "--ready-event", "0x0", NULL }, STARTARGS_REFUSE },
+            { "ready-event odd",                    { "--ready-event", "0x1A5", NULL }, STARTARGS_REFUSE },
+            { "ready-event 9 digits",               { "--ready-event", "0x100000000", NULL }, STARTARGS_REFUSE },
+            { "ready-event bare 0x",                { "--ready-event", "0x", NULL }, STARTARGS_REFUSE },
+            { "mutex not hex",                      { "--instance-mutex", "0x1G4", NULL }, STARTARGS_REFUSE },
+            { "pause-for 0",                        { "--start-paused-for", "0", NULL }, STARTARGS_REFUSE },
+            { "pause-for 1441",                     { "--start-paused-for", "1441", NULL }, STARTARGS_REFUSE },
+            { "pause-for 5 digits",                 { "--start-paused-for", "00001", NULL }, STARTARGS_REFUSE },
+            { "pause-for word",                     { "--start-paused-for", "x", NULL }, STARTARGS_REFUSE },
+            { "valid then unknown",                 { "--tray", "--updated-from", "2.1.0", "--lazy", NULL }, STARTARGS_REFUSE },
+        };
+        for (size_t c = 0; c < sizeof(cases) / sizeof(cases[0]); c++) {
+            char *argv[14];
+            int argc = 1;
+            argv[0] = (char *)"TurkishDPI.exe";
+            while (cases[c].args[argc - 1]) { argv[argc] = (char *)cases[c].args[argc - 1]; argc++; }
+            argv[argc] = NULL;
+            checks++;
+            if (startplan_args(argc, argv) != cases[c].want) {
+                printf("FAIL args \"%s\": %d want %d\n", cases[c].who, (int)startplan_args(argc, argv),
+                       (int)cases[c].want);
+                fails++;
+            }
+        }
+        /* boundaries of N: 1..1440 */
+        for (int n = -1; n <= 1500; n++) {
+            char buf[16], *argv[4] = { (char *)"x", (char *)"--start-paused-for", buf, NULL };
+            snprintf(buf, sizeof(buf), "%d", n);
+            checks++;
+            if (startplan_args(3, argv) != (n >= 1 && n <= 1440 ? STARTARGS_APP : STARTARGS_REFUSE)) {
+                printf("FAIL args pause-for %d\n", n);
+                fails++;
+            }
+        }
+        checks++;
+        if (startplan_args(1, NULL) != STARTARGS_APP) { printf("FAIL args argc 1\n"); fails++; }
+    }
+
     if (fails) printf("%d failures in %d checks\n", fails, checks);
     else printf("all passed (%d checks)\n", checks);
     return fails != 0;

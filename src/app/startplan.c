@@ -75,3 +75,71 @@ int startplan_restart_kept(int score, int ntargets, int auto_mode) {
     if (!auto_mode) return 1;
     return ntargets > 0 && score >= ntargets;
 }
+
+/* The value checks mirror handover_parse (handover.c): what it would drop as
+ * malformed is refused here. */
+static int sa_eq(const char *a, const char *b) {
+    while (*a && *a == *b) a++, b++;
+    return *a == *b;
+}
+
+static int sa_version(const char *s) {          /* X.Y.Z: digits and dots, 1..15 */
+    int n = 0;
+    for (; s[n]; n++)
+        if (n >= 15 || !((s[n] >= '0' && s[n] <= '9') || s[n] == '.')) return 0;
+    return n > 0;
+}
+
+static int sa_handle(const char *s) {           /* 0x + 1..8 hex, non-zero, multiple of 4 */
+    unsigned long v = 0;
+    int n = 0;
+    if (s[0] != '0' || (s[1] != 'x' && s[1] != 'X')) return 0;
+    for (s += 2; *s; s++) {
+        int d = *s >= '0' && *s <= '9' ? *s - '0' : *s >= 'a' && *s <= 'f' ? *s - 'a' + 10
+              : *s >= 'A' && *s <= 'F' ? *s - 'A' + 10 : -1;
+        if (d < 0 || ++n > 8) return 0;
+        v = v << 4 | (unsigned long)d;
+    }
+    return n && v && !(v & 3);
+}
+
+static int sa_minutes(const char *s) {          /* 1..STARTPLAN_PAUSE_MAX_MIN, 1-4 digits */
+    int v = 0, n = 0;
+    for (; s[n]; n++) {
+        if (s[n] < '0' || s[n] > '9' || n >= 4) return 0;
+        v = v * 10 + (s[n] - '0');
+    }
+    return n && v >= 1 && v <= STARTPLAN_PAUSE_MAX_MIN;
+}
+
+startargs_t startplan_args(int argc, char **argv) {
+    const char *a1;
+    if (argc < 2 || !argv) return STARTARGS_APP;
+    a1 = argv[1];
+    if (!a1) return STARTARGS_REFUSE;
+    if (sa_eq(a1, "--engine")) return STARTARGS_ENGINE;
+    if (sa_eq(a1, "--help") || sa_eq(a1, "-h") || sa_eq(a1, "/?")) return STARTARGS_HELP;
+    if (sa_eq(a1, "--ui-preview")) return STARTARGS_PREVIEW;
+    if (sa_eq(a1, "--selftest")) return argc == 2 ? STARTARGS_SELFTEST : STARTARGS_REFUSE;
+    for (int i = 1; i < argc; i++) {
+        const char *s = argv[i];
+        if (!s) return STARTARGS_REFUSE;
+        if (sa_eq(s, "--tray") || sa_eq(s, "--start-paused")) continue;
+        if (sa_eq(s, "--start-paused-for")) {
+            /* N is optional (a plain pause without it); a following word
+             * that is not an option must be a valid N */
+            if (i + 1 < argc && argv[i + 1] && argv[i + 1][0] != '-' && !sa_minutes(argv[++i]))
+                return STARTARGS_REFUSE;
+            continue;
+        }
+        if (i + 1 >= argc || !argv[i + 1]) return STARTARGS_REFUSE;
+        if (sa_eq(s, "--updated-from")) {
+            if (!sa_version(argv[++i])) return STARTARGS_REFUSE;
+        } else if (sa_eq(s, "--ready-event") || sa_eq(s, "--instance-mutex")) {
+            if (!sa_handle(argv[++i])) return STARTARGS_REFUSE;
+        } else {
+            return STARTARGS_REFUSE;
+        }
+    }
+    return STARTARGS_APP;
+}

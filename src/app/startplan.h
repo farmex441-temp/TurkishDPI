@@ -86,4 +86,36 @@ finish_t startplan_finish(int kind, int auto_mode, int restart_preset, int prese
  * does). A start that failed or a cancelled check never gets here. */
 int startplan_restart_kept(int score, int ntargets, int auto_mode);
 
+/*
+ * What TurkishDPI.exe does with its command line (main in app.c). The valid
+ * forms, and who passes them:
+ *   (none)                    the user (Explorer, a shortcut)
+ *   --tray                    the logon task (every version since 1.0.0), the
+ *                             one-click update of 2.0.1 / 2.0.2
+ *   --engine ...              the app's own engine child (engine_proc.c);
+ *                             the engine parses the rest
+ *   --help | -h | /?          a message box (the rest is ignored)
+ *   --ui-preview ...          developer tool; it parses the rest
+ *   --selftest                alone
+ *   hand-over options in any order (handover.h; 2.1.0 and later updaters,
+ *   their recovery start): --tray, --start-paused, --start-paused-for [N],
+ *   --updated-from X.Y.Z, --ready-event 0x<H>, --instance-mutex 0x<H>
+ * Anything else - an unknown option, a stray word, a value that does not
+ * parse, --ui-preview or --selftest not first - is STARTARGS_REFUSE: the app
+ * must not start (no window, engine or data folder), so a mistyped developer
+ * command can never become a real, elevated start. Pure.
+ */
+typedef enum {
+    STARTARGS_APP,        /* the app; handover_parse reads the options */
+    STARTARGS_ENGINE,
+    STARTARGS_HELP,
+    STARTARGS_PREVIEW,
+    STARTARGS_SELFTEST,
+    STARTARGS_REFUSE
+} startargs_t;
+/* The longest timed pause N of --start-paused-for (app.c checks it equals
+ * HANDOVER_PAUSE_MAX_MIN). */
+#define STARTPLAN_PAUSE_MAX_MIN 1440
+startargs_t startplan_args(int argc, char **argv);
+
 #endif
