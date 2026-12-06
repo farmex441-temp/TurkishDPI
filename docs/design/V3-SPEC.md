@@ -308,16 +308,23 @@ controller reports each as an `SR_*` code (src/app/uisite.h), uisite.c maps it:
 | interrupted by another command | - | (card removed) | - |
 
 {site} is middle-ellipsised until the title fits the card's text column. The
-field is checked before anything is sent (`us_check_input`: empty, not a name,
-over 253 characters; the same rules as the controller's `probe_normalize_host`),
-so the controller's refusal never shows in practice; when it does, the field
-error line says "Bu bir site adresi değil, örnek: discord.com" until the name is
-edited.
+field is checked before anything is sent (`us_check_input`, then the controller's
+own `probe_normalize_host` and `us_check_normalized`): nothing typed → "Bir site
+adresi yazın, örnek: discord.com"; not a host name → "Bu bir site adresi değil,
+örnek: discord.com"; a name longer than the controller takes (127 characters,
+its `host[128]`; for a name with Turkish letters its punycode form counts) →
+"Adres çok uzun." So the controller's refusal never shows in practice; when it
+does, the field error line says "Bu bir site adresi değil, örnek: discord.com"
+until the name is edited.
 
 Cancel: "İptal", Esc and back while the card is busy post `CMD_SITE_CANCEL`; the
 card disappears at once (the UI does not wait for the controller). A test still
-queued is skipped; a running one is interrupted (probes cancelled) and ends as
-"cancelled": nothing is learned or recorded, an interrupted scan is finished.
+queued (a cancel follows it in the queue with no newer test in between) is
+skipped: it writes an `EV type=site ... out=cancelled` line and does not move
+`site_seq`, so a newer "Kontrol et" keeps its checking card; it is not the
+diagnostic report's last site test. A running one is interrupted (probes
+cancelled) and ends as "cancelled": nothing is learned or recorded, an
+interrupted scan is finished.
 
 ## 6. Components
 
@@ -396,7 +403,7 @@ a scaled GDI bitmap blurs ClearType text).
 | Ayrıntılar | back -> each notice row's action, top to bottom (rows without an action are skipped; their text is read before the next control) -> the method control ("Otomatik" / "Elle") -> "Yeniden tara" -> "Site kontrolü" -> "Günlüğü aç" (value rows are not focusable; their text is in STATIC mirrors). A content control (notice action, method control, "Yeniden tara") that gets the focus from the keyboard scrolls fully into view with its ring. |
 | Ayarlar | back -> Sitelerim -> Banka sitelerine dokunma -> Windows açılışında başlat -> Otomatik güncelle -> Tanı raporu -> Antivirüs yardımı -> Denetle -> Kaldır… -> Çıkış |
 | Sitelerim | back -> remove buttons top to bottom -> Site ekle… |
-| Site kontrolü | field (focused on entry) -> Kontrol et (skipped while disabled) -> card action ("İptal", only while busy) -> back. After a "Bu engel aşılamıyor" or "Güvenli bağlantı kurulamıyor" result the field gets the focus with its text selected, once per result and only while the window is in the foreground on this page. An invalid entry keeps the focus in the field; the error line is the field's accessible description. The card's mirror reads "title. sentence" (description: "Teknik ayrıntı: {verdict}") and a new card is announced once (keyed on outcome + title, so the "i / n" steps are not read out). |
+| Site kontrolü | field (focused on entry) -> Kontrol et (skipped while disabled) -> card action ("İptal", only while busy) -> back. After a "Bu engel aşılamıyor" or "Güvenli bağlantı kurulamıyor" result the field gets the focus with its text selected, once per result, only while the window is in the foreground on this page, and never when the field's text changed after the check was posted (the user is typing the next name). An invalid entry keeps the focus in the field; the error line is the field's accessible description. The card's mirror reads "title. sentence" (description: "Teknik ayrıntı: {verdict}") and a new card is announced once (keyed on outcome + title, so the "i / n" steps are not read out). |
 
 Shortcuts: **Esc** and **Alt+Left** = back on every pushed page (Esc while a search
 runs cancels it first, a second Esc goes back); **Ctrl+,** = Ayarlar; **Ctrl+K** =
@@ -427,7 +434,9 @@ window loses / regains activation) and CLICK<id> (BM_CLICK to a control); it pri
 `scroll=offset/max` with in-view / PARTLY / OUT-OF-VIEW for the focused control on
 Ayrıntılar, and "click: ran id=N" or "click: BLOCKED id=N (out of view)" after a
 key that reached a control's action. On Site kontrolü it also accepts `T=text`
-(sets the field) and WAIT (one second of the mock controller) and prints the card
+(sets the field), WAIT (one second of the mock controller), ENDB / ENDC (the
+mock's running test ends "Bu engel aşılamıyor" / "Güvenli bağlantı
+kurulamıyor") and prints the card
 title, busy / cancel state, whether "İptal" is shown and "Kontrol et" enabled, the
 field text and selection, the error line and both accessible descriptions.
 `--sim-tray out.txt` prints the tray menu (labels, ids, default / grayed) and the

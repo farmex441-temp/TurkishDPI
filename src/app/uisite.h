@@ -109,7 +109,8 @@ enum { US_IN_OK,      /* host: the lower-case ASCII name - send it              
                          it (ui.c asks probe_normalize_host before sending)                  */
        US_IN_EMPTY,   /* nothing but blanks                                                 */
        US_IN_BAD,     /* not a host name (an IP address, one label, bad characters, ...)    */
-       US_IN_LONG };  /* longer than a host name can be (253)                               */
+       US_IN_LONG };  /* longer than the controller takes: cap - 1 characters (127 with
+                         UI_HOST_CAP), in the typed form or (IDN) in punycode            */
 
 /* Checks typed text the way the controller will (probe_normalize_host: blanks
  * trimmed, scheme, user@, :port, path, query and trailing dots removed, at
@@ -117,6 +118,14 @@ enum { US_IN_OK,      /* host: the lower-case ASCII name - send it              
  * host gets the name to send (cap characters with the terminator; "" unless
  * OK / IDN). Never widens what the controller accepts. */
 int us_check_input(const wchar_t *typed, wchar_t *host, int cap);
+
+/* After us_check_input returned r (OK / IDN): the controller's own
+ * conversion (probe_normalize_host into a buffer of more than 253 characters)
+ * returned ok and an ASCII (punycode) name of ascii_len characters. Returns r
+ * when the name fits cap (the same cap as us_check_input: the controller's
+ * buffer), US_IN_LONG when its ASCII form does not, US_IN_BAD when the
+ * conversion refused it; any other r is returned unchanged. */
+int us_check_normalized(int r, int ok, int ascii_len, int cap);
 
 /* The field's error line for a us_check_input result ("" for OK / IDN). */
 const wchar_t *us_input_error(int r);

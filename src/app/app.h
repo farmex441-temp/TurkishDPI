@@ -58,7 +58,8 @@ enum { NOTE_NONE = 0, NOTE_CAPTIVE = 1, NOTE_CLOCK = 2 };
  * type=site     a site test: [plain=<paused|managed> for the check without
  *               the engine, no diagnosis] diag=<diag_code> https=<diag_https_code>
  *               cert=<DIAG_CERT_* bits, hex> tried=<presets tried>
- *               out=<opens|untouched|nonet|interrupted|notfound|settled|offline|gated>
+ *               out=<opens|untouched|nonet|interrupted|notfound|settled|offline|gated|restored|cancelled>
+ *               (cancelled: "İptal" before the test began; diag=- https=- tried=0)
  * type=netkind  a network-kind run: src=<prelude|h1|network|trial|site|recheck>
  *               run=<n on this network> v=<netkind_code> hint=<bits, hex>
  *               ok=<control sites answered>/<asked> act=<netgate_act_code>

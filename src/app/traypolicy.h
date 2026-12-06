@@ -265,7 +265,14 @@ static void tray_tooltip(const wchar_t *head, const wchar_t *net, const wchar_t 
             int len = 0, full = k;
             while (out[len]) len++;
             while (net[full - k]) full++;
-            if (full > len && len > 0) out[len - 1] = L'…';
+            if (full > len && len > 0) {
+                /* never half a surrogate pair: "…" replaces the last whole
+                 * character (a pair whose high half would be left over goes) */
+                int at = len - 1;
+                if (at > 0 && out[at - 1] >= 0xD800 && out[at - 1] <= 0xDBFF) at--;
+                out[at] = L'…';
+                out[at + 1] = 0;
+            }
         }
     } else {
         tray_cat(out, n, L"TurkishDPI · ", head, 0);

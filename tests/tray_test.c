@@ -321,6 +321,24 @@ int main(void) {
                   "a long network name is cut with an ellipsis inside 127 characters");
             tray_tooltip(L"Koruma açık", net, NULL, t, 20);
             CHECK(wcslen(t) == 19, "a small buffer is never overrun");
+            /* a surrogate pair (an emoji in the network's name) at the cut:
+             * the prefix is 27 characters, so net[99] lands on t[126] */
+            for (int at = 96; at <= 101; at++) {
+                int lone = 0, n;
+                for (int i = 0; i < 299; i++) net[i] = L'a';
+                net[at] = (wchar_t)0xD83D;
+                net[at + 1] = (wchar_t)0xDE00;
+                tray_tooltip(L"Koruma açık", net, NULL, t, 128);
+                n = (int)wcslen(t);
+                for (int i = 0; i < n; i++) {
+                    int hi = t[i] >= 0xD800 && t[i] <= 0xDBFF, lo = t[i] >= 0xDC00 && t[i] <= 0xDFFF;
+                    if (hi && !(i + 1 < n && t[i + 1] >= 0xDC00 && t[i + 1] <= 0xDFFF)) lone = 1;
+                    if (lo && !(i > 0 && t[i - 1] >= 0xD800 && t[i - 1] <= 0xDBFF)) lone = 1;
+                }
+                if (lone || n < 126 || n > 127 || t[n - 1] != L'…') printf("  pair at net[%d]: %d characters\n", at, n);
+                CHECK(!lone && n >= 126 && n <= 127 && t[n - 1] == L'…',
+                      "a surrogate pair at the cut: never half of it, ends in an ellipsis");
+            }
         }
         tray_tooltip(L"Koruma açık", L"x", NULL, t, 1);
         CHECK(t[0] == 0, "one character: empty");

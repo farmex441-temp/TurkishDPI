@@ -36,6 +36,7 @@
 #include "report.h"
 #include "netkind.h"
 #include "diag.h"
+#include "dnswire.h"
 #include "learn.h"
 #include "motion.h"
 #include "uihome.h"
@@ -1327,6 +1328,7 @@ static int dt_method_w(void) {
 static int g_card_h;                  /* logical px; 0: no card (the empty hint shows) */
 static us_out_t g_card;               /* what it shows (us_map; kind US_K_NONE: no card) */
 static int g_site_err;                /* US_IN_* of the field's error line (US_IN_OK: none) */
+static int g_field_edited;            /* the field's text changed since the last check was posted */
 
 /* "Kontrol et" was posted: a checking card for the name until the
  * controller's test begins (site_seq moves past g_site_seq0) or the post is
@@ -1563,10 +1565,13 @@ static void announce_change(wchar_t *last, int n, int *known, const wchar_t *now
  * its own, so it is set through Dynamic Annotation (IAccPropServices,
  * oleacc's CLSID_AccPropServices): the MSAA description that UI Automation
  * reads through its MSAA proxy. Like the announcements: nothing is created
- * unless an assistive technology is around (uia_ready), ole32 comes from
- * System32 (load_system_dll; a KnownDLL, never a static import), COM is
- * entered on the UI thread only. A value that could not be set is tried again
- * on the next view update. The interface is declared here (older MinGW
+ * unless an assistive technology is around (uia_ready). COM comes from ole32,
+ * which the exe imports statically (a KnownDLL, on the import allowlist);
+ * oleacc.dll, which implements the service, is loaded by COM itself from its
+ * HKLM class registration (a System32 path). COM is entered on the UI thread
+ * only. A value that could not be set is tried again on the next view update.
+ * When the window is destroyed the annotations are cleared and the service
+ * released (acc_props_release). The interface is declared here (older MinGW
  * headers lack it); only the methods used are typed.
  */
 typedef struct acc_props acc_props;
@@ -1587,29 +1592,43 @@ static int g_accp_state;              /* 0 not tried, 1 usable, -1 not available
 /* --ui-preview: the descriptions asked for (shown by --sim-keys) */
 static wchar_t g_pv_desc_card[US_TEXT], g_pv_desc_field[US_TEXT];
 
+static int g_accp_com;                /* CoInitializeEx succeeded: CoUninitialize on release */
+
 static acc_props *acc_props_get(void) {
-    typedef HRESULT (WINAPI *coinit_fn)(void *, DWORD);
-    typedef HRESULT (WINAPI *cocreate_fn)(REFCLSID, IUnknown *, DWORD, REFIID, void **);
     static const GUID clsid = { 0xb5f8350b, 0x0548, 0x48b1, { 0xa6, 0xee, 0x88, 0xbd, 0x00, 0xb4, 0xa5, 0xe7 } };
     static const GUID iid = { 0x6e26e776, 0x04f0, 0x495d, { 0x80, 0xe4, 0x33, 0x30, 0x35, 0x2e, 0x31, 0x69 } };
-    HMODULE ole;
-    coinit_fn ci;
-    cocreate_fn cc;
     HRESULT hr;
     void *p = NULL;
     if (g_accp_state) return g_accp_state > 0 ? g_accp : NULL;
     if (!uia_ready()) return NULL;    /* no assistive technology yet: ask again next time */
     g_accp_state = -1;
-    ole = load_system_dll(L"ole32.dll");
-    ci = ole ? (coinit_fn)(void *)GetProcAddress(ole, "CoInitializeEx") : NULL;
-    cc = ole ? (cocreate_fn)(void *)GetProcAddress(ole, "CoCreateInstance") : NULL;
-    if (!ci || !cc) return NULL;
-    hr = ci(NULL, COINIT_APARTMENTTHREADED);
+    hr = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
     if (FAILED(hr) && hr != RPC_E_CHANGED_MODE) return NULL;
-    if (FAILED(cc(&clsid, NULL, CLSCTX_INPROC_SERVER, &iid, &p)) || !p) return NULL;
+    g_accp_com = SUCCEEDED(hr);
+    if (FAILED(CoCreateInstance(&clsid, NULL, CLSCTX_INPROC_SERVER, &iid, &p)) || !p) {
+        if (g_accp_com) CoUninitialize();
+        g_accp_com = 0;
+        return NULL;
+    }
     g_accp = (acc_props *)p;
     g_accp_state = 1;
     return g_accp;
+}
+
+/* the window goes: every annotation we set is removed, the service released */
+static void acc_props_release(void) {
+    if (g_accp) {
+        HWND hw[2];
+        hw[0] = g_a11y[A_SITE_RESULT];
+        hw[1] = g_edit;
+        for (int i = 0; i < 2; i++)
+            if (hw[i]) g_accp->lpVtbl->ClearHwndProps(g_accp, hw[i], (DWORD)OBJID_CLIENT, CHILDID_SELF, &g_propid_desc, 1);
+        g_accp->lpVtbl->Release(g_accp);
+        g_accp = NULL;
+    }
+    if (g_accp_com) CoUninitialize();
+    g_accp_com = 0;
+    g_accp_state = 0;
 }
 
 /* h's description becomes s ("" none); last: what was set on h (n chars) */
@@ -3211,13 +3230,17 @@ static void apply_view(int hidden_ok) {
     {
         /* after a "Bu engel aşılamıyor" (or certificate) result the field
          * gets the focus with its text selected (section 7), once per result
-         * and only while the user is on the page */
+         * and only while the user is on the page - never while they are
+         * typing: not when the field's text changed after the check was
+         * posted (g_field_edited). (--ui-preview's sims run without being
+         * the foreground window, so the preview skips that test.) */
         static unsigned next_seq;
         static int next_code = -1;
         if (g_card.kind != US_K_NONE && g_card.next && (st.site_seq != next_seq || st.site_code != next_code)) {
             next_seq = st.site_seq;
             next_code = st.site_code;
-            if (vis && g_page == PG_SITE && GetForegroundWindow() == g_wnd) {
+            if (vis && g_page == PG_SITE && !g_field_edited &&
+                (GetForegroundWindow() == g_wnd || g_ui_preview)) {
                 SetFocus(g_edit);
                 SendMessageW(g_edit, EM_SETSEL, 0, -1);
                 focus = g_edit;
@@ -4008,8 +4031,15 @@ static void draw_item(const DRAWITEMSTRUCT *d) {
         break;
     }
     case K_PRIMARY: {
-        /* high contrast: a ButtonFace button with a ButtonText border */
+        /* high contrast: a ButtonFace button with a ButtonText border; disabled
+         * it looks like a disabled secondary (Window fill, GrayText border and
+         * text): GrayText on the Highlight fill is unreadable in some themes */
         COLORREF f = dis ? P->pressed : pressed ? P->accent_pressed : hot ? P->accent_hover : P->accent;
+        if (g_hc && dis) {
+            fill_round(mem, v, TOK_RADIUS_CONTROL, P->surface, (long)P->disabled, SF(1));
+            text(mem, f_button, P->disabled, v, label, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+            break;
+        }
         fill_round(mem, v, TOK_RADIUS_CONTROL, f, g_hc ? (long)P->on_accent : -1, g_hc ? SF(1) : 0);
         text(mem, f_button, dis ? P->disabled : on_fill(hot || pressed, P->on_accent), v, label,
              DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
@@ -4488,14 +4518,19 @@ static wchar_t g_pv_site[UI_HOST_CAP];
  * would refuse is sent; a refusal shows on the field's error line and the
  * focus stays in the field. Nothing happens while a test runs. */
 static void do_site_test(void) {
-    wchar_t buf[US_INPUT_MAX + 2], host[UI_HOST_CAP], norm[128];
+    wchar_t buf[US_INPUT_MAX + 2], host[UI_HOST_CAP], norm[DNSW_MAX_NAME + 2];
     ui_state_t st;
     unsigned t;
     int r;
     if (g_card.busy) return;
     GetWindowTextW(g_edit, buf, US_INPUT_MAX + 2);
     r = us_check_input(buf, host, UI_HOST_CAP);
-    if ((r == US_IN_OK || r == US_IN_IDN) && !probe_normalize_host(host, norm, 128)) r = US_IN_BAD;
+    if (r == US_IN_OK || r == US_IN_IDN) {
+        /* the controller's conversion, into a buffer that holds any name:
+         * its ASCII (punycode) form must fit the controller's host[128] */
+        int ok = probe_normalize_host(host, norm, DNSW_MAX_NAME + 2);
+        r = us_check_normalized(r, ok, ok ? (int)wcslen(norm) : -1, UI_HOST_CAP);
+    }
     if (r != US_IN_OK && r != US_IN_IDN) {
         g_site_err = r;
         SetFocus(g_edit);
@@ -4513,6 +4548,7 @@ static void do_site_test(void) {
         t = post_site_test(host);
     }
     if (t) {                           /* the checking card at once, until the test begins */
+        g_field_edited = 0;
         g_site_cancel.on = 0;
         g_site_seq0 = st.site_seq;
         _snwprintf(g_site_pend_host, UI_HOST_CAP - 1, L"%ls", host);
@@ -5562,6 +5598,7 @@ static void pv_site_field(void) {
     if (!g_ui_preview || !g_edit) return;
     SetWindowTextW(g_edit, g_pv_field);   /* its EN_CHANGE clears the error line ... */
     g_site_err = g_pv_err;                /* ... which the scenario sets */
+    g_field_edited = 0;                   /* the scenario's text is what was checked */
 }
 
 static void create_controls(HWND h) {
@@ -5799,6 +5836,7 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
              * have to be drawn or wiped over the whole field */
             ui_state_t st;
             snapshot(&st);
+            g_field_edited = 1;
             if (g_site_err != US_IN_OK || g_card.field_error) {
                 g_site_err = US_IN_OK;
                 if (g_card.field_error) g_inv_hidden = st.site_seq + 1;
@@ -5947,6 +5985,12 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         }
         return 0;
     }
+    case WM_DESTROY:
+        /* the children still exist here: their annotations are removed and
+         * the annotation service released (the app itself ends without
+         * destroying the window; the preview destroys it) */
+        acc_props_release();
+        break;
     case WM_CLOSE:
         if (g_ui_preview) { DestroyWindow(h); PostQuitMessage(0); return 0; }
         ShowWindow(h, SW_HIDE);
@@ -6147,7 +6191,9 @@ void ui_restore_after_update(int show) {
  *                          PGUP PGDN HOME END, WHEELUP WHEELDN: a wheel notch,
  *                          WHEELHR: a quarter notch down (high-resolution
  *                          wheel), P0-P3 page jumps, T=text: the site field's
- *                          text, WAIT: one second of the mock controller),
+ *                          text, WAIT: one second of the mock controller,
+ *                          ENDB / ENDC: the mock's running site test ends
+ *                          blocked / certificate refused),
  *                          focus log (on Ayrıntılar with its scroll offset, on
  *                          Site kontrolü with the card, buttons, field and
  *                          accessible descriptions)
@@ -7100,6 +7146,22 @@ static int preview_sim_keys(const char *keys, const char *out) {
             SetTimer(g_wnd, TIMER_PV, 100, NULL);
             sim_wait(1000);
             KillTimer(g_wnd, TIMER_PV);
+            sim_focus_line(f, k);
+            continue;
+        }
+        if (!strcmp(k, "ENDB") || !strcmp(k, "ENDC")) {
+            /* U3e: the mock controller's running test ends "Bu engel
+             * aşılamıyor" (ENDB, ip_block) or "Güvenli bağlantı kurulamıyor"
+             * (ENDC, cert) - the field's focus rule after such a result */
+            EnterCriticalSection(&g_lock);
+            if (site_code_busy(g_ui.site_code)) {
+                g_ui.site_code = k[3] == 'B' ? SR_BLOCKED : SR_CERT;
+                g_ui.site_verdict = (k[3] == 'B' ? US_V_IP_BLOCK : US_V_CERT) + 1;
+                g_ui.site_pos = g_ui.site_total = 0;
+            }
+            LeaveCriticalSection(&g_lock);
+            ui_refresh();
+            pump_dlg();
             sim_focus_line(f, k);
             continue;
         }

@@ -280,8 +280,35 @@ static void test_input(void) {
     {
         wchar_t h[300];
         CHECK(us_check_input(name, h, 300) == US_IN_OK, "253 characters are a name");
-        CHECK(us_check_input(name, h, 100) == US_IN_BAD, "a name that does not fit the buffer is refused");
+        CHECK(us_check_input(name, h, 100) == US_IN_LONG, "a name that does not fit the buffer is too long");
         CHECK(!h[0], "refused: host empty");
+    }
+    /* the controller's cap (UI_HOST_CAP 128: 127 characters), both sides */
+    {
+        wchar_t n2[200], h[200];
+        for (int len = 125; len <= 130; len++) {
+            for (int i = 0; i < len; i++) n2[i] = (i % 40 == 39) ? L'.' : L'b';
+            n2[len - 1] = L'b';
+            n2[len] = 0;
+            int r = us_check_input(n2, h, 128);
+            CHECK(r == (len <= 127 ? US_IN_OK : US_IN_LONG), "ASCII name of %d at cap 128: %d", len, r);
+            CHECK(us_check_normalized(r, 1, len, 128) == (len <= 127 ? US_IN_OK : US_IN_LONG), "normalized %d", len);
+        }
+        /* an IDN: its typed form fits, its punycode form may not */
+        for (int len = 126; len <= 129; len++) {
+            for (int i = 0; i < len; i++) n2[i] = (i % 40 == 39) ? L'.' : (i % 40 == 0 ? L'ç' : L'c');
+            n2[len - 1] = L'c';
+            n2[len] = 0;
+            int r = us_check_input(n2, h, 128);
+            CHECK(r == (len <= 127 ? US_IN_IDN : US_IN_LONG), "IDN of %d at cap 128: %d", len, r);
+        }
+        CHECK(us_check_normalized(US_IN_IDN, 1, 127, 128) == US_IN_IDN, "IDN whose punycode is 127: sent");
+        CHECK(us_check_normalized(US_IN_IDN, 1, 128, 128) == US_IN_LONG, "IDN whose punycode is 128: too long");
+        CHECK(us_check_normalized(US_IN_IDN, 1, 253, 128) == US_IN_LONG, "IDN whose punycode is 253: too long");
+        CHECK(us_check_normalized(US_IN_IDN, 0, -1, 128) == US_IN_BAD, "IDN the conversion refuses");
+        CHECK(us_check_normalized(US_IN_OK, 0, -1, 128) == US_IN_BAD, "name the conversion refuses");
+        CHECK(us_check_normalized(US_IN_EMPTY, 1, 3, 128) == US_IN_EMPTY, "other results pass through");
+        CHECK(us_check_normalized(US_IN_LONG, 1, 3, 128) == US_IN_LONG, "other results pass through (long)");
     }
     name[253] = L'a';
     in_case(name, US_IN_LONG, NULL);
@@ -297,7 +324,7 @@ static void test_input(void) {
     in_case(big, US_IN_LONG, NULL);       /* more than the field holds */
     CHECK_W(us_input_error(US_IN_EMPTY), L"Bir site adresi yazın, örnek: discord.com", "empty");
     CHECK_W(us_input_error(US_IN_BAD), L"Bu bir site adresi değil, örnek: discord.com", "bad");
-    CHECK_W(us_input_error(US_IN_LONG), L"Adres çok uzun; en fazla 253 karakter olabilir.", "long");
+    CHECK_W(us_input_error(US_IN_LONG), L"Adres çok uzun.", "long");
     CHECK(!us_input_error(US_IN_OK)[0] && !us_input_error(US_IN_IDN)[0], "no error line for a name");
     for (int r = US_IN_EMPTY; r <= US_IN_LONG; r++)
         CHECK(wl(us_input_error(r)) <= 60 && !banned(us_input_error(r)), "error line %d", r);

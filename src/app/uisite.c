@@ -250,7 +250,7 @@ int us_check_input(const wchar_t *typed, wchar_t *host, int cap) {
     len = dnsw_host_extract(in, n, out, US_INPUT_MAX + 2);
     if (len <= 0) return US_IN_BAD;
     if (len > DNSW_MAX_NAME) return US_IN_LONG;
-    if (len >= cap) return US_IN_BAD;
+    if (len >= cap) return US_IN_LONG;   /* longer than the controller takes (punycode is never shorter) */
     for (int i = 0; i < len; i++)
         if (out[i] >= 0x80) wide = 1;
     if (wide) {
@@ -265,11 +265,18 @@ int us_check_input(const wchar_t *typed, wchar_t *host, int cap) {
     return US_IN_OK;
 }
 
+int us_check_normalized(int r, int ok, int ascii_len, int cap) {
+    if (r != US_IN_OK && r != US_IN_IDN) return r;
+    if (!ok) return US_IN_BAD;
+    if (ascii_len < 0 || ascii_len >= cap) return US_IN_LONG;
+    return r;
+}
+
 const wchar_t *us_input_error(int r) {
     switch (r) {
     case US_IN_EMPTY: return L"Bir site adresi yazın, örnek: discord.com";
     case US_IN_BAD:   return L"Bu bir site adresi değil, örnek: discord.com";
-    case US_IN_LONG:  return L"Adres çok uzun; en fazla 253 karakter olabilir.";
+    case US_IN_LONG:  return L"Adres çok uzun.";
     default:          return L"";
     }
 }

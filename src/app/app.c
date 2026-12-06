@@ -1000,11 +1000,17 @@ static int cmd_pending(void) {
     return n > 0 || g_quitting;
 }
 
-/* the next queued command is cmd (3.0.0: a site test cancelled before it began) */
-static int cmd_next_is(LONG cmd) {
-    int r;
+/* 3.0.0: the site test just popped was cancelled before it began - a
+ * CMD_SITE_CANCEL waits in the queue with no other CMD_TESTSITE before it
+ * (a cancel after a newer test belongs to that one). Reads the queue only. */
+static int site_cancel_queued(void) {
+    int r = 0;
     EnterCriticalSection(&g_lock);
-    r = g_cmdq_count > 0 && g_cmdq[g_cmdq_head].cmd == cmd;
+    for (int i = 0; i < g_cmdq_count && i < CMD_QUEUE; i++) {
+        LONG c = g_cmdq[(g_cmdq_head + i) % CMD_QUEUE].cmd;
+        if (c == CMD_TESTSITE) break;
+        if (c == CMD_SITE_CANCEL) { r = 1; break; }
+    }
     LeaveCriticalSection(&g_lock);
     return r;
 }
@@ -2292,6 +2298,19 @@ static void site_facts(int verdict, int pos, int total) {
     ui_refresh();
 }
 
+/* A site test cancelled before it began: the outcome is published WITHOUT
+ * moving site_seq - the window matches a newer "Kontrol et" it is waiting for
+ * by that number, and this test never began. */
+static void site_skipped(const wchar_t *raw) {
+    EnterCriticalSection(&g_lock);
+    g_ui.site_code = SR_CANCELLED;
+    g_ui.site_verdict = g_ui.site_pos = g_ui.site_total = 0;
+    wcsncpy(g_ui.site_host, raw, UI_HOST_CAP - 1);
+    g_ui.site_host[UI_HOST_CAP - 1] = 0;
+    LeaveCriticalSection(&g_lock);
+    ui_refresh();
+}
+
 /* How site_test_run ended; site_test() turns each into a consistent state. */
 typedef enum {
     SITE_UNTOUCHED,    /* the engine was not changed (opens, bad name, IP block) */
@@ -2321,11 +2340,23 @@ static struct { int valid, diag, https, out; } g_last_site;
 
 /* EV type=site (format: app.h). plain: 0 the full test, 1 the plain check
  * while paused, 2 the plain check on a managed network. */
+static void ev_site_log(const char *out, int plain) {
+    ev_line_t e;
+    char c[16];
+    ev_begin(&e, "site");
+    if (plain) ev_str(&e, "plain", plain == 1 ? "paused" : "managed");
+    ev_str(&e, "diag", g_site_ev.diag ? g_site_ev.diag : "-");
+    ev_str(&e, "https", g_site_ev.https ? g_site_ev.https : "-");
+    snprintf(c, sizeof(c), "%x", g_site_ev.cert);
+    ev_str(&e, "cert", c);
+    ev_int(&e, "tried", g_site_ev.tried);
+    ev_str(&e, "out", out);
+    log_line("%s", ev_end(&e));
+}
+
 static void ev_site(site_end_t end, int plain) {
     static const char *const SITE_OUTS[] = { "untouched", "nonet", "interrupted", "notfound", "settled", "offline",
                                        "gated", "restored" };
-    ev_line_t e;
-    char c[16];
     g_last_site.valid = 1;
     g_last_site.diag = g_site_ev.diag ? g_site_ev.diag_v : -1;
     g_last_site.https = g_site_ev.https ? g_site_ev.https_v : -1;
@@ -2334,15 +2365,7 @@ static void ev_site(site_end_t end, int plain) {
                     : end == SITE_NOT_FOUND ? REPORT_OUT_NOT_FOUND
                     : g_site_ev.diag && g_site_ev.diag_v != DIAG_OK && !diag_bypassable((diag_t)g_site_ev.diag_v)
                     ? REPORT_OUT_NOT_BYPASSABLE : REPORT_OUT_NONE;
-    ev_begin(&e, "site");
-    if (plain) ev_str(&e, "plain", plain == 1 ? "paused" : "managed");
-    ev_str(&e, "diag", g_site_ev.diag ? g_site_ev.diag : "-");
-    ev_str(&e, "https", g_site_ev.https ? g_site_ev.https : "-");
-    snprintf(c, sizeof(c), "%x", g_site_ev.cert);
-    ev_str(&e, "cert", c);
-    ev_int(&e, "tried", g_site_ev.tried);
-    ev_str(&e, "out", (unsigned)end < sizeof(SITE_OUTS) / sizeof(SITE_OUTS[0]) ? SITE_OUTS[end] : "?");
-    log_line("%s", ev_end(&e));
+    ev_site_log((unsigned)end < sizeof(SITE_OUTS) / sizeof(SITE_OUTS[0]) ? SITE_OUTS[end] : "?", plain);
 }
 
 enum { SGATE_NONE = 0, SGATE_STOPPED, SGATE_MANAGED, SGATE_OFFLINE };
@@ -4136,11 +4159,15 @@ static DWORD WINAPI controller(LPVOID unused) {
                 EnterCriticalSection(&g_lock);
                 wcscpy(h, g_site_req);
                 LeaveCriticalSection(&g_lock);
-                if (cmd_next_is(CMD_SITE_CANCEL)) {
-                    /* 3.0.0: "İptal" came before the test began - it never runs */
+                if (site_cancel_queued()) {
+                    /* 3.0.0: "İptal" came before the test began - it never runs.
+                     * The EV line has codes only (no name); g_last_site is NOT
+                     * updated: a test that never ran is not the diagnostic
+                     * report's "last site test" (coordinator's decision). */
                     log_line("site test: cancelled before it began");
-                    site_begin(h);
-                    site_result(SR_CANCELLED, L"%ls testi yarıda kesildi", L"Site");
+                    memset(&g_site_ev, 0, sizeof(g_site_ev));
+                    ev_site_log("cancelled", 0);
+                    site_skipped(h);
                     if (interrupted) finish_interrupted_scan();
                     break;
                 }
