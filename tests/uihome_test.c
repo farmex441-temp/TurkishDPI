@@ -484,8 +484,8 @@ static int banned(const wchar_t *s) {
         size_t n = wcslen(w[i]);
         for (const wchar_t *p = s; *p; p++) {
             int before = p == s || p[-1] == L' ' || p[-1] == L'(';
-            int after = p[n] == 0 || p[n] == L' ' || p[n] == L'.' || p[n] == L',' || p[n] == L';';
-            if (before && after && !wcsncmp(p, w[i], n)) return 1;
+            if (!before || wcsncmp(p, w[i], n)) continue;   /* a match means p[n] is inside the string */
+            if (p[n] == 0 || p[n] == L' ' || p[n] == L'.' || p[n] == L',' || p[n] == L';') return 1;
         }
     }
     return 0;
