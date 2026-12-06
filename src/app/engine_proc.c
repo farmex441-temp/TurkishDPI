@@ -81,6 +81,14 @@ static volatile LONG g_engine_gen;
 static volatile LONG g_watch_confirmed;
 static int g_engine_outside;          /* the running engine is not in g_job (controller thread) */
 
+/* The engine's last "Reset distance" note, value + 1 (0 = none seen). */
+static volatile LONG g_reset_blocker, g_reset_server;
+
+void engine_reset_distance(int *blocker_hops, int *server_hops) {
+    *blocker_hops = (int)g_reset_blocker - 1;
+    *server_hops = (int)g_reset_server - 1;
+}
+
 typedef struct {
     HANDLE pipe;      /* read end of the engine's stdout (closed by the reader) */
     LONG gen;
@@ -131,6 +139,12 @@ static DWORD WINAPI engine_reader(LPVOID p) {
                 SetEvent(g_engine_active);
             } else if (current && !strncmp(line, "Error opening filter: ", 22)) {
                 InterlockedExchange(&g_engine_err, atol(line + 22));
+            } else if (current && strstr(line, "Reset distance: blocker_hops=")) {
+                /* the diagnostic report's two numbers (value + 1, 0 = unknown) */
+                const char *s = strstr(line, "blocker_hops=") + 13, *t = strstr(line, "server_hops=");
+                int b = -1, v = -1;
+                if (sscanf(s, "%d", &b) == 1 && b >= 0 && b < 256) InterlockedExchange(&g_reset_blocker, b + 1);
+                if (t && sscanf(t + 12, "%d", &v) == 1 && v >= 0 && v < 256) InterlockedExchange(&g_reset_server, v + 1);
             }
             ll = 0;
         }
@@ -729,7 +743,7 @@ const wchar_t *windivert_error_text(long e) {
                       L"x64 veya x86 işlemcili bir bilgisayar gerekir.";
     case ENGINE_ERR_JOB:
         return L"Motor güvenli biçimde başlatılamadı: Windows iş nesnesi (job) kurulamadı. "
-               L"Bilgisayarı yeniden başlatıp tekrar deneyin; sürerse günlük dosyasına bakın.";
+               L"Bilgisayarı yeniden başlatıp tekrar deneyin; sürerse TurkishDPI'ı kaldırıp yeniden indirin.";
     case ENGINE_ERR_IMAGE:
         return L"Motor başlatılmadı: başlatılan dosya çalışan TurkishDPI.exe değildi (güvenlik "
                L"denetimi). TurkishDPI'ı kapatıp yeniden açın.";

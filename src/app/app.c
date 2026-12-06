@@ -40,6 +40,7 @@
 #include "learn.h"
 #include "netgate.h"
 #include "evline.h"
+#include "report.h"
 
 /* network ids (learn.h) are copied into these without being cut */
 _Static_assert(CTL_NET_LEN >= LEARN_ID_CAP, "ctl_watch_t.net must hold a network id");
@@ -219,7 +220,7 @@ typedef enum {
     WHY_STARTUP, WHY_USER_RESCAN, WHY_USER_AUTO, WHY_USER_PROFILE, WHY_RESUME_PAUSE,
     WHY_SETTINGS, WHY_NETWORK, WHY_WAKE, WHY_WATCHDOG, WHY_CRASH, WHY_ONLINE, WHY_SITE_TEST,
     WHY_KNOWN_NET, WHY_DNS_SWITCH, WHY_UPDATE, WHY_PARTIAL_RECOVERED, WHY_PARTIAL_AGAIN, WHY_PARTIAL_STALE,
-    WHY_NETGATE_LEFT, WHY_NETGATE_USER
+    WHY_NETGATE_LEFT, WHY_NETGATE_USER, WHY_SELF_CHECK
 } why_t;
 
 static const struct { const char *code; const wchar_t *text; } WHY[] = {
@@ -243,6 +244,7 @@ static const struct { const char *code; const wchar_t *text; } WHY[] = {
     { "partial_recheck",   L"kısmi sonuç uzun sürünce yeniden seçildi" },   /* stale partial rescan */
     { "netgate_left",      L"ağ yeniden açık görününce seçildi" },          /* managed state left */
     { "netgate_user",      L"bu ağda isteğinizle çalıştırıldı" },          /* "Yine de çalıştır" */
+    { "self_check",        L"denetimden sonra yeniden seçildi" },          /* g_start_due */
 };
 static const char *g_reason_code = "startup";
 static const wchar_t *g_reason_text = L"açılışta seçildi";
@@ -326,6 +328,13 @@ static netgate_t g_gate;
 /* What the gate allows now (NK_ALLOW_*), for app_repair_proxy on the UI thread. */
 static volatile LONG g_gate_allowed = (LONG)NK_ALLOW_ALL;
 static wchar_t g_gate_balloon_net[NETGATE_NET_LEN];   /* the network whose entry was told */
+/* H1 (fast_start): the network where the last concurrent control check failed
+ * while the link worked without the engine; cleared by a verified fast start
+ * and by a change of the network id (gate_identify). */
+static wchar_t g_h1_fail_net[NETGATE_NET_LEN];
+/* The last network-kind run on this network, for the diagnostic report only
+ * (facts as classified, i.e. after netgate_scrub_proxy). */
+static struct { int valid; netkind_facts_t f; int kind; unsigned hint; } g_nk_last;
 
 /* After every change of g_gate: the mirrors the UI and set_state read. */
 static void gate_sync(void) {
@@ -672,9 +681,32 @@ static void partial_left(void) {
  * "Every target" means every built-in target (g_ntargets): the user's sites
  * never decide. Partial mode's bookkeeping starts here (partial_entered).
  */
+/* A start the controller loop must run (g_start_due, set by announce's guard
+ * and by the managed-state invariant): 0 none, else the code to log. */
+static const char *g_start_due;
+static int g_announce_refused;   /* refusals in a row (a loop guard) */
+
 static void announce(int p, int score) {
     wchar_t d[160];
-    if (score >= g_ntargets && g_auto) smart_set_winner(p);
+    /* The rule: an engine state ("active" / "partial") is never shown
+     * without that preset's engine running. A caller that gets here anyway
+     * is a bug: logged, and the controller loop starts again (the no-winner
+     * path of a full scan, or the user's preset in manual mode). */
+    if (p < 0 || p >= PRESET_COUNT || g_running_preset != p || !engine_alive()) {
+        g_announce_refused++;
+        log_line("decision: preset %d not announced, its engine is not running (code announce_no_engine, %d in a row)",
+                 p, g_announce_refused);
+        engine_stop();
+        if (g_announce_refused >= 3) {   /* never a loop of starts */
+            set_state(ST_ERROR, L"Başlatılamadı", L"TurkishDPI'ı kapatıp yeniden açın.");
+            return;
+        }
+        set_state(ST_SCANNING, L"Yeniden başlatılıyor…", L"");
+        g_start_due = "announce_no_engine";
+        return;
+    }
+    g_announce_refused = 0;
+    if (score >= g_ntargets && g_auto && ((unsigned)g_gate_allowed & NK_ALLOW_LEARN)) smart_set_winner(p);
     g_preset = p;
     g_last_fatal = 0;
     g_last_score = score;
@@ -726,6 +758,10 @@ static void system_checks(void) {
     ui_refresh();
 }
 
+/* a broken system proxy was switched off this session (UI thread writes, the
+ * report reads) */
+static volatile LONG g_proxy_repaired;
+
 void app_repair_proxy(void) {
     /* never on a managed network (netkind_allowed): its proxy is the network's */
     if (!((unsigned)g_gate_allowed & NK_ALLOW_PROXY_REPAIR)) {
@@ -733,6 +769,7 @@ void app_repair_proxy(void) {
         return;
     }
     if (sys_proxy_repair()) {
+        InterlockedExchange(&g_proxy_repaired, 1);
         log_line("system proxy switched off (was pointing at nothing)");
         EnterCriticalSection(&g_lock);
         g_ui.proxy_broken = 0;
@@ -902,7 +939,7 @@ static int engine_try(int p, int restore) {
 static const char *cmd_name(LONG c) {
     static const char *const names[] = { "none", "rescan", "select", "auto", "pause", "resume", "testsite",
                                          "autostart", "update", "payment", "conflict_done", "update_check",
-                                         "autoupdate", "netgate_run" };
+                                         "autoupdate", "netgate_run", "report" };
     return c >= 0 && c < (LONG)(sizeof(names) / sizeof(names[0])) ? names[c] : "unknown";
 }
 
@@ -1147,18 +1184,42 @@ static int gate_override_stored(void) {
 
 /* After every identification: the gate belongs to this network (a new id
  * resets it), with this network's stored override. */
-static void gate_override_store(void) {
-    wchar_t sec[80];
-    swprintf(sec, 80, L"net_%ls", smart_network_id());
-    if (!WritePrivateProfileStringW(sec, NETGATE_OVERRIDE_KEY, L"1", g_ini))
-        log_line("netkind: the override could not be saved (error %lu), it holds until exit",
-                 (unsigned long)GetLastError());
+/* Is the network id this network's own (gateway MAC / interface), not one
+ * that many networks share ("unknown", a gateway address)? */
+static int gate_id_own(void) {
+    const char *s = smart_network_source();
+    return !strcmp(s, "mac") || !strcmp(s, "iface");
+}
+
+/* The user's override on this network ("Yine de çalıştır", or a method
+ * chosen by hand while managed): always in memory (netgate_override); in the
+ * ini only when persist and the id is the network's own - a shared id would
+ * carry it to other networks. Logs the code. */
+static void gate_user_override(int persist, const char *code) {
+    netgate_override(&g_gate);
+    gate_sync();
+    if (persist && gate_id_own()) {
+        wchar_t sec[80];
+        swprintf(sec, 80, L"net_%ls", smart_network_id());
+        if (WritePrivateProfileStringW(sec, NETGATE_OVERRIDE_KEY, L"1", g_ini)) {
+            log_line("netkind: user override on this network, saved (code %s)", code);
+            return;
+        }
+        log_line("netkind: user override on this network, in memory only: save failed, error %lu (code %s)",
+                 (unsigned long)GetLastError(), code);
+        return;
+    }
+    log_line("netkind: user override on this network, in memory only (code %s%s)", code,
+             persist ? ", shared_net_id" : "");
 }
 
 static void gate_identify(void) {
     int was = g_gate.phase != NG_IDLE || g_gate.note != NET_UNKNOWN;
-    if (!netgate_net(&g_gate, smart_network_id(), gate_override_stored()) && was)
-        log_line("netkind: another network, the previous network's verdict is dropped");
+    if (!netgate_net(&g_gate, smart_network_id(), gate_override_stored())) {
+        if (was) log_line("netkind: another network, the previous network's verdict is dropped");
+        g_h1_fail_net[0] = 0;          /* another network id: H1 is tried again */
+        g_nk_last.valid = 0;           /* the report's facts were the other network's */
+    }
     gate_sync();
 }
 
@@ -1192,6 +1253,10 @@ static int netkind_run(const char *src, int confirming) {
     nok = netgate_ok_count(&f);
     a = netgate_result(&g_gate, k, nok, confirming);
     gate_sync();
+    g_nk_last.f = f;                 /* the report's copy (no names in it, only facts) */
+    g_nk_last.kind = (int)k;
+    g_nk_last.hint = hint;
+    g_nk_last.valid = 1;
     log_line("netkind: run %d (%s%s) verdict %s, hints 0x%x, control %d/%d, action %s", g_gate.run, src,
              confirming ? ", confirmation" : "", netkind_code(k), hint, nok, f.nctl, netgate_act_code(a));
     ev_begin(&e, "netkind");
@@ -1215,22 +1280,28 @@ static int netkind_run(const char *src, int confirming) {
  * it: the pending verdict is dropped), then the confirmation run. Returns its
  * action, or CANCELLED. */
 static int netkind_confirm(const char *src) {
-    HANDLE w[3];
+    HANDLE w[4];
     DWORD r;
     int a;
+    /* the window must not say "active" while the engine is stopped for the
+     * confirmation (a site test restores its previous state on every exit) */
+    if (g_running_preset >= 0) set_state(ST_SCANNING, L"Ağ denetleniyor…", L"");
     engine_stop();
     log_line("netkind: first %s verdict, confirming in %u s with the engine stopped", netkind_code((netkind_t)g_gate.kind),
              NETGATE_CONFIRM_WAIT_MS / 1000u);
     w[0] = g_quit_event;
     w[1] = g_cmd_event;
-    w[2] = g_net_event;   /* manual-reset: left set for the controller loop */
-    r = cmd_pending() ? WAIT_OBJECT_0 + 1 : WaitForMultipleObjects(3, w, FALSE, NETGATE_CONFIRM_WAIT_MS);
-    if (r == WAIT_OBJECT_0 + 1) SetEvent(g_cmd_event);   /* auto-reset: give it back */
+    w[2] = g_net_event;      /* manual-reset: left set for the controller loop */
+    w[3] = g_resume_event;   /* auto-reset: given back below (as network_change_pending) */
+    r = cmd_pending() ? WAIT_OBJECT_0 + 1 : WaitForMultipleObjects(4, w, FALSE, NETGATE_CONFIRM_WAIT_MS);
+    if (r == WAIT_OBJECT_0 + 1) SetEvent(g_cmd_event);      /* auto-reset: give it back */
+    if (r == WAIT_OBJECT_0 + 3) SetEvent(g_resume_event);   /* the same */
     if (r != WAIT_TIMEOUT || g_quitting) {
         netgate_cancel(&g_gate);
         gate_sync();
         log_line("netkind: confirmation cancelled (%s), nothing changed",
-                 r == WAIT_OBJECT_0 + 2 ? "network change" : g_quitting ? "exit" : "command");
+                 r == WAIT_OBJECT_0 + 2 ? "network change" : r == WAIT_OBJECT_0 + 3 ? "resume from sleep"
+                 : g_quitting ? "exit" : "command");
         return CANCELLED;
     }
     a = netkind_run(src, 1);
@@ -1488,8 +1559,14 @@ static void ev_trial(int p, int score, int ms, int link, int rec) {
     log_line("%s", ev_end(&e));
 }
 
+/* The diagnostic report's ages and counts (controller thread; 0 = never). */
+static ULONGLONG g_scan_ticks[8];    /* the last 8 full scans, newest first */
+static ULONGLONG g_netchange_tick;
+
 /* Start of a full scan (before its prelude): resets and the reason line. */
 static void scan_begin(void) {
+    memmove(g_scan_ticks + 1, g_scan_ticks, sizeof(g_scan_ticks) - sizeof(g_scan_ticks[0]));
+    g_scan_ticks[0] = GetTickCount64();
     g_fast_preset = -1;              /* a scan decides from here on ...       */
     g_deferred &= ~DEF_DNS;          /* ... and measures the DNS itself       */
     InterlockedExchange(&g_scan_aborted, 0);
@@ -1625,34 +1702,49 @@ static void scan_walk(int carry_valid) {
     }
 
     if (winner >= 0) {
-        int es = g_running_preset == winner ? ENGINE_START_OK : ENGINE_TRY(winner);
-        if (es == ENGINE_START_CANCELLED) {   /* not announced: the command replaces or finishes it */
-            scan_interrupted_restart("engine start of the winner", winner);
-            return;
-        }
-        if (es != ENGINE_START_OK) {
-            if (!engine_fatal()) set_state(ST_ERROR, L"Başlatılamadı", PRESETS[winner].name);
-            return;
-        }
         /* The winner's own check, after its (re)start: what is announced is
          * what this check found (A11), not the trial's score - a winner that
-         * no longer opens everything is announced as partial. */
-        {
-            int s = targets_score(NULL);
+         * no longer opens everything is announced as partial. A check that
+         * opens nothing asks about the link; if the link works only without
+         * the engine (trial_link_ok stopped it), the winner is started and
+         * checked once more. A winner that does not hold goes the no-winner
+         * way below - never announced without its engine running. */
+        int s = -1;
+        for (int attempt = 0; attempt < 2; attempt++) {
+            int es = g_running_preset == winner ? ENGINE_START_OK : ENGINE_TRY(winner);
+            if (es == ENGINE_START_CANCELLED) {   /* not announced: the command replaces or finishes it */
+                scan_interrupted_restart("engine start of the winner", winner);
+                return;
+            }
+            if (es != ENGINE_START_OK) {
+                if (engine_fatal()) return;
+                log_line("scan: winner %d did not start again", winner);
+                s = -1;
+                break;
+            }
+            s = targets_score(NULL);
             if (s == CANCELLED) {
                 scan_interrupted_restart("check of the winner", winner);
                 return;
             }
             if (s < g_ntargets)
                 log_line("scan: preset %d opened %d/%d at its own check after the scan", winner, s, g_ntargets);
-            if (s == 0) {                  /* nothing at all: the link? */
+            if (s > 0) break;
+            {                                  /* nothing at all: the link? */
                 int l = trial_link_ok();
                 if (l == CANCELLED) { scan_interrupted_restart("link check of the winner", winner); return; }
-                if (!l) return;            /* offline shown, nothing recorded */
+                if (!l) return;                /* offline shown, nothing recorded */
             }
-            announce(winner, s >= g_ntargets ? g_ntargets : s);
+            if (g_running_preset == winner) break;   /* the link works with it: it opens nothing */
+            log_line("scan: winner %d broke every connection at its own check (code winner_recheck), "
+                     "started and checked once more", winner);
+            s = -1;
         }
-        return;
+        if (s > 0 && g_running_preset == winner) {
+            announce(winner, s >= g_ntargets ? g_ntargets : s);
+            return;
+        }
+        log_line("scan: winner %d did not hold at its own check (code winner_lost), no-winner path", winner);
     }
     (void)best_ms;
     if (best >= 0 && best_score > 0) {
@@ -2005,15 +2097,34 @@ typedef enum {
 } site_end_t;
 
 /* What the site test's EV line reports (site_test_run fills it). */
-static struct { const char *diag, *https; unsigned cert; int tried; } g_site_ev;
+static struct {
+    const char *diag, *https;   /* codes for the EV line                          */
+    unsigned cert;
+    int tried;
+    int diag_v, https_v;        /* diag_t / diag_https_t, -1 none (the report)    */
+    int opened;                 /* a preset opened it (SITE_SETTLED by a find)    */
+} g_site_ev;
 
-/* EV type=site (format: app.h). */
-static void ev_site(site_end_t end) {
+/* The last site test, for the diagnostic report (codes only, never the name). */
+static struct { int valid, diag, https, out; } g_last_site;
+
+/* EV type=site (format: app.h). plain: 0 the full test, 1 the plain check
+ * while paused, 2 the plain check on a managed network. */
+static void ev_site(site_end_t end, int plain) {
     static const char *const SITE_OUTS[] = { "untouched", "nonet", "interrupted", "notfound", "settled", "offline",
                                        "gated", "restored" };
     ev_line_t e;
     char c[16];
+    g_last_site.valid = 1;
+    g_last_site.diag = g_site_ev.diag ? g_site_ev.diag_v : -1;
+    g_last_site.https = g_site_ev.https ? g_site_ev.https_v : -1;
+    g_last_site.out = end == SITE_INTERRUPTED ? REPORT_OUT_CANCELLED
+                    : g_site_ev.opened ? REPORT_OUT_OPENED
+                    : end == SITE_NOT_FOUND ? REPORT_OUT_NOT_FOUND
+                    : g_site_ev.diag && g_site_ev.diag_v != DIAG_OK && !diag_bypassable((diag_t)g_site_ev.diag_v)
+                    ? REPORT_OUT_NOT_BYPASSABLE : REPORT_OUT_NONE;
     ev_begin(&e, "site");
+    if (plain) ev_str(&e, "plain", plain == 1 ? "paused" : "managed");
     ev_str(&e, "diag", g_site_ev.diag ? g_site_ev.diag : "-");
     ev_str(&e, "https", g_site_ev.https ? g_site_ev.https : "-");
     snprintf(c, sizeof(c), "%x", g_site_ev.cert);
@@ -2117,6 +2228,8 @@ static site_end_t site_test_run(const wchar_t *raw, int prev) {
         g_site_ev.diag = diag_code(d);
         g_site_ev.https = diag_https_code((diag_https_t)f.https_fail);
         g_site_ev.cert = f.cert_flags;
+        g_site_ev.diag_v = (int)d;
+        g_site_ev.https_v = f.https_fail;
         log_line("site test: diagnosis %s (system dns %d/%d forged, clean dns %d, tcp %d/%d, https=%s cert=0x%x)",
                  diag_code(d), f.sys_bogus, f.sys_n, f.clean_n, f.tcp_ok, f.tcp_tried,
                  f.https_ok ? "ok" : diag_https_code((diag_https_t)f.https_fail), f.cert_flags);
@@ -2210,6 +2323,7 @@ static site_end_t site_test_run(const wchar_t *raw, int prev) {
         s = targets_score(NULL);
         if (s == CANCELLED) goto interrupted;
         if (s >= g_ntargets) {
+            g_site_ev.opened = 1;
             if ((unsigned)g_gate_allowed & NK_ALLOW_LEARN) smart_record(p, 1, 0);
             site_result(targets_add(host)
                         ? L"✓ %ls açıldı – yöntem değişti ve site hatırlandı"
@@ -2240,6 +2354,7 @@ static int site_test_plain(const wchar_t *raw, int managed) {   /* 1: interrupte
     const wchar_t *h[1], *show;
     const char *who = managed ? "site test on a managed network" : "site test while paused";
     int r;
+    memset(&g_site_ev, 0, sizeof(g_site_ev));
     if (!probe_normalize_host(raw, host, 128)) { site_result(L"Geçersiz adres: %ls", raw); return 0; }
     show = site_display(raw, host);
     h[0] = host;
@@ -2255,8 +2370,11 @@ static int site_test_plain(const wchar_t *raw, int managed) {   /* 1: interrupte
     if (r == CANCELLED) {
         log_line("%s: interrupted by a command", who);
         site_result(L"%ls testi yarıda kesildi", show);
+        ev_site(SITE_INTERRUPTED, managed ? 2 : 1);
         return 1;
-    } else if (managed) {
+    }
+    ev_site(SITE_UNTOUCHED, managed ? 2 : 1);
+    if (managed) {
         site_result(r == 1 ? L"✓ %ls açılıyor (TurkishDPI bu ağda kapalı, onsuz denendi)"
                            : L"✗ %ls açılmadı – TurkishDPI bu ağda kapalı", show);
     } else if (r == 1) {
@@ -2450,7 +2568,7 @@ static site_end_t site_test(const wchar_t *raw) {
         InterlockedExchange(&g_scan_aborted, 0);
         break;
     }
-    ev_site(end);
+    ev_site(end, 0);
     return end;
 }
 
@@ -2555,7 +2673,6 @@ static wchar_t g_fast_net[40];          /* network id the fast start decided on 
  * before - an engine that broke the control sites cannot make "offline"
  * stick). Without a route out (route_up) it is offline at once, no probe.
  */
-static wchar_t g_h1_fail_net[NETGATE_NET_LEN];
 
 typedef struct { int r; DWORD ms; } h1_ctl_t;
 
@@ -2690,20 +2807,46 @@ static void fast_start(why_t trigger) {
                              (int)trigger);
             return;
         }
+        /* a driver error is fatal after this one attempt, whatever the control sites said */
+        if (es != ENGINE_START_OK && engine_fatal()) return;
         if (c.r <= 0) {
-            /* as before: never blame the link for what the engine broke, and
-             * never the preset for a dead link - engine stopped, offline,
-             * nothing recorded; the next start here checks the link first */
+            /* As 2.1.0 did: the link checked WITHOUT the engine (never blame
+             * the link for what the engine broke, nor the preset for a dead
+             * link). Only if that fails too: offline and the network-kind
+             * diagnosis (prelude_link). If it works, the old order goes on
+             * below: the planned preset is started and verified. */
+            int ran = es == ENGINE_START_OK, l;
             engine_stop();
-            wcsncpy(g_h1_fail_net, smart_network_id(), NETGATE_NET_LEN - 1);
-            g_h1_fail_net[NETGATE_NET_LEN - 1] = 0;
-            g_net_pending = 0;
-            log_line("fast start: control sites failed during the engine start: engine stopped, nothing recorded; "
-                     "the next start on this network checks the link first");
-            link_down_offline("h1");
-            return;
+            log_line("fast start: control sites failed during the engine start (engine %s): "
+                     "link checked again without it", ran ? "ran" : "did not start");
+            l = prelude_link(-1);
+            if (l == CANCELLED) {
+                scan_interrupted("fast start: connection check", (int)trigger);
+                return;
+            }
+            if (!l) {
+                start_mark_x("offline", "h1=1 recheck=fail");
+                return;
+            }
+            if (ran) {   /* the link works without it: the engine was the suspect */
+                wcsncpy(g_h1_fail_net, smart_network_id(), NETGATE_NET_LEN - 1);
+                g_h1_fail_net[NETGATE_NET_LEN - 1] = 0;
+                log_line("fast start: the link works without the engine; the next start on this network "
+                         "checks the link first (code h1_fail_net)");
+            }
+            start_mark_x("link ok without the engine", "h1=1 recheck=ok");
+            es = ENGINE_TRY(plan.preset);
+            if (es == ENGINE_START_CANCELLED) {
+                scan_interrupted("fast start: engine start", (int)trigger);
+                return;
+            }
+        } else {
+            g_net_pending = 0;          /* identified and the link answered: handled */
+            if (g_gate.note != NET_UNKNOWN) {   /* as control_check: past the portal / clock fixed */
+                netgate_link_ok(&g_gate);
+                gate_sync();
+            }
         }
-        g_net_pending = 0;              /* identified and the link answered: handled */
     } else {
         es = ENGINE_TRY(plan.preset);
         if (es == ENGINE_START_CANCELLED) {     /* nothing started, nothing recorded */
@@ -3055,6 +3198,7 @@ static const char *cmd_activity(LONG c) {
     case CMD_AUTOUPDATE:                      return "setting";
     case CMD_PAUSE:                           return "pause";
     case CMD_NETGATE_RUN:                     return "start";
+    case CMD_REPORT:                          return "report";
     default:                                  return "command";
     }
 }
@@ -3092,6 +3236,7 @@ static int network_change(OVERLAPPED *ov, HANDLE *notify_h) {
         changes++;
     }
     log_line("network change detected (%d event(s))%s", changes, wake ? ", after sleep" : "");
+    g_netchange_tick = GetTickCount64();
     set_reason(wake ? WHY_WAKE : WHY_NETWORK);
     network_identify();
     if (g_dns_hybrid) load_block_ips();   /* this network's, not the last one's */
@@ -3125,6 +3270,11 @@ static int network_change(OVERLAPPED *ov, HANDLE *notify_h) {
     if (!ctl_watch_net(&g_watch, smart_network_id()) && g_ui.kind == ST_PARTIAL) {
         log_line("network change: partial mode was decided on another network, starting");
         h = 0;
+    } else if (g_ui.kind == ST_MANAGED) {
+        /* the managed state was another network's (this id reset the gate):
+         * nothing runs here yet, so a check without the engine says nothing */
+        log_line("network change: the managed state was another network's, starting");
+        h = 0;
     } else {
         h = health_ok(1);
     }
@@ -3132,6 +3282,208 @@ static int network_change(OVERLAPPED *ov, HANDLE *notify_h) {
     g_net_pending = g_net_wake = 0;
     if (!h) { if (g_auto) auto_start(wake ? WHY_WAKE : WHY_NETWORK); else manual_start(g_preset); }
     return 1;
+}
+
+/* ---------- the diagnostic report (report.h), controller thread ---------- */
+
+static int report_age(ULONGLONG tick) {      /* seconds + 1, 0 = never */
+    ULONGLONG s;
+    if (!tick) return 0;
+    s = (GetTickCount64() - tick) / 1000u;
+    return s > 0x7FFFFFF0ull ? 0x7FFFFFF0 : (int)s + 1;
+}
+
+static int report_tri(int known, int yes) {
+    return !known ? REPORT_TRI_UNKNOWN : yes ? REPORT_TRI_YES : REPORT_TRI_NO;
+}
+
+/*
+ * The ONE mapping from the app's state to report_in_t. Only numbers, flags
+ * and indexes - never a name, an address or a network id. Left 0 (unknown):
+ * provider, ipv6, dns_forged, lat_with_ms / lat_without_ms (only the
+ * self-test measures them).
+ */
+static void report_fill(report_in_t *in) {
+    ui_state_t ui;
+    EnterCriticalSection(&g_lock);   /* a snapshot; nothing slow under the lock */
+    memcpy(&ui, &g_ui, sizeof(ui));
+    LeaveCriticalSection(&g_lock);
+    memset(in, 0, sizeof(*in));
+
+    in->ver_major = TURKISHDPI_VER_MAJOR;
+    in->ver_minor = TURKISHDPI_VER_MINOR;
+    in->ver_patch = TURKISHDPI_VER_PATCH;
+#ifdef _WIN64
+    in->arch = REPORT_ARCH_X64;
+#else
+    in->arch = REPORT_ARCH_X86;
+#endif
+    {
+        typedef LONG (WINAPI *rtl_version_fn)(OSVERSIONINFOW *);
+        HMODULE nt = GetModuleHandleW(L"ntdll.dll");
+        rtl_version_fn ver = nt ? (rtl_version_fn)(void *)GetProcAddress(nt, "RtlGetVersion") : NULL;
+        OSVERSIONINFOW v;
+        ZeroMemory(&v, sizeof(v));
+        v.dwOSVersionInfoSize = sizeof(v);
+        if (ver && ver(&v) == 0) {
+            in->win_major = (int)v.dwMajorVersion;
+            in->win_minor = (int)v.dwMinorVersion;
+            in->win_build = (int)v.dwBuildNumber;
+        }
+    }
+    in->elevated = shell_user_same() == 1;
+
+    switch (ui.kind) {
+    case ST_STARTING: in->state = REPORT_STATE_STARTING; break;
+    case ST_SCANNING: in->state = REPORT_STATE_SCANNING; break;
+    case ST_ACTIVE:   in->state = REPORT_STATE_ACTIVE; break;
+    case ST_PARTIAL:  in->state = REPORT_STATE_PARTIAL; break;
+    case ST_STANDBY:  in->state = REPORT_STATE_STANDBY; break;
+    case ST_PAUSED:   in->state = REPORT_STATE_PAUSED; break;
+    case ST_ERROR:    in->state = REPORT_STATE_ERROR; break;
+    case ST_OFFLINE:  in->state = REPORT_STATE_OFFLINE; break;
+    case ST_MANAGED:  in->state = REPORT_STATE_NOT_HERE; break;
+    default:          in->state = REPORT_STATE_OTHER; break;
+    }
+    in->reason = (int)g_reason_why;
+    in->mode = g_auto ? REPORT_MODE_AUTO : REPORT_MODE_MANUAL;
+    in->paused = g_paused != 0;
+
+    if (g_nk_last.valid) {
+        const netkind_facts_t *f = &g_nk_last.f;
+        unsigned long long ids[NETKIND_MAX_CTL];
+        int grp[NETKIND_MAX_CTL], n = f->nctl < 0 ? 0 : f->nctl > NETKIND_MAX_CTL ? NETKIND_MAX_CTL : f->nctl;
+        if (n > REPORT_MAX_CTL) n = REPORT_MAX_CTL;
+        in->netkind = g_nk_last.kind;
+        in->hint_bits = g_nk_last.hint;
+        in->captive = f->captive;
+        in->clock = f->clock;
+        in->proxy_autodetect = f->proxy_autodetect;
+        in->proxy_pac = f->proxy_pac;
+        in->proxy_manual = f->proxy_manual;
+        in->proxy_local = f->proxy_local;
+        in->proxy_unknown = f->proxy_unknown;
+        in->net_up = f->net_up;
+        in->nsites = n;
+        for (int i = 0; i < n; i++) ids[i] = f->ctl[i].issuer_id;
+        netgate_issuer_groups(ids, n, grp);   /* numbers only; the hashes stay here */
+        for (int i = 0; i < n; i++) {
+            in->site[i].seen = 1;
+            in->site[i].https = f->ctl[i].https;
+            in->site[i].cert_flags = f->ctl[i].cert_flags;
+            in->site[i].root = f->ctl[i].root;
+            in->site[i].dns_poison = f->ctl[i].dns_poison;
+            in->site[i].issuer_group = grp[i];
+            if (!in->av_vendor && f->ctl[i].av >= 0) in->av_vendor = f->ctl[i].av + 1;
+        }
+        in->netkind_runs = g_gate.phase == NG_MANAGED ? 2 : 1;
+    }
+    in->managed_override = report_tri(1, g_gate.override_on);
+
+    in->dns_hybrid = g_dns_hybrid != 0;
+    in->dns_resolver = g_dns >= 0 && g_dns < DNS_SERVER_COUNT ? g_dns + 1 : 0;
+    in->dns_block_count = g_n_block_ips;
+
+    {
+        int alive = g_running_preset >= 0 && engine_alive();
+        in->engine_running = report_tri(1, alive);
+        /* engine_start returns OK only after "Filter activated" */
+        in->filter_open = report_tri(1, alive);
+        in->active_method = alive ? g_running_preset + 1 : 0;
+    }
+    in->fast_start = g_fast_preset >= 0;
+    for (int p = 0; p < PRESET_COUNT && in->nmethods < REPORT_MAX_METHODS; p++) {
+        int cls, trials, ok, ms;
+        if (!smart_rec(p, &cls, &trials, &ok, &ms) || trials <= 0) continue;   /* tried on this network only */
+        in->method[in->nmethods].index = p;
+        in->method[in->nmethods].cls = cls;
+        in->method[in->nmethods].trials = trials;
+        in->method[in->nmethods].ok = ok;
+        in->method[in->nmethods].ms = ms;
+        in->nmethods++;
+    }
+    {
+        int nreq = ui.nreq > 0 && ui.nreq <= ui.ntargets ? ui.nreq : ui.ntargets;
+        if (nreq > PROBE_MAX_HOSTS) nreq = PROBE_MAX_HOSTS;
+        in->ntargets = nreq < REPORT_MAX_TARGETS ? nreq : REPORT_MAX_TARGETS;
+        for (int i = 0; i < in->ntargets; i++) {
+            in->target[i].result = ui.target_ok[i] == 1 ? REPORT_RES_OK
+                                 : ui.target_ok[i] == 0 ? REPORT_RES_FAIL : REPORT_RES_NOT_TRIED;
+            in->target[i].ms = ui.target_ok[i] == 1 ? ui.target_ms[i] : 0;
+        }
+        for (int i = nreq; i < ui.ntargets && i < PROBE_MAX_HOSTS; i++) {
+            in->user_sites++;
+            in->user_sites_open += ui.target_ok[i] == 1;
+        }
+    }
+    if (g_last_site.valid) {
+        in->has_last_test = 1;
+        in->last_diag = g_last_site.diag;
+        in->last_https = g_last_site.https;
+        in->last_outcome = g_last_site.out;
+    }
+    in->driver_error = (int)ui.driver_err;
+    {
+        int b, s;
+        engine_reset_distance(&b, &s);
+        in->reset_hops = b > 0 ? b : 0;
+        in->server_known = s >= 0;
+    }
+    in->payment_protection = g_payment_protect != 0;
+    in->autostart = autostart_enabled() == 1;
+    in->auto_update = g_auto_update != 0;
+    in->watchdog_min = g_watchdog_min;
+    in->age_last_scan_s = report_age(g_scan_ticks[0]);
+    in->age_last_netchange_s = report_age(g_netchange_tick);
+    in->rivals = ui.rival[0] ? 1 : 0;
+    in->proxy_repaired = report_tri(1, g_proxy_repaired != 0);
+    {
+        ULONGLONG now = GetTickCount64();
+        for (int i = 0; i < 8; i++)
+            if (g_scan_ticks[i] && now - g_scan_ticks[i] < 3600000ull) in->rescans_1h++;
+    }
+}
+
+/* The text the UI takes (app_report_take); g_lock guards the pointer only. */
+static wchar_t *g_report_text;
+
+wchar_t *app_report_take(void) {
+    wchar_t *t;
+    EnterCriticalSection(&g_lock);
+    t = g_report_text;
+    g_report_text = NULL;
+    LeaveCriticalSection(&g_lock);
+    return t;
+}
+
+/* CMD_REPORT: build the report from the controller's own state (never from
+ * the log), convert it to UTF-16 and hand it to the UI thread. Nothing is
+ * written to disk or sent anywhere. */
+static void report_make(void) {
+    report_in_t in;
+    char *u8 = (char *)HeapAlloc(GetProcessHeap(), 0, REPORT_MAX);
+    wchar_t *w = NULL, *old;
+    int n, wn;
+    HWND h;
+    if (!u8) { log_line("report: out of memory"); return; }
+    report_fill(&in);
+    n = report_build(&in, u8, REPORT_MAX);
+    wn = n > 0 ? MultiByteToWideChar(CP_UTF8, 0, u8, n, NULL, 0) : 0;
+    if (wn > 0) w = (wchar_t *)HeapAlloc(GetProcessHeap(), 0, ((size_t)wn + 1) * sizeof(wchar_t));
+    if (w) {
+        MultiByteToWideChar(CP_UTF8, 0, u8, n, w, wn);
+        w[wn] = 0;
+    }
+    HeapFree(GetProcessHeap(), 0, u8);
+    if (!w) { log_line("report: not built"); return; }
+    EnterCriticalSection(&g_lock);
+    old = g_report_text;
+    g_report_text = w;
+    LeaveCriticalSection(&g_lock);
+    if (old) HeapFree(GetProcessHeap(), 0, old);   /* an earlier one the UI never took */
+    log_line("report: built (%d bytes), handed to the window", n);
+    h = ui_hwnd();
+    if (h) PostMessageW(h, WM_REPORT, 0, 0);
 }
 
 static DWORD WINAPI controller(LPVOID unused) {
@@ -3195,6 +3547,27 @@ static DWORD WINAPI controller(LPVOID unused) {
             if (g_quitting) return 0;
         }
         set_activity(NULL);
+        /* The invariant: "Bu ağda kapalı" is shown only while the gate holds
+         * the managed state, and a managed gate never sits behind a state
+         * that claims protection (active / partial / standby). A gate reset
+         * under the shown state (a new network id) or the reverse would leave
+         * the window wrong: a start puts it right (its prelude re-checks).
+         * Offline / error with a managed gate are legitimate (no link, a
+         * driver error). At most once a minute, so no state the start cannot
+         * change makes a loop. */
+        {
+            static DWORD last_fix;
+            int gm = netgate_managed(&g_gate) != 0, k = (int)g_ui.kind;
+            int bad = (k == ST_MANAGED && !gm) ||
+                      (gm && (k == ST_ACTIVE || k == ST_PARTIAL || k == ST_STANDBY));
+            if (bad && !g_paused && !g_conflict_wait && !g_start_due &&
+                (!last_fix || GetTickCount() - last_fix >= 60000u)) {
+                last_fix = GetTickCount();
+                if (!last_fix) last_fix = 1;
+                log_line("controller: state %d shown, managed gate %d (code managed_mismatch): start", k, gm);
+                g_start_due = "managed_mismatch";
+            }
+        }
         w[nw++] = g_cmd_event;
         w[nw++] = g_net_event;
         w[nw++] = g_resume_event;
@@ -3209,6 +3582,7 @@ static DWORD WINAPI controller(LPVOID unused) {
         if (!g_paused && !g_conflict_wait && netgate_managed(&g_gate))
             timeout = (DWORD)netgate_recheck_ms(&g_gate);   /* the managed state's re-check */
         if (!g_paused && !g_conflict_wait && g_net_pending) timeout = 0;   /* a change is still due */
+        if (!g_paused && !g_conflict_wait && g_start_due) timeout = 0;     /* a start is due */
 
         r = WaitForMultipleObjects(nw, w, FALSE, timeout);
         if (eng) CloseHandle(eng);
@@ -3267,6 +3641,9 @@ static DWORD WINAPI controller(LPVOID unused) {
             case CMD_AUTO:    g_auto = 1; g_paused = 0; config_save();
                               set_reason(WHY_USER_AUTO); auto_scan(); break;
             case CMD_SELECT:  if (arg >= 0 && arg < PRESET_COUNT) {
+                                  /* a method chosen by hand on a managed network is the
+                                   * same override, in memory for this network only */
+                                  if (netgate_managed(&g_gate)) gate_user_override(0, "user_select_override");
                                   g_auto = 0; g_paused = 0; g_preset = (int)arg;
                                   set_reason(WHY_USER_PROFILE);
                                   config_save(); manual_start((int)arg);
@@ -3361,13 +3738,13 @@ static DWORD WINAPI controller(LPVOID unused) {
                                   if (interrupted) finish_interrupted_scan();
                                   break;
                               }
-                              netgate_override(&g_gate);
-                              gate_sync();
-                              gate_override_store();
-                              log_line("netkind: user override on this network (code user_override)");
+                              gate_user_override(1, "user_override");
                               g_paused = 0;
                               set_reason(WHY_NETGATE_USER);
                               if (g_auto) auto_start(WHY_NETGATE_USER); else manual_start(g_preset);
+                              break;
+            case CMD_REPORT:  report_make();
+                              if (interrupted) finish_interrupted_scan();
                               break;
             default: break;
             }
@@ -3381,12 +3758,23 @@ static DWORD WINAPI controller(LPVOID unused) {
          * with a start prelude, which identifies the network anyway) */
         if (g_paused || g_conflict_wait) {
             g_net_pending = g_net_wake = 0;
+            g_start_due = NULL;            /* a resume or the answer starts anyway */
             continue;
         }
         if (g_net_pending) {
             cancel_reset_if_idle();
             set_activity("network check");
             if (!network_change(&ov, &notify_h)) return 0;
+            continue;
+        }
+        if (g_start_due) {                 /* announce's guard or the managed invariant */
+            const char *why = g_start_due;
+            g_start_due = NULL;
+            cancel_reset_if_idle();
+            set_activity("start");
+            log_line("controller: a start is due (code %s)", why);
+            set_reason(WHY_SELF_CHECK);
+            if (g_auto) auto_scan(); else manual_start(g_preset);
             continue;
         }
         if (r == WAIT_OBJECT_0) continue;   /* the command event without a command */

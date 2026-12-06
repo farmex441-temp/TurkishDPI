@@ -54,7 +54,8 @@ enum { NOTE_NONE = 0, NOTE_CAPTIVE = 1, NOTE_CLOCK = 2 };
  * type=watch    a watchdog round: phase=<0 first, 1 fail re-check, 2 full
  *               re-check> act=<ok|fail|stale|recheck|recover|repartial|newnet>
  *               sc= m=<running preset> partial=<0|1>
- * type=site     a site test: diag=<diag_code> https=<diag_https_code>
+ * type=site     a site test: [plain=<paused|managed> for the check without
+ *               the engine, no diagnosis] diag=<diag_code> https=<diag_https_code>
  *               cert=<DIAG_CERT_* bits, hex> tried=<presets tried>
  *               out=<opens|untouched|nonet|interrupted|notfound|settled|offline|gated>
  * type=netkind  a network-kind run: src=<prelude|h1|network|trial|site|recheck>
@@ -72,7 +73,14 @@ enum { CMD_NONE, CMD_RESCAN, CMD_SELECT, CMD_AUTO, CMD_PAUSE, CMD_RESUME,
        CMD_CONFLICT_DONE /* internal: quiet start's conflicting-service question answered */,
        CMD_UPDATE_CHECK  /* ask GitHub now; arg UPD_CHECK_* */,
        CMD_AUTOUPDATE    /* arg: 1 on, 0 off ("Otomatik güncelle") */,
-       CMD_NETGATE_RUN   /* "Yine de çalıştır" in the managed state (per network) */ };
+       CMD_NETGATE_RUN   /* "Yine de çalıştır" in the managed state (per network) */,
+       CMD_REPORT        /* "Tanı raporu: göster": build the report, then WM_REPORT */ };
+/* controller -> UI: the diagnostic report is ready (app_report_take); no
+ * pointer travels in the message, any other sender finds nothing to take */
+#define WM_REPORT (WM_APP + 4)
+/* UI thread: the text built for CMD_REPORT (UTF-16, HeapAlloc - the caller
+ * frees it with HeapFree), or NULL; each text is taken once. */
+wchar_t *app_report_take(void);
 /* CMD_UPDATE_CHECK's arg: the schedule / the tray's "Güncellemeleri denetle"
  * (only checks) / the banner's "Yeniden dene" after a failure (in one-click
  * mode downloads and installs again) */
@@ -203,5 +211,8 @@ int  smart_get_dns(int def);
 void smart_set_dns(int dns);
 int  smart_best(void);                        /* -1 if nothing learned          */
 long smart_score(int preset);                 /* learn_score_q today, millionths */
+/* this network's record of a preset for the diagnostic report: learn_class
+ * today (learn.h LEARN_CLASS_*), trials, ok, ms; returns 0 out of range */
+int  smart_rec(int preset, int *cls, int *trials, int *ok, int *ms);
 
 #endif
