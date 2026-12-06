@@ -322,7 +322,20 @@ foreach ($w in 'x64', 'x86') {
                      @('site-empty', ' --page site', 'T=discord.com,ENTER,WAIT,TAB,DEACT,ENDB,ACT',
                        @('^ENDB .*focus id=0 ', '^ACT .*focus id=100 .*sel=0-11 '), @()),
                      @('site-empty', ' --page site', 'T=discord.com,TAB,ENTER',
-                       @("^ENTER +page=3 focus id=222 .*'Kontrol et, bekleyin'"), @()))) {
+                       @("^ENTER +page=3 focus id=222 .*'Kontrol et, bekleyin'"), @()),
+                     # U3f: while the window itself holds the mouse (caption drag,
+                     # a menu) a focus move waits and runs at the end; the user's own
+                     # focus move meanwhile drops it; Ayrintilar' hand-on likewise
+                     @('site-empty', ' --page site', 'T=discord.com,ENTER,WAIT,FOCUS231,DRAG,ENDB,DROP,FOCUS200,WAIT',
+                       @('^FOCUS231 .*focus id=231 ', '^DROP .*focus id=100 .*sel=0-11 ', '^WAIT .*focus id=200 '),
+                       @('^ENDB .*focus id=100 ')),
+                     @('site-empty', ' --page site', 'T=discord.com,ENTER,WAIT,FOCUS231,MENU,ENDB,UNMENU',
+                       @('^FOCUS231 .*focus id=231 ', '^UNMENU .*focus id=100 .*sel=0-11 '), @('^ENDB .*focus id=100 ')),
+                     @('site-empty', ' --page site', 'T=discord.com,ENTER,WAIT,FOCUS231,DRAG,ENDB,FOCUS200,DROP',
+                       @('^FOCUS231 .*focus id=231 ', '^FOCUS200 .*focus id=200 ', '^DROP .*focus id=200 '),
+                       @('^DROP .*focus id=100 ')),
+                     @('details-notices-many', ' --page details', 'TAB,DRAG,WHEELDN,WHEELDN,WHEELDN,DROP',
+                       @('^DROP .*focus id=228 .*scroll=180/.* in-view'), @()))) {
         $out = Join-Path $shotDir ("keys-u3e-" + ($k[2] -replace '[^A-Z0-9]', '') + ".txt")
         $code = Invoke-Timed $exe "--ui-preview $($k[0])$($k[1]) --sim-keys $($k[2]) `"$out`"" 60 $null
         if ($code -ne 0 -or -not (Test-Path $out)) { Fail "${w}: --sim-keys $($k[2]) exit code $code"; continue }

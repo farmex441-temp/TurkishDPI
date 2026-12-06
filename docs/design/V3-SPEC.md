@@ -1105,13 +1105,19 @@ defaults.
     - **Wanted focus.** Every focus move the app makes by itself (a page opened,
       a control that went away, Sitelerim's hand-on, the field after a blocked
       result, Ayrıntılar' hand-on, the shown window) names its target
-      (`focus_want` in ui.c). It runs at once while the window is active;
-      otherwise it waits for the next activation and then overrides the
-      remembered focus. It never activates the window or brings it forward, and
-      it waits while a control holds the mouse (capture, pushed, a press giving
-      the focus): the button-up runs it. A target that is no longer shown and
-      enabled is dropped: the focus stays where it is if that is a shown
-      control, else the page's safe control gets it. Section 7's Site kontrolü
+      (`focus_want` in ui.c). It runs at once while the window is active (its
+      thread's active window, shown, not minimized - not the foreground test:
+      a UI Automation Invoke on a window behind others runs it, and SetFocus
+      never takes the foreground); otherwise it waits for the next activation
+      and then overrides the remembered focus. It never activates the window or
+      brings it forward, and it waits while a control or the window itself
+      holds the mouse (capture, pushed, a press giving the focus; the window's
+      move / size loop and a menu's loop): the button-up, the capture change or
+      the loop's end runs it. A target that is no longer shown and enabled is
+      dropped: the focus stays where it is if that is a shown control, else the
+      page's safe control gets it. A want expires when its page is left, and
+      is dropped when the user moves the focus himself meanwhile (mouse, Tab, a
+      screen reader's SetFocus while the window is active). Section 7's Site kontrolü
       rule therefore reads: a blocked / certificate result that arrives while
       the window is not active selects the field on the next activation, unless
       the field's text was edited after the check was posted.
@@ -1120,9 +1126,12 @@ defaults.
       Invoke) shows the focus ring on its first control; one opened by a mouse
       click hides it (WM_CHANGEUISTATE), unless Windows keeps the cues always
       on. Pages opened by the app (tray menu, preview) leave the cues as they are.
-    - **`--sim-keys`** simulates the activation (DEACT / ACT): the real one
-      (another window in front) has no effect on a sim, so the sims give the same
-      lines whichever window is in the foreground. Each line ends with
+    - **`--sim-keys`** simulates the activation (DEACT / ACT run the same code
+      as WM_ACTIVATE): the real one (another window in front) has no effect on
+      a sim, and a focus it took is given back, so the sims give the same lines
+      whichever window is in the foreground; a want runs only where the app
+      itself runs it. DRAG / DROP and MENU / UNMENU hold and release the
+      window's own capture (move loop, menu loop). Each line ends with
       `cues=on|off|always`.
     - **Button labels.** Table 1 is the rule: filled buttons (primary, danger)
       and notice actions use `type.body-strong` (600), secondary and text buttons

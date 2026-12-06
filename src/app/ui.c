@@ -1380,9 +1380,19 @@ static HFONT mkfont(int px, int weight) {
     const wchar_t *face = font_face(px);
     wchar_t semi[LF_FACESIZE];
     if (weight == FW_SEMIBOLD) {
+        /* asked once per face (font_face gives one of three literals) */
+        static const wchar_t *seen[4];
+        static int has[4], nseen;
+        int k = 0;
         _snwprintf(semi, LF_FACESIZE - 1, L"%ls Semibold", face);
         semi[LF_FACESIZE - 1] = 0;
-        if (font_family_exists(semi)) face = semi;
+        while (k < nseen && seen[k] != face) k++;
+        if (k == nseen && k < 4) {
+            seen[k] = face;
+            has[k] = font_family_exists(semi);
+            nseen++;
+        }
+        if (k < nseen ? has[k] : font_family_exists(semi)) face = semi;
     }
     return CreateFontW(-S(px), 0, 0, 0, weight, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
                        CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, face);
@@ -3047,20 +3057,27 @@ static HWND page_safe(int p) {
  * move made while another program is in front is neither lost nor done by
  * activating the window: nothing here calls SetForegroundWindow, and
  * SetFocus only runs while the window is active. It also waits while a
- * control holds the mouse (capture, pushed, or a press giving the focus):
- * a click is never cancelled; the button-up / capture change runs it
- * (btn_proc_inner). When it runs, a control that is no longer shown and
- * enabled is not focused: the focus stays where it is if that is a control
- * that is up, else the page's safe control gets it.
+ * control or the window itself holds the mouse (capture - also the move /
+ * size loop and a menu's loop -, pushed, or a press giving the focus): a
+ * click is never cancelled; the button-up / capture change / end of the
+ * loop runs it (btn_proc_inner, edit_proc, the window's WM_CAPTURECHANGED,
+ * WM_EXITSIZEMOVE, WM_EXITMENULOOP). When it runs, a control that is no
+ * longer shown and enabled is not focused: the focus stays where it is if
+ * that is a control that is up, else the page's safe control gets it.
+ * A want expires when its page is left, and is dropped when the user moves
+ * the focus himself meanwhile (a control's WM_SETFOCUS the app did not
+ * cause, while the window is active).
  * --ui-preview --sim-keys: the activation is the one the sim driver
- * simulates (DEACT / ACT), never the real one, so the sims do not depend on
- * which window is in the foreground. */
+ * simulates (DEACT / ACT run the same activation code as WM_ACTIVATE), never
+ * the real one, so the sims do not depend on which window is in the
+ * foreground. */
 static HWND g_want;                    /* the control the focus should go to; NULL: nothing pending */
 static int g_want_sel;                 /* ... the site field, with its text selected (a blocked result) */
 static int g_want_quiet;               /* ... without scrolling Ayrıntılar' content (g_focus_noscroll) */
+static int g_want_page;                /* ... on this page (another page: expired) */
+static int g_focus_self;               /* the app itself is moving the focus (not the user) */
 static int g_pv_sim;                   /* --sim-keys runs: g_pv_active is the window's activation */
 static int g_pv_active = 1;            /* the activation the sim driver simulates */
-static int g_pv_act_msg;               /* the WM_ACTIVATE being handled was sent by the sim driver */
 static HWND g_pv_seen;                 /* --sim-keys: the control that got the focus last */
 static int g_in_bmclick;               /* inside a BM_CLICK: its button-down / -up are not the mouse */
 static int g_mouse_click;              /* inside a mouse button-up on a control (not BM_CLICK) */
@@ -3073,9 +3090,12 @@ static int g_cue_req;                  /* what a page switch does to the focus c
  * the focus to our own controls itself; the preview only) */
 static HWND focus_now(void) {
     HWND f = GetFocus();
-    if (!f && g_pv_sim && g_pv_active && g_pv_seen && ctl_up(g_pv_seen)) {
+    /* (a real re-activation leaves the focus on the bare window instead) */
+    if ((!f || f == g_wnd) && g_pv_sim && g_pv_active && g_pv_seen && ctl_up(g_pv_seen)) {
         g_focus_noscroll++;
+        g_focus_self++;
         SetFocus(g_pv_seen);
+        g_focus_self--;
         g_focus_noscroll--;
         f = GetFocus();
     }
@@ -3097,10 +3117,34 @@ static void nav_cues(int hide) {
     }
 }
 
+/* the window is this thread's active window (not the foreground test: a
+ * SetFocus then changes only our own thread's focus and never takes the
+ * foreground; a UI Automation Invoke on a window behind others - BM_CLICK
+ * makes it the thread's active window - applies its want at once). A
+ * window hidden to the tray or minimized is not active; neither is it while
+ * the report window or a message box of ours is the active one. */
 static int focus_window_active(void) {
     if (!g_wnd) return 0;
     if (g_ui_preview || g_preview_shot) return g_pv_active;   /* the preview: the simulated activation */
-    return GetForegroundWindow() == g_wnd && IsWindowVisible(g_wnd) && !IsIconic(g_wnd);
+    return GetActiveWindow() == g_wnd && IsWindowVisible(g_wnd) && !IsIconic(g_wnd);
+}
+
+static void focus_drop(void) {
+    g_want = NULL;
+    g_want_sel = g_want_quiet = 0;
+}
+
+/* a want that can still run as made: its control shown and enabled, on its page */
+static int focus_want_live(void) {
+    return g_want && g_want_page == g_page && ctl_up(g_want) && GetParent(g_want) == g_wnd;
+}
+
+/* a control got the focus (its WM_SETFOCUS): not by the app's own move and
+ * while the window is active - the user moved it (mouse, Tab, a screen
+ * reader's SetFocus); a pending want no longer applies */
+static void focus_got(HWND h) {
+    if (g_pv_sim) g_pv_seen = h;       /* --sim-keys (focus_now) */
+    if (!g_focus_self && g_want && focus_window_active()) focus_drop();
 }
 
 /* a control of ours holds the mouse: a press is giving the focus, or a
@@ -3113,13 +3157,17 @@ static int focus_mouse_busy(void) {
 }
 
 /* runs the wanted focus move when it may run now; activating: called from
- * WM_ACTIVATE (the window is being activated, whatever the foreground says) */
+ * the activation (focus_activate: the window is being activated) */
 static void focus_apply(int activating) {
     HWND to = g_want, f = focus_now();
     int sel = g_want_sel, quiet = g_want_quiet;
-    if (!to || (!activating && !focus_window_active()) || focus_mouse_busy()) return;
-    g_want = NULL;
-    g_want_sel = g_want_quiet = 0;
+    if (!to) return;
+    if (g_want_page != g_page) {       /* its page was left: expired */
+        focus_drop();
+        return;
+    }
+    if ((!activating && !focus_window_active()) || focus_mouse_busy()) return;
+    focus_drop();
     /* the U3e rule: the field is not selected (nor focused for it) once its
      * text was edited after the check was posted - the user is typing */
     if (to == g_edit && sel && g_field_edited) return;
@@ -3131,19 +3179,23 @@ static void focus_apply(int activating) {
     }
     if (to != f) {
         if (quiet) g_focus_noscroll++;
+        g_focus_self++;
         SetFocus(to);
+        g_focus_self--;
         if (quiet) g_focus_noscroll--;
     }
     if (sel && to == g_edit) SendMessageW(g_edit, EM_SETSEL, 0, -1);
 }
 
 /* the focus should go to control to (sel: the field, its text selected;
- * quiet: without scrolling); a later want replaces an earlier one */
+ * quiet: without scrolling); a later want replaces an earlier one; NULL
+ * (a control not created yet) is no move */
 static void focus_want_ex(HWND to, int sel, int quiet) {
     if (!to) return;
     g_want = to;
     g_want_sel = sel;
     g_want_quiet = quiet;
+    g_want_page = g_page;
     focus_apply(0);
 }
 
@@ -3442,7 +3494,7 @@ static void apply_view(int hidden_ok) {
     ms_focus[0] = 0;
     for (int k = 0; k < US_MS_MAX; k++) {
         const wchar_t *h = k < ms_n ? st.target[ms_idx[k]] : L"";
-        HWND mf = g_want ? g_want : focus ? focus : g_last_focus;
+        HWND mf = g_want && g_want_page == g_page ? g_want : focus ? focus : g_last_focus;
         if (mf && mf == ctl(ID_MS_DEL0 + k)->hwnd) {
             ms_focus_k = k;
             wcscpy(ms_focus, g_ms_laid[k]);
@@ -3766,9 +3818,9 @@ static void apply_view(int hidden_ok) {
         }
     }
     /* the focused control went (hidden, disabled) while the window is active:
-     * the page's safe control, unless a move is already wanted. (Not active:
+     * the page's safe control, unless a move that can still run is wanted. (Not active:
      * WM_ACTIVATE gives the focus back and checks the control is still up.) */
-    if (!focus && focus_window_active() && !g_want) focus_want(page_safe(g_page));
+    if (!focus && focus_window_active() && !focus_want_live()) focus_want(page_safe(g_page));
     note_hold();
     spinner_update();
     cache_drop();
@@ -5219,7 +5271,7 @@ static LRESULT CALLBACK edit_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     if (msg == WM_CHAR && (wp == L'\r' || wp == L'\n')) return 0;
     if ((msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) && nav_key(msg, wp, lp)) return 0;
     if (msg == WM_SETFOCUS || msg == WM_KILLFOCUS) field_invalidate();   /* the frame shows the focus */
-    if (msg == WM_SETFOCUS && g_pv_sim) g_pv_seen = h;                  /* --sim-keys (focus_now) */
+    if (msg == WM_SETFOCUS) focus_got(h);                               /* the user moved it? (U3f) */
     if (msg == WM_LBUTTONUP || msg == WM_CAPTURECHANGED) {
         /* a selection drag is over: a focus move it held back runs (U3f) */
         LRESULT r = CallWindowProcW(g_edit_proc, h, msg, wp, lp);
@@ -5401,9 +5453,14 @@ static LRESULT btn_proc_inner(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         /* the focus this press gives (WM_SETFOCUS, sent from inside the
          * call) comes from the mouse: the button must not move away from
          * the pointer before the button-up */
+        /* an owner-drawn button sends BN_DOUBLECLICKED (do_click) from
+         * inside its WM_LBUTTONDBLCLK: that click is the mouse's (nav_cues) */
         LRESULT r;
+        int mouse = msg == WM_LBUTTONDBLCLK && !g_in_bmclick;
         g_focus_by_mouse++;
+        g_mouse_click += mouse;
         r = CallWindowProcW(g_btn_proc, h, msg, wp, lp);
+        g_mouse_click -= mouse;
         g_focus_by_mouse--;
         return r;
     }
@@ -5467,7 +5524,7 @@ static LRESULT btn_proc_inner(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         if (!g_focus_by_mouse && !g_focus_noscroll && c && c->hwnd == h && g_page == PG_DETAILS &&
             ctl_scrolls(c) && !g_xf.on)
             details_reveal(c);         /* fully into view; nothing when it already is */
-        if (g_pv_sim) g_pv_seen = h;   /* --sim-keys: the control the sim's activation keeps focused */
+        focus_got(h);                  /* the user moved it: a pending want is dropped (U3f) */
         ring_invalidate(h);
         break;
     }
@@ -6451,6 +6508,33 @@ static void create_controls(HWND h) {
     }
 }
 
+/* WM_ACTIVATE's work (see there), shared with --sim-keys' DEACT / ACT so the
+ * sims run the same code: deactivated, the focused control is remembered;
+ * activated, it gets the focus back (or the page's safe control), then a
+ * wanted move runs (U3f) and Ayrıntılar' hand-on. */
+static void focus_activate(HWND h, int active) {
+    if (active) theme_changed();
+    if (!active) {
+        HWND f = GetFocus();
+        if (IsWindowVisible(h) && !IsIconic(h)) {
+            if (f && GetParent(f) == h) g_last_focus = f;
+        } else {
+            g_last_focus = NULL;
+        }
+    } else if (!g_preview_shot) {
+        HWND f = g_last_focus && IsWindowVisible(g_last_focus) && IsWindowEnabled(g_last_focus)
+                     ? g_last_focus : page_safe(g_page);
+        g_focus_noscroll++;           /* a restored focus never scrolls the content */
+        g_focus_self++;               /* ... and is not the user's move */
+        SetFocus(f);
+        g_focus_self--;
+        g_focus_noscroll--;
+        focus_apply(1);              /* U3f: a move wanted while the window was not active */
+        details_focus_fix(1);        /* ... and does not stay on a control not fully in view */
+        focus_apply(1);
+    }
+}
+
 static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     if (msg == g_taskbar_created && msg) { g_tray_tries = 0; tray_add(); tray_update(); return 0; }
     /* Posted by a second start of the (elevated) exe. Not in the UIPI
@@ -6493,6 +6577,7 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_EXITSIZEMOVE:
         g_moving = 0;
         refit_window(0, 0, 1);            /* the scale may go up or down; moved only if it must be */
+        focus_apply(0);                   /* U3f: a focus move the drag held back */
         return 0;
     case WM_DISPLAYCHANGE:
         if (IsWindowVisible(h) && !g_moving) refit_window(0, 0, 0);   /* hidden / minimized: ui_show / restore */
@@ -6573,32 +6658,20 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         /* the app mode's WM_SETTINGCHANGE comes from a medium-integrity
          * process and UIPI may drop it: check on activation too (returns at
          * once, no repaint, when nothing changed) */
-        /* --sim-keys: only the activation the sim driver sends counts; the
-         * real one (another preview window, the terminal) has no say there */
-        if (g_pv_sim && !g_pv_act_msg) return 0;
-        if (LOWORD(wp) != WA_INACTIVE) theme_changed();
-        if (LOWORD(wp) == WA_INACTIVE) {
-            HWND f = GetFocus();
-            if (IsWindowVisible(h) && !IsIconic(h)) {
-                if (f && GetParent(f) == h) g_last_focus = f;
-            } else {
-                g_last_focus = NULL;
-            }
-        } else if (!g_preview_shot) {
-            HWND f = g_last_focus && IsWindowVisible(g_last_focus) && IsWindowEnabled(g_last_focus)
-                         ? g_last_focus : page_safe(g_page);
-            g_focus_noscroll++;           /* a restored focus never scrolls the content */
-            SetFocus(f);
-            g_focus_noscroll--;
-            focus_apply(1);              /* U3f: a move wanted while the window was not active */
-            details_focus_fix(1);        /* ... and does not stay on a control not fully in view */
-            focus_apply(1);
-        }
+        /* --sim-keys: only the activation the sim driver simulates counts
+         * (it calls focus_activate itself); the real one (another preview
+         * window, the terminal) has no say there */
+        if (g_pv_sim) return 0;
+        focus_activate(h, LOWORD(wp) != WA_INACTIVE);
         return 0;
     }
     case WM_SETFOCUS:                  /* the window itself got the focus: a wanted move runs (U3f) */
-        if (g_want && !g_preview_shot) focus_apply(1);
+        if (g_want && !g_preview_shot) focus_apply(0);   /* the window is active (simulated in a sim) */
         return 0;
+    case WM_CAPTURECHANGED:            /* U3f: the window's own capture (move / size loop, a menu) */
+    case WM_EXITMENULOOP:              /* ended: a focus move it held back runs */
+        focus_apply(0);
+        break;
     case WM_CTLCOLOREDIT:
         SetTextColor((HDC)wp, P->text);
         SetBkColor((HDC)wp, P->sunken);
@@ -7939,10 +8012,9 @@ static void pump_dlg(void) {
             TranslateMessage(&m);
             DispatchMessageW(&m);
         }
-        if (g_pv_sim) {                /* U3f: the sim's activation, not the real one */
-            (void)focus_now();
-            focus_apply(0);
-        }
+        /* U3f: a real deactivation (another program in front) took the
+         * focus the simulated activation keeps: given back (no want runs here) */
+        if (g_pv_sim) (void)focus_now();
     }
 }
 
@@ -8024,7 +8096,8 @@ static void sim_focus_line(FILE *f, const char *key) {
  * uninstall confirmation; no key: show_page); WAIT<ms> (the mock controller
  * answers queued commands meanwhile); PGUP PGDN
  * HOME END, WHEELUP WHEELDN (a notch) WHEELHR (a quarter notch down);
- * DEACT / ACT (the window loses / regains activation); CLICK<id> (BM_CLICK to
+ * DEACT / ACT (the window loses / regains activation); DRAG / DROP and MENU /
+ * UNMENU (the window holds the capture: move loop, menu loop); CLICK<id> (BM_CLICK to
  * that control, as UI Automation's Invoke: a content control out of view
  * scrolls into view first, then runs); FOCUS<id> (SetFocus without the mouse,
  * as UI Automation's SetFocus: scrolls it into view); MOUSE<id> (a mouse click
@@ -8171,17 +8244,38 @@ static int preview_sim_keys(const char *keys, const char *out) {
         }
         if (!strcmp(k, "DEACT") || !strcmp(k, "ACT")) {
             /* the window loses / regains activation (Alt+Tab away and back):
-             * WM_ACTIVATE as the system sends it, the focus gone in between */
-            g_pv_act_msg = 1;
+             * WM_ACTIVATE's own code (focus_activate), the focus gone in between */
             if (k[0] == 'D') {
-                SendMessageW(g_wnd, WM_ACTIVATE, WA_INACTIVE, 0);
+                focus_activate(g_wnd, 0);
                 g_pv_active = 0;
                 SetFocus(NULL);
             } else {
                 g_pv_active = 1;
-                SendMessageW(g_wnd, WM_ACTIVATE, WA_ACTIVE, 0);
+                focus_activate(g_wnd, 1);
             }
-            g_pv_act_msg = 0;
+            pump_dlg();
+            sim_focus_line(f, k);
+            continue;
+        }
+        if (!strcmp(k, "DRAG") || !strcmp(k, "DROP") || !strcmp(k, "MENU") || !strcmp(k, "UNMENU")) {
+            /* U3f: the window itself holds the mouse capture, as in the move
+             * loop (caption drag: DRAG ... DROP - the capture is released,
+             * then WM_EXITSIZEMOVE) or a menu's loop (MENU ... UNMENU -
+             * WM_EXITMENULOOP while the capture is still held, then it is
+             * released): a focus move made meanwhile waits for the end */
+            if (!strcmp(k, "DRAG")) {
+                SendMessageW(g_wnd, WM_ENTERSIZEMOVE, 0, 0);
+                SetCapture(g_wnd);
+            } else if (!strcmp(k, "DROP")) {
+                if (GetCapture() == g_wnd) ReleaseCapture();
+                SendMessageW(g_wnd, WM_EXITSIZEMOVE, 0, 0);
+            } else if (!strcmp(k, "MENU")) {
+                SendMessageW(g_wnd, WM_ENTERMENULOOP, TRUE, 0);
+                SetCapture(g_wnd);
+            } else {
+                SendMessageW(g_wnd, WM_EXITMENULOOP, TRUE, 0);
+                if (GetCapture() == g_wnd) ReleaseCapture();
+            }
             pump_dlg();
             sim_focus_line(f, k);
             continue;
