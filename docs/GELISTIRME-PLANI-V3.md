@@ -327,3 +327,16 @@ Kabul etmediklerim:
 - Hız işlerinin tamamını v3.0.0'a atmak: H1'in güvenli hâli başlangıç işlevini zaten elden geçiren P1 paketine giriyor.
 
 Eleştirmenlerin bakmadıkları (kendi beyanları): hiçbir şey derlenmedi ve çalıştırılmadı; uygulama ile motor arasındaki borunun erişim listesi; ServerHello süzgeç kuralının doğruluğu; Güvenli İnternet'in adresleri; `smart.c` sıralama ayrıntıları; ekran görüntülerinin çoğu.
+
+## 10. Durum (2026-12-06)
+
+v2.2.0'ın bütün kod paketleri `dev/v3` dalında birleşti: dalga 1'den K1, K2, K3, N1, S3 ve UF (yalnızca tasarım: `tokens.json`, `V3-SPEC.md`, Figma dosyası; arayüzün kendisi v3.0.0'da), dalga 2'den P1 ve F1. Her paketi bir ajan yazdı, başka bir ajan bağımsız olarak inceledi; bulunan hatalar birleştirmeden önce düzeltildi. Belgeler (CLAUDE.md, README, BENIOKU) bu duruma göre güncellendi.
+
+Doğrulanan: 31 birim testi yerel llvm-mingw (clang) derlemesinde x64 ve x86'da geçiyor; iki exe uyarısız derleniyor; saf parçalar incelemecilerce rastgele girdilerle sınandı; yeni durumların ve tanı raporu penceresinin önizleme görüntülerine bakıldı; `tests/probe_test.c` geliştiricinin hattında yönetici izni olmadan üç kontrol sitesi için `open` kararı verdi.
+
+Kalanlar:
+- Yönetici izinli uçtan uca testler (gerçek açılış, H1'in ölçümü, gerçek bir okul/kurum ağı ya da giriş sayfası olan bir ağ, yarıda kalan bir güncelleme). Hiçbiri yapılmadı.
+- CI: dal henüz gönderilmedi; GCC ve MSVC derlemesi hiç çalışmadı. `netgate_test` ve `evline_test` Linux sanitizer işinin listesine eklenmeli.
+- Sürüm kararı (sürüm numarası, sürüm notları, yayın): senin onayını bekliyor. `version.h` hâlâ 2.1.0.
+
+Bölüm 6'nın geri kalanı (v3.0.0, v3.1.0) değişmedi.

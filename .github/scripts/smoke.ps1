@@ -15,7 +15,8 @@
       synthetic packets the engine reads (src/engine/filtercase.c). It loads
       the DLL but never opens the driver.
     - every --ui-preview scenario of tools/ui_shots.ps1 exits 0 and writes a
-      non-empty BMP
+      non-empty BMP (2.2.0 added managed, captive, clock there), and so does
+      the "Tanı raporu" window (--ui-preview active --report --shot)
   Not run on purpose: --help (message box), --selftest and --engine with real
   arguments (they would open the WinDivert driver on the elevated runner).
 #>
@@ -155,19 +156,22 @@ foreach ($w in 'x64', 'x86') {
     $shotDir = Join-Path $Shots $w
     New-Item -ItemType Directory -Force $shotDir | Out-Null
     $jobs = New-Object System.Collections.Generic.List[object]
-    foreach ($s in $scenarios) { $jobs.Add([pscustomobject]@{ Scenario = $s; Page = 'status' }) }
-    $jobs.Add([pscustomobject]@{ Scenario = 'active'; Page = 'details' })
-    $jobs.Add([pscustomobject]@{ Scenario = 'active'; Page = 'settings' })
-    $jobs.Add([pscustomobject]@{ Scenario = 'updated'; Page = 'settings' })          # four switches + the update line
-    $jobs.Add([pscustomobject]@{ Scenario = 'autoupdate-off'; Page = 'settings' })
+    foreach ($s in $scenarios) { $jobs.Add([pscustomobject]@{ Scenario = $s; Page = 'status'; Report = $false }) }
+    $jobs.Add([pscustomobject]@{ Scenario = 'active'; Page = 'details'; Report = $false })
+    $jobs.Add([pscustomobject]@{ Scenario = 'active'; Page = 'settings'; Report = $false })
+    $jobs.Add([pscustomobject]@{ Scenario = 'updated'; Page = 'settings'; Report = $false })          # four switches + the update line
+    $jobs.Add([pscustomobject]@{ Scenario = 'autoupdate-off'; Page = 'settings'; Report = $false })
+    $jobs.Add([pscustomobject]@{ Scenario = 'managed'; Page = 'settings'; Report = $false })          # "Tanı raporu" row
+    $jobs.Add([pscustomobject]@{ Scenario = 'active'; Page = 'settings'; Report = $true })            # the report window alone
     foreach ($j in $jobs) {
         $s = $j.Scenario; $page = $j.Page
         if (-not $s -or -not $page) { Fail "${w}: internal error, empty scenario/page in the job list"; continue }
-        $name = if ($page -eq 'status') { $s } else { "$s-$page" }
+        $name = if ($j.Report) { "$s-report" } elseif ($page -eq 'status') { $s } else { "$s-$page" }
+        $rep = if ($j.Report) { ' --report' } else { '' }
         $bmp = Join-Path $shotDir "$name.bmp"
-        $code = Invoke-Timed $exe "--ui-preview $s --page $page --shot `"$bmp`"" 60 $null
-        if ($code -ne 0) { Fail "${w}: --ui-preview $s --page $page exit code $code (-9999 = timeout)"; continue }
-        if (-not (Test-Path $bmp) -or (Get-Item $bmp).Length -lt 1000) { Fail "${w}: --ui-preview $s --page $page wrote no/empty BMP"; continue }
+        $code = Invoke-Timed $exe "--ui-preview $s --page $page$rep --shot `"$bmp`"" 60 $null
+        if ($code -ne 0) { Fail "${w}: --ui-preview $s --page $page$rep exit code $code (-9999 = timeout)"; continue }
+        if (-not (Test-Path $bmp) -or (Get-Item $bmp).Length -lt 1000) { Fail "${w}: --ui-preview $s --page $page$rep wrote no/empty BMP"; continue }
         $hdr = [IO.File]::ReadAllBytes($bmp)[0..1]
         if ($hdr[0] -ne 0x42 -or $hdr[1] -ne 0x4D) { Fail "${w}: $name.bmp is not a BMP" }
         else { Write-Host "ok  $w $name ($((Get-Item $bmp).Length) bytes)" }

@@ -14,19 +14,25 @@
   -Unthemed adds "--sim-unthemed" (visual styles off for the preview process only, as
   on Windows 7 Classic / High Contrast) and "-unthemed" to every name; the pictures
   must equal the themed ones.
+
+  -ReportScenarios: for each, the "Tanı raporu" window alone ("--report --shot", a
+  sample report_build text) at 100 %, named <scenario>-report[-hc-..][-unthemed]@100.png.
+  -ReportScenarios "" takes none.
 #>
 param(
     [string]$Exe = "build\x86_64\TurkishDPI.exe",
     [string]$Out = "docs\design\screenshots\after",
     [double[]]$Scales = @(1, 1.25, 1.5, 2),
     [string[]]$Scenarios = @("active", "active-long", "partial", "scanning", "first-run", "standby",
-                             "paused", "offline", "error-driver", "error-av", "error-engine", "error-noprofile",
+                             "paused", "offline", "captive", "clock", "managed",
+                             "error-driver", "error-av", "error-engine", "error-noprofile",
                              "banner-update", "banner-updating", "banner-update-failed", "banner-update-staged",
                              "banner-update-rolledback", "banner-update-checking", "banner-proxy",
                              "banner-rival", "banner-multi", "manual", "payment-off", "conflict",
                              "autostart-unknown", "updated", "autoupdate-off"),
     [string[]]$Pages = @("status"),
     [string[]]$FullScaleScenarios = @("active", "active-long"),
+    [string[]]$ReportScenarios = @("active"),
     [ValidateSet("", "black", "white", "system")][string]$HighContrast = "",
     [switch]$Unthemed
 )
@@ -35,6 +41,7 @@ $ErrorActionPreference = "Stop"
 $Scenarios = @($Scenarios | ForEach-Object { $_ -split "," } | Where-Object { $_ })
 $Pages = @($Pages | ForEach-Object { $_ -split "," } | Where-Object { $_ })
 $FullScaleScenarios = @($FullScaleScenarios | ForEach-Object { $_ -split "," } | Where-Object { $_ })
+$ReportScenarios = @($ReportScenarios | ForEach-Object { $_ -split "," } | Where-Object { $_ })
 $Scales = @($Scales | ForEach-Object { "$_" -split "," } | Where-Object { $_ } |
             ForEach-Object { [double]::Parse($_, [Globalization.CultureInfo]::InvariantCulture) })
 $root = Split-Path -Parent $PSScriptRoot
@@ -64,6 +71,20 @@ try {
                 else { Write-Host "ok  $name" }
             }
         }
+    }
+    # the diagnostic report window (--report with --shot captures only that window)
+    foreach ($s in $ReportScenarios) {
+        $hcTag = $(if ($HighContrast) { "-hc-$HighContrast" } else { "" }) + $(if ($Unthemed) { "-unthemed" } else { "" })
+        $name = "$s-report$hcTag@100"
+        $bmp = Join-Path $tmp "$name.bmp"
+        $a = @("--ui-preview", $s, "--scale", "1", "--report", "--shot", "`"$bmp`"")
+        if ($HighContrast) { $a += @("--hc", $HighContrast) }
+        if ($Unthemed) { $a += "--sim-unthemed" }
+        $proc = Start-Process -FilePath $Exe -Wait -PassThru -NoNewWindow -ArgumentList $a
+        if ($proc.ExitCode -ne 0) { Write-Warning "$name exit $($proc.ExitCode)"; $failed++; continue }
+        & python -I tools\bmp_to_png.py $bmp (Join-Path $Out "$name.png")
+        if ($LASTEXITCODE -ne 0) { Write-Warning "$name convert failed"; $failed++ }
+        else { Write-Host "ok  $name" }
     }
 } finally {
     Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
