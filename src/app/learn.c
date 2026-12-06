@@ -341,15 +341,22 @@ int learn_known(const learn_rec_t *r, int today) {
 
 /* r normalised, w its weight today, s its Wilson score (learn.h, learn_class):
  *  worked: a success that still weighs (o100 > 0) and either a score of at
- *          least LEARN_SCORE_FLOOR or less than one result's weight of
- *          failures (a faded success with nothing against it is still a
- *          success: "proven before untried");
+ *          least LEARN_SCORE_FLOOR or, with successes at least half of the
+ *          results, less than one result's weight of failures (a faded
+ *          success with nothing against it is still a success: "proven
+ *          before untried");
  *  failed: at least one result's weight of failures and no success worth
  *          the floor;
  *  none:   the rest (never tried, or every result faded below one). */
 static int classify(const learn_rec_t *r, long long w, long s) {
     int failures = (long long)(r->t100 - r->o100) * w >= 100LL * W_ONE;
-    if (r->o100 > 0 && (s >= LEARN_SCORE_FLOOR || !failures)) return LEARN_CLASS_WORKED;
+    /* the "nothing against it" exception only when successes were at least
+     * half (as in scale): with the age cap every failure history weighs
+     * less than one result after ~60 idle days, and a dead preset must not
+     * come back as WORKED just by being left alone */
+    if (r->o100 > 0 &&
+        (s >= LEARN_SCORE_FLOOR || (!failures && r->o100 >= r->t100 - r->o100)))
+        return LEARN_CLASS_WORKED;
     return failures ? LEARN_CLASS_FAILED : LEARN_CLASS_NONE;
 }
 

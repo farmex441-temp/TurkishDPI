@@ -131,8 +131,10 @@ int learn_known(const learn_rec_t *r, int today);
 /* Evidence class of a record today (the order inside a tier, the incumbent,
  * learn_best):
  *   WORKED  a success that still weighs (o100 > 0) and either a score of at
- *           least LEARN_SCORE_FLOOR or less than one result's weight of
- *           failures (a faded success with nothing against it);
+ *           least LEARN_SCORE_FLOOR or, when successes were at least half
+ *           of the results, less than one result's weight of failures (a
+ *           faded success with nothing against it; a faded mostly-failing
+ *           record is NONE, so idling never revives a dead preset);
  *   FAILED  at least one result's weight of failures and no success worth
  *           the floor;
  *   NONE    the rest: never tried, or everything faded below one result.

@@ -667,7 +667,8 @@ static void model_order(const learn_rec_t *r, int n, int today, int inc, int *o)
         long long w = model_weight(r[i].day, today);
         int failures = (r[i].trials - r[i].ok) * 100LL * w >= 100LL * 65536;
         sc[i] = learn_score_q(&r[i], today);
-        cls[i] = r[i].ok > 0 && (sc[i] >= LEARN_SCORE_FLOOR || !failures) ? 0 : failures ? 2 : 1;
+        cls[i] = r[i].ok > 0 && (sc[i] >= LEARN_SCORE_FLOOR || (!failures && 2 * r[i].ok >= r[i].trials))
+                     ? 0 : failures ? 2 : 1;
         if (cls[i] == 2) sc[i] = 0;                  /* ranks with score 0 */
         ms[i] = cls[i] == 0 ? r[i].ms : 0;
         if (sc[i] > top) top = sc[i];
@@ -1279,6 +1280,60 @@ static void test_dead_preset(void) {
         printf("  one success aged 400 days in one step: score %ld (floor %d)\n",
                learn_score_q(&a, TODAY), LEARN_SCORE_FLOOR);
         CHECK(learn_score_q(&a, TODAY) > LEARN_SCORE_FLOOR);
+    }
+    /* an idle dead preset never comes back: 20 successes, failures until it
+     * is FAILED, then no results at all (re-check of the second draft: at 60
+     * idle days the aged failures weighed < 1 and it was WORKED again) */
+    {
+        static const int idle[] = { 0, 30, 50, 60, 61, 70, 120, 400 };
+        learn_rec_t d = rec(0, 0, 0, 0);
+        int n = 0, day = TODAY;
+        for (int i = 0; i < 20; i++) learn_update(&d, 1, 150, day);
+        while (learn_class(&d, day) != LEARN_CLASS_FAILED && n < 500) {
+            learn_update(&d, 0, 0, day);
+            n++;
+        }
+        printf("  idle dead preset: FAILED after %d failures (o100 %d, t100 %d)\n", n, d.o100, d.t100);
+        CHECK(learn_class(&d, day) == LEARN_CLASS_FAILED);
+        r[0] = d;
+        r[1] = rec(0, 0, 0, 0);
+        r[2] = rec(1, 0, 0, day);
+        for (size_t k = 0; k < sizeof(idle) / sizeof(idle[0]); k++) {
+            int c = learn_class(&r[0], day + idle[k]);
+            CHECK(c != LEARN_CLASS_WORKED);
+            CHECK(learn_best(r, 3, day + idle[k], -1) == -1);
+            CHECK(learn_best(r, 3, day + idle[k], 0) == -1);
+            learn_order(r, 3, day + idle[k], 0, order);
+            if (c == LEARN_CLASS_FAILED)
+                CHECK(order[0] == 1);       /* behind the untried preset */
+            else                            /* faded to no evidence: index order */
+                CHECK(c == LEARN_CLASS_NONE && idle[k] >= 50 && order[0] == 0 && order[1] == 1);
+        }
+    }
+    /* exhaustive: no record (o <= t <= 2000) that is FAILED today is WORKED
+     * after any idle time; ages past LEARN_MAX_STEP_AGE are the same as it */
+    {
+        long failed = 0, revived = 0;
+        for (int t = 1; t <= 2000; t++)
+            for (int o = 0; o <= t; o++) {
+                learn_rec_t a = rec(20, o > 0, 150, TODAY);
+                a.t100 = t;
+                a.o100 = o;
+                if (learn_class(&a, TODAY) != LEARN_CLASS_FAILED) continue;
+                failed++;
+                for (int age = 1; age <= LEARN_MAX_STEP_AGE; age++)
+                    if (learn_class(&a, TODAY + age) == LEARN_CLASS_WORKED) { revived++; break; }
+                CHECK(learn_class(&a, TODAY + 400) == learn_class(&a, TODAY + LEARN_MAX_STEP_AGE));
+            }
+        printf("  idle revival: %ld records FAILED today, %ld WORKED after idling\n", failed, revived);
+        CHECK(failed > 0 && revived == 0);
+    }
+    /* a single faded success with nothing against it stays WORKED */
+    {
+        learn_rec_t a = rec(1, 1, 150, TODAY);
+        a.t100 = 1; a.o100 = 1;
+        CHECK(learn_class(&a, TODAY) == LEARN_CLASS_WORKED);
+        CHECK(learn_class(&a, TODAY + 400) == LEARN_CLASS_WORKED);
     }
     /* weak but real: 1 of 20 stays WORKED (0.019 > 0.01) */
     {
