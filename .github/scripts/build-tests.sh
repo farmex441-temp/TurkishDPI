@@ -47,6 +47,7 @@ exclude_test|tests/exclude_test.c src/engine/exclude.c|-Isrc/engine
 dns_test|tests/dns_test.c src/engine/dns.c|-Isrc/engine
 diag_test|tests/diag_test.c src/app/diag.c|-Isrc/app
 netkind_test|tests/netkind_test.c src/app/netkind.c|-Isrc/app|-
+report_test|tests/report_test.c src/app/report.c src/app/netkind.c src/app/diag.c|-Isrc/app|-
 updpkg_test|tests/updpkg_test.c src/app/updpkg.c|-Isrc/app -Itests
 test_proto|tests/core/test_proto.c $CORE|-Isrc/engine/core
 test_tcpdpi|tests/core/test_tcpdpi.c $CORE|-Isrc/engine/core
