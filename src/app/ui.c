@@ -377,6 +377,7 @@ static HWND g_last_focus;            /* control that had the focus when the wind
 static int g_no_cache;               /* --no-cache: paint the page directly (compare with the cache) */
 static int g_force_reduced;          /* 0 system; --reduced-motion 1: as if animations were off; --full-motion 2: on */
 static int g_pv_scroll = -1;         /* --scroll N: Ayrıntılar' offset after the page is shown; -2 = end */
+static int g_pv_wheel_lines = 3;     /* --wheel-lines: lines per notch in the preview; -1 = a page */
 static void preview_action(const wchar_t *what);
 static void cache_drop(void);
 static void page_invalidate(const RECT *r);
@@ -2619,13 +2620,16 @@ static void details_focus_fix(int force) {
     HWND fh = GetFocus();
     ctl_t *c, *to = NULL;
     int above, moved = last_scroll != g_scroll || memcmp(&last_dl, &g_dl, sizeof(g_dl)) != 0;
+    if (!moved && !force) return;
+    /* while pressed the change stays pending (not recorded): the call after
+     * the button-up (btn_proc_inner) still sees it */
+    if (fh && g_wnd && GetParent(fh) == g_wnd &&
+        (GetCapture() == fh || (SendMessageW(fh, BM_GETSTATE, 0, 0) & BST_PUSHED))) return;
     last_scroll = g_scroll;
     last_dl = g_dl;
-    if (!moved && !force) return;
     if (!g_wnd || g_page != PG_DETAILS || !fh || GetParent(fh) != g_wnd) return;
     c = ctl(GetDlgCtrlID(fh));
     if (!c || c->hwnd != fh || !ctl_scrolls(c) || (c->clip_known && c->clip_full)) return;
-    if (GetCapture() == fh || (SendMessageW(fh, BM_GETSTATE, 0, 0) & BST_PUSHED)) return;
     above = vy(c->cy) < UD_VIEW_TOP;
     for (int i = 0; i < NCTL; i++) {
         ctl_t *k = &g_ctl[i];
@@ -2690,13 +2694,18 @@ static void details_reveal(const ctl_t *c) {
 }
 
 /* the mouse wheel on Ayrıntılar: the system's lines per notch, a line is
- * type.body.line; WHEEL_PAGESCROLL a page */
+ * type.body.line; WHEEL_PAGESCROLL a page. The preview never reads the
+ * machine's setting: 3 lines, or what --wheel-lines asks for. */
 static void details_wheel(int delta) {
     UINT lines = 3;
     int l, px;
     if (g_xf.on) return;               /* the crossfade shows pictures of the page: nothing moves under it */
-    if (!SystemParametersInfoW(SPI_GETWHEELSCROLLLINES, 0, &lines, 0)) lines = 3;
-    l = lines == WHEEL_PAGESCROLL ? -1 : lines > 100 ? 100 : (int)lines;
+    if (g_ui_preview) {
+        l = g_pv_wheel_lines;
+    } else {
+        if (!SystemParametersInfoW(SPI_GETWHEELSCROLLLINES, 0, &lines, 0)) lines = 3;
+        l = lines == WHEEL_PAGESCROLL ? -1 : lines > 100 ? 100 : (int)lines;
+    }
     px = ud_wheel(&g_wheel_acc, delta, l, TOK_TYPE_BODY_LINE, UD_VIEW_H - 32);
     if (px) details_scroll(g_scroll - px);
 }
@@ -4221,6 +4230,15 @@ static LRESULT btn_proc_inner(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         g_focus_by_mouse--;
         return r;
     }
+    case WM_LBUTTONUP:
+    case WM_CAPTURECHANGED: {
+        /* the press is over: a scroll during it that left this control not
+         * fully in view (details_focus_fix kept it pending) hands on now */
+        LRESULT r = CallWindowProcW(g_btn_proc, h, msg, wp, lp);
+        const ctl_t *c = ctl(id);
+        if (c && c->hwnd == h && ctl_scrolls(c) && GetFocus() == h) details_focus_fix(0);
+        return r;
+    }
     case BM_CLICK: {
         /* Invoke (UI Automation) / BM_CLICK on a content control scrolled out
          * of view: into view first, then it runs. Its own button-down then
@@ -5639,6 +5657,10 @@ void ui_restore_after_update(int show) {
  *     --scroll N|end       Ayrıntılar: scroll its content to N px (clamped) or to
  *                          the end once the page is shown (shots, layout report,
  *                          --from, --race, sims)
+ *     --wheel-lines N|page the wheel's lines per notch (1..100) or one page per
+ *                          notch; without it the preview uses 3, never the
+ *                          machine's setting, so wheel sims give the same offsets
+ *                          everywhere
  * Sim outputs are UTF-8.
  * Nothing but --shot and the sims exits by itself; the other windows run until
  * closed. The real app never reads any of this. */
@@ -6406,7 +6428,11 @@ static void sim_focus_line(FILE *f, const char *key) {
  * scrolls into view first, then runs); FOCUS<id> (SetFocus without the mouse,
  * as UI Automation's SetFocus: scrolls it into view); MOUSE<id> (a mouse click
  * on its visible part, with a view refresh while the button is down: it keeps
- * the focus, does not scroll, and runs). After a key that ran do_click a line
+ * the focus, does not scroll, and runs); MOUSEWHEEL<id> (the same click with
+ * three wheel notches while the button is down: the focus stays until the
+ * button-up, then is handed on if the control is no longer fully in view).
+ * Wheel steps use 3 lines per notch unless --wheel-lines says otherwise.
+ * After a key that ran do_click a line
  * "click: ran id=N" or "click: BLOCKED id=N (out of view)" follows. */
 static int preview_sim_keys(const char *keys, const char *out) {
     FILE *f = fopen(out, "wb");
@@ -6464,12 +6490,16 @@ static int preview_sim_keys(const char *keys, const char *out) {
             sim_focus_line(f, k);
             continue;
         }
-        if (!strncmp(k, "MOUSE", 5) && k[5] >= '0' && k[5] <= '9') {
+        if ((!strncmp(k, "MOUSE", 5) && k[5] >= '0' && k[5] <= '9') ||
+            (!strncmp(k, "MOUSEWHEEL", 10) && k[10] >= '0' && k[10] <= '9')) {
             /* a mouse click in the middle of the visible part of control id N;
              * while the button is down the view is refreshed (details_place,
              * which moves nothing) and the focus rule is forced: neither may
-             * take the focus away and cancel the click */
-            int cid = atoi(k + 5);
+             * take the focus away and cancel the click. MOUSEWHEEL<id>: three
+             * wheel notches down while the button is down instead - the hand-on
+             * waits for the button-up, then happens */
+            int wheel = k[5] == 'W';
+            int cid = atoi(k + (wheel ? 10 : 5));
             unsigned r0 = g_clicks_run, b0 = g_clicks_blocked;
             ctl_t *cc = uictl_known(cid) ? ctl(cid) : NULL;
             if (cc && cc->hwnd && (!ctl_scrolls(cc) || (cc->clip_known && !IsRectEmpty(&cc->clip)))) {
@@ -6479,7 +6509,14 @@ static int preview_sim_keys(const char *keys, const char *out) {
                 else GetClientRect(cc->hwnd, &cr);
                 at = MAKELPARAM((cr.left + cr.right) / 2, (cr.top + cr.bottom) / 2);
                 SendMessageW(cc->hwnd, WM_LBUTTONDOWN, MK_LBUTTON, at);
-                if (g_page == PG_DETAILS) { details_place(); details_focus_fix(1); }
+                if (wheel) {
+                    for (int n = 0; n < 3; n++) details_wheel(-WHEEL_DELTA);
+                    fprintf(f, "%-6s pressed, after the wheel: focus id=%d scroll=%d\n", k,
+                            GetFocus() ? GetDlgCtrlID(GetFocus()) : 0, g_scroll);
+                } else if (g_page == PG_DETAILS) {
+                    details_place();
+                    details_focus_fix(1);
+                }
                 SendMessageW(cc->hwnd, WM_LBUTTONUP, 0, at);
                 pump_dlg();
             } else {
@@ -7383,6 +7420,16 @@ int ui_preview_main(int argc, char **argv) {
                 long sv = strtol(v, &e, 10);
                 if (!e || *e || e == v || sv < 0 || sv > 100000) return 2;
                 g_pv_scroll = (int)sv;
+            }
+        } else if (!strcmp(argv[i], "--wheel-lines") && i + 1 < argc) {
+            const char *v = argv[++i];
+            if (!strcmp(v, "page")) {
+                g_pv_wheel_lines = -1;
+            } else {
+                char *e = NULL;
+                long wl = strtol(v, &e, 10);
+                if (!e || *e || e == v || wl < 1 || wl > 100) return 2;
+                g_pv_wheel_lines = (int)wl;
             }
         } else {
             return 2;

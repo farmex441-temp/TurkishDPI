@@ -186,12 +186,19 @@ Content y 0 is window y 52 when nothing is scrolled; a content item at content y
 
 Every test site gets a row (at most `PROBE_MAX_HOSTS` = 8: the 3 built-in
 targets plus up to 5 of Sitelerim); there is no "… ve {k} site daha" and no
-"Test siteleri ({n})" any more. With no notices and one-line values the content
-is 257 + 32 n high; three sites end at 353 (window 405), so the default page does
-not scroll; a two-line method value with three sites fills the viewport exactly.
+"Test siteleri ({n})" any more. The content ends at the last site row's bottom:
+there is no padding under it (0 px; the 32 px row already leaves 6 px below its
+text). So with no notices and one-line values the content is 257 + 32 n high
+(n >= 1; no sites: one row), plus 16 per two-line value and 36 per notice; three
+sites end at 353 (window 405), so the default page does not scroll; a two-line
+method value with three sites fills the viewport exactly. The offset range and
+the position indicator use this one height (8 sites with one two-line value: 529,
+offsets 0..160, thumb 252 px at 56..307 and at 165..416).
 
 **Scrolling** (content taller than 369 px):
-- Offset 0 .. content - 369. It is reset to 0 when the page is entered, kept
+- Offset 0 .. content - 369. It is reset to 0 when the page is entered, unless
+  the focus returns to a content control, which is brought into view (e.g. back
+  from a page opened from "Yeniden tara"); it is kept
   across repaints and state changes, and clamped when the content shrinks.
 - Input: the mouse wheel anywhere on the page (the system's lines per notch, a
   line = `type.body.line` 20 px, high-resolution wheels accumulate; "one page
@@ -409,7 +416,10 @@ WHEELUP, WHEELDN (one notch) and WHEELHR (a quarter notch down), DEACT / ACT (th
 window loses / regains activation), CLICK<id> (BM_CLICK to a control, as UI
 Automation's Invoke), FOCUS<id> (SetFocus without the mouse, as UI Automation's
 SetFocus) and MOUSE<id> (a mouse click on the control's visible part, with a view
-refresh and a forced focus check while the button is down); it prints
+refresh and a forced focus check while the button is down) and MOUSEWHEEL<id> (the
+same with three wheel notches while the button is down: the hand-on waits for the
+button-up). The preview's wheel is 3 lines per notch, never the machine's setting;
+`--wheel-lines N|page` picks another. It prints
 `scroll=offset/max` with in-view / PARTLY / OUT-OF-VIEW for the focused control on
 Ayrıntılar, and "click: ran id=N" or "click: BLOCKED id=N (out of view)" after a
 key that reached a control's action.
