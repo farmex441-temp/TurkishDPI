@@ -5125,12 +5125,15 @@ static int parse_from(const char *arg, char *scen, int n, int *page, int *theme,
     int k = 0;
     _snprintf(buf, sizeof(buf) - 1, "%s", arg);
     buf[sizeof(buf) - 1] = 0;
-    for (q = buf; q && k < 4; k++) {
-        part[k] = q;
+    q = buf;
+    for (;;) {                          /* up to 4 comma-separated parts */
+        part[k++] = q;
         q = strchr(q, ',');
-        if (q) *q++ = 0;
+        if (!q) break;
+        *q++ = 0;
+        if (k == 4) return 0;           /* a fifth part (also an empty one after a trailing comma) */
     }
-    if (q || !part[0] || !part[0][0]) return 0;
+    if (!part[0][0]) return 0;
     _snprintf(scen, n - 1, "%s", part[0]);
     scen[n - 1] = 0;
     if (part[1] && part[1][0]) {
