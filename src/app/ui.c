@@ -1549,7 +1549,8 @@ static void motion_kick(void) {
         g_motion_timer = 1;
 }
 
-/* hidden, minimised or reduced motion: everything at its end, no timer */
+/* hidden, minimised or reduced motion: everything at its end, no timer, the
+ * spinner off */
 static void motion_stop_all(void) {
     for (int i = 0; i < NKNOB; i++) {
         if (g_knob[i].running) {
@@ -1560,6 +1561,7 @@ static void motion_stop_all(void) {
     }
     if (g_motion_timer) KillTimer(g_wnd, TIMER_MOTION);
     g_motion_timer = 0;
+    g_spin_on = 0;   /* still arc; spinner_update (ui_show, restore, status, page) starts it again */
 }
 
 static void motion_tick(void) {
@@ -1600,16 +1602,23 @@ static void motion_tick(void) {
     }
 }
 
-/* SPI_GETCLIENTAREAANIMATION (Windows: "Show animations in Windows") */
+static void spinner_update(void);
+
+/* SPI_GETCLIENTAREAANIMATION (Windows: "Show animations in Windows"); in
+ * --ui-preview --shot only --reduced-motion counts (default: motion on, the
+ * spinner at a fixed angle) */
 static void reduced_refresh(void) {
     BOOL anim = TRUE;
     int was = g_reduced;
     if (!SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &anim, 0)) anim = TRUE;
+    if (g_preview_shot) anim = TRUE;   /* a shot depends only on the preview flags, never on the host */
     g_reduced = g_force_reduced == 1 || (g_force_reduced != 2 && !anim);
     if (g_reduced && !was && g_wnd) {
+        int spun = g_spin_on;
         motion_stop_all();
-        if (g_spin_on) InvalidateRect(ctl(ID_POWER)->hwnd, NULL, FALSE);   /* the still arc */
+        if (spun) InvalidateRect(ctl(ID_POWER)->hwnd, NULL, FALSE);   /* the still arc */
     } else if (!g_reduced && was) {
+        spinner_update();              /* the ring may be up: it turns again */
         motion_kick();
     }
 }
@@ -1644,6 +1653,20 @@ static void knob_set(int id, int state, int shown) {
  * directly every time (to compare). */
 static HBITMAP g_cache;
 static int g_cache_w, g_cache_h, g_cache_ok;
+/* the state the layer was painted from: paint() reads the live g_ui, which
+ * the controller may change between two WM_STATUS; a layer painted from
+ * another state than the current one is painted again (page_blit) */
+static ui_state_t g_cache_st;
+static int g_cache_page;
+
+static void cache_state(ui_state_t *st) {
+    memset(st, 0, sizeof(*st));
+    snapshot(st);
+    st->started_tick = 0;              /* shown nowhere */
+    st->cmd_done = 0;
+    if (g_page != PG_DETAILS)          /* the counters line is on Ayrıntılar only */
+        st->st_packets = st->st_https = st->st_http = st->st_excluded = st->st_dns = 0;
+}
 
 static void cache_drop(void) {
     g_cache_ok = 0;
@@ -2068,9 +2091,20 @@ static void page_blit(HDC dc, const RECT *r) {
         return;
     }
     old = (HBITMAP)SelectObject(mem, g_cache);
-    if (!g_cache_ok) {
-        paint(mem, cr);
-        g_cache_ok = 1;
+    {
+        ui_state_t st;
+        cache_state(&st);
+        if (g_cache_ok && (g_cache_page != g_page || memcmp(&st, &g_cache_st, sizeof(st)))) {
+            g_cache_ok = 0;            /* painted from another state */
+            if (r->left > 0 || r->top > 0 || r->right < cr.right || r->bottom < cr.bottom)
+                InvalidateRect(g_wnd, NULL, FALSE);   /* the rest of the window shows that state too */
+        }
+        if (!g_cache_ok) {
+            g_cache_st = st;           /* recorded first: a change during paint() only paints again */
+            g_cache_page = g_page;
+            paint(mem, cr);
+            g_cache_ok = 1;
+        }
     }
     BitBlt(dc, r->left, r->top, r->right - r->left, r->bottom - r->top, mem, r->left, r->top, SRCCOPY);
     SelectObject(mem, old);
@@ -2198,6 +2232,8 @@ static void draw_ring(HDC dc, RECT r, const ui_state_t *st, int hot, int focus, 
     /* hover shows what a click does; otherwise the state glyph */
     gl = hot ? (st->kind == ST_PAUSED ? GL_PLAY : GL_PAUSE) : state_glyph(st->kind);
     if (gl >= 0) {
+        /* 5 px on this 120 px ring with its 4 px stroke (2.1); size.glyph.icon-stroke
+         * (4) belongs to the new 96 px glyph with a 3 px ring (U3b, decision 16.8) */
         glyph(dc, gl, cx, cy, SF(40) * k, SF(5), hot ? on_fill(1, P->text) : col);
     } else if (st->scan_total > 0 && st->scan_pos > 0) {
         wchar_t buf[16];
@@ -3615,6 +3651,10 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
          * forged WM_TRAY can cause), starts on the selected tab, whose
          * activation is harmless, never on "Çıkış", "Duraklat" or a switch
          * (traypolicy.h). */
+        /* the app mode's WM_SETTINGCHANGE comes from a medium-integrity
+         * process and UIPI may drop it: check on activation too (returns at
+         * once, no repaint, when nothing changed) */
+        if (LOWORD(wp) != WA_INACTIVE) theme_changed();
         if (LOWORD(wp) == WA_INACTIVE) {
             HWND f = GetFocus();
             if (IsWindowVisible(h) && !IsIconic(h)) {
@@ -3849,6 +3889,7 @@ int ui_init(HINSTANCE inst) {
  * before, it starts on the selected tab (see WM_ACTIVATE): ui_show can be
  * caused by a forged WM_TRAY. */
 void ui_show(void) {
+    theme_changed();                     /* a theme broadcast UIPI dropped (nothing if unchanged) */
     apply_view(1);                       /* texts first: no empty buttons in the first frame */
     g_last_focus = NULL;
     if (!IsIconic(g_wnd)) refit_window(0, 0, 0);
@@ -3857,6 +3898,7 @@ void ui_show(void) {
         ShowWindow(g_wnd, SW_RESTORE);
         refit_window(0, 0, 0);
     }
+    spinner_update();                    /* the ring turns from the first frame on */
     SetForegroundWindow(g_wnd);
     if (GetForegroundWindow() == g_wnd) SetFocus(ctl(ID_TAB0 + g_page)->hwnd);   /* already active: no WM_ACTIVATE */
     PostMessageW(g_wnd, WM_STATUS, 0, 0);
@@ -3957,6 +3999,11 @@ void ui_restore_after_update(int show) {
  *                          then switch to the target through the normal paths
  *                          (status refresh, page, theme message, scale) and shoot:
  *                          compared with --no-cache it proves no stale pixels
+ *     --race S2            with --shot: render the scenario, then let the state turn
+ *                          into S2 and the static layer be repainted (as by a focus
+ *                          border) before any status refresh, then the state back
+ *                          to the scenario and a refresh, which finds the view
+ *                          unchanged: the shot must still equal --no-cache
  *     --layout-report      print every text that does not fit its rectangle and
  *                          every pair of overlapping controls on the shown page
  *                          (stdout); exit code 2 if there is any, 0 if none
@@ -4892,6 +4939,15 @@ static int preview_sim_motion(const char *out) {
     ShowWindow(g_wnd, SW_RESTORE);
     sim_wait(100);
     fprintf(f, "8 restored: on=%d timer=%d\n", g_spin_on, g_motion_timer);
+    ShowWindow(g_wnd, SW_HIDE);                   /* hidden without WM_CLOSE (no spinner_update) */
+    fprintf(f, "8b hidden by SW_HIDE: on=%d timer=%d\n", g_spin_on, g_motion_timer);
+    ui_show();                                    /* its WM_STATUS is still in the queue */
+    fprintf(f, "8c ui_show, before WM_STATUS: on=%d moving=%d timer=%d\n", g_spin_on,
+            spin_moving(now_ms()), g_motion_timer);
+    d0 = g_cnt_item;
+    sim_wait(500);
+    fprintf(f, "8d 500 ms later: on=%d timer=%d, %lu repaints\n", g_spin_on, g_motion_timer,
+            g_cnt_item - d0);
     g_force_reduced = 1;
     reduced_refresh();
     sim_wait(100);
@@ -5105,6 +5161,7 @@ int ui_preview_main(int argc, char **argv) {
     int theme = 1, layout_report = 0, from_page = -1, from_theme = -1;
     float from_scale = 0.0f;
     char from[64] = "";
+    const char *race = NULL;
     const char *theme_name = "dark";
     MSG m;
 
@@ -5183,13 +5240,15 @@ int ui_preview_main(int argc, char **argv) {
             g_no_cache = 1;
         } else if (!strcmp(argv[i], "--from") && i + 1 < argc) {
             if (!parse_from(argv[++i], from, (int)sizeof(from), &from_page, &from_theme, &from_scale)) return 2;
+        } else if (!strcmp(argv[i], "--race") && i + 1 < argc) {
+            race = argv[++i];
         } else if (!strcmp(argv[i], "--layout-report")) {
             layout_report = 1;
         } else {
             return 2;
         }
     }
-    if (from[0] && !shot) return 2;   /* --from only makes sense for a shot */
+    if ((from[0] || race) && !shot) return 2;   /* --from / --race only make sense for a shot */
     g_ui_preview = 1;
     g_preview_shot = shot != NULL || sim_hc != NULL || layout_report;
     if (!sim_hc) g_force_hc = hc_arg;
@@ -5283,6 +5342,26 @@ int ui_preview_main(int argc, char **argv) {
     if (report) {   /* the window as a click on "Göster" opens it; the preview goes on after it */
         ui_show();
         preview_report();
+    }
+    if (shot && race) {
+        ShowWindow(g_wnd, SW_SHOWNOACTIVATE);
+        update_controls();
+        UpdateWindow(g_wnd);
+        if (!preview_capture(g_wnd, NULL)) return 4;   /* layer and view: the scenario */
+        EnterCriticalSection(&g_lock);
+        if (!preview_fill(race)) { LeaveCriticalSection(&g_lock); return 2; }
+        g_ui.cmd_done = g_pv_ticket;
+        LeaveCriticalSection(&g_lock);
+        page_invalidate(NULL);                          /* repainted from S2, no WM_STATUS yet */
+        if (!preview_capture(g_wnd, NULL)) return 4;
+        EnterCriticalSection(&g_lock);
+        preview_fill(scenario);
+        g_ui.cmd_done = g_pv_ticket;
+        LeaveCriticalSection(&g_lock);
+        ui_refresh();                                   /* apply_view: the same view as shown */
+        pump();
+        UpdateWindow(g_wnd);
+        return preview_capture(g_wnd, shot) ? 0 : 4;
     }
     if (shot) {
         ShowWindow(g_wnd, SW_SHOWNOACTIVATE);

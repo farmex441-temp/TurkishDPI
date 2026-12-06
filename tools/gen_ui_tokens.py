@@ -19,8 +19,10 @@ Values:
     integers    ->  integer constants
     fractions   ->  double constants (curve control points, stroke widths)
 
-Two names that map to the same C name are an error, so are values of any other
-type. The output is deterministic (sorted by name, LF line endings), so the
+A name must be lower-case letters, digits, ".", "-" and give a C name of only
+[A-Z0-9_] (no leading/trailing/double separators); two names that map to the
+same C name, a key that appears twice in the JSON, and values of any other
+type are errors. The output is deterministic (sorted by name, LF line endings), so the
 check mode is a plain byte comparison.
 """
 import json
@@ -31,7 +33,18 @@ import sys
 DEFAULT_TOKENS = "docs/design/tokens.json"
 DEFAULT_OUT = "src/app/ui_tokens.h"
 HEX_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
-NAME_RE = re.compile(r"^[a-z0-9./-]+$")
+NAME_RE = re.compile(r"^[a-z0-9]+(?:[.-][a-z0-9]+)*$")
+C_NAME_RE = re.compile(r"^TOK_[A-Z0-9_]+$")
+
+
+def no_duplicates(pairs):
+    """object_pairs_hook: json.load silently keeps the last of two equal keys"""
+    d = {}
+    for k, v in pairs:
+        if k in d:
+            raise SystemExit("gen_ui_tokens: duplicate key %r in the tokens file" % k)
+        d[k] = v
+    return d
 
 
 def c_name(token):
@@ -55,7 +68,7 @@ def c_number(v):
 
 def generate(tokens_path):
     with open(tokens_path, "r", encoding="utf-8") as f:
-        data = json.load(f)
+        data = json.load(f, object_pairs_hook=no_duplicates)
     if not isinstance(data, dict):
         raise SystemExit("%s: top level must be an object" % tokens_path)
     seen = {}
@@ -67,6 +80,9 @@ def generate(tokens_path):
             errors.append("bad token name %r" % k)
             continue
         n = c_name(k)
+        if not C_NAME_RE.match(n):
+            errors.append("token name %r gives %r, not a C identifier" % (k, n))
+            continue
         if n in seen:
             errors.append("%r and %r both become %s" % (seen[n], k, n))
             continue
