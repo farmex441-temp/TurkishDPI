@@ -259,21 +259,26 @@ int updplan_journal_young(int age_known, int64_t age_s);
  * (aside), compared with the journal (volume + file ID + SHA-256):  */
 enum { UPDPLAN_JS_ABSENT = 0, UPDPLAN_JS_NEW, UPDPLAN_JS_OLD, UPDPLAN_JS_OTHER, UPDPLAN_JS_BUSY };
 enum {
-    UPDPLAN_JW_NOTHING = 0,  /* already right (or an added file: kept, see below)        */
+    UPDPLAN_JW_NOTHING = 0,  /* already right                                            */
     UPDPLAN_JW_RESTORE,      /* the new file at the name moved aside, the old one back   */
     UPDPLAN_JW_PUT_BACK,     /* the name is free: the old one back                       */
     UPDPLAN_JW_CREATE,       /* the name is free: the new file from the verified stage   */
     UPDPLAN_JW_LEAVE,        /* something else sits there: left alone (logged)           */
-    UPDPLAN_JW_RETRY         /* in use: tried again at the next start                    */
+    UPDPLAN_JW_RETRY,        /* in use: tried again at the next start                    */
+    UPDPLAN_JW_ASIDE         /* the added file moved aside (never deleted directly)      */
 };
 /*
  * action UPDPLAN_JA_ROLLBACK:
- *   added file          -> NOTHING: never deleted. The old exe does not use a
- *                          file its folder did not have (the driver it needs
- *                          had to be there), so it is harmless where it is,
- *                          while deleting it could take a file someone put
- *                          there since (an extraction over the folder keeps
- *                          the file ID of an overwritten file).
+ *   added, at_name NEW     -> ASIDE: exactly the file the update wrote (volume,
+ *                             file ID and SHA-256; a fresh extraction has other
+ *                             IDs, an overwrite in place other bytes) is renamed
+ *                             to "<name>.<n>.old" through its checked handle, as
+ *                             the in-process undo does - a new version's driver
+ *                             left next to the old exe could fail its pins
+ *                             (sys_install_copy) and cost the logon task
+ *   added, at_name BUSY    -> RETRY
+ *   added, at_name ABSENT  -> NOTHING
+ *   added, anything else   -> LEAVE
  *   replaced, at_name OLD                  -> NOTHING (never moved, or back)
  *   replaced, at_name or aside BUSY        -> RETRY
  *   replaced, at_name NEW,    aside OLD    -> RESTORE

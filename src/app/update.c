@@ -351,7 +351,7 @@ DWORD WINAPI update_thread(LPVOID u) {
      * and nothing here looks like a long "sleep to outwait a sandbox". */
     if (WaitForSingleObject(g_quit_event, 20000) == WAIT_OBJECT_0) return 0;
     /* the previous files of an update (gone from memory by now) */
-    sys_update_cleanup(g_exe);
+    sys_update_cleanup_in(g_stage_dir, g_exe);
     /* an update staged by an earlier run (not installed at start: switched
      * off, or a file was in use) */
     if (sys_update_staged(g_stage_dir, tag, 32)) {

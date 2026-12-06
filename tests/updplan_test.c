@@ -521,7 +521,9 @@ static void test_journal_steps(void) {
                 for (int as = 0; as <= 4; as++) {
                     int want, got = updplan_journal_wd_step(act, added, at, as);
                     if (act == UPDPLAN_JA_ROLLBACK) {
-                        if (added || at == UPDPLAN_JS_OLD) want = UPDPLAN_JW_NOTHING;
+                        if (added) want = at == UPDPLAN_JS_NEW ? UPDPLAN_JW_ASIDE : at == UPDPLAN_JS_BUSY ? UPDPLAN_JW_RETRY
+                                        : at == UPDPLAN_JS_ABSENT ? UPDPLAN_JW_NOTHING : UPDPLAN_JW_LEAVE;
+                        else if (at == UPDPLAN_JS_OLD) want = UPDPLAN_JW_NOTHING;
                         else if (at == UPDPLAN_JS_BUSY || as == UPDPLAN_JS_BUSY) want = UPDPLAN_JW_RETRY;
                         else if (as == UPDPLAN_JS_OLD && at == UPDPLAN_JS_NEW) want = UPDPLAN_JW_RESTORE;
                         else if (as == UPDPLAN_JS_OLD && at == UPDPLAN_JS_ABSENT) want = UPDPLAN_JW_PUT_BACK;
@@ -533,14 +535,17 @@ static void test_journal_steps(void) {
                         want = UPDPLAN_JW_NOTHING;
                     }
                     CHECK(got == want, "act %d added %d at %d aside %d: %d want %d", act, added, at, as, got, want);
-                    /* never destructive outside the two own-exe actions; an added
-                     * file is never deleted; nothing replaced that is not ours */
+                    /* nothing moved that is not exactly the file the update wrote */
                     if (got == UPDPLAN_JW_RESTORE) CHECK(at == UPDPLAN_JS_NEW && as == UPDPLAN_JS_OLD && !added, "restore guard");
+                    if (got == UPDPLAN_JW_ASIDE)
+                        CHECK(act == UPDPLAN_JA_ROLLBACK && added && at == UPDPLAN_JS_NEW, "aside guard");
                     combos++;
                 }
     CHECK(combos == 5 * 2 * 5 * 5, "step coverage");
-    CHECK(updplan_journal_wd_step(UPDPLAN_JA_ROLLBACK, 1, UPDPLAN_JS_NEW, UPDPLAN_JS_ABSENT) == UPDPLAN_JW_NOTHING,
-          "S3: an added file is not deleted (a fresh copy's driver stays)");
+    CHECK(updplan_journal_wd_step(UPDPLAN_JA_ROLLBACK, 1, UPDPLAN_JS_NEW, UPDPLAN_JS_ABSENT) == UPDPLAN_JW_ASIDE,
+          "F2: the added file the update wrote is moved aside");
+    CHECK(updplan_journal_wd_step(UPDPLAN_JA_ROLLBACK, 1, UPDPLAN_JS_OTHER, UPDPLAN_JS_ABSENT) == UPDPLAN_JW_LEAVE,
+          "S3: any other file at an added name stays (a fresh copy's driver)");
     CHECK(updplan_journal_wd_step(UPDPLAN_JA_ROLLBACK, 0, UPDPLAN_JS_OTHER, UPDPLAN_JS_OLD) == UPDPLAN_JW_LEAVE,
           "S3: a stale put-aside file never replaces a file someone else put there");
 }

@@ -234,6 +234,7 @@ int main(void) {
     path_join(g_stage, MAX_PATH, g_root, L"update");
     stage_secure = stub_secure;
     installed_this_ver = (uint64_t)2 << 48;        /* "this build" is 2.0.0 */
+    g_repair_busy_budget_ms = 300;                 /* the repair's wait for held files, shortened */
 
     g_case = "nothing staged";
     EXPECT(staged_tag_is(NULL), "no folder: nothing");
@@ -786,6 +787,132 @@ int main(void) {
         EXPECT(sys_update_repair(g_stage, g_exe, &what) == 3, what);
         EXPECT(GetFileAttributesW(jp) == INVALID_FILE_ATTRIBUTES, "garbage dropped");
         CloseHandle(self);
+        rm_tree(g_dir);
+    }
+    /* F1 (review): a repair kept for retry must still find its aside files
+     * after the cleanup that runs 20 s after start */
+    g_case = "F1: retry, cleanup, retry: the old DLL comes back";
+    {
+        HANDLE self = exe_folder("journal-f1"), held, h, lock;
+        upd_txn_t *txn = NULL;
+        int busy = 0, rc;
+        const char *why = "", *what = "";
+        wchar_t jp[MAX_PATH], pat[MAX_PATH], from[MAX_PATH], p[MAX_PATH], dll_aside[MAX_PATH];
+        WIN32_FIND_DATAW fd;
+        EXPECT(stage("v9.9.9"), "staged");
+        EXPECT(sys_update_install_staged(g_stage, (void **)&self, g_exe, &txn, &busy, &why) == 1, why);
+        txn_free(txn);                                   /* killed */
+        path_join(jp, MAX_PATH, g_stage, L"journal.txt");
+        path_join(pat, MAX_PATH, g_dir, L"TurkishDPI.exe.*.old");
+        h = FindFirstFileW(pat, &fd);
+        if (h != INVALID_HANDLE_VALUE) {                 /* killed before the exe step */
+            path_join(from, MAX_PATH, g_dir, fd.cFileName);
+            FindClose(h);
+            MoveFileExW(from, g_exe, MOVEFILE_REPLACE_EXISTING);
+        }
+        path_join(pat, MAX_PATH, g_dir, L"WinDivert.dll.*.old");
+        h = FindFirstFileW(pat, &fd);
+        EXPECT(h != INVALID_HANDLE_VALUE, "old DLL aside");
+        if (h != INVALID_HANDLE_VALUE) FindClose(h);
+        wcscpy(dll_aside, fd.cFileName);
+        lock = CreateFileW(g_exe, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+        path_join(p, MAX_PATH, g_dir, L"WinDivert.dll");
+        held = CreateFileW(p, GENERIC_READ, 0, NULL, OPEN_EXISTING, 0, NULL);   /* held, no sharing */
+        EXPECT(held != INVALID_HANDLE_VALUE, "new DLL held");
+        {
+            DWORD t0 = GetTickCount();
+            rc = sys_update_repair(g_stage, g_exe, &what);
+            printf("  repair rc %d (%lu ms): %s\n", rc, (unsigned long)(GetTickCount() - t0), what);
+            EXPECT(GetTickCount() - t0 < 3000, "the wait stays within the (shortened) budget");
+        }
+        EXPECT(rc == -1, "held: tried again later");
+        EXPECT(GetFileAttributesW(jp) != INVALID_FILE_ATTRIBUTES, "journal kept for the retry");
+        write_at(g_dir, L"WinDivert64.sys.12.old", "unlisted", 8);      /* not in the journal */
+        write_at(g_dir, L"TurkishDPI.exe.upd-new", "tmp", 3);
+        sys_update_cleanup_in(g_stage, g_exe);                           /* 20 s after start */
+        EXPECT(holds(g_dir, dll_aside, "old dll", 7), "the journaled aside survives the cleanup");
+        path_join(p, MAX_PATH, g_dir, L"WinDivert64.sys.12.old");
+        EXPECT(GetFileAttributesW(p) == INVALID_FILE_ATTRIBUTES, "an unlisted aside is removed");
+        path_join(p, MAX_PATH, g_dir, L"TurkishDPI.exe.upd-new");
+        EXPECT(GetFileAttributesW(p) == INVALID_FILE_ATTRIBUTES, "an unfinished write is removed");
+        CloseHandle(held);                               /* released */
+        rc = sys_update_repair(g_stage, g_exe, &what);
+        printf("  repair rc %d: %s\n", rc, what);
+        EXPECT(rc == 2, "the rollback finishes");
+        EXPECT(holds(g_dir, L"WinDivert.dll", "old dll", 7) && holds(g_dir, L"WinDivert64.sys", "old sys", 7),
+               "the old set is back");
+        EXPECT(GetFileAttributesW(jp) == INVALID_FILE_ATTRIBUTES, "journal removed");
+        if (lock != INVALID_HANDLE_VALUE) CloseHandle(lock);
+        sys_update_unstage(g_stage);
+        rm_tree(g_dir);
+    }
+    g_case = "F1: a journal the cleanup cannot read or that names another folder";
+    {
+        HANDLE self = exe_folder("journal-f1b");
+        wchar_t p[MAX_PATH];
+        CreateDirectoryW(g_stage, NULL);
+        write_at(g_stage, L"journal.txt", "garbage\n", 8);
+        write_at(g_dir, L"WinDivert.dll.5.old", "x", 1);
+        write_at(g_dir, L"TurkishDPI.exe.6.old", "x", 1);
+        sys_update_cleanup_in(g_stage, g_exe);
+        EXPECT(holds(g_dir, L"WinDivert.dll.5.old", "x", 1) && holds(g_dir, L"TurkishDPI.exe.6.old", "x", 1),
+               "unusable journal: no .old removed this run");
+        {
+            static const char other[] = "TurkishDPI update journal 1\ntag v9.9.9\ndir C:\\elsewhere\nexe TurkishDPI.exe\n";
+            write_at(g_stage, L"journal.txt", other, sizeof(other) - 1);
+        }
+        sys_update_cleanup_in(g_stage, g_exe);
+        path_join(p, MAX_PATH, g_dir, L"WinDivert.dll.5.old");
+        EXPECT(GetFileAttributesW(p) == INVALID_FILE_ATTRIBUTES, "another folder's journal: removed");
+        sys_update_unstage(g_stage);
+        CloseHandle(self);
+        rm_tree(g_dir);
+    }
+    /* F2 (review): an added WinDivert file goes aside when it is exactly the
+     * file the update wrote */
+    g_case = "F2: rollback moves the added driver aside";
+    for (int k = 0; k < 2; k++) {
+        HANDLE self = exe_folder("journal-f2"), h;
+        upd_txn_t *txn = NULL;
+        int busy = 0, rc;
+        const char *why = "", *what = "";
+        wchar_t p[MAX_PATH], pat[MAX_PATH], from[MAX_PATH];
+        WIN32_FIND_DATAW fd;
+        path_join(p, MAX_PATH, g_dir, L"WinDivert64.sys");
+        CloseHandle(self);
+        DeleteFileW(p);                                  /* the folder lacks it: ADD */
+        self = CreateFileW(g_exe, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+        EXPECT(stage("v9.9.9"), "staged");
+        EXPECT(sys_update_install_staged(g_stage, (void **)&self, g_exe, &txn, &busy, &why) == 1, why);
+        txn_free(txn);
+        path_join(pat, MAX_PATH, g_dir, L"TurkishDPI.exe.*.old");
+        h = FindFirstFileW(pat, &fd);
+        if (h != INVALID_HANDLE_VALUE) {
+            path_join(from, MAX_PATH, g_dir, fd.cFileName);
+            FindClose(h);
+            MoveFileExW(from, g_exe, MOVEFILE_REPLACE_EXISTING);
+        }
+        if (k == 1) write_at(g_dir, L"WinDivert64.sys", g_data[2], g_len[2]);   /* same bytes, another file */
+        h = CreateFileW(g_exe, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+        rc = sys_update_repair(g_stage, g_exe, &what);
+        printf("  repair rc %d: %s\n", rc, what);
+        EXPECT(rc == 2, what);
+        EXPECT(holds(g_dir, L"WinDivert.dll", "old dll", 7), "the old DLL back");
+        if (k == 0) {
+            EXPECT(GetFileAttributesW(p) == INVALID_FILE_ATTRIBUTES, "the added driver is gone from its name");
+            EXPECT(strstr(what, "1 added one(s) moved aside") != NULL, what);
+            path_join(pat, MAX_PATH, g_dir, L"WinDivert64.sys.*.old");
+            {
+                HANDLE f2 = FindFirstFileW(pat, &fd);
+                EXPECT(f2 != INVALID_HANDLE_VALUE, "... moved aside, not deleted");
+                if (f2 != INVALID_HANDLE_VALUE) FindClose(f2);
+            }
+        } else {
+            EXPECT(holds(g_dir, L"WinDivert64.sys", g_data[2], g_len[2]), "another file with the same bytes stays");
+            EXPECT(strstr(what, "left alone") != NULL, what);
+        }
+        if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+        sys_update_unstage(g_stage);
         rm_tree(g_dir);
     }
     g_case = "commit and rollback close the journal";

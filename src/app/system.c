@@ -2784,25 +2784,100 @@ static int upd_leftover(const wchar_t *name, const wchar_t *base) {
     return upd_item_name(name, dot, UPDPLAN_WINDIVERT);
 }
 
+/*
+ * Which "<name>.<digits>.old" files the cleanup must keep because a journal
+ * still in the stage folder may need them (a repair kept for retry puts them
+ * back later; deleting them would leave the old exe with the new WinDivert
+ * files for good). Decided here, from the journal itself, so it does not
+ * depend on when the repair ran:
+ *   no stage folder or no journal, or a journal that names another folder
+ *     (format 1 or 2, its dir is not this folder)             -> CLEAN_ALL
+ *   a format 2 journal for this folder                       -> CLEAN_KEEP_LISTED:
+ *     the "wd" aside names and the "exeaside" name it lists stay
+ *   anything else (unreadable, unusable, a later format, a 2.1.0 journal for
+ *     this folder, a stage folder that cannot be opened)      -> CLEAN_KEEP_OLD:
+ *     no "*.old" is deleted this run - what such a journal needs cannot be
+ *     known, and keeping a leftover until a later start costs only disk space
+ * "*.upd-new" (unfinished writes) is never needed by a repair: always removed.
+ */
+enum { CLEAN_ALL = 0, CLEAN_KEEP_LISTED, CLEAN_KEEP_OLD };
+static int cleanup_guard(const wchar_t *stage_dir, const wchar_t *real, wchar_t keep[4][MAX_PATH], int *nkeep) {
+    wchar_t sreal[MAX_PATH * 2], jp[MAX_PATH], jdir[MAX_PATH * 2];
+    unsigned char *txt = NULL;
+    size_t tl = 0;
+    updplan_journal_t j;
+    DWORD a, e;
+    HANDLE sdir;
+    int fmt, rc = CLEAN_KEEP_OLD;
+    *nkeep = 0;
+    if (!stage_dir) return CLEAN_ALL;                      /* no stage folder at all (tests) */
+    if (GetFileAttributesW(stage_dir) == INVALID_FILE_ATTRIBUTES) {
+        e = GetLastError();
+        return e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND ? CLEAN_ALL : CLEAN_KEEP_OLD;
+    }
+    if ((sdir = open_dir_real(stage_dir, sreal, MAX_PATH * 2)) == INVALID_HANDLE_VALUE) return CLEAN_KEEP_OLD;
+    if (!path_join(jp, MAX_PATH, sreal, JOURNAL_NAME)) { CloseHandle(sdir); return CLEAN_KEEP_OLD; }
+    a = GetFileAttributesW(jp);
+    if (a == INVALID_FILE_ATTRIBUTES) {
+        e = GetLastError();
+        CloseHandle(sdir);
+        return e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND ? CLEAN_ALL : CLEAN_KEEP_OLD;
+    }
+    STAGE_FILES_LOCK();
+    if (!read_plain(sreal, JOURNAL_NAME, 64 * 1024, &txt, &tl)) txt = NULL;
+    STAGE_FILES_UNLOCK();
+    CloseHandle(sdir);
+    if (!txt) return CLEAN_KEEP_OLD;
+    fmt = updplan_journal_parse((const char *)txt, tl, &j);
+    free(txt);
+    if ((fmt == UPDPLAN_JF_V1 || fmt == UPDPLAN_JF_V2) &&
+        MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, j.dir, -1, jdir, MAX_PATH * 2) > 0) {
+        if (_wcsicmp(jdir, real)) return CLEAN_ALL;        /* provably another folder's */
+        if (fmt == UPDPLAN_JF_V2) {
+            rc = CLEAN_KEEP_LISTED;
+            for (int i = 0; i < j.nwd; i++)
+                if (!j.wd[i].added && MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, j.wd[i].aside, -1,
+                                                          keep[*nkeep], MAX_PATH) > 0)
+                    (*nkeep)++;
+            if (j.exeaside[0] &&
+                MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, j.exeaside, -1, keep[*nkeep], MAX_PATH) > 0)
+                (*nkeep)++;
+            else if (j.exeaside[0])
+                rc = CLEAN_KEEP_OLD;                       /* cannot name it: keep them all */
+        }
+    }
+    return rc;
+}
+
 /* Removes what an update left in the exe's folder: the previous exe and
  * WinDivert files (moved aside while in use) and unfinished writes. Only
  * our own exact names (upd_leftover), each deleted through a handle that
  * does not follow links; one that is still in use (a driver image the
  * kernel has not unloaded yet) stays for the next start. Directories are
  * skipped, so a squatter directory that a failed update moved aside to
- * "<name>.<n>.old" is left for the user. */
-void sys_update_cleanup(const wchar_t *running_exe) {
-    wchar_t real[MAX_PATH * 2], pat[MAX_PATH], path[MAX_PATH], longp[MAX_PATH];
+ * "<name>.<n>.old" is left for the user. Aside files a journal in stage_dir
+ * may still need are kept (cleanup_guard); stage_dir NULL: no stage folder. */
+void sys_update_cleanup_in(const wchar_t *stage_dir, const wchar_t *running_exe) {
+    wchar_t real[MAX_PATH * 2], pat[MAX_PATH], path[MAX_PATH], longp[MAX_PATH], keep[4][MAX_PATH];
     const wchar_t *slash;
     WIN32_FIND_DATAW fd;
     HANDLE dirh, f;
+    int guard, nkeep = 0;
     /* the long file name: the start path may use 8.3 names */
     if (!GetLongPathNameW(running_exe, longp, MAX_PATH) || !(slash = wcsrchr(longp, L'\\'))) return;
     if ((dirh = open_update_dir(running_exe, real, MAX_PATH * 2)) == INVALID_HANDLE_VALUE) return;
+    guard = cleanup_guard(stage_dir, real, keep, &nkeep);
     if (path_join(pat, MAX_PATH, real, L"*") && (f = FindFirstFileW(pat, &fd)) != INVALID_HANDLE_VALUE) {
         do {
+            size_t n = wcslen(fd.cFileName);
+            int old = n > 4 && !_wcsicmp(fd.cFileName + n - 4, L".old"), skip = 0;
             if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
             if (!upd_leftover(fd.cFileName, slash + 1)) continue;
+            if (old && guard == CLEAN_KEEP_OLD) continue;
+            if (old && guard == CLEAN_KEEP_LISTED)
+                for (int i = 0; i < nkeep; i++)
+                    if (!_wcsicmp(fd.cFileName, keep[i])) skip = 1;
+            if (skip) continue;
             if (!path_join(path, MAX_PATH, real, fd.cFileName)) continue;
             delete_object(path, real, 0);
         } while (FindNextFileW(f, &fd));
@@ -2811,10 +2886,21 @@ void sys_update_cleanup(const wchar_t *running_exe) {
     CloseHandle(dirh);
 }
 
+void sys_update_cleanup(const wchar_t *running_exe) {
+    sys_update_cleanup_in(NULL, running_exe);
+}
+
 /* ---------- an install transaction a killed process left open ---------- */
 static int fid_same(const updplan_fid_t *a, const updplan_fid_t *b) {
     return a->vol == b->vol && a->id == b->id && !memcmp(a->sha, b->sha, 32);
 }
+
+/* How long one repair at start may wait, in all, for files that are held
+ * open (a scanner, the engine that just ended). Shared by every file of the
+ * journal: same-user code holding them cannot delay a start by more than
+ * this (a variable only so the tests can shorten it). */
+#define REPAIR_BUSY_BUDGET_MS 5000
+static DWORD g_repair_busy_budget_ms = REPAIR_BUSY_BUDGET_MS;
 
 /*
  * What sits at path (real\name) for the repair, as updplan.h's
@@ -2827,8 +2913,8 @@ static int fid_same(const updplan_fid_t *a, const updplan_fid_t *b) {
  * a larger file are OTHER (never touched); a file held open or that could
  * not be read is BUSY (tried again at the next start).
  */
-static int jfile_state(const wchar_t *path, const updplan_fid_t *newf, const updplan_fid_t *oldf, HANDLE *held) {
-    DWORD t0 = GetTickCount();
+static int jfile_state(const wchar_t *path, const updplan_fid_t *newf, const updplan_fid_t *oldf, HANDLE *held,
+                       DWORD *budget_ms) {
     *held = INVALID_HANDLE_VALUE;
     for (;;) {
         BY_HANDLE_FILE_INFORMATION fi;
@@ -2843,8 +2929,10 @@ static int jfile_state(const wchar_t *path, const updplan_fid_t *newf, const upd
             DWORD e = GetLastError();
             if (e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND) return UPDPLAN_JS_ABSENT;
             if (e == ERROR_ACCESS_DENIED) return UPDPLAN_JS_OTHER;     /* a folder, a file being deleted, ... */
-            if (e != ERROR_SHARING_VIOLATION || GetTickCount() - t0 >= ROLLBACK_BUSY_MS) return UPDPLAN_JS_BUSY;
+            /* held open: wait only out of the repair's shared budget */
+            if (e != ERROR_SHARING_VIOLATION || *budget_ms < 50) { *budget_ms = 0; return UPDPLAN_JS_BUSY; }
             Sleep(50);
+            *budget_ms -= 50;
             continue;
         }
         if (GetFileInformationByHandle(h, &fi) && fi.nNumberOfLinks == 1 &&
@@ -2910,7 +2998,8 @@ int sys_update_repair(const wchar_t *stage_dir, const wchar_t *running_exe, cons
     uint64_t v;
     char left[160] = "";
     const char *why_keep = "";
-    int action, rc = 0, retry = 0, added_n = 0, moved_n = 0, stage_loaded = 0, stage_ok = 0;
+    int action, rc = 0, retry = 0, added_n = 0, moved_n = 0, aside_n = 0, stage_loaded = 0, stage_ok = 0;
+    DWORD budget = g_repair_busy_budget_ms;
     HANDLE sdir, dirh = INVALID_HANDLE_VALUE;
     *what = "";
     memset(data, 0, sizeof(data));
@@ -2963,6 +3052,9 @@ int sys_update_repair(const wchar_t *stage_dir, const wchar_t *running_exe, cons
             known = fid_of_handle(h, &run);
             CloseHandle(h);
         }
+        /* Accepted limit (F5): on FAT/exFAT a file ID follows the directory
+         * entry and may change on a rename; there the identities may not
+         * match and the repair then touches nothing (fail-safe, no repair). */
         f.exe_is = updplan_journal_exe_is(&j, known, &run);
         f.ver_from = upd_tag_parse(j.from, &v) && (v & ~0xFFFFull) == (THIS_VERSION() & ~0xFFFFull);
     }
@@ -2978,13 +3070,15 @@ int sys_update_repair(const wchar_t *stage_dir, const wchar_t *running_exe, cons
             int at, as = UPDPLAN_JS_ABSENT, step;
             item_wname(w->idx, name, 32);
             if (!name[0] || !path_join(path, MAX_PATH, real, name)) { retry = 1; continue; }
-            at = jfile_state(path, &w->newf, w->added ? NULL : &w->oldf, &hn);
-            if (action == UPDPLAN_JA_ROLLBACK && !w->added) {
+            at = jfile_state(path, &w->newf, w->added ? NULL : &w->oldf, &hn, &budget);
+            /* the aside file matters only to a replaced file whose name does
+             * not hold the old file and is not held (else: NOTHING / RETRY) */
+            if (action == UPDPLAN_JA_ROLLBACK && !w->added && at != UPDPLAN_JS_OLD && at != UPDPLAN_JS_BUSY) {
                 if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, w->aside, -1, aside, 64) <= 0 ||
                     !path_join(ap, MAX_PATH, real, aside))
                     as = UPDPLAN_JS_OTHER;
                 else
-                    as = jfile_state(ap, NULL, &w->oldf, &ha);
+                    as = jfile_state(ap, NULL, &w->oldf, &ha, &budget);
             }
             step = updplan_journal_wd_step(action, w->added, at, as);
             switch (step) {
@@ -2994,6 +3088,13 @@ int sys_update_repair(const wchar_t *stage_dir, const wchar_t *running_exe, cons
                 break;
             case UPDPLAN_JW_PUT_BACK:
                 if (rename_in(ha, dirh, name, 0)) moved_n++;
+                else retry = 1;
+                break;
+            case UPDPLAN_JW_ASIDE:
+                /* the added file, checked to be the one the update wrote and
+                 * held: renamed to "<name>.<n>.old" through its handle, as the
+                 * in-process undo does (removed by a later cleanup) */
+                if (rename_aside(hn, dirh, name) >= 0) aside_n++;
                 else retry = 1;
                 break;
             case UPDPLAN_JW_CREATE: {
@@ -3039,7 +3140,8 @@ int sys_update_repair(const wchar_t *stage_dir, const wchar_t *running_exe, cons
         for (int i = 0; i < UPD_NITEMS; i++) free(data[i]);
         if (action == UPDPLAN_JA_ROLLBACK) {
             rc = 2;
-            snprintf(msg, sizeof(msg), "the old version runs (the journaled exe): %d WinDivert file(s) put back", moved_n);
+            snprintf(msg, sizeof(msg), "the old version runs (the journaled exe): %d WinDivert file(s) put back, %d added one(s) moved aside",
+                     moved_n, aside_n);
         } else {
             rc = 1;
             snprintf(msg, sizeof(msg), "the new version %s runs (the journaled exe): WinDivert files checked, %d added from the stage",

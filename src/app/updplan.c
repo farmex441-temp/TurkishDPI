@@ -397,6 +397,9 @@ int updplan_journal_action(const updplan_jfacts_t *f) {
         if (f->same_place == 1 && f->exe_is == UPDPLAN_JX_NEW && f->ver_tag && !f->ver_from) return UPDPLAN_JA_COMPLETE;
         break;
     case UPDPLAN_JF_V1:
+        /* Accepted limit (F4): a 2.1.0 copy that runs while such a journal
+         * is kept acts on it by 2.1.0's own rules; that code cannot be
+         * changed from here. */
         if (f->same_place == 1) return UPDPLAN_JA_DROP;
         break;
     case UPDPLAN_JF_LATER:
@@ -409,7 +412,12 @@ int updplan_journal_action(const updplan_jfacts_t *f) {
 
 int updplan_journal_wd_step(int action, int added, int at_name, int aside) {
     if (action == UPDPLAN_JA_ROLLBACK) {
-        if (added) return UPDPLAN_JW_NOTHING;
+        if (added) {
+            if (at_name == UPDPLAN_JS_NEW) return UPDPLAN_JW_ASIDE;
+            if (at_name == UPDPLAN_JS_BUSY) return UPDPLAN_JW_RETRY;
+            if (at_name == UPDPLAN_JS_ABSENT) return UPDPLAN_JW_NOTHING;
+            return UPDPLAN_JW_LEAVE;
+        }
         if (at_name == UPDPLAN_JS_OLD) return UPDPLAN_JW_NOTHING;
         if (at_name == UPDPLAN_JS_BUSY || aside == UPDPLAN_JS_BUSY) return UPDPLAN_JW_RETRY;
         if (aside == UPDPLAN_JS_OLD && at_name == UPDPLAN_JS_NEW) return UPDPLAN_JW_RESTORE;

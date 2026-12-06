@@ -113,7 +113,11 @@ int  sys_update_recover(const wchar_t *stage_dir, const wchar_t *running_exe, vo
 int  sys_update_repair(const wchar_t *stage_dir, const wchar_t *running_exe, const char **what);
 /* Exit / uninstall: no stage write starts any more (one in progress ends first). */
 void sys_update_stage_stop(void);
-/* Removes the leftovers of an update next to the exe (exact names only). */
+/* Removes the leftovers of an update next to the exe (exact names only).
+ * sys_update_cleanup_in keeps the "<name>.<n>.old" files that a journal in
+ * stage_dir may still need (a repair kept for retry); sys_update_cleanup is
+ * the same without a stage folder (tests). */
+void sys_update_cleanup_in(const wchar_t *stage_dir, const wchar_t *running_exe);
 void sys_update_cleanup(const wchar_t *running_exe);
 
 #endif
