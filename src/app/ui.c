@@ -637,18 +637,20 @@ static void snapshot(ui_state_t *st) {
     }
 }
 
-/* tray icons: 1 ok, 2 busy, 3 idle, 4 error, 5 warn (0 = app icon) */
+/* tray icons (traypolicy.h TRAY_ICON_*): 1 ok, 2 busy, 3 idle, 4 error,
+ * 5 warn (0 = app icon); tray_icon_pick turns ok into warn when nothing
+ * verifies the method (L2) */
 static int tray_icon_index(state_kind_t k) {
     switch (k) {
-    case ST_ACTIVE:   return 1;
+    case ST_ACTIVE:   return TRAY_ICON_OK;
     case ST_SCANNING:
-    case ST_STARTING: return 2;
+    case ST_STARTING: return TRAY_ICON_BUSY;
     case ST_STANDBY:
     case ST_PAUSED:
     case ST_OFFLINE:
-    case ST_MANAGED:  return 3;   /* idle, never the error icon */
-    case ST_PARTIAL:  return 5;
-    default:          return 4;
+    case ST_MANAGED:  return TRAY_ICON_IDLE;   /* idle, never the error icon */
+    case ST_PARTIAL:  return TRAY_ICON_WARN;
+    default:          return TRAY_ICON_ERROR;
     }
 }
 
@@ -841,11 +843,12 @@ static int conflict_box_open(void) {
     return g_ui_preview ? g_pv_conflict_box : app_conflict_box() != NULL;
 }
 
-/* the first-run offer: after a first scan this session, never once the ini
- * says it was answered (AutostartOffered), only while autostart is off */
+/* the first-run offer (uh_firstrun_offer): after a first scan this session,
+ * never once the ini says it was answered (AutostartOffered), only while
+ * autostart is off, never while nothing verifies the method */
 static int firstrun_offer(const ui_state_t *st) {
-    return g_fr_scan_seen && !g_fr_dismissed && !st->autostart_offered && st->kind == ST_ACTIVE &&
-           ui_autostart() == 0;
+    return uh_firstrun_offer(g_fr_scan_seen, g_fr_dismissed, st->autostart_offered, (int)st->kind, st->reach_empty,
+                             ui_autostart());
 }
 
 /* pause_at points into buf (kept by the caller while in is used) */
@@ -861,6 +864,7 @@ static void home_input(const ui_state_t *st, uh_in_t *in, wchar_t *pause_buf, in
     in->still_trying = g_still_trying;
     in->new_method = st->new_method;
     in->learned_net = st->why == WHY_KNOWN_NET;
+    in->unverified = st->reach_empty;
     pause_at_text(st->kind == ST_PAUSED ? st->pause_until : 0, pause_buf, pause_n);
     in->pause_at = pause_buf;
     in->driver_err = st->driver_err;
@@ -4699,7 +4703,9 @@ static void tray_update(void) {
     HICON icon;
     wchar_t tip[128];
     snapshot(&st);
-    icon = g_tray_icons[tray_icon_index(st.kind)];
+    /* L2: nothing verifies the method - the warn icon, as home's glyph; the
+     * tooltip's headline is home's ("Doğrulanamıyor") through tray_tip */
+    icon = g_tray_icons[tray_icon_pick(tray_icon_index(st.kind), st.kind == ST_ACTIVE && st.reach_empty)];
     tray_tip(&st, tip, 128);
     if (g_tray_known && icon == g_tray_sent_icon && !wcscmp(tip, g_tray_sent_tip)) return;
     g_nid.uFlags = NIF_TIP | NIF_ICON | NIF_MESSAGE | NIF_SHOWTIP;   /* version 4 hides the tip without NIF_SHOWTIP */
@@ -7413,6 +7419,7 @@ static int preview_fill(const char *name) {
         } else {
             return 0;
         }
+    } else if (!strcmp(name, "active-unverified")) { /* L2 */ g_ui.reach_empty = 1;
     } else {
         return 0;
     }

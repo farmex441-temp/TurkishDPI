@@ -32,8 +32,9 @@ and run every synthetic packet class of `filtercase.c` through
 `WinDivertHelperEvalFilter`; needs WinDivert.dll, never the driver, no admin;
 exit 0 valid, 1 filter too long, 2 bad option, 3 filter rejected, 4 DLL not
 usable, 5 a packet class diverted wrongly; CI's smoke job runs it for every
-preset), `--ui-preview <scenario> [--scale F] [--page home|details|settings|site]
-[--focus N] [--shot out.bmp] [--report]` (developer tool, not in `--help`: the
+preset), `--ui-preview <scenario> [--scale F]
+[--page home|details|settings|site|mysites|uninstall] [--focus N] [--shot out.bmp]
+[--report]` (developer tool, not in `--help`: the
 window with mock `g_ui` data, no data folder/engine/network/tray, every action
 gated in `do_click`/`command`; own window class so the real app never finds it;
 runs without admin via `__COMPAT_LAYER=RunAsInvoker`; scenarios in
@@ -77,7 +78,27 @@ runs), `MOUSEWHEEL<id>` (three wheel notches while pressed: hand-on after the
 button-up); the preview wheel is 3 lines per notch unless `--wheel-lines N|page`;
 on Ayrıntılar each focus line ends with
 `scroll=a/b` and in-view / PARTLY / OUT-OF-VIEW, and a key that reached
-`do_click` adds "click: ran id=N" or "click: BLOCKED id=N (out of view)"; more
+`do_click` adds "click: ran id=N" or "click: BLOCKED id=N (<why>)" (why: out of
+view / not on this page, hidden or disabled / not armed yet); U3d (Ayarlar,
+Sitelerim, uninstall page) added `--page mysites|uninstall`, the `--sim-keys`
+keys `BKSP` (Backspace), `RBKSP` (a held Backspace: repeats only) and page jumps
+`P0`-`P5` (home, Ayrıntılar, Ayarlar, Site kontrolü, Sitelerim, uninstall; the
+option list above the preview code still says P0-P3), and the scenarios
+`autostart-on`, `autostart-off`, `settings-all-off`, `settings-upd-current`,
+`-checking`, `-downloading`, `-offer`, `-staged`, `-failed`, `-checkfail`,
+`mysites-0|1|5|removing|untried|max`, `uninstall`, `uninstall-armed` ("Kaldır"
+in its armed look at once); U3e (Site kontrolü, tray) added the scenarios
+`site-<s>` (use with `--page site`; s = empty, checking, step1, step9, ok, fixed,
+full, blocked, noaddr, notfound, cert, held, longname, longname-busy, invalid,
+empty-error, paused: the `SR_*` code, verdict, step and typed text of
+`pv_site_scenario`), the `--sim-keys` keys `T=<text>` (the site field's text),
+`WAIT` (one second of the mock controller), `WAIT<ms>`, `ENDB` / `ENDC` (the
+mock's running test ends blocked / certificate refused) and `--sim-tray out.txt`
+(the scenario's tray menu items and tooltip); `--focus` / `--press` offsets of
+the U3d controls are 200 and up (their ids start at 400). Known caveat:
+`--sim-keys` results depend on the preview window keeping the foreground, and
+several preview windows at once make runs flaky - run sims one at a time on an
+idle desktop; more
 developer options - `--workarea`, `--hc`, `--churn`, `--pv-*`, `--sim-*` -
 are documented above the preview code in ui.c; they open windows, so do not run
 them while the owner is using the machine).
@@ -143,7 +164,7 @@ src/app/            the app (controller, UI, probes, learning)
                     (PROBE_MAX_HOSTS - 2: room for 2 control sites in the fast
                     round), 8 in all; a site test adds to Sites=
                     (targets_add), targets_remove serves CMD_SITE_REMOVE
-                    (3.0.0, post_site_remove; no UI yet); config_save
+                    (3.0.0, post_site_remove from Sitelerim); config_save
                     writes only changed keys, load rewrites nothing (a 2.1.0
                     ini stays as it was)
   ctlrules.c/.h     pure controller rules (tests/ctlrules_test.c): health
@@ -187,7 +208,10 @@ src/app/            the app (controller, UI, probes, learning)
                     (updplan_journal_action / _wd_step; tests/updplan_test.c)
   handover.c/.h     hand-over to the new exe: inherited ready event + instance
                     mutex, image check, wait/kill, argument parsing
-  uictl.h           the window's controls as one list (ids, rects, dispatch)
+  uictl.h           the window's controls as one list (ids, pages PG_HOME /
+                    DETAILS / SETTINGS / SITE / MYSITES / UNINSTALL, kinds,
+                    rects, dispatch); two contiguous id blocks (200.. and the
+                    U3d block 400..412), retired ids kept (see Conventions)
   selftest.c        --selftest verdict
   startplan.c/.h    pure: fast-start decision, verification verdict, deferred
                     DNS restart rule, control-site reuse, ticket arithmetic
@@ -209,17 +233,27 @@ src/app/            the app (controller, UI, probes, learning)
   diag.c/.h         site diagnosis verdict (ok / no_dns / dns_poison /
                     tls_block / ip_block / cert) and diag_https_class; pure C,
                     no Win32, unit tested
-  traypolicy.h      pure: what a WM_TRAY callback may do (header only)
+  traypolicy.h      pure, header only: what a WM_TRAY callback may do
+                    (tray_decide), and (3.0.0 U3e) the tray menu's items
+                    (tray_menu_items, from home's footer and a timed pause's
+                    end) and the icon's tooltip (tray_tooltip); tray_test
   ui.c              400x520 window (docs/design/V3-SPEC.md), 3.0.0 WIP (U3b):
                     home is the root page (app bar with the brand mark and the
                     gear, status glyph, headline, balanced sub-line, action
                     slot, notice + "n bildirim daha", footer pause /
                     Ayrıntılar), everything it shows from uihome.c;
-                    Ayrıntılar, Ayarlar and Site kontrolü are pushed pages
-                    (app bar with back; Esc / Alt+Left back, Ctrl+K, Ctrl+,,
-                    F5; focus returns to the opener; 200 ms crossfade of the
+                    Ayrıntılar, Ayarlar and Site kontrolü are pushed pages,
+                    Sitelerim and the uninstall confirmation are pushed from
+                    Ayarlar (navigation stack `nav_push` / `nav_back`; app
+                    bar with back; Esc / Alt+Left / Backspace back (not in
+                    the site field; a held key goes back once), Ctrl+K Site
+                    kontrolü, Ctrl+, Ayarlar, F5 on Ayrıntılar "Yeniden
+                    tara"; Esc on home does nothing; focus returns to the
+                    opener; 200 ms crossfade of the
                     two page pictures in an overlay child, own DIB blend);
-                    Ayarlar keeps its 2.x content; Ayrıntılar (U3c, V3-SPEC
+                    Ayarlar, Sitelerim and the uninstall page (U3d) from
+                    uisettings.c, Site kontrolü (U3e) from uisite.c (see Key
+                    behaviours); Ayrıntılar (U3c, V3-SPEC
                     section 3, decision 16.23) is one scrolling content area
                     between 52 and 421 (every notice as a row - text, own
                     action `ID_DN_ACT0..5`, mirrors `A_DN0..5` - the rows Ağ,
@@ -258,8 +292,10 @@ src/app/            the app (controller, UI, probes, learning)
                     still-trying) on the one motion timer;
                     GDI+ flat API + GDI text; clickable items
                     are native BUTTONs (owner-drawn push buttons, switches as
-                    BS_3STATE check boxes, tabs as BS_RADIOBUTTON, painted by
-                    the app in every theme state); painted text is mirrored
+                    BS_3STATE check boxes, painted by the app in every theme
+                    state; 3.0.0 has no tabs, so no radio buttons); the site
+                    field is a borderless EDIT whose frame and cue text the
+                    window paints; painted text is mirrored
                     into invisible STATIC controls (`g_a11y`) so Narrator/NVDA
                     read status, details, site results and the banner; tray
                     icon (NOTIFYICON_VERSION_4); the modal "Tanı raporu"
@@ -269,7 +305,12 @@ src/app/            the app (controller, UI, probes, learning)
                     WM_SETTINGCHANGE "ImmersiveColorSet", show and activation;
                     high contrast wins), one 16 ms motion timer only while
                     something moves (switch knob, spinner), the page's static
-                    layer cached in a bitmap
+                    layer cached in a bitmap. Window timers (ids): TIMER_TRAY
+                    2 (NIM_ADD retry), TIMER_PEND 3 (pending feedback),
+                    TIMER_PV 4 (preview's mock controller), TIMER_MOTION 5,
+                    TIMER_STILL 6 ("Hâlâ deneniyor…"), TIMER_NOTE 7 (one-time
+                    note's hold), TIMER_UNARM 8 (the uninstall page's
+                    "Kaldır" arming repaint)
   ui_tokens.h       GENERATED from docs/design/tokens.json by
                     tools/gen_ui_tokens.py (`--check` exits 1 when stale); never
                     edit by hand
@@ -288,6 +329,34 @@ src/app/            the app (controller, UI, probes, learning)
                     (Hız words, DNS, Öğrenilen, site values and mirrors,
                     method control name) and fitting (two lines, then middle
                     or word-end ellipsis); no printf; unit tested
+  uisettings.c/.h   pure (3.0.0 U3d, V3-SPEC 4, 4.1, 4.2, decision 16.24):
+                    Ayarlar's row model (`us_map`: "{n} site", switch states
+                    on / off / checking with accessible names, the version
+                    row's label, button, action, busy flag, name and mirror),
+                    the geometry of Ayarlar / Sitelerim / the uninstall page,
+                    Sitelerim's row texts ("kaldırılıyor…", "Kaldır: {site}")
+                    and the moved-row click rule (`us_click_armed`), the
+                    uninstall page's texts; no printf; uisettings_test
+  reach.c/.h        pure (3.0.0 L2): built-in test sites that cannot be reached
+                    on this network - verdict from one engine-off test
+                    (`reach_classify`: IP = no TCP to any real address from
+                    either resolver while the control connects; NAME = a real
+                    NXDOMAIN/NODATA from the clean resolver), two agreeing
+                    verdicts at least 10 min apart take a target out
+                    (`reach_seen`), re-check delays 1 h / 6 h / 24 h / 72 h
+                    (`reach_delay`/`reach_due`), `reach_required`,
+                    `reach_score`, ini `ur=` in `[net_<id>]` (7 numbers,
+                    built-in names only: `reach_format_list`/`parse_list`);
+                    reach_test
+  uisite.c/.h       pure (3.0.0 U3e, V3-SPEC 5, decision 16.25): the
+                    controller's site-test outcome codes `SR_*` (app.h
+                    includes uisite.h; appended only), `usite_map` (code +
+                    verdict + step -> one result card: kind, glyph, tone,
+                    title, sentence, progress, "İptal", busy, next hint,
+                    accessible description), `us_check_input` /
+                    `us_check_normalized` / `us_input_error` (the field is
+                    checked the way probe_normalize_host checks, never
+                    wider); no printf; uisite_test (one case per code)
   motion.c/.h       pure: easing (cubic bezier), motion_t progress/value,
                     colour lerp, spinner cycle and frame cap; unit tested
   sysdll.c/.h       winhttp.dll + iphlpapi.dll resolved at run time from
@@ -358,7 +427,7 @@ src/engine/         the packet engine
   syslib.h          load_system_dll / load_dll_path: System32-only loading
                     that also works on Windows 7 without KB2533623
 tests/              unit tests (no admin), listed in .github/scripts/build-tests.sh
-                    (34): core/test_{proto,tcpdpi,udpdpi,rawscope}.c (Shroudly's,
+                    (37, reach_test is the newest): core/test_{proto,tcpdpi,udpdpi,rawscope}.c (Shroudly's,
                     strategy parts removed), exclude, dns, dnswire, diag, learn,
                     startplan, ctlrules (named controller scenarios), netkind
                     (verdict tables, parsers), netgate (gate state machine),
@@ -375,7 +444,10 @@ tests/              unit tests (no admin), listed in .github/scripts/build-tests
                     updplan, handover (against stand-in processes), uictl,
                     tray (traypolicy.h), motion (easing, progress, frame cap),
                     uihome (one case per row of the home table), uidetails
-                    (Ayrıntılar layout, scroll arithmetic, row texts, fitting)
+                    (Ayrıntılar layout, scroll arithmetic, row texts, fitting),
+                    uisite (one case per SR_* code, the field check),
+                    uisettings (Ayarlar rows and version states, Sitelerim,
+                    uninstall page; 8 rows fit without scrolling)
                     _test.c. Not in the list: windivert_hash_test.c (DLL +
                     driver pinning, stand-in DLL, never the driver; run by its own
                     CI step); manual tools: probe_test.c (network/latency/
@@ -394,15 +466,21 @@ tools/              see tools/README.md (written for the elevated scripts'
                     e2e_helpers_test.ps1 (shared helpers and their test),
                     ui_shots.ps1 (--ui-preview screenshots -> docs/design/
                     screenshots/, plus `-ReportScenarios` shots of the "Tanı
-                    raporu" window; bmp_to_png.py converts; smoke.ps1 reads its
+                    raporu" window; `-Pages` home,details,settings,site,
+                    mysites,uninstall, `-SiteScenarios` (the site-* ones),
+                    `-Scroll`; bmp_to_png.py converts; smoke.ps1 reads its
                     -Scenarios default), tokens_check.py (WCAG contrast of
                     docs/design/tokens.json), gen_ui_tokens.py (tokens.json ->
                     src/app/ui_tokens.h, `--check`), make_icons.py
                     (src/app/res/*.ico + assets/logo.png, Pillow: flat shield,
                     tray shields coloured by state, uncompressed BMP frames)
 docs/design/        UI audit, design system, screens, preview plan; V3-SPEC.md
-                    (the v3.0.0 UI spec, NOT implemented: 2.2.0 keeps the 2.x
-                    window) + tokens.json (checked by tools/tokens_check.py)
+                    (the v3.0.0 UI spec: built on `dev/v30`, not released;
+                    2.2.0 on `dev/v3` keeps the 2.x window; section 16 holds
+                    the decisions taken while building) + tokens.json
+                    (checked by tools/tokens_check.py); D1-SIFRELI-DNS.md
+                    (encrypted DNS design for 3.1.0; section 0: measurement
+                    only)
 docs/IYILESTIRME-PLANI.md   the improvement plan (phases 1-3) with a status table
 docs/GELISTIRME-PLANI-V3.md the plan for 2.2.0 / 3.0.0 / 3.1.0 (Turkish), its
                     research in docs/arastirma/
@@ -611,7 +689,10 @@ app.c: 1 = the user chose "Yine de çalıştır" on this network).
   - *Check* (update thread, never the controller): first decision of the run +
     2 min, then every 6 h +- 1/12 jitter; consecutive failures back off 1 h / 6 h /
     24 h silently (`updplan_wait_s`; `UpdateLastCheck` = last attempt, Unix s).
-    The tray item "Güncellemeleri denetle" and the Ayarlar line "Son denetim" use it.
+    The tray item "Güncellemeleri denetle" and the Ayarlar line "Son denetim" use it
+    (2.x window; 3.0.0: the tray item is gone, the version row's "Denetle" on
+    Ayarlar asks for a check, and "Son denetim" is only in that row's screen-
+    reader mirror).
   - *Download/stage* (automatic: at once after a check that finds a newer tag):
     `SHA256SUMS.txt` (30 s total) and `TurkishDPI-<tag>-<x64|x86>.zip` (3 min total)
     from github.com through `http_get`, which follows redirects itself (each target
@@ -707,6 +788,17 @@ app.c: 1 = the user chose "Yine de çalıştır" on this network).
     "Yeniden dene →" > staged "<sürüm> hazır: uygun anda kurulacak" + "Şimdi kur →"
     > offered "Yeni sürüm hazır" + "Güncelle →"). 2.0.1/2.0.2 users press
     "Güncelle" once to reach 2.1.0; after that updates are automatic.
+    3.0.0 (dev/v30): the update is home's first notice (uihome.c priority:
+    update, proxy, rival, first-run, updated, payment-off) and Ayarlar' version
+    row (`us_map`: idle "Sürüm x.y.z" + " · güncel" only when
+    `g_ui.update_current` says the last COMPLETED check found nothing newer -
+    update.c sets it from that check's answer and clears it when a check starts
+    or a newer release / a failure is published, so the row never claims
+    "güncel" from a stale or failed check; checking / busy rows show "Denetle"
+    drawn disabled but focusable and inert (`US_VA_NONE`); offer "Güncelle",
+    staged "Şimdi kur", failed "Yeniden dene" with the reason as label when it
+    fits 28 characters). A press re-maps the row from a fresh snapshot and runs
+    nothing when the action changed since it was laid out (`g_ver_laid_act`).
   - *Honesty (also in README/BENIOKU)*: the exe is not code-signed; the chain
     (HTTPS to github.com, SHA256SUMS.txt, PE checks) protects against broken or
     altered downloads, NOT against a compromised GitHub account; with automatic
@@ -723,8 +815,9 @@ app.c: 1 = the user chose "Yine de çalıştır" on this network).
   `self_check` (a start that `g_start_due` asked for). User-visible strings say
   "yöntem", never "profil" (2.2.0), and no text tells the user to read the log.
   3.0.0: `pause_timeout` (a timed pause ran out).
-- **Timed pause** (3.0.0 work in progress, not wired to the UI yet;
-  `CMD_PAUSE_FOR`, arg minutes 1..1440, else refused; rules `ctl_pause_*` in
+- **Timed pause** (3.0.0 on dev/v30, not released; the UI's only way in is
+  the tray item "1 saat duraklat" = `CMD_PAUSE_FOR` 60, home's footer pauses
+  untimed; `CMD_PAUSE_FOR`, arg minutes 1..1440, else refused; rules `ctl_pause_*` in
   ctlrules.c, glue `pause_command` / `pause_timer_check` in app.c): the normal
   pause plus a deadline on `GetTickCount64` (counts sleep, ignores wall-clock
   changes: never early, a sleep past the deadline resumes at wake, setting the
@@ -802,8 +895,10 @@ app.c: 1 = the user chose "Yine de çalıştır" on this network).
   writes `AutostartOffered=1`; an ini without the key counts as offered when it
   has any `[net_*]` section (an existing installation), and `config_save`
   writes the computed value the first time (SAVE_KEYS).
-- **Removing a user site** (3.0.0 work in progress, not wired to the UI yet;
-  `post_site_remove(host)` -> `CMD_SITE_REMOVE`, `targets_remove` in config.c,
+- **Removing a user site** (3.0.0 on dev/v30, not released; Sitelerim's trash
+  buttons; `post_site_remove(host)` -> `CMD_SITE_REMOVE` (the name goes in one
+  of `CMD_QUEUE` slots `g_rm_req`, the command carries the slot; no free slot =
+  dropped and logged), `targets_remove` in config.c,
   rule `ctl_site_remove_kind`): only user sites (Sites= and the other names an
   old Targets= carries; Targets= is rewritten too when it lists the name),
   never a required built-in target; an exact, case-insensitive match on the
@@ -815,6 +910,111 @@ app.c: 1 = the user chose "Yine de çalıştır" on this network).
   `fast_round` and the watchdog count `g_ntargets` only). A test of that very
   site waiting to be repeated is dropped (a repeat would add it back). Which
   rows are user rows: `i >= g_ui.nreq`.
+  UI side (ui.c "Sitelerim" block, V3-SPEC 4.1): one click removes, no
+  confirmation. A trash button removes the site its row was LAID OUT for
+  (`g_ms_laid`), not what the row shows when the click arrives. The row does
+  not vanish while the controller works: it stays with its trash disabled, its
+  value "kaldırılıyor…" and its name and status icon in `text.tertiary`
+  (mirror "{site}: kaldırılıyor") until the site is gone from `g_ui` or the
+  pending timeout ends it (`ms_removing`). Armed presses: when a row starts
+  to show another site while the page is shown (one above it went), its
+  button ignores clicks for one double-click time (`us_click_armed` with
+  `g_ms_laid_at`; `g_ms_laid_at` is reset when the page is entered), so the
+  second click of a double click never removes the site that moved under the
+  pointer; a trash button that receives the focus from the removed one is
+  stamped the same way (a second Enter / Space removes nothing). The focus
+  follows its site. A refused / failed removal leaves the row as it was (the
+  log says why: `site remove: …`).
+- **Ayarlar and the uninstall page** (3.0.0 U3d on dev/v30, not released;
+  V3-SPEC 4 / 4.2, decision 16.24): rows top to bottom Sitelerim ("{n}
+  site"), "Banka sitelerine dokunma", "Windows açılışında başlat", "Otomatik
+  güncelle" (switches with a caption; autostart not known yet = "checking",
+  disabled), Tanı raporu ("Göster"), Antivirüs yardımı (the 2.x help box, then
+  `windowsdefender://threat`), the version row (above, Updates *UI*),
+  "Kaldır…"; "Çıkış" in the footer. Gone from the 2.x page: the "Otomatik
+  yöntem seçimi" switch (the method control on Ayrıntılar), "Günlüğü aç" (now
+  Ayrıntılar' footer), "Gelişmiş ayarlar" (ini in Notepad) and "GitHub
+  sayfası": `IDM_INI` / `IDM_GITHUB` are still handled by `command()` but no
+  control or menu reaches them, so the window no longer opens the ini at all.
+  "Kaldır…" pushes the confirmation page (what is deleted: settings / learned
+  data / log, the logon task, the Program Files copy, the WinDivert service;
+  what stays: the downloaded folder). It is the ONLY confirmation (the 2.x
+  message box is gone): "Vazgeç" has the focus on entry; "Kaldır"
+  (`ID_UN_OK`, danger) runs `IDM_UNINSTALL` at once but is ARMED only once
+  the page has been fully shown (crossfade over) for one double-click time
+  (`un_ok_armed`; `do_click` refuses it before: "not armed yet"); until then it
+  is painted in the disabled look while staying an enabled, focusable control,
+  and a one-shot `TIMER_UNARM` repaints it at the arming moment (killed when the
+  page is left). So the double click that opened "Kaldır…" or an Enter meant
+  for Ayarlar cannot confirm.
+- **Unreachable built-in targets, method change, the unverified state** (3.0.0
+  L2 on dev/v30, not released; rules in reach.c and ctlrules.c, glue in app.c,
+  nothing of it run on a real line):
+  - *Method change:* after a failed trial in a scan that was started because
+    the running method broke, a diagnosis (`method_diag`, 4.5 s in total,
+    cancelled by a command, quit or a network change) may cut the previous
+    method's record on this network to about 4 effective results
+    (`learn_reduce`). It does so only when every failed target is name-based:
+    a forged DNS answer, a TLS reset, or two handshake timeouts whose starts
+    are at least 2 s apart (100 ms slack, measured with the performance
+    counter) while the control site completed TLS (`ctl_diag_one`).
+  - *Unreachable targets:* a built-in target stops counting after two
+    agreeing engine-off verdicts at least 10 min apart. The test
+    (`probe_reach_many`) runs only beside the block-page learning (engine
+    stopped), only when a target is due, with a 3.5 s budget from its own
+    start (TCP 2.5 s); targets whose test did not finish are left as they
+    were. So it runs at most about once a day per network and the re-check
+    times are lower bounds; it can add up to about 3.5 s to that scan's start.
+    Any round in which the target opens brings it back at once. Scores and
+    the self-test count opened/counting targets (`targets_last_raw`; the
+    self-test PASSes only with at least one counting target, all opened).
+  - *Nothing to verify:* when every built-in target is out, the method keeps
+    running and the app says "Doğrulanamıyor" instead of "Koruma açık": home
+    (`uh_in_t.unverified`, warn tone), the tray (warn icon through
+    `tray_icon_pick`, the same headline in the tooltip), the report line
+    "doğrulanamıyor: evet". No balloon is shown for this state, an "active"
+    told before it began is forgotten so the next verified active state is
+    announced again, and the first-run autostart offer waits for a check
+    that verified something (`uh_firstrun_offer`). The control check still
+    catches a dead line. Preview scenario `active-unverified`.
+- **Site kontrolü** (3.0.0 U3e on dev/v30, not released; V3-SPEC 5, decision
+  16.25): a pushed page (home's action slot / Ayrıntılar' "Site kontrolü" row,
+  Sitelerim's "Site ekle…", Ctrl+K, tray "Bir siteyi kontrol et…"). The field
+  is checked before anything is posted (`us_check_input`, then the
+  controller's own `probe_normalize_host` + `us_check_normalized`; empty / not
+  a name / too long show on the field's error line, nothing is sent). The
+  controller reports every outcome as a code: `site_begin` (new test:
+  `site_seq` + 1, `SR_CHECKING`, verdict and step cleared), `site_facts`
+  (verdict = diag_t + 1, search step pos / total), `site_result(code, …)` (the
+  `SR_*` code with the log's text line, which the window never parses),
+  `site_skipped` (cancelled before it began: `SR_CANCELLED` WITHOUT moving
+  `site_seq`, so a newer "Kontrol et" keeps its checking card); `usite_map`
+  turns code + verdict + step into the one card. Cancel: "İptal" on a busy
+  card, Esc and back post `CMD_SITE_CANCEL` and the card goes at once (a
+  second Esc then goes back). A test still queued with a cancel after it and
+  no newer test in between is skipped (`site_cancel_queued`; an `EV type=site
+  … out=cancelled` line, `g_last_site` - the report's last site test - not
+  updated). A running test is interrupted like any command interrupts it:
+  `site_test` puts back what ran before (`ENGINE_RESTORE` of the previous
+  preset or engine stopped, then `ui_snap_put` of the state with its codes),
+  or leaves an interrupted scan to be finished; the held test is then dropped
+  because `CMD_SITE_CANCEL` is in `site_retry_dropped_by` (`SR_CANCELLED`);
+  nothing is learned or recorded. After a "blocked" or certificate card the
+  field gets the focus with its text selected (once per result, only while
+  the window is in the foreground and the text was not edited since).
+- **Tray menu and tooltip** (3.0.0 U3e on dev/v30, not released; V3-SPEC 10,
+  decision 16.25): items from `tray_menu_items` (traypolicy.h, tray_test):
+  "Aç" (default, bold); in a timed pause a grayed "Saat ss:dd olunca devam
+  eder"; "Duraklat" + "1 saat duraklat" or "Devam et" exactly when home's
+  footer offers the toggle (nothing while nothing runs); "Bir siteyi kontrol
+  et…" (shows the window on Site kontrolü); "Çıkış". The 2.x header line,
+  "Yeniden tara" and "Güncellemeleri denetle" are gone (Ayrıntılar / Ayarlar
+  have them). Tooltip (`tray_tooltip`): "TurkishDPI · {home headline} ·
+  {network}", without a known network (or offline) "TurkishDPI · {headline}",
+  in a timed pause the deadline instead of the network; cut to the shell's 128
+  characters with "…", never half a surrogate pair. The safety rules of the
+  2.x menu are unchanged (letters inert, nothing preselected, no re-entry,
+  WM_TRAY only on our icon).
 - **Balloons** (`notify_state`): only when the kind of state last told to the
   user changes (error/partial/active/managed); restarts and re-checks are
   silent; the quiet partial re-entry leaves the last told kind unchanged (on a
@@ -950,6 +1150,13 @@ app.c: 1 = the user chose "Yine de çalıştır" on this network).
   fallback report). Still left 0 (unknown) by report_fill: provider, ipv6,
   dns_forged, lat_with_ms / lat_without_ms (only the self-test measures
   latency).
+  3.0.0 (dev/v30, not released): a "Sayaçlar" section with paket / https /
+  http / dns as `traffic_bucket` buckets (no payment counter). They are
+  "bilinmiyor" until the running engine's first STATS line arrived
+  (`counters_known = alive && ui.st_known`; `st_known` is set in
+  engine_proc.c's reader under `g_lock` together with the counters, only for
+  the current engine generation, and cleared at every engine start), so a
+  report never shows the zeros of an engine that has not reported yet.
 - **STANDBY** only happens when no preset opens any target but the targets
   open without the engine (the engine itself is the problem). If the test
   sites are simply unblocked, every preset scores full and one stays active.
@@ -1096,6 +1303,17 @@ app.c: 1 = the user chose "Yine de çalıştır" on this network).
   and no item is preselected, a window shown by the tray/second start focuses a
   tab button, never the control that had focus (`traypolicy.h` has the threat
   model: a forged `WM_TRAY` can show the window or menu, never act).
+  3.0.0 (dev/v30, not released) changes the window side: there are no tabs
+  (so no radio buttons and no arrow keys between them); pages are pushed and
+  popped (`nav_push` / `nav_back`); Esc goes back on a pushed page (on Site
+  kontrolü it first cancels a running test) and does nothing on home (the
+  window closes to the tray only with its close button); a window shown from
+  the tray / a second start focuses `page_safe(page)` - home's "Ayrıntılar",
+  a pushed page's back button, the site field, or the uninstall page's
+  "Vazgeç" - never the control that had focus. The theme follows Windows:
+  HKCU `...\Themes\Personalize\AppsUseLightTheme`, re-read on
+  `WM_SETTINGCHANGE` "ImmersiveColorSet"; high contrast wins; a missing value
+  (or Windows before 10) means dark.
 - **No bundled/embedded driver in the exe**: releases are zips with
   `TurkishDPI.exe` + WinDivert's signed `WinDivert.dll`/`WinDivert64.sys`
   (+ `WinDivert32.sys` on x86). The v1.0 single-file build that embedded and
@@ -1122,7 +1340,7 @@ follow; releases never use it, and the CI tag guard reads the unchanged
 `-fdata-sections` (GNU ld then stored ~0.9 MB of zeros in `.data`).
 
 Unit tests: the one list of tests lives in `.github/scripts/build-tests.sh`
-(31 tests in 2.2.0, 34 with motion_test, uihome_test and uidetails_test on the 3.0.0 work; `<exe>|<sources>|<flags>|<libs>` per line, `-Wall -Wextra
+(31 tests in 2.2.0, 36 on the 3.0.0 work: motion_test, uihome_test, uidetails_test, uisite_test and uisettings_test added; `<exe>|<sources>|<flags>|<libs>` per line, `-Wall -Wextra
 -Werror`, the same script for the native, cross (-static, x64/x86) and
 sanitizer builds; the Linux sanitizer job's `TEST_ONLY` in build.yml lists the
 tests without Windows headers - add a new pure test there too):
@@ -1306,6 +1524,23 @@ likewise first ran in CI only.
 - UI controls live in ONE list (`uictl.h`: ids, pages, rectangles, dispatch);
   add a control there, not by extending an id range (`tests/uictl_test.c`
   checks that every control is dispatched, ids are unique and nothing overlaps).
+  Ids are never renumbered or reused: a control that goes away leaves a
+  retired id (`ID_RETIRED_211` was the automatic-method switch, 215 / 216 / 218
+  the 2.x "Günlüğü aç" / "Gelişmiş ayarlar" / "GitHub" links; `uictl_retired`,
+  `uictl_known` is 0 for them) and new controls are appended (the U3d block
+  starts at 400). `do_click` is the one gate for every control action, however
+  it arrived (mouse, Enter / Space, BM_CLICK, UI Automation Invoke, a queued
+  `WM_UI_CLICK`): an unknown id, a control of another page, a hidden or a
+  disabled one runs nothing ("not on this page, hidden or disabled"), a
+  scrolled Ayrıntılar control out of view neither ("out of view"), nor "Kaldır"
+  before it is armed ("not armed yet"); a hidden button that got the focus
+  hands it to `page_safe`. Only shortcuts (`g_click_shortcut`, F5) pass. A new
+  "dangerous" control gets its own arming rule there, not only a disabled look.
+- `--ui-preview` evidence is the mock window, not the app: no controller, no
+  engine, no tray, `g_ui` filled by `preview_fill`. Its `--sim-keys` results
+  depend on the preview window keeping the foreground; several preview windows
+  at once make runs flaky - run sims one at a time on an idle desktop, and
+  never quote a preview run as a check of the real app.
 - Elevated test scripts keep their backups in a protected folder (admin-only
   DACL, created by the script, a link or foreign owner is refused), select the
   processes they stop by their exe PATH (Program Files copy or the run folder,
@@ -1688,6 +1923,41 @@ likewise first ran in CI only.
   reproducible) except CodeQL, which flagged two "offset used before range
   check" loops in `ev_str`; the bound is tested first since then. A local
   `tools/msvc_check.ps1` run (every source, all 31 tests under ASan) was clean.
+  (Since then the v3.0.0 UI has been started on `dev/v30`, see below.)
+- v3.0.0 (in progress on `dev/v30`, draft PR 8, NOT released; `version.h`
+  still says 2.1.0, no version bump). The new window of docs/design/V3-SPEC.md
+  in work packages, each written by one agent, reviewed by another and fixed
+  in review rounds before merging: U3a (design tokens, motion_test), A3
+  (controller hooks: timed pause `CMD_PAUSE_FOR`, user-site removal
+  `CMD_SITE_REMOVE`), U3b (home screen from codes, page navigation, home
+  motion; uihome.c), U3c (Ayrıntılar as one scrolling page; uidetails.c), U3d
+  (Ayarlar, Sitelerim with removal, the uninstall confirmation page, the
+  version row; uisettings.c, the `do_click` gate for every control, Sayaçlar in
+  the report) and U3e (Site kontrolü page with codes and cancel, tray menu with
+  "1 saat duraklat" and the new tooltip; uisite.c, traypolicy.h). Also merged:
+  docs/design/D1-SIFRELI-DNS.md (design only, nothing built). What each part
+  does is in Key behaviours above (Home codes, Ayrıntılar page, Removing a
+  user site, Ayarlar and the uninstall page, Site kontrolü, Tray menu and
+  tooltip, Timed pause, the 3.0.0 notes of Updates, Diagnostic report and
+  Accessibility and tray).
+  Verification: the unit tests (37 with L2's reach_test) build and pass with a local llvm-mingw
+  build on x64 and x86, and the MSVC + ASan check (`tools/msvc_check.ps1`)
+  ran on the packages; the pure UI parts (uihome, uidetails, uisettings,
+  uisite, traypolicy, uictl) are pinned by those tests; `--ui-preview` layout
+  reports, `--sim-keys` runs and screenshots of the scenarios were looked at
+  by the authors and reviewers; CI ran on earlier heads of the branch (the
+  result for the latest head is in PR 8, not repeated here).
+  NOT verified: nothing of 3.0.0 was run as the real app or elevated - no real
+  controller behind the pages, no real site check, removal or uninstall from
+  the new pages, no real tray menu / tooltip / timed pause, no real theme
+  switch, mouse wheel or DPI change on a real monitor, no screen reader
+  (Narrator / NVDA) on the new pages (only the preview's mirror texts and the
+  unit tests), Windows 7/8.1 not at all.
+  The controller-side bookkeeping in app.c (site codes, cancel paths,
+  `site_remove_command`) has no unit test; it was checked by review only.
+  Open: L2 (diagnosis -> decisions, a "Doğrulanamıyor" state) under
+  integration, D1 reduced to measurement (M1), H5, H2, C1; elevated
+  end-to-end tests of 2.2.0 and 3.0.0; the release decisions (owner).
 - Size and memory of the released v2.0.1 (measured 2026-11-14, idle): exe
   2.16 MB, x64 zip about 0.57 MB; app process 16 MB working set / 7 MB private,
   engine process 3 MB / 2 MB (README quotes these; do not quote older figures).

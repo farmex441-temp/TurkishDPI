@@ -321,7 +321,9 @@ foreach ($w in 'x64', 'x86') {
     }
     # the tray menu (U3e): its items for a running and a timed-pause state
     foreach ($t in @(@('active', @('Duraklat +id=1008', '1 saat duraklat +id=1015', 'id=1007 +default', 'id=1016')),
-                     @('paused-1h', @('olunca devam eder id=0 +grayed', 'Devam et +id=1008', 'resume item: Devam et')))) {
+                     @('paused-1h', @('olunca devam eder id=0 +grayed', 'Devam et +id=1008', 'resume item: Devam et')),
+                     # L2: nothing verifies the method - home's headline in the tooltip (ASCII pattern: this file has no BOM)
+                     @('active-unverified', @('^tooltip: TurkishDPI . Do.rulanam.yor . ', 'Duraklat +id=1008')))) {
         $out = Join-Path $shotDir "tray-$($t[0]).txt"
         $code = Invoke-Timed $exe "--ui-preview $($t[0]) --sim-tray `"$out`"" 60 $null
         if ($code -ne 0 -or -not (Test-Path $out)) { Fail "${w}: --sim-tray $($t[0]) exit code $code"; continue }
