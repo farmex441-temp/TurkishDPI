@@ -14,7 +14,7 @@
 set -uo pipefail
 
 SECS="${1:-60}"
-# bounded so a manual run cannot exceed the job's timeout (7 targets, shares add up to 5.25x)
+# bounded so a manual run cannot exceed the job's timeout (8 targets, shares add up to 5.85x)
 case "$SECS" in ''|*[!0-9]*) SECS=60 ;; esac
 [ "$SECS" -ge 10 ] || SECS=10
 [ "$SECS" -le 180 ] || SECS=180
