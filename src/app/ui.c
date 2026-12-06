@@ -507,7 +507,6 @@ static LRESULT CALLBACK a11y_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
  * PEND_MAX_MS.
  */
 #define WM_UI_CLICK (WM_APP + 40)   /* a switch / tab click, run after its own message (wndproc) */
-#define WM_UI_FOCUSFIX (WM_APP + 41)   /* a content control out of view got the focus: hand it on */
 #define PEND_MS 10000
 #define PEND_MAX_MS 300000
 #define TIMER_PEND 3
@@ -1311,10 +1310,16 @@ _Static_assert(A_D_LEARNED - A_D_NET == UD_ROW_LEARNED && A_D_METHOD - A_D_NET =
 static ud_layout_t g_dl;              /* the content's geometry (apply_view: details_measure) */
 static int g_scroll;                  /* the content y at the viewport's top */
 static int g_wheel_acc;               /* ud_wheel's remainder (1/120 px) */
-/* A Tab / Shift+Tab the dialog manager is handling (g_tab_on, at tick
- * g_tab_at): only focus moved by it scrolls the content (details_reveal) */
-static DWORD g_tab_at;
-static int g_tab_on;
+/* How a content control got the focus (btn_proc_inner WM_SETFOCUS). Both are
+ * counters raised and lowered around one synchronous call, so they cannot go
+ * stale: g_focus_by_mouse around a mouse button-down handed to the button,
+ * g_focus_noscroll around the app's own SetFocus calls that must leave the
+ * offset alone (the activation's restore, details_focus_fix's hand-on).
+ * Focus from anything else (Tab, a screen reader's SetFocus, BM_CLICK)
+ * scrolls the control into view. (BM_CLICK reveals in its own handler first;
+ * the button-down it makes then counts as the mouse, harmlessly.) */
+static int g_focus_by_mouse;
+static int g_focus_noscroll;
 static int g_dt_mode_w;               /* the method control's width (0: not laid out yet) */
 static int g_dt_auto = 1;             /* g_auto as this layout pass read it (view_make): the method
                                          control's label, its width and the method tooltip agree */
@@ -2597,19 +2602,30 @@ static void tips_place(void) {
     tip_set(TIP_DNS, x, NULL);
 }
 
-/* The focus never stays on a content control that is not fully in view
- * (after a wheel step, a page key, the content shrinking, an activation that
- * gave an old focus back): it goes to the first control fully in view when the
- * old one went out at the top, to the last one when it went out at the
- * bottom, else to "Site kontrolü" (top) or back (bottom). The offset is not
- * touched: what the user scrolled to stays. */
-static void details_focus_fix(void) {
+/* The focus does not stay on a content control that a scroll left not fully
+ * in view (a wheel step, a page key, the content shrinking or growing) or that
+ * an activation gave back out of view: it goes to the first control fully in
+ * view when the old one went out at the top, to the last one when it went out
+ * at the bottom, else to "Site kontrolü" (top) or back (bottom). The offset is
+ * not touched: what the user scrolled to stays.
+ * Without force it acts only when the offset or the content's geometry changed
+ * since its last call: a view refresh that moves nothing leaves alone a partly
+ * visible control the mouse gave the focus to. It never moves the focus from a
+ * control that is being pressed (mouse capture or pushed): that would cancel
+ * the click. */
+static void details_focus_fix(int force) {
+    static ud_layout_t last_dl;
+    static int last_scroll = -1;
     HWND fh = GetFocus();
     ctl_t *c, *to = NULL;
-    int above;
+    int above, moved = last_scroll != g_scroll || memcmp(&last_dl, &g_dl, sizeof(g_dl)) != 0;
+    last_scroll = g_scroll;
+    last_dl = g_dl;
+    if (!moved && !force) return;
     if (!g_wnd || g_page != PG_DETAILS || !fh || GetParent(fh) != g_wnd) return;
     c = ctl(GetDlgCtrlID(fh));
     if (!c || c->hwnd != fh || !ctl_scrolls(c) || (c->clip_known && c->clip_full)) return;
+    if (GetCapture() == fh || (SendMessageW(fh, BM_GETSTATE, 0, 0) & BST_PUSHED)) return;
     above = vy(c->cy) < UD_VIEW_TOP;
     for (int i = 0; i < NCTL; i++) {
         ctl_t *k = &g_ctl[i];
@@ -2618,7 +2634,11 @@ static void details_focus_fix(void) {
         if (above) break;              /* the first one; otherwise the last */
     }
     if (!to) to = ctl(above ? ID_SITE_ROW : ID_BACK);
-    if (to && to->hwnd && ctl_up(to->hwnd)) SetFocus(to->hwnd);
+    if (to && to->hwnd && ctl_up(to->hwnd)) {
+        g_focus_noscroll++;            /* not even the 4 px of its focus ring */
+        SetFocus(to->hwnd);
+        g_focus_noscroll--;
+    }
 }
 
 /* A mirror's rectangle inside the viewport: a row scrolled out of view keeps
@@ -2648,7 +2668,7 @@ static void details_place(void) {
         MoveWindow(g_a11y[i], r.left, r.top, r.right - r.left, r.bottom - r.top, FALSE);
     }
     tips_place();
-    details_focus_fix();
+    details_focus_fix(0);
 }
 
 /* the content scrolled to off (clamped): at once, no animation (nothing to
@@ -4188,10 +4208,30 @@ static LRESULT btn_proc_inner(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
          * below: a key held down in another program when our window
          * appeared must not activate a control */
         if (m && m->message == WM_KEYDOWN && m->wParam == VK_RETURN && (m->lParam & 0x40000000)) code |= DLGC_WANTMESSAGE;
-        /* the dialog manager asks before it moves the focus with Tab: the
-         * control that gets it may scroll into view (WM_SETFOCUS) */
-        if (m && m->message == WM_KEYDOWN && m->wParam == VK_TAB) { g_tab_at = GetTickCount(); g_tab_on = 1; }
         return code;
+    }
+    case WM_LBUTTONDOWN:
+    case WM_LBUTTONDBLCLK: {
+        /* the focus this press gives (WM_SETFOCUS, sent from inside the
+         * call) comes from the mouse: the button must not move away from
+         * the pointer before the button-up */
+        LRESULT r;
+        g_focus_by_mouse++;
+        r = CallWindowProcW(g_btn_proc, h, msg, wp, lp);
+        g_focus_by_mouse--;
+        return r;
+    }
+    case BM_CLICK: {
+        /* Invoke (UI Automation) / BM_CLICK on a content control scrolled out
+         * of view: into view first, then it runs. Its own button-down then
+         * counts as the mouse, which is harmless: it is in view by then. If
+         * no reveal is possible (another page, crossfade, not laid out),
+         * do_click's guard refuses it. */
+        ctl_t *c = ctl(id);
+        if (c && c->hwnd == h && g_page == PG_DETAILS && ctl_scrolls(c) && !g_xf.on &&
+            c->clip_known && !c->clip_full)
+            details_reveal(c);
+        break;
     }
     case WM_KEYDOWN:
         /* auto-repeat of Enter / Space never activates a button (Space only
@@ -4205,21 +4245,21 @@ static LRESULT btn_proc_inner(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         if (nav_key(msg, wp)) return 0;
         break;
     case WM_SETFOCUS: {
-        /* Only focus moved by Tab / Shift+Tab scrolls the content: never a
-         * click (the button would move away from the pointer before the
-         * click ends) nor the focus given back on activation (details_focus_fix
-         * hands that on when it is out of view) */
+        /* A content control that gets the focus by anything but the mouse
+         * (Tab / Shift+Tab, a screen reader's SetFocus, BM_CLICK) scrolls
+         * fully into view. Focus from a mouse press never scrolls (the
+         * button would move away from the pointer before the button-up),
+         * and neither does the focus WM_ACTIVATE gives back (details_focus_fix
+         * hands that on if it is not fully in view) nor the focus
+         * details_focus_fix hands on (g_focus_noscroll). details_focus_fix also
+         * runs after every change of the offset or the content geometry and
+         * hands on a focused control that is no longer fully in view -
+         * except while it holds the mouse capture or is pushed, and never
+         * on a refresh that moved nothing. */
         ctl_t *c = ctl(id);
-        int by_tab = g_tab_on && GetTickCount() - g_tab_at < 500;
-        g_tab_on = 0;
-        if (by_tab && c && c->hwnd == h && g_page == PG_DETAILS && ctl_scrolls(c))
-            details_reveal(c);         /* fully into view */
-        else if (c && c->hwnd == h && g_page == PG_DETAILS && ctl_scrolls(c) && c->clip_known &&
-                 IsRectEmpty(&c->clip) && g_wnd)
-            /* wholly out of view (BM_CLICK, a screen reader setting the
-             * focus): handed on once this message is over. A partly visible
-             * one keeps it - a mouse click on it must not lose its button-up. */
-            PostMessageW(g_wnd, WM_UI_FOCUSFIX, 0, 0);
+        if (!g_focus_by_mouse && !g_focus_noscroll && c && c->hwnd == h && g_page == PG_DETAILS &&
+            ctl_scrolls(c) && !g_xf.on)
+            details_reveal(c);         /* fully into view; nothing when it already is */
         ring_invalidate(h);
         break;
     }
@@ -4578,9 +4618,12 @@ static void notice_action(int slot) {
 static void do_click(int id) {
     {
         /* A control of Ayrıntılar' scrolling content runs only while some of
-         * it is in view: its window region already stops the mouse; this
-         * stops Space, Enter, BM_CLICK (UI Automation's Invoke) and any other
-         * way in. Shortcuts (F5) are not the control and are not stopped. */
+         * it is in view. Normally that already holds: its window region stops
+         * the mouse, focus from the keyboard or a screen reader and BM_CLICK
+         * (UI Automation's Invoke) scroll it into view first (btn_proc_inner).
+         * This is the last line, for when no reveal was possible (the page
+         * is not shown, the crossfade runs, the control is not laid out).
+         * Shortcuts (F5) are not the control and are not stopped. */
         const ctl_t *k = uictl_known(id) ? ctl(id) : NULL;
         if (k && ctl_scrolls(k) && !g_click_shortcut &&
             (g_page != PG_DETAILS || !k->clip_known || IsRectEmpty(&k->clip))) {
@@ -5211,9 +5254,10 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         } else if (!g_preview_shot) {
             HWND f = g_last_focus && IsWindowVisible(g_last_focus) && IsWindowEnabled(g_last_focus)
                          ? g_last_focus : page_safe(g_page);
-            g_tab_on = 0;                /* a restored focus never scrolls the content */
+            g_focus_noscroll++;           /* a restored focus never scrolls the content */
             SetFocus(f);
-            details_focus_fix();         /* ... and does not stay on a control out of view */
+            g_focus_noscroll--;
+            details_focus_fix(1);        /* ... and does not stay on a control not fully in view */
         }
         return 0;
     }
@@ -5251,15 +5295,6 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         } else if (id >= 1000) {
             command(id);
         }
-        return 0;
-    }
-    case WM_UI_FOCUSFIX: {
-        /* posted by a content control that got the focus while wholly out
-         * of view (btn_proc_inner); this thread's own message, it only moves
-         * the focus to a control in view */
-        HWND fh = GetFocus();
-        const ctl_t *c = fh ? ctl(GetDlgCtrlID(fh)) : NULL;
-        if (c && c->hwnd == fh && ctl_scrolls(c) && c->clip_known && IsRectEmpty(&c->clip)) details_focus_fix();
         return 0;
     }
     case WM_UI_CLICK: {
@@ -6367,8 +6402,12 @@ static void sim_focus_line(FILE *f, const char *key) {
  * (home, Ayrıntılar, Ayarlar, Site kontrolü; no key: show_page); PGUP PGDN
  * HOME END, WHEELUP WHEELDN (a notch) WHEELHR (a quarter notch down);
  * DEACT / ACT (the window loses / regains activation); CLICK<id> (BM_CLICK to
- * that control, as UI Automation's Invoke). After a key that ran do_click a
- * line "click: ran id=N" or "click: BLOCKED id=N (out of view)" follows. */
+ * that control, as UI Automation's Invoke: a content control out of view
+ * scrolls into view first, then runs); FOCUS<id> (SetFocus without the mouse,
+ * as UI Automation's SetFocus: scrolls it into view); MOUSE<id> (a mouse click
+ * on its visible part, with a view refresh while the button is down: it keeps
+ * the focus, does not scroll, and runs). After a key that ran do_click a line
+ * "click: ran id=N" or "click: BLOCKED id=N (out of view)" follows. */
 static int preview_sim_keys(const char *keys, const char *out) {
     FILE *f = fopen(out, "wb");
     char list[1000], *k, *next;
@@ -6410,6 +6449,42 @@ static int preview_sim_keys(const char *keys, const char *out) {
             ctl_t *cc = uictl_known(cid) ? ctl(cid) : NULL;
             if (cc && cc->hwnd) SendMessageW(cc->hwnd, BM_CLICK, 0, 0);
             pump_dlg();
+            sim_focus_line(f, k);
+            if (g_clicks_run != r0) fprintf(f, "       click: ran id=%d\n", g_click_last);
+            if (g_clicks_blocked != b0) fprintf(f, "       click: BLOCKED id=%d (out of view)\n", g_click_last);
+            continue;
+        }
+        if (!strncmp(k, "FOCUS", 5) && k[5] >= '0' && k[5] <= '9') {
+            /* SetFocus on control id N without the mouse (what UI
+             * Automation's SetFocus does for a screen reader) */
+            int cid = atoi(k + 5);
+            ctl_t *cc = uictl_known(cid) ? ctl(cid) : NULL;
+            if (cc && cc->hwnd) SetFocus(cc->hwnd);
+            pump_dlg();
+            sim_focus_line(f, k);
+            continue;
+        }
+        if (!strncmp(k, "MOUSE", 5) && k[5] >= '0' && k[5] <= '9') {
+            /* a mouse click in the middle of the visible part of control id N;
+             * while the button is down the view is refreshed (details_place,
+             * which moves nothing) and the focus rule is forced: neither may
+             * take the focus away and cancel the click */
+            int cid = atoi(k + 5);
+            unsigned r0 = g_clicks_run, b0 = g_clicks_blocked;
+            ctl_t *cc = uictl_known(cid) ? ctl(cid) : NULL;
+            if (cc && cc->hwnd && (!ctl_scrolls(cc) || (cc->clip_known && !IsRectEmpty(&cc->clip)))) {
+                RECT cr;
+                LPARAM at;
+                if (ctl_scrolls(cc) && !cc->clip_full) cr = cc->clip;
+                else GetClientRect(cc->hwnd, &cr);
+                at = MAKELPARAM((cr.left + cr.right) / 2, (cr.top + cr.bottom) / 2);
+                SendMessageW(cc->hwnd, WM_LBUTTONDOWN, MK_LBUTTON, at);
+                if (g_page == PG_DETAILS) { details_place(); details_focus_fix(1); }
+                SendMessageW(cc->hwnd, WM_LBUTTONUP, 0, at);
+                pump_dlg();
+            } else {
+                fprintf(f, "%-6s nothing visible to click\n", k);
+            }
             sim_focus_line(f, k);
             if (g_clicks_run != r0) fprintf(f, "       click: ran id=%d\n", g_click_last);
             if (g_clicks_blocked != b0) fprintf(f, "       click: BLOCKED id=%d (out of view)\n", g_click_last);
