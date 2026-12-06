@@ -40,6 +40,13 @@ static int mono(void *ctx, const wchar_t *s, int len) {
     return len * 8;
 }
 
+/* mono, counting the measurements */
+static int g_calls;
+static int counting(void *ctx, const wchar_t *s, int len) {
+    g_calls++;
+    return mono(ctx, s, len);
+}
+
 static void test_layout(void) {
     ud_in_t in;
     ud_layout_t l;
@@ -227,6 +234,31 @@ static void test_fit(void) {
     /* tiny buffer */
     CHECK(ud_fit_middle(L"abcdef", 1000, mono, NULL, b, 4) == 1, "truncated buffer counts as shortened");
     CHECK(wcslen(b) <= 3, "bounded");
+    /* the search keeps the longest shortened form that fits (compared with
+     * every form from the longest down), with few measurements, also around
+     * a surrogate pair */
+    {
+        static const wchar_t *names[] = {
+            L"a-very-long-subdomain.example-company.com", L"cok-uzun-bir-alt-alan-adi-ornek-site.com.tr",
+            L"emoji-\xD83D\xDE00-in-the-middle-of-a-long-host.example.org", L"abcdefgh",
+        };
+        for (int i = 0; i < 4; i++) {
+            for (int w = 24; w <= 400; w += 8) {
+                wchar_t lin[128], c[128];
+                int len = (int)wcslen(names[i]), want = 3;
+                g_calls = 0;
+                ud_fit_middle(names[i], w, counting, NULL, b, 128);
+                CHECK(g_calls <= 12, "%d measurements for %s at %d", g_calls, esc(names[i]), w);
+                if (len * 8 <= w) { CHECK_W(b, names[i], "fits whole"); continue; }
+                for (int max = len - 1; max >= 3; max--) {
+                    uh_middle_ellipsis(names[i], max, c, 128);
+                    if ((int)wcslen(c) * 8 <= w) { want = max; break; }
+                }
+                uh_middle_ellipsis(names[i], want, lin, 128);
+                CHECK_W(b, lin, "same as the linear search");
+            }
+        }
+    }
 }
 
 int main(void) {

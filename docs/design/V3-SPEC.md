@@ -217,7 +217,9 @@ texts (each before its action), "Ağ: {name}." ("bilinmiyor" when unknown),
 sitelerine TCP ve TLS kurulumunun ortalaması.", "DNS: {name}, {ms} ms. Adres {ip},
 port {p}. {mode}", "Öğrenilen: …", "Test siteleri", "Yeniden tara", then one
 mirror per site ("discord.com: 148 ms", "…: engelli", "…: denenmedi"). Mirrors
-move with the content (they keep their position relative to it).
+move with the content; a row scrolled out of view keeps its mirror (it is still
+read) as a 1 px band at the viewport edge it left by, so a reader's highlight
+never lands on the app bar or the footer.
 
 ## 4. Ayarlar (pushed page) and Sitelerim
 
@@ -373,15 +375,27 @@ window closes to the tray with the caption's close button, as today).
 
 Scrolling on Ayrıntılar (section 3), while a content control (notice action, method
 control, "Yeniden tara") has the focus: **Page Up / Page Down** move the content by
-the viewport less 32 px (337 px), **Home / End** to the top / bottom. When the key
-takes the focused control (partly) out of view, the focus moves to the first
-control fully in view (scrolling down) or the last one (scrolling up), else to
-"Site kontrolü" (down) or back (up); the focus never stays on something hidden.
-With the focus on back, "Site kontrolü" or "Günlüğü aç" these keys do nothing (the
-mouse wheel still scrolls). `--ui-preview ... --sim-keys` accepts PGUP, PGDN, HOME,
-END and the wheel steps WHEELUP, WHEELDN (one notch) and WHEELHR (a quarter notch
-down) and prints `scroll=offset/max` with in-view / PARTLY / OUT-OF-VIEW for the
-focused control on Ayrıntılar.
+the viewport less 32 px (337 px), **Home / End** to the top / bottom. With the
+focus on back, "Site kontrolü" or "Günlüğü aç" these keys do nothing (the mouse
+wheel still scrolls). Wheel and page keys are ignored while the page crossfade runs.
+
+Focus rule: only focus moved by Tab / Shift+Tab scrolls the content (into view);
+a mouse click and the focus given back when the window is activated never scroll.
+Whenever the offset changes (wheel, page key, the content shrinking) or the focus
+is given back on activation, a focused content control that is not fully in view
+hands the focus on: to the first control fully in view if it left at the top, the
+last one if it left at the bottom, else to "Site kontrolü" (top) or back
+(bottom). A content control that gets the focus while wholly out of view (UI
+Automation, BM_CLICK) hands it on the same way. A content control whose visible
+part is empty never runs its action, whatever activates it (Space, Enter,
+BM_CLICK / Invoke); F5 is a shortcut, not the control, and still rescans.
+
+`--ui-preview ... --sim-keys` accepts PGUP, PGDN, HOME, END, the wheel steps
+WHEELUP, WHEELDN (one notch) and WHEELHR (a quarter notch down), DEACT / ACT (the
+window loses / regains activation) and CLICK<id> (BM_CLICK to a control); it prints
+`scroll=offset/max` with in-view / PARTLY / OUT-OF-VIEW for the focused control on
+Ayrıntılar, and "click: ran id=N" or "click: BLOCKED id=N (out of view)" after a
+key that reached a control's action.
 
 ## 8. Motion
 
@@ -821,7 +835,10 @@ defaults.
     Öğrenilen), a divider, "Test siteleri" with "Yeniden tara", every site row.
     "… ve {k} site daha" and "Test siteleri ({n})" are gone, and so are the "Mod"
     row (the method control in the Yöntem row says "Otomatik" / "Elle") and the
-    counters line (decision 16.11; the diagnostic report in Ayarlar has them).
+    counters line (decision 16.11). Note (U3c review): the diagnostic report
+    does not carry the engine counters yet (report.c has no field for them);
+    only `--selftest` writes them to the log. Adding them to the report is an
+    open item for a later package.
     Ağ shows the network's name as Windows names the interface (`g_ui.network`,
     e.g. "Wi-Fi"), two lines then a middle ellipsis, "—" when unknown; no new state
     field. Hız gets a word (iyi < 250 ms, orta 250-600, yavaş > 600); DNS shows the

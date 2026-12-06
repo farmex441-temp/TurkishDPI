@@ -69,8 +69,10 @@ the scenarios `details-many` (8 test sites, blocked / unknown / a long name),
 `details-notices-many` (six notices + 8 sites), `details-long-net` (a 61-character
 network name), `details-unknown` (nothing known: every value "—") and the
 `--sim-keys` keys `PGUP`, `PGDN`, `HOME`, `END`, `WHEELUP`, `WHEELDN`, `WHEELHR`
-(a quarter notch); on Ayrıntılar each focus line ends with `scroll=a/b` and
-in-view / PARTLY / OUT-OF-VIEW; more
+(a quarter notch), `DEACT` / `ACT` (activation lost / regained), `CLICK<id>`
+(BM_CLICK, as UI Automation's Invoke); on Ayrıntılar each focus line ends with
+`scroll=a/b` and in-view / PARTLY / OUT-OF-VIEW, and a key that reached
+`do_click` adds "click: ran id=N" or "click: BLOCKED id=N (out of view)"; more
 developer options - `--workarea`, `--hc`, `--churn`, `--pv-*`, `--sim-*` -
 are documented above the preview code in ui.c; they open windows, so do not run
 them while the owner is using the machine).
@@ -225,8 +227,14 @@ src/app/            the app (controller, UI, probes, learning)
                     `SetWindowRgn` of their visible part (empty = no clicks;
                     draw_item clips the same for PrintWindow), the static
                     layer paints the content clipped to the viewport and the
-                    offset is part of the cache key; wheel, Tab reveal,
-                    PgUp/PgDn/Home/End (`details_key` hands the focus on), a
+                    offset is part of the cache key; wheel, Tab reveal (only
+                    focus moved by Tab scrolls: `g_tab_on` from WM_GETDLGCODE),
+                    PgUp/PgDn/Home/End; every offset change ends in
+                    `details_place` -> `details_focus_fix` (the focus never
+                    stays on a content control not fully in view; also after
+                    activation), and `do_click` refuses a content control
+                    with an empty visible part (Space/Enter/BM_CLICK; F5 is
+                    exempt); wheel and page keys wait for the crossfade; a
                     4 px position indicator only on overflow; offset reset on
                     entering, clamped when the content shrinks; two tooltips
                     (method reason, DNS address/mode); the live
@@ -732,8 +740,9 @@ app.c: 1 = the user chose "Yine de çalıştır" on this network).
   "Otomatik"/"Elle" menu control (the Mod row is gone), Hız "{ms} ms · iyi|orta|
   yavaş" (< 250, 250-600, > 600), DNS "{name} · {ms} ms" (`dns_server_t.name`
   in presets.h; address and mode only in tooltip and mirror), no counters line
-  (decision 16.11). U3b carry-overs done here: `notice_action` checks the laid-out
-  action (`g_laid_action`), the token `size.window.height-compact` is gone.
+  (decision 16.11). U3b carry-overs done here: `notice_action` runs only when a fresh
+  `home_map` of a live `snapshot()` still has the laid-out notice with the
+  laid-out action (`g_laid_notice`/`g_laid_action`; otherwise it refreshes), the token `size.window.height-compact` is gone.
   Verified only through `--ui-preview` (layout report 0 findings for 61 scenarios
   x dark/light x 1/1.25/1.5/2 x home/details/details scrolled to the end; cached
   = uncached shots incl. scrolled, `--from`/`--race`; `--sim-keys` for the Tab

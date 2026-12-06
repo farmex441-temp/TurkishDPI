@@ -435,7 +435,7 @@ int uh_wrap(const wchar_t *s, int maxw, uh_measure_fn m, void *ctx, int *brk, in
     int best_ok = -1, best_ok_cost = 0, best_multi = -1, best_multi_cost = 0;
     if (len == 0 || m(ctx, s, len) <= maxw || maxbrk < 1) return 1;
     for (int i = 0; i < len && ns < 64; i++)
-        if (s[i] == L' ' && i > 0 && i < len - 1 && s[i - 1] != L' ') sp[ns++] = i;
+        if (i > 0 && i < len - 1 && s[i] == L' ' && s[i - 1] != L' ') sp[ns++] = i;
     if (ns == 0) return 1;                          /* one long word: it overflows */
     /* two lines: the fitting split whose halves are closest in width; the
      * last line keeps at least two words when such a split fits */

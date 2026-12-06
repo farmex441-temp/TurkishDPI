@@ -236,16 +236,40 @@ static int two_fit(const wchar_t *s, int maxw, uh_measure_fn m, void *ctx, int *
     return m(ctx, s, b[0]) <= maxw && m(ctx, s + b[0] + 1, len - b[0] - 1) <= maxw;
 }
 
+/* The longest shortened form of s (uh_middle_ellipsis, 3 .. len - 1
+ * characters) that passes fits(); a binary search - a longer form is never
+ * narrower - so a long name costs about log2(len) measurements, not len.
+ * Leaves that form in out; returns 0 when not even 3 characters fit (out then
+ * holds the 3-character form). */
+typedef int (*ud_fits_fn)(const wchar_t *s, int maxw, uh_measure_fn m, void *ctx, int *lines, int *brk);
+
+static int fits_one(const wchar_t *s, int maxw, uh_measure_fn m, void *ctx, int *lines, int *brk) {
+    *lines = 1;
+    *brk = 0;
+    return one_fits(s, maxw, m, ctx);
+}
+
+static int middle_search(const wchar_t *s, int len, int maxw, uh_measure_fn m, void *ctx, ud_fits_fn fits,
+                         wchar_t *out, int n, int *lines, int *brk) {
+    int lo = 3, hi = len - 1, best = 0;
+    while (lo <= hi) {
+        int mid = lo + (hi - lo) / 2;
+        uh_middle_ellipsis(s, mid, out, n);
+        if (fits(out, maxw, m, ctx, lines, brk)) { best = mid; lo = mid + 1; }
+        else hi = mid - 1;
+    }
+    uh_middle_ellipsis(s, best ? best : 3, out, n);
+    fits(out, maxw, m, ctx, lines, brk);   /* the lines and break of the form kept */
+    return best != 0;
+}
+
 int ud_fit_middle(const wchar_t *s, int maxw, uh_measure_fn m, void *ctx, wchar_t *out, int n) {
-    int len = dlen(s);
+    int len = dlen(s), lines, brk;
     if (n <= 0) return 0;
     copy_w(s, out, n);
     if (dlen(out) == len && one_fits(out, maxw, m, ctx)) return 0;
-    for (int max = len - 1; max >= 3; max--) {
-        uh_middle_ellipsis(s, max, out, n);
-        if (one_fits(out, maxw, m, ctx)) return 1;
-    }
-    uh_middle_ellipsis(s, 3, out, n);   /* not even that fits: the shortest form (it overflows) */
+    /* not even 3 characters fit: the shortest form (it overflows) */
+    middle_search(s, len, maxw, m, ctx, fits_one, out, n, &lines, &brk);
     return 1;
 }
 
@@ -260,11 +284,6 @@ int ud_fit_two(const wchar_t *s, int maxw, uh_measure_fn m, void *ctx, int middl
         two_fit(out, maxw, m, ctx, &lines, brk);
         return lines;
     }
-    for (int max = len - 1; max >= 3; max--) {
-        uh_middle_ellipsis(s, max, out, n);
-        if (two_fit(out, maxw, m, ctx, &lines, brk)) return lines;
-    }
-    uh_middle_ellipsis(s, 3, out, n);
-    two_fit(out, maxw, m, ctx, &lines, brk);
+    middle_search(s, len, maxw, m, ctx, two_fit, out, n, &lines, brk);
     return lines;
 }

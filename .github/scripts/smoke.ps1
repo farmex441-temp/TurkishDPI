@@ -204,6 +204,29 @@ foreach ($w in 'x64', 'x86') {
         if ((Get-FileHash $t).Hash -ne (Get-FileHash $un).Hash) { Fail "${w}: $name differs without visual styles" }
         else { Write-Host "ok  $w ${name}: same picture with and without visual styles" }
     }
+
+    # Ayrintilar' scrolling content: after a wheel step, a page key or a new
+    # activation the focus is never on a content control that is not fully in
+    # view, and a control out of view never runs its action (V3-SPEC section 7)
+    foreach ($k in @(@('details-notices-many', 'TAB,TAB,STAB,WHEELDN,WHEELHR,WHEELHR,ENTER', ''),
+                     @('details-notices-many', 'TAB,PGDN,PGDN,PGUP,PGUP,END,HOME', ''),
+                     @('details-notices-many', 'TAB,DEACT,WHEELDN,WHEELDN,WHEELDN,ACT,ENTER', ''),
+                     @('details-notices-many', 'CLICK223', ' --scroll end'))) {
+        $out = Join-Path $shotDir ("keys-" + ($k[1] -replace '[^A-Z0-9]', '') + ".txt")
+        $code = Invoke-Timed $exe "--ui-preview $($k[0]) --page details$($k[2]) --sim-keys $($k[1]) `"$out`"" 60 $null
+        if ($code -ne 0 -or -not (Test-Path $out)) { Fail "${w}: --sim-keys $($k[1]) exit code $code"; continue }
+        $lines = Get-Content $out
+        $prev = ''
+        $bad = 0
+        foreach ($l in $lines) {
+            if ($l -match '^(WHEEL|PGUP|PGDN|HOME|END|ACT|DEACT|CLICK)\S*\s' -and $l -match 'PARTLY|OUT-OF-VIEW') { $bad++ }
+            if ($l -match 'click: ran' -and $prev -match 'PARTLY|OUT-OF-VIEW') { $bad++ }
+            $prev = $l
+        }
+        if ($k[1] -like 'CLICK*' -and -not ($lines -match 'click: BLOCKED')) { $bad++ }
+        if ($bad) { Fail "${w}: --sim-keys $($k[1]): focus out of view or an action ran out of view"; $lines | Write-Host }
+        else { Write-Host "ok  $w sim-keys $($k[1])" }
+    }
     Write-Host '::endgroup::'
 }
 

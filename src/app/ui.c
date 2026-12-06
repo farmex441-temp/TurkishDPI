@@ -507,6 +507,7 @@ static LRESULT CALLBACK a11y_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
  * PEND_MAX_MS.
  */
 #define WM_UI_CLICK (WM_APP + 40)   /* a switch / tab click, run after its own message (wndproc) */
+#define WM_UI_FOCUSFIX (WM_APP + 41)   /* a content control out of view got the focus: hand it on */
 #define PEND_MS 10000
 #define PEND_MAX_MS 300000
 #define TIMER_PEND 3
@@ -1310,8 +1311,16 @@ _Static_assert(A_D_LEARNED - A_D_NET == UD_ROW_LEARNED && A_D_METHOD - A_D_NET =
 static ud_layout_t g_dl;              /* the content's geometry (apply_view: details_measure) */
 static int g_scroll;                  /* the content y at the viewport's top */
 static int g_wheel_acc;               /* ud_wheel's remainder (1/120 px) */
-static int g_focus_by_mouse;          /* a button takes the focus from a click: it is not scrolled to */
+/* A Tab / Shift+Tab the dialog manager is handling (g_tab_on, at tick
+ * g_tab_at): only focus moved by it scrolls the content (details_reveal) */
+static DWORD g_tab_at;
+static int g_tab_on;
 static int g_dt_mode_w;               /* the method control's width (0: not laid out yet) */
+static int g_dt_auto = 1;             /* g_auto as this layout pass read it (view_make): the method
+                                         control's label, its width and the method tooltip agree */
+static int g_click_shortcut;          /* do_click from a shortcut (F5), not from the control itself */
+static unsigned g_clicks_run, g_clicks_blocked;   /* do_click (sim-keys reports them) */
+static int g_click_last;
 #define DTL_EDGE 384                   /* the right edge of the method control and "Yeniden tara" */
 #define DTL_VALUE_X 136                /* the info rows' values */
 #define DTL_VALUE_W 240
@@ -1548,8 +1557,9 @@ static void dns_detail(const ui_state_t *st, wchar_t *out, int n) {
 static void method_detail(const ui_state_t *st, wchar_t *out, int n) {
     out[0] = 0;
     if (st->preset < 0 || st->preset >= PRESET_COUNT) return;
-    if (st->reason[0]) _snwprintf(out, n - 1, L"%ls: %ls", g_auto ? L"Otomatik seçildi" : L"Elle seçildi", st->reason);
-    else if (!g_auto) _snwprintf(out, n - 1, L"%ls", L"Elle seçildi");
+    if (st->reason[0])
+        _snwprintf(out, n - 1, L"%ls: %ls", g_dt_auto ? L"Otomatik seçildi" : L"Elle seçildi", st->reason);
+    else if (!g_dt_auto) _snwprintf(out, n - 1, L"%ls", L"Elle seçildi");
     out[n - 1] = 0;
 }
 
@@ -2534,7 +2544,7 @@ static void details_measure(const ui_state_t *st, int nnotice) {
     dt_text_t t;
     ud_in_t in;
     HDC dc;
-    g_dt_mode_w = 8 + text_w(f_body, ud_mode_label(g_auto != 0)) + 4 + TOK_SIZE_ICON_SM + 8;
+    g_dt_mode_w = 8 + text_w(f_body, ud_mode_label(g_dt_auto)) + 4 + TOK_SIZE_ICON_SM + 8;
     memset(&in, 0, sizeof(in));
     dc = g_wnd ? GetDC(g_wnd) : NULL;
     if (dc) {
@@ -2587,7 +2597,43 @@ static void tips_place(void) {
     tip_set(TIP_DNS, x, NULL);
 }
 
-/* every content control and mirror at the current offset */
+/* The focus never stays on a content control that is not fully in view
+ * (after a wheel step, a page key, the content shrinking, an activation that
+ * gave an old focus back): it goes to the first control fully in view when the
+ * old one went out at the top, to the last one when it went out at the
+ * bottom, else to "Site kontrolü" (top) or back (bottom). The offset is not
+ * touched: what the user scrolled to stays. */
+static void details_focus_fix(void) {
+    HWND fh = GetFocus();
+    ctl_t *c, *to = NULL;
+    int above;
+    if (!g_wnd || g_page != PG_DETAILS || !fh || GetParent(fh) != g_wnd) return;
+    c = ctl(GetDlgCtrlID(fh));
+    if (!c || c->hwnd != fh || !ctl_scrolls(c) || (c->clip_known && c->clip_full)) return;
+    above = vy(c->cy) < UD_VIEW_TOP;
+    for (int i = 0; i < NCTL; i++) {
+        ctl_t *k = &g_ctl[i];
+        if (!ctl_scrolls(k) || !k->clip_known || !k->clip_full || !ctl_up(k->hwnd)) continue;
+        to = k;
+        if (above) break;              /* the first one; otherwise the last */
+    }
+    if (!to) to = ctl(above ? ID_SITE_ROW : ID_BACK);
+    if (to && to->hwnd && ctl_up(to->hwnd)) SetFocus(to->hwnd);
+}
+
+/* A mirror's rectangle inside the viewport: a row scrolled out of view keeps
+ * its mirror (screen readers read every row) as a 1 px band at the edge it
+ * left by, so a reader's highlight never lands on the app bar or the footer. */
+static RECT a11y_view_rect(int i) {
+    RECT r = a11y_rect(i), v = view_rect(), x;
+    if (IntersectRect(&x, &r, &v)) return x;
+    if (r.bottom <= v.top) { r.top = v.top; r.bottom = v.top + 1; }
+    else { r.top = v.bottom - 1; r.bottom = v.bottom; }
+    return r;
+}
+
+/* every content control and mirror at the current offset; then the focus
+ * rule above (the one place every offset change passes) */
 static void details_place(void) {
     for (int i = 0; i < NCTL; i++) {
         ctl_t *c = &g_ctl[i];
@@ -2598,10 +2644,11 @@ static void details_place(void) {
     for (int i = 0; i < A_COUNT; i++) {
         RECT r;
         if (!g_a11y[i] || !((i >= A_D_NET && i <= A_D_SITE7) || (i >= A_DN0 && i <= A_DN5))) continue;
-        r = a11y_rect(i);
+        r = a11y_view_rect(i);
         MoveWindow(g_a11y[i], r.left, r.top, r.right - r.left, r.bottom - r.top, FALSE);
     }
     tips_place();
+    details_focus_fix();
 }
 
 /* the content scrolled to off (clamped): at once, no animation (nothing to
@@ -2627,6 +2674,7 @@ static void details_reveal(const ctl_t *c) {
 static void details_wheel(int delta) {
     UINT lines = 3;
     int l, px;
+    if (g_xf.on) return;               /* the crossfade shows pictures of the page: nothing moves under it */
     if (!SystemParametersInfoW(SPI_GETWHEELSCROLLLINES, 0, &lines, 0)) lines = 3;
     l = lines == WHEEL_PAGESCROLL ? -1 : lines > 100 ? 100 : (int)lines;
     px = ud_wheel(&g_wheel_acc, delta, l, TOK_TYPE_BODY_LINE, UD_VIEW_H - 32);
@@ -2634,12 +2682,11 @@ static void details_wheel(int delta) {
 }
 
 /* Page Up / Page Down / Home / End while a content control has the focus;
- * 1 = handled. A control the scroll took out of view hands the focus to the
- * nearest one fully in view (scrolling down the first, up the last), else to
- * "Site kontrolü" (down) or back (up). */
+ * 1 = handled. A control the scroll took out of view hands the focus on
+ * (details_focus_fix, run by details_place). */
 static int details_key(HWND h, WPARAM vk) {
-    ctl_t *c = ctl(GetDlgCtrlID(h)), *to = NULL;
-    int key, down;
+    ctl_t *c = ctl(GetDlgCtrlID(h));
+    int key;
     if (g_page != PG_DETAILS || !c || c->hwnd != h || !ctl_scrolls(c)) return 0;
     switch (vk) {
     case VK_PRIOR: key = UD_KEY_PAGE_UP; break;
@@ -2648,17 +2695,8 @@ static int details_key(HWND h, WPARAM vk) {
     case VK_END:   key = UD_KEY_END; break;
     default:       return 0;
     }
-    down = key == UD_KEY_PAGE_DOWN || key == UD_KEY_END;
+    if (g_xf.on) return 1;             /* swallowed while the crossfade runs */
     details_scroll(ud_key(key, g_scroll, g_dl.height, UD_VIEW_H, UD_VIEW_H - 32));
-    if (c->clip_full) return 1;
-    for (int i = 0; i < NCTL; i++) {
-        ctl_t *k = &g_ctl[i];
-        if (!ctl_scrolls(k) || !k->clip_full || !ctl_up(k->hwnd)) continue;
-        to = k;
-        if (down) break;
-    }
-    if (!to) to = ctl(down ? ID_SITE_ROW : ID_BACK);
-    if (to && to->hwnd) SetFocus(to->hwnd);
     return 1;
 }
 
@@ -2686,6 +2724,7 @@ static void apply_view(int hidden_ok) {
     CNT(g_cnt_ctl);
     g_shown = cur;
     g_shown_valid = 1;
+    g_dt_auto = cur.mode_auto;         /* one reading of g_auto for this pass (label, width, tooltip) */
     focus = GetFocus();
     /* home: what it shows now, and how it gets there from what it showed */
     home_map(&st, &uo);
@@ -2790,7 +2829,7 @@ static void apply_view(int hidden_ok) {
          * "Otomatik" / "Elle", paint_label; the name says what it is),
          * "Yeniden tara" beside the heading, "Günlüğü aç" in the footer */
         case ID_CHANGE:
-            ud_mode_name(g_auto != 0, buf, 200);
+            ud_mode_name(g_dt_auto, buf, 200);
             dt_geom(c, DTL_EDGE - g_dt_mode_w, g_dl.row_y[UD_ROW_METHOD] + 4, g_dt_mode_w, 32);
             break;
         case ID_RESCAN: {
@@ -3125,7 +3164,9 @@ static int nav_key(UINT msg, WPARAM wp) {
         return 1;
     }
     if (!ctrl && wp == VK_F5 && g_page == PG_DETAILS) {
+        g_click_shortcut = 1;          /* runs also while "Yeniden tara" is scrolled away */
         do_click(ID_RESCAN);
+        g_click_shortcut = 0;
         return 1;
     }
     return 0;
@@ -3469,7 +3510,7 @@ static int toggle_state(int id) {
  * window text): glyphs a screen reader would read out literally, and the
  * notice's action, whose name also says what it acts on. */
 static void paint_label(int id, wchar_t *label, int n) {
-    if (id == ID_CHANGE) _snwprintf(label, n - 1, L"%ls", ud_mode_label(g_auto != 0));   /* + chevron (K_MENU) */
+    if (id == ID_CHANGE) _snwprintf(label, n - 1, L"%ls", ud_mode_label(g_dt_auto));   /* + chevron (K_MENU) */
     else if (id == ID_REPORT) _snwprintf(label, n - 1, L"%ls", L"Göster");
     else if (id == ID_MORE && g_hout_valid) _snwprintf(label, n - 1, L"%ls", g_hout.more);
     else if (id == ID_N_ACT && g_hout_valid && g_hout.nnotice && g_hout.notice[0].action_label)
@@ -3627,7 +3668,18 @@ static void draw_item(const DRAWITEMSTRUCT *d) {
     case K_ROW_ACT: {
         /* a notice row's action on Ayrıntılar: like home's notice action */
         COLORREF col = dis ? P->disabled : on_fill(hot || pressed, P->text);
-        if (pressed || hot) fill_round(mem, r, TOK_RADIUS_CONTROL, btn_fill(pressed, hot, P->bg), -1, 0);
+        RECT hv = r;
+        if (g_hc) {
+            /* high contrast: the row's outline (paint_dn_row) runs through
+             * the button, which has the row's height - draw the row's shape
+             * here too, at the same device pixels, so the outline is not cut;
+             * the hover fill stays inside it */
+            RECT cr = ctl_rect(c), row = rc(24, c->y, 352, UD_NOTICE_H);
+            OffsetRect(&row, -cr.left, -cr.top);
+            fill_round(mem, row, TOK_RADIUS_CONTROL, under_col, (long)P->border, SF(1));
+            InflateRect(&hv, 0, -S(2));
+        }
+        if (pressed || hot) fill_round(mem, hv, TOK_RADIUS_CONTROL, btn_fill(pressed, hot, P->bg), -1, 0);
         text(mem, f_button, col, r, label, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
         if (focus) focus_ring_on(mem, r, TOK_RADIUS_CONTROL, hot);
         break;
@@ -4136,6 +4188,9 @@ static LRESULT btn_proc_inner(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
          * below: a key held down in another program when our window
          * appeared must not activate a control */
         if (m && m->message == WM_KEYDOWN && m->wParam == VK_RETURN && (m->lParam & 0x40000000)) code |= DLGC_WANTMESSAGE;
+        /* the dialog manager asks before it moves the focus with Tab: the
+         * control that gets it may scroll into view (WM_SETFOCUS) */
+        if (m && m->message == WM_KEYDOWN && m->wParam == VK_TAB) { g_tab_at = GetTickCount(); g_tab_on = 1; }
         return code;
     }
     case WM_KEYDOWN:
@@ -4149,20 +4204,22 @@ static LRESULT btn_proc_inner(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_SYSKEYDOWN:
         if (nav_key(msg, wp)) return 0;
         break;
-    case WM_LBUTTONDOWN:
-    case WM_LBUTTONDBLCLK: {
-        /* the button takes the focus from this click: it stays where it is
-         * (a scroll would move it away from the pointer before the click ends) */
-        LRESULT r;
-        g_focus_by_mouse++;
-        r = CallWindowProcW(g_btn_proc, h, msg, wp, lp);
-        g_focus_by_mouse--;
-        return r;
-    }
     case WM_SETFOCUS: {
+        /* Only focus moved by Tab / Shift+Tab scrolls the content: never a
+         * click (the button would move away from the pointer before the
+         * click ends) nor the focus given back on activation (details_focus_fix
+         * hands that on when it is out of view) */
         ctl_t *c = ctl(id);
-        if (c && c->hwnd == h && !g_focus_by_mouse && g_page == PG_DETAILS && ctl_scrolls(c))
-            details_reveal(c);         /* Tab / Shift+Tab: fully into view */
+        int by_tab = g_tab_on && GetTickCount() - g_tab_at < 500;
+        g_tab_on = 0;
+        if (by_tab && c && c->hwnd == h && g_page == PG_DETAILS && ctl_scrolls(c))
+            details_reveal(c);         /* fully into view */
+        else if (c && c->hwnd == h && g_page == PG_DETAILS && ctl_scrolls(c) && c->clip_known &&
+                 IsRectEmpty(&c->clip) && g_wnd)
+            /* wholly out of view (BM_CLICK, a screen reader setting the
+             * focus): handed on once this message is over. A partly visible
+             * one keeps it - a mouse click on it must not lose its button-up. */
+            PostMessageW(g_wnd, WM_UI_FOCUSFIX, 0, 0);
         ring_invalidate(h);
         break;
     }
@@ -4471,11 +4528,22 @@ static const uh_notice_t *notice_by_id(int id) {
  * Ayrıntılar' list run the same command, for the notice the button was laid
  * out for (g_laid_notice) */
 static void notice_action(int slot) {
-    const uh_notice_t *n = slot >= 0 && slot < NS_COUNT ? notice_by_id(g_laid_notice[slot]) : NULL;
+    const uh_notice_t *n = NULL;
     ui_state_t st;
-    /* the notice is still there, with the action its button was laid out for
-     * (an update notice changes its action - install, retry - in place) */
-    if (!n || !n->action_label || n->action != g_laid_action[slot]) return;
+    uh_out_t now;
+    if (slot < 0 || slot >= NS_COUNT || g_laid_notice[slot] < 0) return;
+    /* The notice is still there now, with the action its button was laid out
+     * for (an update notice changes its action - install, retry - in place;
+     * the controller may have moved on since the last layout): the notices
+     * are mapped again from a fresh snapshot (g_lock only while copying). */
+    snapshot(&st);
+    home_map(&st, &now);
+    for (int i = 0; i < now.nnotice && i < UH_MAX_NOTICES; i++)
+        if ((int)now.notice[i].id == g_laid_notice[slot]) { n = &now.notice[i]; break; }
+    if (!n || !n->action_label || n->action != g_laid_action[slot]) {
+        update_controls();             /* stale button: show what is true now, run nothing */
+        return;
+    }
     switch (n->action) {
     case UH_NA_AUTOSTART: {
         /* "Windows ile başlasın mı?" - Evet: the same as the switch, then the
@@ -4492,8 +4560,7 @@ static void notice_action(int slot) {
     case UH_NA_UPD_INSTALL:
     case UH_NA_UPD_RETRY: {
         unsigned t;
-        snapshot(&st);
-        if (st.update_state == UPD_UI_BUSY) return;
+        if (st.update_state == UPD_UI_BUSY) return;   /* st: the snapshot taken above */
         t = n->action == UH_NA_UPD_RETRY ? ui_post(CMD_UPDATE_CHECK, UPD_CHECK_RETRY) : ui_post(CMD_UPDATE, UPD_CMD_USER);
         if (t) { pend_start(&g_pend_update, st.update_state, t); update_controls(); }
         return;
@@ -4509,6 +4576,21 @@ static void notice_action(int slot) {
 }
 
 static void do_click(int id) {
+    {
+        /* A control of Ayrıntılar' scrolling content runs only while some of
+         * it is in view: its window region already stops the mouse; this
+         * stops Space, Enter, BM_CLICK (UI Automation's Invoke) and any other
+         * way in. Shortcuts (F5) are not the control and are not stopped. */
+        const ctl_t *k = uictl_known(id) ? ctl(id) : NULL;
+        if (k && ctl_scrolls(k) && !g_click_shortcut &&
+            (g_page != PG_DETAILS || !k->clip_known || IsRectEmpty(&k->clip))) {
+            g_clicks_blocked++;
+            g_click_last = id;
+            return;
+        }
+        g_clicks_run++;
+        g_click_last = id;
+    }
     note_end();                        /* the first click ends the one-time note's hold */
     /* navigation and menus are UI only; everything else is an action */
     switch (id) {
@@ -4704,7 +4786,9 @@ static void apply_scale(float sc) {
     g_shown_valid = 0;   /* the controls are re-laid out below: apply the view again */
     fonts_create();
     load_logo();
+    if (g_tip) SendMessageW(g_tip, TTM_SETMAXTIPWIDTH, 0, S(320));
     layout();
+    update_controls();   /* text widths at the new scale: Ayrıntılar' one/two-line rows, the method control */
 }
 
 static UINT window_dpi(HWND h) {
@@ -4994,7 +5078,7 @@ static void create_controls(HWND h) {
             ti.lpszText = g_tip_text[id - 1];
             SendMessageW(g_tip, TTM_ADDTOOLW, 0, (LPARAM)&ti);
         }
-        SendMessageW(g_tip, TTM_SETMAXTIPWIDTH, 0, 320);
+        SendMessageW(g_tip, TTM_SETMAXTIPWIDTH, 0, S(320));
     }
 }
 
@@ -5127,7 +5211,9 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         } else if (!g_preview_shot) {
             HWND f = g_last_focus && IsWindowVisible(g_last_focus) && IsWindowEnabled(g_last_focus)
                          ? g_last_focus : page_safe(g_page);
+            g_tab_on = 0;                /* a restored focus never scrolls the content */
             SetFocus(f);
+            details_focus_fix();         /* ... and does not stay on a control out of view */
         }
         return 0;
     }
@@ -5165,6 +5251,15 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         } else if (id >= 1000) {
             command(id);
         }
+        return 0;
+    }
+    case WM_UI_FOCUSFIX: {
+        /* posted by a content control that got the focus while wholly out
+         * of view (btn_proc_inner); this thread's own message, it only moves
+         * the focus to a control in view */
+        HWND fh = GetFocus();
+        const ctl_t *c = fh ? ctl(GetDlgCtrlID(fh)) : NULL;
+        if (c && c->hwnd == fh && ctl_scrolls(c) && c->clip_known && IsRectEmpty(&c->clip)) details_focus_fix();
         return 0;
     }
     case WM_UI_CLICK: {
@@ -6269,7 +6364,11 @@ static void sim_focus_line(FILE *f, const char *key) {
  * IsDialogMessage; Shift via the thread's keyboard state) and logs where the
  * focus is after each. Keys: TAB STAB SPACE ENTER ESC LEFT RIGHT UP DOWN,
  * BACK (Alt+Left), CTRLK, CTRLCOMMA (Ctrl+,), F5, or a page jump P0..P3
- * (home, Ayrıntılar, Ayarlar, Site kontrolü; no key: show_page). */
+ * (home, Ayrıntılar, Ayarlar, Site kontrolü; no key: show_page); PGUP PGDN
+ * HOME END, WHEELUP WHEELDN (a notch) WHEELHR (a quarter notch down);
+ * DEACT / ACT (the window loses / regains activation); CLICK<id> (BM_CLICK to
+ * that control, as UI Automation's Invoke). After a key that ran do_click a
+ * line "click: ran id=N" or "click: BLOCKED id=N (out of view)" follows. */
 static int preview_sim_keys(const char *keys, const char *out) {
     FILE *f = fopen(out, "wb");
     char list[1000], *k, *next;
@@ -6284,6 +6383,7 @@ static int preview_sim_keys(const char *keys, const char *out) {
     list[999] = 0;
     for (k = list; k && *k; k = next) {
         UINT vk = 0;
+        unsigned run0, blocked0;
         int shift = 0, rep = 0, ctrl = 0, alt = 0;
         BYTE ks[256];
         HWND to;
@@ -6300,6 +6400,32 @@ static int preview_sim_keys(const char *keys, const char *out) {
             }
             UpdateWindow(g_wnd);
             fprintf(f, "%-6s parent paints %lu, control draws %lu\n", k, g_cnt_paint - p0, g_cnt_item - i0);
+            continue;
+        }
+        if (!strncmp(k, "CLICK", 5) && k[5] >= '0' && k[5] <= '9') {
+            /* BM_CLICK to control id N (what UI Automation's Invoke does),
+             * wherever the focus and the pointer are */
+            int cid = atoi(k + 5);
+            unsigned r0 = g_clicks_run, b0 = g_clicks_blocked;
+            ctl_t *cc = uictl_known(cid) ? ctl(cid) : NULL;
+            if (cc && cc->hwnd) SendMessageW(cc->hwnd, BM_CLICK, 0, 0);
+            pump_dlg();
+            sim_focus_line(f, k);
+            if (g_clicks_run != r0) fprintf(f, "       click: ran id=%d\n", g_click_last);
+            if (g_clicks_blocked != b0) fprintf(f, "       click: BLOCKED id=%d (out of view)\n", g_click_last);
+            continue;
+        }
+        if (!strcmp(k, "DEACT") || !strcmp(k, "ACT")) {
+            /* the window loses / regains activation (Alt+Tab away and back):
+             * WM_ACTIVATE as the system sends it, the focus gone in between */
+            if (k[0] == 'D') {
+                SendMessageW(g_wnd, WM_ACTIVATE, WA_INACTIVE, 0);
+                SetFocus(NULL);
+            } else {
+                SendMessageW(g_wnd, WM_ACTIVATE, WA_ACTIVE, 0);
+            }
+            pump_dlg();
+            sim_focus_line(f, k);
             continue;
         }
         if (k[0] == 'P' && k[1] >= '0' && k[1] <= '3' && !k[2]) {
@@ -6351,6 +6477,8 @@ static int preview_sim_keys(const char *keys, const char *out) {
         _snwprintf(before, 159, L"%ls", g_ui.site_result);
         LeaveCriticalSection(&g_lock);
         before[159] = 0;
+        run0 = g_clicks_run;
+        blocked0 = g_clicks_blocked;
         if (rep) {
             /* three repeats (lParam bit 30 set), then the key-up */
             for (int r = 0; r < 3; r++) {
@@ -6371,6 +6499,9 @@ static int preview_sim_keys(const char *keys, const char *out) {
         SetKeyboardState(ks);
         if (!IsWindow(g_wnd) || !IsWindowVisible(g_wnd)) { fprintf(f, "%-6s window closed\n", k); break; }
         sim_focus_line(f, k);
+        /* do_click: a control's action ran, or was refused (out of view) */
+        if (g_clicks_run != run0) fprintf(f, "       click: ran id=%d\n", g_click_last);
+        if (g_clicks_blocked != blocked0) fprintf(f, "       click: BLOCKED id=%d (out of view)\n", g_click_last);
         EnterCriticalSection(&g_lock);
         if (wcscmp(before, g_ui.site_result)) {   /* preview_action: a control was activated */
             char a[600];
