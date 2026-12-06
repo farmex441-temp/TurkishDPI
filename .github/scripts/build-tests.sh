@@ -29,7 +29,7 @@
 #               on Linux); TEST_EXT  output suffix (default .exe, empty on Linux)
 #
 # Tests that need special set-up (windivert_hash_test.c) or are manual tools
-# (probe_test.c, hosts_test.c, uia_probe.c) are deliberately not in this list.
+# (probe_test.c, hosts_test.c, uia_probe.c, doh_probe.c) are deliberately not in this list.
 set -euo pipefail
 
 CC="$1"; OUT="$2"; shift 2
@@ -78,6 +78,8 @@ motion_test|tests/motion_test.c src/app/motion.c|-Isrc/app|-
 uihome_test|tests/uihome_test.c src/app/uihome.c|-Isrc/app|-
 uidetails_test|tests/uidetails_test.c src/app/uidetails.c src/app/uihome.c|-Isrc/app|-
 uisettings_test|tests/uisettings_test.c src/app/uisettings.c src/app/uidetails.c src/app/uihome.c|-Isrc/app|-
+m1_test|tests/m1_test.c src/app/dohm.c src/app/dnswire.c|-Isrc/app -Itests|-
+dohreq_test|tests/dohreq_test.c src/app/dohreq.c src/app/dohm.c src/app/probe.c src/app/dnswire.c src/app/sysdll.c src/app/diag.c src/app/netkind.c|-Isrc/app -Isrc/engine|-lws2_32 -ladvapi32
 "
 
 mkdir -p "$OUT"

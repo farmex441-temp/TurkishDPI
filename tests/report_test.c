@@ -49,6 +49,8 @@ static void fill_realistic(report_in_t *in) {
     in->dns_resolver = 5;                  /* index 4 + 1 */
     in->dns_block_count = 3;
     in->dns_forged = REPORT_TRI_YES;
+    in->udp_clean_ok = REPORT_TRI_NO;      /* M1: the combination that un-defers the DoH leg */
+    in->doh_ok = REPORT_TRI_YES;
     in->active_method = 1;                 /* method 0 + 1 */
     in->fast_start = 1;
     in->nmethods = 3;
@@ -128,6 +130,8 @@ static const char GOLDEN[] =
     "temiz \xC3\xA7\xC3\xB6z\xC3\xBC""c\xC3\xBC: 4\r\n"
     "\xC3\xB6\xC4\x9Frenilen engel adresi say\xC4\xB1s\xC4\xB1: 2-5\r\n"
     "sistem \xC3\xA7\xC3\xB6z\xC3\xBC""c\xC3\xBCs\xC3\xBC sahte yan\xC4\xB1t verdi: evet\r\n"
+    "temiz UDP \xC3\xA7\xC3\xB6z\xC3\xBC""c\xC3\xBC do\xC4\x9Fru yan\xC4\xB1t verdi: hayir\r\n"
+    "\xC5\x9Fifreli DNS (DoH) \xC3\xA7""al\xC4\xB1\xC5\x9Ft\xC4\xB1: evet\r\n"
     "\r\n"
     "== Y\xC3\xB6ntemler ==\r\n"
     "\xC3\xA7""al\xC4\xB1\xC5\x9F""an y\xC3\xB6ntem: 0\r\n"
@@ -348,6 +352,7 @@ static void test_basic(void) {
     }
     in.av_vendor = netkind_av_count(); in.provider = REPORT_PROV_OTHER;
     in.dns_hybrid = 1; in.dns_resolver = 6; in.dns_block_count = 99; in.dns_forged = REPORT_TRI_YES;
+    in.udp_clean_ok = in.doh_ok = REPORT_TRI_YES;
     in.active_method = 10; in.fast_start = 1; in.nmethods = REPORT_MAX_METHODS;
     for (int i = 0; i < REPORT_MAX_METHODS; i++) {
         in.method[i].index = 9; in.method[i].cls = LEARN_CLASS_FAILED;

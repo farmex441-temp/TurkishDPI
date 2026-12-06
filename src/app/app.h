@@ -65,6 +65,13 @@ enum { NOTE_NONE = 0, NOTE_CAPTIVE = 1, NOTE_CLOCK = 2 };
  * type=pause    a timed pause (3.0.0): act=start min=<minutes> (set, or set
  *               again while paused), or act=timeout late=<s after the
  *               deadline> held=<1 the conflict question still holds the start>
+ * type=dohm     M1's encrypted-DNS measurement (m1.h; at most once a day per
+ *               network, only when its DoH contacts were made):
+ *               udp=<0|1|2 a clean UDP resolver answered truthfully>
+ *               cf=<1|2> gg=<1|2> (Cloudflare / Google: 2 a valid answer)
+ *               cfms=<n> ggms=<n> (ms each request took, success or not)
+ *               cfwhy= ggwhy=<ok|connect|timeout|trust|name|date|http|size|
+ *               malformed|forged|cancel> (dohm_why_code). No address, no name.
  */
 
 /* CMD_PAUSE / CMD_RESUME are explicit, chosen by the UI from its state

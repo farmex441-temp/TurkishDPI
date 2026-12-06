@@ -162,3 +162,21 @@ int netgate_ok_count(const netkind_facts_t *f) {
     for (int i = 0; i < m; i++) n += f->ctl[i].https == DIAG_HTTPS_OK;
     return n;
 }
+
+int m1_allowed(const netgate_t *g) {
+    return g && g->phase == NG_IDLE && !g->override_on && g->note == NET_UNKNOWN;
+}
+
+int m1_parental(int valid, int kind, const netkind_facts_t *f) {
+    static const char *const PARENTAL[] = { "qustodio", "netnanny", "adguard" };
+    int n;
+    if (!valid || !f || kind != NET_INTERCEPT_LOCAL_AV) return 0;
+    n = f->nctl < 0 ? 0 : f->nctl > NETKIND_MAX_CTL ? NETKIND_MAX_CTL : f->nctl;
+    for (int i = 0; i < n; i++) {
+        const char *v = netkind_av_name(f->ctl[i].av);
+        if (!v) continue;
+        for (size_t k = 0; k < sizeof(PARENTAL) / sizeof(PARENTAL[0]); k++)
+            if (strcmp(v, PARENTAL[k]) == 0) return 1;
+    }
+    return 0;
+}

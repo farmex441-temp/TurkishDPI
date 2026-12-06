@@ -109,4 +109,18 @@ void netgate_issuer_groups(const unsigned long long *ids, int n, int *groups);
 /* Control sites that answered (https == DIAG_HTTPS_OK). */
 int netgate_ok_count(const netkind_facts_t *f);
 
+/*
+ * M1, the encrypted-DNS measurement (dohm.h, docs/design/D1-SIFRELI-DNS.md
+ * 4.2). m1_allowed: the gate allows its DoH contacts only in the plain state:
+ * phase NG_IDLE (never pending, never managed), no override, no captive /
+ * clock note. (netgate_allowed cannot be used: it allows everything while
+ * pending, overridden or for every non-managed kind.)
+ * m1_parental: 1 when the network-kind run kept for this network (valid) said
+ * NET_INTERCEPT_LOCAL_AV and a control site's root names a parental-control /
+ * filtering vendor (qustodio, netnanny, adguard): the household's own filter,
+ * M1 makes no DoH contact there. f may be NULL when !valid.
+ */
+int m1_allowed(const netgate_t *g);
+int m1_parental(int valid, int kind, const netkind_facts_t *f);
+
 #endif

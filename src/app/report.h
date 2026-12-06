@@ -140,6 +140,10 @@ typedef struct {
                                   printed as the index, no name             */
     int dns_block_count;       /* learned block addresses: printed as a bucket */
     int dns_forged;            /* REPORT_TRI_*: system resolver forged?     */
+    int udp_clean_ok;          /* REPORT_TRI_*: a clean UDP resolver answered
+                                  truthfully in the last DNS measurement (M1) */
+    int doh_ok;                /* REPORT_TRI_*: encrypted DNS (DoH) to
+                                  Cloudflare or Google worked here (M1)     */
 
     /* methods on this network */
     int active_method;         /* index running now + 1, 0 = none           */

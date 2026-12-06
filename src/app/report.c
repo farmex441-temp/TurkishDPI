@@ -317,6 +317,8 @@ static void build_body(sb_t *b, const report_in_t *in) {
     sb_put(b, "\r\n");
     line(b, "öğrenilen engel adresi sayısı", count_bucket(in->dns_block_count));
     line(b, "sistem çözücüsü sahte yanıt verdi", tri(in->dns_forged));
+    line(b, "temiz UDP çözücü doğru yanıt verdi", tri(in->udp_clean_ok));
+    line(b, "şifreli DNS (DoH) çalıştı", tri(in->doh_ok));
 
     heading(b, "Yöntemler");
     sb_put(b, "çalışan yöntem: ");

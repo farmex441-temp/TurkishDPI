@@ -1,6 +1,6 @@
 # Fuzzing the parsers
 
-Ten targets (nine harnesses) for the code that handles bytes an attacker (an ISP, a network
+Eleven targets (ten harnesses) for the code that handles bytes an attacker (an ISP, a network
 neighbour, a server, a broken download) controls. Each one is a
 `LLVMFuzzerTestOneInput(data, size)` that feeds the bytes to the function and
 asserts the function's documented invariants (`FUZZ_CHECK`, which aborts), not
@@ -18,11 +18,12 @@ only "does not crash".
 | `fuzz_exclude` | `engine/exclude.c` | no file I/O: names via `exclude_add` (one per line of the list bytes), host matching, `exclude_check_ip` on arbitrary bytes (0 or 1, always 0 when disabled), learning addresses from DNS answers (a well-formed answer for a listed name must teach its addresses, which expire after 2 h) |
 | `fuzz_exclude_list` | `engine/exclude.c` | the same source with `-DEXCLUDE_LOADER`: only the list-file loader, which has no in-memory entry point (a temp file per execution, hence a target of its own: file I/O is two orders of magnitude slower): the count stays within the name limit and agrees with `exclude_enabled()`, a second load adds nothing, a missing file is an error and not a crash |
 | `fuzz_xlate` | `core/tcpdpi.c` | the tlsrec translation of one TCP header (`tcpdpi_xlate_seq_hdr` / `_ack_hdr`) with hostile option bytes. Outbound: only the sequence number and the checksum change, to the mapping of an independent oracle. Inbound: nothing changes without ACK, otherwise the whole header except the checksum equals what an oracle builds from the original bytes (acknowledgement and every SACK edge mapped, blocks that held only inserted bytes dropped, the option shrunk and NOP-filled); nothing outside the TCP header changes; a right checksum stays right (= a full recomputation) whatever the alignment |
+| `fuzz_dnswire` | `app/dnswire.c` + `app/dohm.c` | four modes (first byte): `dnsw_check_answer` (OK implies at least one address and none bogus, the same verdict without an address buffer, M1's `dohm_check_response` agrees with it), `dnsw_read_name` (offset inside the message, lower-case name of at most 253 characters), M1's certificate NAME check `dohm_cert_name_ok` on arbitrary DER (0 or 1, no state), and `dohm_name_match` (a match never holds a NUL or a byte outside `[A-Za-z0-9.-]`, `*` only as the first byte) |
 
 `targets.txt` is the one list (sources, flags, where it is fuzzed, `-max_len`,
 time share, optional dictionary from `dict/`). `dns.c` and `exclude.c` include `<windows.h>`/`<winsock2.h>`, so
 they are fuzzed on Windows with the real headers (MSVC), without a shim and
-without touching the sources; the other seven build with clang on Ubuntu. Every
+without touching the sources; the other eight build with clang on Ubuntu. Every
 target also builds with the replay driver on both.
 
 ## Running

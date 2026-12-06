@@ -41,6 +41,7 @@
 #include "netgate.h"
 #include "evline.h"
 #include "report.h"
+#include "m1.h"
 
 /* network ids (learn.h) are copied into these without being cut */
 _Static_assert(CTL_NET_LEN >= LEARN_ID_CAP, "ctl_watch_t.net must hold a network id");
@@ -511,6 +512,7 @@ static DWORD WINAPI dns_job(LPVOID p) {
  * answers truthfully. The one used before stays unless another is clearly
  * (>20%) faster, so the choice does not flap between near-equal servers.
  * Returns 0, or CANCELLED (nothing changed, nothing stored). */
+static void m1_note(int best);
 static int pick_dns(void) {
     dns_job_t jobs[DNS_SERVER_COUNT];
     HANDLE th[DNS_SERVER_COUNT];
@@ -533,6 +535,7 @@ static int pick_dns(void) {
 
     if (best < 0) {
         log_line("no clean DNS answered, keeping %s", DNS_SERVERS[g_dns].v4);
+        m1_note(best);
         return 0;
     }
     if (saved >= 0 && saved < DNS_SERVER_COUNT && jobs[saved].ms >= 0 &&
@@ -545,7 +548,22 @@ static int pick_dns(void) {
     EnterCriticalSection(&g_lock);
     g_ui.dns_ms = jobs[best].ms;
     LeaveCriticalSection(&g_lock);
+    m1_note(best);
     return 0;
+}
+
+/* M1 (m1.h): after every completed pick_dns round. Its result changes
+ * nothing here: the scan goes on exactly as without it. */
+static int route_up(void);
+static void m1_note(int best) {
+    m1_in_t m;
+    m.best = best;
+    m.gate_ok = m1_allowed(&g_gate);
+    m.parental = m1_parental(g_nk_last.valid, g_nk_last.kind, &g_nk_last.f);
+    m.route = route_up();
+    m.learn = ((unsigned)g_gate_allowed & NK_ALLOW_LEARN) != 0;
+    m.net = smart_network_id();
+    (void)m1_after_pick_dns(&m);
 }
 
 /* Learns which addresses this network's resolver answers blocked names with
@@ -3640,8 +3658,8 @@ static int report_tri(int known, int yes) {
 /*
  * The ONE mapping from the app's state to report_in_t. Only numbers, flags
  * and indexes - never a name, an address or a network id. Left 0 (unknown):
- * provider, ipv6, dns_forged, lat_with_ms / lat_without_ms (only the
- * self-test measures them).
+ * provider, ipv6, lat_with_ms / lat_without_ms (only the self-test measures
+ * them); dns_forged is only ever YES (learned block pages), never NO.
  */
 static void report_fill(report_in_t *in) {
     ui_state_t ui;
@@ -3723,6 +3741,10 @@ static void report_fill(report_in_t *in) {
     in->dns_hybrid = g_dns_hybrid != 0;
     in->dns_resolver = g_dns >= 0 && g_dns < DNS_SERVER_COUNT ? g_dns + 1 : 0;
     in->dns_block_count = g_n_block_ips;
+    /* M1: the system resolver's forgery is known from the learned block
+     * pages (discord.com, M1's name, is one of the learning's canaries) */
+    if (g_n_block_ips > 0) in->dns_forged = REPORT_TRI_YES;
+    m1_report(smart_network_id(), &in->udp_clean_ok, &in->doh_ok);
 
     {
         int alive = g_running_preset >= 0 && engine_alive();
