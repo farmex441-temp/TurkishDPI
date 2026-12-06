@@ -45,9 +45,20 @@ int g_ntargets, g_nsites, g_ncontrol;
 /* config_save's keys and the values the ini holds (as loaded or last
  * written): only a changed value is written */
 static const wchar_t *const SAVE_KEYS[] = { L"Auto", L"Preset", L"Dns", L"PaymentProtection", L"DnsHybrid",
-                                            L"WatchdogMinutes", L"AutoUpdate" };
+                                            L"WatchdogMinutes", L"AutoUpdate", L"AutostartOffered" };
 #define NSAVE ((int)(sizeof(SAVE_KEYS) / sizeof(SAVE_KEYS[0])))
 static int g_saved[NSAVE];
+static int g_autostart_offered;   /* AutostartOffered (3.0.0 home) */
+
+/* any [net_*] section: this ini learned a network (an installation older
+ * than the AutostartOffered key) */
+static int ini_has_network(void) {
+    static wchar_t names[8192];
+    DWORD n = GetPrivateProfileSectionNamesW(names, 8192, g_ini);
+    for (const wchar_t *p = names; n && p < names + n && *p; p += wcslen(p) + 1)
+        if (!wcsncmp(p, L"net_", 4)) return 1;
+    return 0;
+}
 
 /* ---------- config ---------- */
 int ini_int(const wchar_t *key, int def) {
@@ -171,6 +182,10 @@ void config_load(void) {
     /* a 2.0.2 ini has no AutoUpdate: on */
     g_saved[6] = ini_int(L"AutoUpdate", 1);
     g_auto_update = g_saved[6] != 0;
+    g_saved[7] = ini_int(L"AutostartOffered", -1);
+    if (g_saved[7] < 0) g_saved[7] = ini_has_network();   /* the key is missing (or negative) */
+    g_autostart_offered = g_saved[7] != 0;
+    g_ui.autostart_offered = g_autostart_offered;
     /* a key the ini does not have yet is written by the first save (as
      * before: the file shows every setting), then only when it changes */
     for (int i = 0; i < NSAVE; i++) {
@@ -195,6 +210,7 @@ void config_save(void) {
     now[4] = g_dns_hybrid;
     now[5] = g_watchdog_min;
     now[6] = g_auto_update;
+    now[7] = g_autostart_offered;
     mask = ctl_changed_mask(g_saved, now, NSAVE);
     for (int i = 0; i < NSAVE; i++)
         if ((mask >> i) & 1u) {
@@ -274,4 +290,15 @@ int targets_remove(const wchar_t *host, wchar_t *removed, size_t cap) {
         removed[cap - 1] = 0;
     }
     return TARGETS_RM_DONE;
+}
+
+void config_autostart_offered(void) {
+    if (g_autostart_offered) return;
+    g_autostart_offered = 1;
+    config_save();
+    EnterCriticalSection(&g_lock);
+    g_ui.autostart_offered = 1;
+    LeaveCriticalSection(&g_lock);
+    ui_refresh();
+    log_line("autostart: first-run offer answered, not offered again");
 }

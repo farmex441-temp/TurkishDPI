@@ -159,7 +159,16 @@ static void watch_reset(void) {
  * next set_state(ST_OFFLINE, ...); controller thread. */
 static int g_offline_note = NOTE_NONE;
 
+/* 3.0.0 home: the codes the NEXT set_state publishes with its state
+ * (set_state_x; controller thread). A plain set_state publishes the
+ * defaults: a busy state is a check (PH_CHECK), an error is retried. */
+enum { SF_NO_METHOD = 1, SF_CONFLICT = 2, SF_NO_RETRY = 4 };
+static int g_next_phase, g_next_flags;
+
 void set_state(state_kind_t k, const wchar_t *status, const wchar_t *detail) {
+    int busy = k == ST_SCANNING || k == ST_STARTING, phase = g_next_phase ? g_next_phase : PH_CHECK;
+    int flags = g_next_flags;
+    g_next_phase = g_next_flags = 0;
     if (k == ST_STANDBY || k == ST_ERROR || k == ST_OFFLINE || k == ST_PAUSED || k == ST_STARTING ||
         k == ST_MANAGED)
         watch_reset();
@@ -167,10 +176,74 @@ void set_state(state_kind_t k, const wchar_t *status, const wchar_t *detail) {
     g_ui.kind = k;
     g_ui.net_note = k == ST_OFFLINE ? g_offline_note : NOTE_NONE;
     if (k != ST_PAUSED) g_ui.pause_until = 0;   /* the timed pause's end: only while paused */
+    g_ui.phase = busy ? phase : PH_NONE;
+    if (!busy || phase != PH_SCAN) g_ui.scan_pos = g_ui.scan_total = 0;   /* "k / n" only during a trial */
+    /* the first-run latch (scan_walk) lasts while that scan searches or checks */
+    if (k != ST_SCANNING || (phase != PH_SCAN && phase != PH_CHECK)) g_ui.first_run = 0;
+    g_ui.no_method = k == ST_ERROR && (flags & SF_NO_METHOD);
+    g_ui.retry_due = k == ST_ERROR && !(flags & SF_NO_RETRY);
+    g_ui.conflict = k == ST_STARTING && (flags & SF_CONFLICT);
+    if (k != ST_ACTIVE && k != ST_PARTIAL) g_ui.new_method = 0;   /* announce sets it */
     if (status) { wcsncpy(g_ui.status, status, 127); g_ui.status[127] = 0; }
     if (detail) { wcsncpy(g_ui.detail, detail, 159); g_ui.detail[159] = 0; }
     g_ui.preset = g_running_preset;
     g_ui.dns = g_dns;
+    LeaveCriticalSection(&g_lock);
+    ui_refresh();
+}
+
+/* set_state with home's codes (PH_*, SF_*) */
+static void set_state_x(state_kind_t k, int phase, int flags, const wchar_t *status, const wchar_t *detail) {
+    g_next_phase = phase;
+    g_next_flags = flags;
+    set_state(k, status, detail);
+}
+
+/* 3.0.0 home: the state the window shows with every code set_state and
+ * announce publish with it (ui_snap_take / ui_snap_put), so a state put back
+ * after a site test is the same row - not the generic one of its kind
+ * ("Çalışan yöntem bulunamadı" stays that, a "Motor sürekli kapanıyor"
+ * error keeps no automatic retry, a learned network stays learned). */
+typedef struct {
+    state_kind_t kind;
+    int phase, flags, new_method, first_run, net_note, scan_pos, scan_total, why;
+    unsigned long long pause_until;
+    wchar_t status[128], detail[160];
+} ui_snap_t;
+
+static void ui_snap_take(ui_snap_t *s) {
+    EnterCriticalSection(&g_lock);
+    s->kind = g_ui.kind;
+    s->phase = g_ui.phase;
+    s->flags = (g_ui.no_method ? SF_NO_METHOD : 0) | (g_ui.conflict ? SF_CONFLICT : 0) |
+               (g_ui.kind == ST_ERROR && !g_ui.retry_due ? SF_NO_RETRY : 0);
+    s->new_method = g_ui.new_method;
+    s->first_run = g_ui.first_run;
+    s->net_note = g_ui.net_note;
+    s->scan_pos = g_ui.scan_pos;
+    s->scan_total = g_ui.scan_total;
+    s->why = g_ui.why;
+    s->pause_until = g_ui.pause_until;
+    memcpy(s->status, g_ui.status, sizeof(s->status));
+    memcpy(s->detail, g_ui.detail, sizeof(s->detail));
+    LeaveCriticalSection(&g_lock);
+}
+
+static void set_reason(why_t w);
+
+/* Publishes s again through set_state_x (its derivations and watch_reset
+ * run as for any state), then the values set_state cannot derive. The
+ * reason in force (g_ui.why / reason, published by announce) is the one the
+ * state was decided with; the pending one is set back to it. */
+static void ui_snap_put(const ui_snap_t *s) {
+    if (s->why >= 0 && s->why <= WHY_PAUSE_TIMEOUT) set_reason((why_t)s->why);
+    set_state_x(s->kind, s->phase, s->flags, s->status, s->detail);
+    EnterCriticalSection(&g_lock);
+    if (s->kind == ST_ACTIVE || s->kind == ST_PARTIAL) g_ui.new_method = s->new_method;
+    if (s->kind == ST_PAUSED) g_ui.pause_until = s->pause_until;
+    if (s->kind == ST_OFFLINE) g_ui.net_note = s->net_note;
+    if (g_ui.phase == PH_SCAN) { g_ui.scan_pos = s->scan_pos; g_ui.scan_total = s->scan_total; }
+    if (s->kind == ST_SCANNING && (g_ui.phase == PH_SCAN || g_ui.phase == PH_CHECK)) g_ui.first_run = s->first_run;
     LeaveCriticalSection(&g_lock);
     ui_refresh();
 }
@@ -238,14 +311,8 @@ static state_kind_t g_notified_kind = ST_STARTING;
 
 /* ---------- why the controller is doing what it does ---------- */
 /* Set before each scan/start; written to the log ("decision: ... reason=")
- * and shown next to the profile name, so a re-tune is never unexplained. */
-typedef enum {
-    WHY_STARTUP, WHY_USER_RESCAN, WHY_USER_AUTO, WHY_USER_PROFILE, WHY_RESUME_PAUSE,
-    WHY_SETTINGS, WHY_NETWORK, WHY_WAKE, WHY_WATCHDOG, WHY_CRASH, WHY_ONLINE, WHY_SITE_TEST,
-    WHY_KNOWN_NET, WHY_DNS_SWITCH, WHY_UPDATE, WHY_PARTIAL_RECOVERED, WHY_PARTIAL_AGAIN, WHY_PARTIAL_STALE,
-    WHY_NETGATE_LEFT, WHY_NETGATE_USER, WHY_SELF_CHECK, WHY_PAUSE_TIMEOUT
-} why_t;
-
+ * and shown next to the profile name, so a re-tune is never unexplained.
+ * why_t is in app.h (3.0.0: g_ui.why carries the code to the window). */
 static const struct { const char *code; const wchar_t *text; } WHY[] = {
     { "startup",       L"açılışta seçildi" },
     { "user_rescan",   L"yeniden taramada seçildi" },
@@ -276,6 +343,9 @@ static const wchar_t *g_reason_text = L"açılışta seçildi";
 
 static why_t g_reason_why = WHY_STARTUP;
 
+/* The reason of the NEXT decision: private until announce (or
+ * partial_again_quietly) publishes it as g_ui.why with g_ui.reason, so the
+ * window's code and text always describe the decision in force. */
 static void set_reason(why_t w) {
     g_reason_why = w;
     g_reason_code = WHY[w].code;
@@ -710,6 +780,26 @@ static void partial_left(void) {
  * and by the managed-state invariant): 0 none, else the code to log. */
 static const char *g_start_due;
 static int g_announce_refused;   /* refusals in a row (a loop guard) */
+/* 3.0.0 home (g_ui.new_method, g_ui.first_run; ctlrules.h): one scan
+ * sequence = a full scan plus what finishes it after an interruption.
+ * scan_begin of a NEW sequence records the preset whose engine ran (-1 none)
+ * and that network's id, whether the sequence was started because the
+ * running method stopped working (g_scan_broke, why_broke) and leaves the
+ * first-run latch undecided (-1); a continued sequence (g_scan_cont, set by
+ * finish_interrupted_scan from g_abort_seq) keeps all of it. The sequence's
+ * own announce (scan_walk, or restart_redo of its winner) sets
+ * g_scan_announce just before announcing. g_in_scan: a scan of a sequence
+ * runs now (auto_scan, fast_start's scan), so an interruption belongs to it. */
+static int g_scan_prev = -1, g_scan_announce, g_scan_broke, g_scan_fr = -1, g_scan_cont, g_in_scan, g_abort_seq;
+static wchar_t g_scan_prev_net[64], g_scan_fr_net[64];
+
+/* The reasons that mean "the running method stopped working": the
+ * watchdog's confirmed failure and the rescan of a partial state that did
+ * not get better. Not a crash (the process, not the blocking), the user's
+ * rescan, a network change / wake / reconnect, a settings change. */
+static int why_broke(why_t w) {
+    return w == WHY_WATCHDOG || w == WHY_PARTIAL_STALE;
+}
 
 /* Every start (scan_begin, manual_start, fast_start) answers a start that was
  * due: whatever ran first replaces it, no second start follows. A start that
@@ -731,11 +821,12 @@ static void announce(int p, int score) {
                  p, g_announce_refused);
         engine_stop();
         if (g_announce_refused >= 3) {   /* never a loop of starts */
-            set_state(ST_ERROR, L"Başlatılamadı", L"TurkishDPI'ı kapatıp yeniden açın.");
+            set_state_x(ST_ERROR, 0, SF_NO_RETRY, L"Başlatılamadı", L"TurkishDPI'ı kapatıp yeniden açın.");
             return;
         }
-        set_state(ST_SCANNING, L"Yeniden başlatılıyor…", L"");
+        set_state_x(ST_SCANNING, PH_RESTART, 0, L"Yeniden başlatılıyor…", L"");
         g_start_due = "announce_no_engine";
+        g_scan_announce = g_scan_cont = 0;   /* the start that follows is a decision of its own */
         return;
     }
     g_announce_refused = 0;
@@ -752,10 +843,20 @@ static void announce(int p, int score) {
     config_save();
     _snwprintf(d, 159, L"%ls · %ls", PRESETS[p].name, g_reason_text);
     d[159] = 0;
-    EnterCriticalSection(&g_lock);
-    wcsncpy(g_ui.reason, g_reason_text, 63);
-    g_ui.reason[63] = 0;
-    LeaveCriticalSection(&g_lock);
+    {
+        /* home's "Sağlayıcı engelleme yöntemini değiştirdi": the rescan of a
+         * method that stopped working ended on another preset than the one
+         * that ran before it, on the same network (ctl_new_method) */
+        int changed = ctl_new_method(g_scan_announce, g_scan_broke, g_scan_prev, p,
+                                     !wcscmp(g_scan_prev_net, smart_network_id()));
+        g_scan_announce = g_scan_cont = 0;   /* a decision: the sequence is over */
+        EnterCriticalSection(&g_lock);
+        wcsncpy(g_ui.reason, g_reason_text, 63);
+        g_ui.reason[63] = 0;
+        g_ui.why = (int)g_reason_why;
+        g_ui.new_method = changed;
+        LeaveCriticalSection(&g_lock);
+    }
     log_line("decision: preset %d (%d/%d) reason=%s%s", p, score, g_ntargets, g_reason_code,
              score >= g_ntargets ? "" : g_watch.rescans ? ", partial again after a rescan" : "");
     if (score >= g_ntargets) {
@@ -1504,6 +1605,7 @@ static int start_prelude(void) {
  */
 static void scan_interrupted(const char *where, int fast_trigger) {
     log_line("scan: interrupted by a command (%s)", where);
+    g_abort_seq = g_in_scan || g_scan_cont;   /* home: finishing it continues the sequence */
     g_abort_why = fast_trigger;
     InterlockedExchange(&g_scan_aborted, fast_trigger >= 0 ? SCAN_ABORT_FAST : SCAN_ABORT_FULL);
 }
@@ -1514,6 +1616,7 @@ static void scan_interrupted(const char *where, int fast_trigger) {
  * and checking it (restart_redo), not a whole new scan. */
 static void scan_interrupted_restart(const char *where, int p) {
     log_line("scan: interrupted by a command (%s, preset %d)", where, p);
+    g_abort_seq = g_in_scan || g_scan_cont;   /* a scan's winner: its restart is the scan's decision */
     g_abort_preset = p;
     InterlockedExchange(&g_scan_aborted, SCAN_ABORT_RESTART);
 }
@@ -1523,7 +1626,7 @@ static void scan_interrupted_restart(const char *where, int p) {
  * (a cancelled start leaves none running until the queued command finishes
  * it). */
 static void show_restarting(int p) {
-    set_state(ST_SCANNING, L"Yeniden başlatılıyor…", PRESETS[p].name);
+    set_state_x(ST_SCANNING, PH_RESTART, 0, L"Yeniden başlatılıyor…", PRESETS[p].name);
 }
 
 static void scan_walk(int carry_valid);
@@ -1606,6 +1709,16 @@ static void scan_begin(void) {
     g_deferred &= ~DEF_DNS;          /* ... and measures the DNS itself       */
     InterlockedExchange(&g_scan_aborted, 0);
     watch_reset();                   /* the scan's decision starts its own */
+    if (!g_scan_cont) {              /* a new sequence (home: "new method", first run) */
+        g_scan_prev = engine_alive() ? g_running_preset : -1;
+        wcsncpy(g_scan_prev_net, smart_network_id(), 63);
+        g_scan_prev_net[63] = 0;
+        g_scan_broke = why_broke(g_reason_why);
+        g_scan_fr = -1;
+    }
+    g_scan_cont = 0;
+    g_scan_announce = 0;
+    g_in_scan = 1;                   /* until auto_scan / fast_start returns */
     log_line("scan: reason=%s", g_reason_code);
     /* A confirmed watchdog failure or the user's "rescan" must not end with
      * the same, possibly wedged engine process kept alive: restart it even
@@ -1614,7 +1727,17 @@ static void scan_begin(void) {
         g_running_args[0] = 0;
 }
 
+static void auto_scan_run(void);
+
+/* g_in_scan holds while the scan runs (an interruption then belongs to its
+ * sequence) and is put back when it returns */
 static void auto_scan(void) {
+    int was = g_in_scan;
+    auto_scan_run();
+    g_in_scan = was;
+}
+
+static void auto_scan_run(void) {
     g_carry.valid = 0;
     scan_begin();
     /* Manual mode: the user's fixed preset holds until they change it. A
@@ -1654,6 +1777,18 @@ static void scan_walk(int carry_valid) {
         else { engine_stop(); offline_show(); }
         return;
     }
+    {   /* home's first run: decided once per scan sequence, now that this
+         * network is identified (ctl_first_run), kept while the sequence's
+         * scans search or check, whatever their trials record - also by the
+         * scan that finishes an interrupted one */
+        int fr = ctl_first_run(g_scan_fr, !wcscmp(g_scan_fr_net, smart_network_id()), smart_learned_count());
+        g_scan_fr = fr;
+        wcsncpy(g_scan_fr_net, smart_network_id(), 63);
+        g_scan_fr_net[63] = 0;
+        EnterCriticalSection(&g_lock);
+        g_ui.first_run = fr;
+        LeaveCriticalSection(&g_lock);
+    }
     set_state(ST_SCANNING, L"En hızlı DNS ölçülüyor…", L"");
     /* Without hybrid DNS the engine drops every DNS answer it did not ask for,
      * including the probes to the clean server it uses: measured with the
@@ -1683,7 +1818,7 @@ static void scan_walk(int carry_valid) {
         LeaveCriticalSection(&g_lock);
         swprintf(st, 64, winner >= 0 ? L"Optimize ediliyor (%d/%d)" : L"Taranıyor (%d/%d)",
                  k + 1, PRESET_COUNT);
-        set_state(ST_SCANNING, st, PRESETS[p].name);
+        set_state_x(ST_SCANNING, PH_SCAN, 0, st, PRESETS[p].name);
         es = ENGINE_TRY(p);
         if (es == ENGINE_START_CANCELLED) {   /* this trial has no result: not recorded */
             scan_interrupted("engine start of a trial", -1);
@@ -1776,6 +1911,7 @@ static void scan_walk(int carry_valid) {
             s = -1;
         }
         if (s > 0 && g_running_preset == winner) {
+            g_scan_announce = 1;
             announce(winner, s >= g_ntargets ? g_ntargets : s);
             return;
         }
@@ -1794,6 +1930,7 @@ static void scan_walk(int carry_valid) {
                 scan_interrupted_restart("check of the best partial preset", best);
                 return;
             }
+            g_scan_announce = 1;
             announce(best, s);
             return;
         }
@@ -1826,7 +1963,7 @@ static void scan_walk(int carry_valid) {
             return;                                /* it already explained itself */
         } else {
             g_last_score = 0;
-            set_state(ST_ERROR, L"Çalışan yöntem bulunamadı",
+            set_state_x(ST_ERROR, 0, SF_NO_METHOD, L"Çalışan yöntem bulunamadı",
                       L"Engel bu ağda aşılamadı; biraz sonra Yeniden dene'ye basın.");
         }
         if (!was) notify_state(g_ui.kind, L"TurkishDPI", L"Hiçbir yöntem tüm test sitelerini açamadı.");
@@ -1895,6 +2032,8 @@ static void partial_again_quietly(const ctl_watch_t *w, int score) {
     EnterCriticalSection(&g_lock);
     wcsncpy(g_ui.reason, g_reason_text, 63);
     g_ui.reason[63] = 0;
+    g_ui.why = (int)g_reason_why;      /* published with its text (set_reason) */
+    g_ui.new_method = 0;               /* a decision of its own: not a new method */
     LeaveCriticalSection(&g_lock);
     log_line("decision: preset %d (%d/%d) reason=%s, quietly (no balloon, nothing recorded, no rescan; "
              "partial mode is left again after %d checks at the earliest)", p, score, g_ntargets, g_reason_code,
@@ -2062,7 +2201,7 @@ static void manual_start(int p) {
     g_deferred &= ~DEF_DNS;
     InterlockedExchange(&g_scan_aborted, 0);
     watch_reset();
-    set_state(ST_SCANNING, L"Başlatılıyor…", PRESETS[p].name);
+    set_state_x(ST_SCANNING, PH_START, 0, L"Başlatılıyor…", PRESETS[p].name);
     /* network identity and the link first: a dead link is "offline" (polled
      * every 30 s), never a failure of the preset nor a partial state */
     switch (start_prelude_keep(p)) {
@@ -2318,7 +2457,7 @@ static site_end_t site_test_run(const wchar_t *raw, int prev) {
             break;
         }
     }
-    set_state(ST_SCANNING, L"Site için çözüm aranıyor…", show);
+    set_state_x(ST_SCANNING, PH_SITE, 0, L"Site için çözüm aranıyor…", show);
     smart_order(order, PRESET_COUNT);
     for (int k = 0; k < PRESET_COUNT; k++) {
         int p = order[k], s, es;
@@ -2459,13 +2598,16 @@ static void finish_interrupted_scan_ex(int report_first) {
     switch (startplan_finish((int)kind, g_auto, g_abort_preset, PRESET_COUNT)) {
     case FINISH_FAST:
         log_line("scan: finishing the interrupted fast start");
+        g_scan_cont = 0;
         fast_start((why_t)g_abort_why);
         return;
     case FINISH_RESTART:
+        g_scan_cont = g_abort_seq;   /* a scan's winner: still that scan's decision */
         restart_redo(g_abort_preset);
         return;
     default:
         log_line("scan: finishing the interrupted scan");
+        g_scan_cont = g_abort_seq;   /* the same sequence goes on (home's codes) */
         auto_scan();
         return;
     }
@@ -2509,7 +2651,12 @@ static void restart_checked(int p, int crash) {
 
 static void restart_redo(int p) {
     log_line("scan: finishing the interrupted restart of preset %d", p);
+    /* the winner of a scan sequence: announced as that scan's decision; a
+     * full scan it falls back to continues the sequence (g_scan_cont) */
+    g_scan_announce = g_scan_cont;
     restart_checked(p, 0);
+    g_scan_announce = 0;
+    g_scan_cont = 0;
 }
 
 /* Runs a site test and leaves one consistent state for every way it ends:
@@ -2518,14 +2665,9 @@ static void restart_redo(int p) {
 static site_end_t site_test(const wchar_t *raw) {
     site_end_t end;
     int prev = g_running_preset, es = ENGINE_START_FAILED;
-    state_kind_t kind;
-    wchar_t status[128], detail[160];
+    ui_snap_t before;
 
-    EnterCriticalSection(&g_lock);   /* what the window showed before the test */
-    kind = g_ui.kind;
-    memcpy(status, g_ui.status, sizeof(status));
-    memcpy(detail, g_ui.detail, sizeof(detail));
-    LeaveCriticalSection(&g_lock);
+    ui_snap_take(&before);   /* what the window showed before the test, with its codes */
 
     switch ((end = site_test_run(raw, prev))) {
     case SITE_UNTOUCHED:
@@ -2563,7 +2705,7 @@ static site_end_t site_test(const wchar_t *raw) {
         } else {
             engine_stop();
         }
-        set_state(kind, status, detail);
+        ui_snap_put(&before);
         log_line("site test: previous state restored (preset %d)", prev);
         break;
     case SITE_RESTORE:
@@ -2737,7 +2879,16 @@ static void ev_fast(why_t trigger, int p, int h1, verify_t v, int score, int ms,
     log_line("%s", ev_end(&e));
 }
 
+static void fast_start_run(why_t trigger);
+
+/* g_in_scan as auto_scan: its full scan (scan_begin) is a sequence's */
 static void fast_start(why_t trigger) {
+    int was = g_in_scan;
+    fast_start_run(trigger);
+    g_in_scan = was;
+}
+
+static void fast_start_run(why_t trigger) {
     startplan_in_t in;
     startplan_t plan;
     int score, ms, cok, cn, es, h1 = 0, rec = 0;
@@ -2804,7 +2955,7 @@ static void fast_start(why_t trigger) {
              plan.relearn ? ", block-page addresses due" : "", h1 ? ", control check with the engine start" : "");
     start_mark("fast path");
     g_dns = plan.dns;
-    set_state(ST_SCANNING, L"Başlatılıyor…", PRESETS[plan.preset].name);
+    set_state_x(ST_SCANNING, PH_START, 0, L"Başlatılıyor…", PRESETS[plan.preset].name);
     if (plan.relearn) {
         /* needs the engine off: at a start it is off anyway, after a failed
          * check on a new network it protects nothing; the link works */
@@ -3102,7 +3253,7 @@ static void held_unpause(void) {
     if (!g_paused) return;
     g_paused = 0;
     log_line("resumed by the command (start still held: conflicting service)");
-    set_state(ST_STARTING, CONFLICT_STATUS, CONFLICT_DETAIL);
+    set_state_x(ST_STARTING, 0, SF_CONFLICT, CONFLICT_STATUS, CONFLICT_DETAIL);
 }
 
 static int held_while_conflict(LONG cmd, LONG arg) {
@@ -3131,7 +3282,7 @@ static int held_while_conflict(LONG cmd, LONG arg) {
             g_paused = 0;
             pause_forget();
             log_line("resumed (start still held: conflicting service)");
-            set_state(ST_STARTING, CONFLICT_STATUS, CONFLICT_DETAIL);
+            set_state_x(ST_STARTING, 0, SF_CONFLICT, CONFLICT_STATUS, CONFLICT_DETAIL);
         }
         return 1;
     case CMD_TESTSITE: {
@@ -3243,7 +3394,7 @@ static int pause_timer_check(DWORD *wait_ms) {
     g_paused = 0;
     if (d == CTL_PDUE_RESUME_HELD) {
         log_line("pause timer ran out (start still held: conflicting service)");
-        set_state(ST_STARTING, CONFLICT_STATUS, CONFLICT_DETAIL);
+        set_state_x(ST_STARTING, 0, SF_CONFLICT, CONFLICT_STATUS, CONFLICT_DETAIL);
         pause_ui_sync();
         return 1;
     }
@@ -3383,6 +3534,7 @@ static const char *cmd_activity(LONG c) {
     case CMD_NETGATE_RUN:                     return "start";
     case CMD_REPORT:                          return "report";
     case CMD_SITE_REMOVE:                     return "site removal";
+    case CMD_AUTOSTART_OFFERED:               return "setting";
     default:                                  return "command";
     }
 }
@@ -3713,7 +3865,7 @@ static DWORD WINAPI controller(LPVOID unused) {
         /* quiet start, conflicting service: nothing starts (and nothing is
          * recorded) next to it until the question is answered */
         log_line("start: held until the conflicting-service question is answered");
-        set_state(ST_STARTING, CONFLICT_STATUS, CONFLICT_DETAIL);
+        set_state_x(ST_STARTING, 0, SF_CONFLICT, CONFLICT_STATUS, CONFLICT_DETAIL);
     } else if (g_paused) {
         /* the previous version was paused when it updated itself
          * (--start-paused): paused it stays, as if nothing happened */
@@ -3953,6 +4105,10 @@ static DWORD WINAPI controller(LPVOID unused) {
                               site_waiting = site_remove_command(arg, site_waiting);
                               if (interrupted) finish_interrupted_scan();
                               break;
+            case CMD_AUTOSTART_OFFERED:   /* 3.0.0 home: asked once per installation */
+                              config_autostart_offered();
+                              if (interrupted) finish_interrupted_scan();
+                              break;
             default: break;
             }
             cmd_report_done();             /* whatever the outcome, effects written */
@@ -4013,7 +4169,7 @@ static DWORD WINAPI controller(LPVOID unused) {
                 auto_scan();
                 break;
             default:
-                set_state(ST_ERROR, L"Motor sürekli kapanıyor",
+                set_state_x(ST_ERROR, 0, SF_NO_RETRY, L"Motor sürekli kapanıyor",
                           L"Otomatik moda geçin ya da TurkishDPI'ı yeniden başlatın");
                 break;
             }
@@ -4228,6 +4384,67 @@ static int conflict_running(void) {
     return found;
 }
 
+/* 3.0.0 home: the question's message box, recorded by a CBT hook on the
+ * asking thread when the box is created (never looked up by its title, which
+ * any process could copy), and the service it asks about (g_ui.conflict_name).
+ * Both under g_lock; the hook exists only while MessageBoxW runs.
+ * g_conflict_tid: the asking thread (the main thread, or conflict_thread at
+ * a logon start - never the window's), the only thread whose box counts. */
+static HWND g_conflict_box;
+static DWORD g_conflict_tid;
+
+static LRESULT CALLBACK conflict_cbt(int code, WPARAM wp, LPARAM lp) {
+    if (code == HCBT_CREATEWND) {
+        const CBT_CREATEWNDW *c = (const CBT_CREATEWNDW *)lp;
+        wchar_t cls[16];
+        if (c && c->lpcs && !(c->lpcs->style & WS_CHILD) && GetClassNameW((HWND)wp, cls, 16) &&
+            !wcscmp(cls, L"#32770")) {
+            int was;
+            EnterCriticalSection(&g_lock);
+            was = g_conflict_box != NULL;
+            if (!was) g_conflict_box = (HWND)wp;
+            LeaveCriticalSection(&g_lock);
+            if (!was) ui_refresh();
+        }
+    }
+    return CallNextHookEx(NULL, code, wp, lp);
+}
+
+HWND app_conflict_box(void) {
+    HWND w;
+    DWORD tid, pid = 0;
+    EnterCriticalSection(&g_lock);
+    w = g_conflict_box;
+    tid = g_conflict_tid;
+    LeaveCriticalSection(&g_lock);
+    /* a recycled handle is never brought forward: still a window, of this
+     * process, created by the thread that asks */
+    if (!w || !IsWindow(w) || GetWindowThreadProcessId(w, &pid) != tid || pid != GetCurrentProcessId())
+        return NULL;
+    return w;
+}
+
+/* around one question: the name shown, the hook that records the box */
+static HHOOK conflict_ask_begin(const wchar_t *name) {
+    EnterCriticalSection(&g_lock);
+    wcsncpy(g_ui.conflict_name, name, 47);
+    g_ui.conflict_name[47] = 0;
+    g_conflict_box = NULL;
+    g_conflict_tid = GetCurrentThreadId();
+    LeaveCriticalSection(&g_lock);
+    ui_refresh();
+    return SetWindowsHookExW(WH_CBT, conflict_cbt, NULL, GetCurrentThreadId());
+}
+
+static void conflict_ask_end(HHOOK hook) {
+    if (hook) UnhookWindowsHookEx(hook);
+    EnterCriticalSection(&g_lock);
+    g_ui.conflict_name[0] = 0;
+    g_conflict_box = NULL;
+    LeaveCriticalSection(&g_lock);
+    ui_refresh();
+}
+
 /* Asks about every running conflicting service; returns how many were removed.
  * quiet (logon start, asked from its own thread): the question comes to the
  * front and stays on top, so it is not left behind other windows at logon. */
@@ -4242,12 +4459,17 @@ static int check_conflicts(int quiet) {
         wchar_t msg[512];
         if (!s) continue;
         if (QueryServiceStatus(s, &st) && st.dwCurrentState != SERVICE_STOPPED) {
+            HHOOK hook;
+            int answer;
             swprintf(msg, 512,
                      L"Bilgisayarınızda \"%ls\" hizmeti çalışıyor. TurkishDPI ile aynı anda çalışırsa "
                      L"bağlantı sorunlarına yol açar.\n\nBu hizmet durdurulup kaldırılsın mı?",
                      names[i]);
-            if (MessageBoxW(NULL, msg, L"TurkishDPI – çakışma",
-                            MB_YESNO | MB_ICONQUESTION | (quiet ? MB_SETFOREGROUND | MB_TOPMOST : 0)) == IDYES) {
+            hook = conflict_ask_begin(names[i]);
+            answer = MessageBoxW(NULL, msg, L"TurkishDPI – çakışma",
+                                 MB_YESNO | MB_ICONQUESTION | (quiet ? MB_SETFOREGROUND | MB_TOPMOST : 0));
+            conflict_ask_end(hook);
+            if (answer == IDYES) {
                 ControlService(s, SERVICE_CONTROL_STOP, &st);
                 for (int t = 0; t < 30 && QueryServiceStatus(s, &st) &&
                                 st.dwCurrentState != SERVICE_STOPPED; t++)

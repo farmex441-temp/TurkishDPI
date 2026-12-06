@@ -83,7 +83,10 @@ enum { CMD_NONE, CMD_RESCAN, CMD_SELECT, CMD_AUTO, CMD_PAUSE, CMD_RESUME,
                           * another value is refused (nothing changes). Paused: the
                           * deadline is replaced. A plain CMD_PAUSE while timed makes
                           * the pause untimed; CMD_RESUME ends it at once. */,
-       CMD_SITE_REMOVE   /* internal: post_site_remove (arg: its request slot) */ };
+       CMD_SITE_REMOVE   /* internal: post_site_remove (arg: its request slot) */,
+       CMD_AUTOSTART_OFFERED /* 3.0.0 home: the first-run "Windows ile başlasın mı?" was
+                              * answered (Evet or closed): ini AutostartOffered=1, never
+                              * offered again on this installation */ };
 /* controller -> UI: the diagnostic report is ready (app_report_take); no
  * pointer travels in the message, any other sender finds nothing to take */
 #define WM_REPORT (WM_APP + 4)
@@ -168,7 +171,44 @@ typedef struct {
      * monotonic clock; after a change of the wall clock this value follows
      * within a minute (approximate by up to that much meanwhile). */
     unsigned long long pause_until;
+    /* 3.0.0 home (U3b): what the window decides from, as codes - never parsed
+     * from status / detail / reason. Set by the controller under g_lock with
+     * the state they belong to (set_state, announce, set_reason). */
+    int why;                    /* why_t of the last set_reason (reason[] is its text once announced) */
+    int new_method;             /* active / partial: a rescan ended on another preset than the one that
+                                 * ran before it, on the same network; 0 after any other decision */
+    int phase;                  /* PH_* with ST_SCANNING / ST_STARTING, else PH_NONE */
+    int no_method;              /* ST_ERROR: no preset opened anything */
+    int conflict;               /* ST_STARTING held by the conflicting-service question */
+    wchar_t conflict_name[48];  /* the service that question asks about now ("" none / not known) */
+    int retry_due;              /* ST_ERROR: the controller tries again by itself; 0 = only a click can
+                                 * ("Motor sürekli kapanıyor", "Başlatılamadı" after three refusals) */
+    int first_run;              /* the scan in progress began with nothing learned on this network:
+                                 * latched when its search begins, kept until that scan ends */
+    int autostart_offered;      /* ini AutostartOffered: the first-run offer was answered once */
 } ui_state_t;
+
+/* g_ui.phase: what a busy state is doing (home shows "k / n" only in PH_SCAN) */
+enum { PH_NONE = 0,
+       PH_CHECK = 1,    /* connection / DNS / network check (a scan's prelude too) */
+       PH_SCAN = 2,     /* a scan trial: scan_pos / scan_total are set */
+       PH_RESTART = 3,  /* the decided preset restarts */
+       PH_SITE = 4,     /* a site test searches */
+       PH_START = 5 };  /* one chosen preset starts (manual mode, fast start) */
+
+/* Why the controller is doing what it does (g_ui.why; app.c's WHY table holds
+ * the log code and the text of each, in this order). */
+typedef enum {
+    WHY_STARTUP, WHY_USER_RESCAN, WHY_USER_AUTO, WHY_USER_PROFILE, WHY_RESUME_PAUSE,
+    WHY_SETTINGS, WHY_NETWORK, WHY_WAKE, WHY_WATCHDOG, WHY_CRASH, WHY_ONLINE, WHY_SITE_TEST,
+    WHY_KNOWN_NET, WHY_DNS_SWITCH, WHY_UPDATE, WHY_PARTIAL_RECOVERED, WHY_PARTIAL_AGAIN, WHY_PARTIAL_STALE,
+    WHY_NETGATE_LEFT, WHY_NETGATE_USER, WHY_SELF_CHECK, WHY_PAUSE_TIMEOUT
+} why_t;
+
+/* app.c, 3.0.0: the conflicting-service question's message box while it is
+ * open (recorded when it is created, not found by its title), else NULL.
+ * Any thread; the UI only brings it to the front. */
+HWND app_conflict_box(void);
 
 /* app.c (autostart_enabled/autostart_set: autostart.c, app_update_done: update.c;
  * autostart_enabled() is 1 (task exists), 0 (not) or -1 (not known yet): test == 1) */

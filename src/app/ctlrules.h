@@ -127,6 +127,25 @@ int ctl_trial_record(int ok, int preset, int wd_failed);
  */
 int ctl_scan_stop_known(int known_before, int learned_before, int extra, long score_q, long one);
 
+/* ---------- home's scan codes (3.0.0) ---------- */
+/*
+ * A "scan sequence" is a full scan plus the scans or restarts that finish it
+ * after an interruption (app.c finish_interrupted_scan); it ends with its
+ * decision.
+ * ctl_new_method - "Sağlayıcı engelleme yöntemini değiştirdi": 1 only when
+ *   the decision is the sequence's own (from_scan), the sequence was started
+ *   because the running method stopped working (broke: app.c why_broke),
+ *   prev (-1 none) ran when it began, p differs from it, on the same network.
+ *   A user's rescan, a reconnect or a faster preset found by the scan's own
+ *   extra trials is no "provider changed its blocking".
+ * ctl_first_run - the first-run latch: decided once per sequence (latched -1
+ *   undecided, else 0/1) and kept on the same network, whatever the trials
+ *   recorded meanwhile (an interrupted first scan stays the first run); else
+ *   1 when nothing is learned on this network (learned == 0).
+ */
+int ctl_new_method(int from_scan, int broke, int prev, int p, int same_net);
+int ctl_first_run(int latched, int same_net, int learned);
+
 /* ---------- engine crash ---------- */
 /*
  * fails: crashes close together, this one included. Automatic mode: up to 3

@@ -32,7 +32,7 @@ and run every synthetic packet class of `filtercase.c` through
 `WinDivertHelperEvalFilter`; needs WinDivert.dll, never the driver, no admin;
 exit 0 valid, 1 filter too long, 2 bad option, 3 filter rejected, 4 DLL not
 usable, 5 a packet class diverted wrongly; CI's smoke job runs it for every
-preset), `--ui-preview <scenario> [--scale F] [--page status|details|settings]
+preset), `--ui-preview <scenario> [--scale F] [--page home|details|settings|site]
 [--focus N] [--shot out.bmp] [--report]` (developer tool, not in `--help`: the
 window with mock `g_ui` data, no data folder/engine/network/tray, every action
 gated in `do_click`/`command`; own window class so the real app never finds it;
@@ -44,7 +44,26 @@ released) added `--theme dark|light|system` (default dark), `--reduced-motion`,
 `--full-motion`, `--no-cache` (paint without the static layer; a shot must be
 byte-identical either way), `--from S[,PAGE[,THEME[,SCALE]]]` and `--race S2`
 (stale-layer checks with `--shot`), `--layout-report` (clipped texts and
-overlapping controls on stdout, exit 2 if any) and `--sim-motion out.txt`; more
+overlapping controls on stdout, exit 2 if any) and `--sim-motion out.txt`; U3b
+(branch `wp/u3b-home`) made home the root page (`--page home`, `status` still
+accepted; `site` = Site kontrolü), `--focus`/`--press N` count from `ID_BACK`,
+added the scenarios `active-new-method`, `active-learned`, `starting`,
+`scanning-indeterminate`, `scanning-long`, `first-run-done`, `error-engine`
+(now the retry row; the old one is `error-engine-fatal`), `notices-several`,
+`conflict-named` (+ the spec's names `clock-wrong`, `managed-network`,
+`error-antivirus`, `error-no-method` as aliases), `--sim-keys` keys `BACK`
+(Alt+Left), `CTRLK`, `CTRLCOMMA`, `F5`, `P0`-`P3`, and `--sim-motion` lines for
+every home transition and the page crossfade; its review round 1 added
+`restarting` and `site-search` (busy phases with a stale 3 / 10 that must not
+show), `first-run-later` (the latch after the first recorded trial),
+`first-run-offered`, `paused-1h` (a timed pause ending 14:30 local),
+`error-engine-loop`, `error-retrying`, `error-driver-<code>` (any code, the
+controller's own `windivert_error_text`), `notices-all` (six notices),
+`conflict-nobox` (the question box is gone: no button), and `--sim-motion`
+lines 19b/19c (note hold while hidden / minimised) and 22b/22c (a size or scale
+change ends the crossfade); the preview scenarios set the controller's codes
+(`phase`, `first_run`, `new_method`, `why`, ...), not texts the window would
+parse; more
 developer options - `--workarea`, `--hc`, `--churn`, `--pv-*`, `--sim-*` -
 are documented above the preview code in ui.c; they open windows, so do not run
 them while the owner is using the machine).
@@ -177,8 +196,27 @@ src/app/            the app (controller, UI, probes, learning)
                     tls_block / ip_block / cert) and diag_https_class; pure C,
                     no Win32, unit tested
   traypolicy.h      pure: what a WM_TRAY callback may do (header only)
-  ui.c              400x520 dark window, pages Durum / Ayrıntılar / Ayarlar
-                    (docs/design/), GDI+ flat API + GDI text; clickable items
+  ui.c              400x520 window (docs/design/V3-SPEC.md), 3.0.0 WIP (U3b):
+                    home is the root page (app bar with the brand mark and the
+                    gear, status glyph, headline, balanced sub-line, action
+                    slot, notice + "n bildirim daha", footer pause /
+                    Ayrıntılar), everything it shows from uihome.c;
+                    Ayrıntılar, Ayarlar and Site kontrolü are pushed pages
+                    (app bar with back; Esc / Alt+Left back, Ctrl+K, Ctrl+,,
+                    F5; focus returns to the opener; 200 ms crossfade of the
+                    two page pictures in an overlay child, own DIB blend);
+                    Ayrıntılar / Ayarlar keep their 2.x content (Ayrıntılar
+                    adds every current notice as a row at its top - text,
+                    own action `ID_DN_ACT0..5`, mirrors `A_DN0..5` - and the
+                    "Site kontrolü" ListRow `ID_SITE_ROW` at the bottom; the
+                    rows below the notices move down, the test-site list
+                    ends with "… ve k site daha"); the live
+                    layer (glyph, texts, notice, outside focus rings) is drawn
+                    over the cached static layer on every paint; home's
+                    animations (signature ring -> check, status, settle,
+                    progress, text swap, notice in/out/swap, one-time note,
+                    still-trying) on the one motion timer;
+                    GDI+ flat API + GDI text; clickable items
                     are native BUTTONs (owner-drawn push buttons, switches as
                     BS_3STATE check boxes, tabs as BS_RADIOBUTTON, painted by
                     the app in every theme state); painted text is mirrored
@@ -195,6 +233,14 @@ src/app/            the app (controller, UI, probes, learning)
   ui_tokens.h       GENERATED from docs/design/tokens.json by
                     tools/gen_ui_tokens.py (`--check` exits 1 when stale); never
                     edit by hand
+  uihome.c/.h       pure: controller state -> home (glyph, tone, headline,
+                    sub-line, action slot, footer, notices in priority order
+                    - update, proxy, rival, first-run, updated, payment-off
+                    last - "n bildirim daha"), V3-SPEC 2.2 one row per state,
+                    driver-error row by code (`uh_driver_row`), from codes only
+                    (uh_in_t); balanced line break (uh_wrap), word-boundary
+                    "…" (uh_fit_words), surrogate-safe middle ellipsis; unit
+                    tested
   motion.c/.h       pure: easing (cubic bezier), motion_t progress/value,
                     colour lerp, spinner cycle and frame cap; unit tested
   sysdll.c/.h       winhttp.dll + iphlpapi.dll resolved at run time from
@@ -265,7 +311,7 @@ src/engine/         the packet engine
   syslib.h          load_system_dll / load_dll_path: System32-only loading
                     that also works on Windows 7 without KB2533623
 tests/              unit tests (no admin), listed in .github/scripts/build-tests.sh
-                    (32): core/test_{proto,tcpdpi,udpdpi,rawscope}.c (Shroudly's,
+                    (33): core/test_{proto,tcpdpi,udpdpi,rawscope}.c (Shroudly's,
                     strategy parts removed), exclude, dns, dnswire, diag, learn,
                     startplan, ctlrules (named controller scenarios), netkind
                     (verdict tables, parsers), netgate (gate state machine),
@@ -280,7 +326,8 @@ tests/              unit tests (no admin), listed in .github/scripts/build-tests
                     real processes), pfcopy (logon-task copy/plan rules),
                     upd_swap (the updater's install half), upd_stage (staging, manifest, journal),
                     updplan, handover (against stand-in processes), uictl,
-                    tray (traypolicy.h), motion (easing, progress, frame cap)
+                    tray (traypolicy.h), motion (easing, progress, frame cap),
+                    uihome (one case per row of the home table)
                     _test.c. Not in the list: windivert_hash_test.c (DLL +
                     driver pinning, stand-in DLL, never the driver; run by its own
                     CI step); manual tools: probe_test.c (network/latency/
@@ -651,6 +698,46 @@ app.c: 1 = the user chose "Yine de çalıştır" on this network).
   `--tray` (not paused, as before). An automatic install still waits while a
   timed pause runs (`app_controller_idle`/`app_update_blocked`).
   `EV type=pause act=start|timeout`.
+- **Home codes** (3.0.0 U3b): the window decides from codes in `g_ui`, never
+  from `status` / `detail` / `reason` text (those stay for the log, the tray
+  and verbatim display). Appended to `ui_state_t`, set by the controller under
+  `g_lock`: `why` (why_t of the decision in force: published together with
+  `reason` by `announce` / `partial_again_quietly` - `set_reason` only sets the
+  pending reason; why_t moved to app.h),
+  `new_method` (`ctl_new_method`: a scan sequence - a full scan plus what
+  finishes it after an interruption, `g_scan_cont`/`g_abort_seq` - started
+  because the running method stopped working (`why_broke`: `WHY_WATCHDOG`,
+  `WHY_PARTIAL_STALE`) ended, in its own announce (`g_scan_announce`: scan_walk
+  or `restart_redo` of its winner), on another preset than the one running
+  when it began, on the same network; cleared by every other
+  decision, `set_state` to anything but active/partial, `partial_again_quietly`),
+  `phase` (`PH_CHECK/SCAN/RESTART/SITE/START` with `ST_SCANNING/ST_STARTING`,
+  else `PH_NONE`; given through `set_state_x(kind, phase, flags, status,
+  detail)`, plain `set_state` = `PH_CHECK` when busy; `scan_pos/scan_total`
+  are cleared unless busy in `PH_SCAN`), `no_method` (`SF_NO_METHOD`),
+  `conflict` + `conflict_name` (`SF_CONFLICT`; the name the open question asks
+  about, set around the `MessageBoxW` by `conflict_ask_begin/_end`),
+  `retry_due` (ST_ERROR without `SF_NO_RETRY`: 0 only for "Motor sürekli
+  kapanıyor" and "Başlatılamadı" after three refused announces - the pause
+  toggle is hidden then; note the watchdog still rescans in those states),
+  `first_run` (`ctl_first_run`: decided once per scan sequence in `scan_walk`
+  - `smart_learned_count() == 0` - and kept by the scan that finishes an
+  interrupted one on the same network; shown until `set_state` leaves the
+  scan), a state put back after a site test is restored with all of these
+  (`ui_snap_take`/`ui_snap_put`: phase, flags, new_method, first_run, net
+  note, pause end, why - the only place that saves and re-applies a state),
+  `autostart_offered` (ini `AutostartOffered`, see below). The conflict box is
+  recorded by a thread-local `WH_CBT` hook (`HCBT_CREATEWND`, top-level
+  `#32770`) installed only while that `MessageBoxW` runs; `app_conflict_box()`
+  returns it only while it is a window of this process created by the asking
+  thread (`GetWindowThreadProcessId`, else NULL); notice buttons act on the
+  notice id they were laid out for (`g_laid_notice`), not on a list index; the UI's "Soruyu göster" calls
+  `SetForegroundWindow` on it - never a window found by title. The first-run
+  offer ("Windows ile başlasın mı?") is made once per installation:
+  answered or closed -> `CMD_AUTOSTART_OFFERED` -> `config_autostart_offered`
+  writes `AutostartOffered=1`; an ini without the key counts as offered when it
+  has any `[net_*]` section (an existing installation), and `config_save`
+  writes the computed value the first time (SAVE_KEYS).
 - **Removing a user site** (3.0.0 work in progress, not wired to the UI yet;
   `post_site_remove(host)` -> `CMD_SITE_REMOVE`, `targets_remove` in config.c,
   rule `ctl_site_remove_kind`): only user sites (Sites= and the other names an
@@ -971,7 +1058,7 @@ follow; releases never use it, and the CI tag guard reads the unchanged
 `-fdata-sections` (GNU ld then stored ~0.9 MB of zeros in `.data`).
 
 Unit tests: the one list of tests lives in `.github/scripts/build-tests.sh`
-(31 tests in 2.2.0, 32 with motion_test on the 3.0.0 work; `<exe>|<sources>|<flags>|<libs>` per line, `-Wall -Wextra
+(31 tests in 2.2.0, 33 with motion_test and uihome_test on the 3.0.0 work; `<exe>|<sources>|<flags>|<libs>` per line, `-Wall -Wextra
 -Werror`, the same script for the native, cross (-static, x64/x86) and
 sanitizer builds; the Linux sanitizer job's `TEST_ONLY` in build.yml lists the
 tests without Windows headers - add a new pure test there too):

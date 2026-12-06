@@ -152,12 +152,18 @@ foreach ($w in 'x64', 'x86') {
     }
     Write-Host "--engine --check-args: $ok of $($engineLines.Count) preset lines ok"
 
-    # every UI preview scenario (+ the other two pages for one of them)
+    # every UI preview scenario on home (+ the pushed pages for some of them)
     $shotDir = Join-Path $Shots $w
     New-Item -ItemType Directory -Force $shotDir | Out-Null
     $jobs = New-Object System.Collections.Generic.List[object]
-    foreach ($s in $scenarios) { $jobs.Add([pscustomobject]@{ Scenario = $s; Page = 'status'; Report = $false }) }
+    foreach ($s in $scenarios) { $jobs.Add([pscustomobject]@{ Scenario = $s; Page = 'home'; Report = $false }) }
+    $jobs.Add([pscustomobject]@{ Scenario = 'active'; Page = 'status'; Report = $false })            # 2.x name of home
     $jobs.Add([pscustomobject]@{ Scenario = 'active'; Page = 'details'; Report = $false })
+    $jobs.Add([pscustomobject]@{ Scenario = 'notices-several'; Page = 'details'; Report = $false }) # the notice list
+    $jobs.Add([pscustomobject]@{ Scenario = 'notices-all'; Page = 'details'; Report = $false })     # six rows, sites cut
+    $jobs.Add([pscustomobject]@{ Scenario = 'notices-several'; Page = 'settings'; Report = $false })
+    $jobs.Add([pscustomobject]@{ Scenario = 'active'; Page = 'site'; Report = $false })
+    $jobs.Add([pscustomobject]@{ Scenario = 'active-long'; Page = 'site'; Report = $false })       # a long result
     $jobs.Add([pscustomobject]@{ Scenario = 'active'; Page = 'settings'; Report = $false })
     $jobs.Add([pscustomobject]@{ Scenario = 'updated'; Page = 'settings'; Report = $false })          # four switches + the update line
     $jobs.Add([pscustomobject]@{ Scenario = 'autoupdate-off'; Page = 'settings'; Report = $false })
@@ -166,7 +172,7 @@ foreach ($w in 'x64', 'x86') {
     foreach ($j in $jobs) {
         $s = $j.Scenario; $page = $j.Page
         if (-not $s -or -not $page) { Fail "${w}: internal error, empty scenario/page in the job list"; continue }
-        $name = if ($j.Report) { "$s-report" } elseif ($page -eq 'status') { $s } else { "$s-$page" }
+        $name = if ($j.Report) { "$s-report" } elseif ($page -eq 'home') { $s } else { "$s-$page" }
         $rep = if ($j.Report) { ' --report' } else { '' }
         $bmp = Join-Path $shotDir "$name.bmp"
         $code = Invoke-Timed $exe "--ui-preview $s --page $page$rep --shot `"$bmp`"" 60 $null
@@ -177,11 +183,12 @@ foreach ($w in 'x64', 'x86') {
         else { Write-Host "ok  $w $name ($((Get-Item $bmp).Length) bytes)" }
     }
 
-    # Without visual styles (Windows 7 Classic / High Contrast) the switches and
-    # tabs must look exactly as with them: the app paints them itself. The page
+    # Without visual styles (Windows 7 Classic / High Contrast) the switches
+    # must look exactly as with them: the app paints them itself. The page
     # pairs below hold no edit control (its cue text is the system's own drawing).
-    foreach ($u in @(@('active', 'settings', ''), @('active', 'status', ''), @('autostart-unknown', 'settings', ''),
-                     @('active', 'settings', 'black'), @('banner-update', 'status', 'white'))) {
+    foreach ($u in @(@('active', 'settings', ''), @('active', 'home', ''), @('autostart-unknown', 'settings', ''),
+                     @('active', 'settings', 'black'), @('banner-update', 'home', 'white'),
+                     @('notices-several', 'home', ''), @('active', 'details', ''))) {
         $s = $u[0]; $page = $u[1]; $hc = $u[2]
         $name = "$s-$page-$(if ($hc) { $hc } else { 'dark' })"
         $t = Join-Path $shotDir "$name-themed.bmp"

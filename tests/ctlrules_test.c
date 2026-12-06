@@ -552,6 +552,25 @@ static void test_scan_stop(void) {
     CHECK(ctl_scan_stop_known(1, 3, 1, 900000, one) == 0, "an extra trial was made");
 }
 
+/* ---------- home's scan codes (3.0.0) ---------- */
+static void test_home_codes(void) {
+    /* the provider changed its blocking: a broken method's rescan ended elsewhere */
+    CHECK(ctl_new_method(1, 1, 0, 3, 1) == 1, "watchdog rescan, other preset, same network");
+    CHECK(ctl_new_method(1, 1, 3, 3, 1) == 0, "same preset again");
+    CHECK(ctl_new_method(1, 0, 0, 3, 1) == 0, "user's rescan / reconnect / extra trial: not broke");
+    CHECK(ctl_new_method(1, 1, 0, 3, 0) == 0, "another network");
+    CHECK(ctl_new_method(1, 1, -1, 3, 1) == 0, "nothing ran before");
+    CHECK(ctl_new_method(0, 1, 0, 3, 1) == 0, "not the sequence's own decision");
+    CHECK(ctl_new_method(1, 1, 0, -1, 1) == 0, "no preset");
+    /* first run: once per sequence */
+    CHECK(ctl_first_run(-1, 1, 0) == 1, "undecided, nothing learned");
+    CHECK(ctl_first_run(-1, 1, 2) == 0, "undecided, learned");
+    CHECK(ctl_first_run(1, 1, 1) == 1, "restarted after trial 1 was recorded: still the first run");
+    CHECK(ctl_first_run(0, 1, 0) == 0, "latched 0 stays 0");
+    CHECK(ctl_first_run(1, 0, 3) == 0, "another network: decided again (learned)");
+    CHECK(ctl_first_run(0, 0, 0) == 1, "another network: decided again (nothing learned)");
+}
+
 /* ---------- timed pause (3.0.0) ---------- */
 #define MIN_MS 60000ull
 
@@ -853,6 +872,7 @@ int main(void) {
     test_remove();
     test_join();
     test_scan_stop();
+    test_home_codes();
     test_health();
     test_watch();
     test_crash();

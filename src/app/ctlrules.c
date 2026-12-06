@@ -102,6 +102,15 @@ int ctl_scan_stop_known(int known_before, int learned_before, int extra, long sc
     return score_q * 2 >= one;   /* a weak method keeps exploring */
 }
 
+int ctl_new_method(int from_scan, int broke, int prev, int p, int same_net) {
+    return from_scan && broke && prev >= 0 && p >= 0 && p != prev && same_net;
+}
+
+int ctl_first_run(int latched, int same_net, int learned) {
+    if (latched >= 0 && same_net) return latched != 0;
+    return learned == 0;
+}
+
 ctl_crash_t ctl_crash_action(int auto_mode, int fails, int running, int preset, int preset_count, int *p_out) {
     int user = preset >= 0 && preset < preset_count ? preset : 0;
     *p_out = -1;

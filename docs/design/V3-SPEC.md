@@ -71,8 +71,7 @@ Figma fits in the app, but line breaks can differ. The final word is the
 | Headline | 24, 212, 352, 34 (1 line, centred) | `type.display`, `text.primary` |
 | Sub-line | 24, 254, 352, 60 (top-aligned, centred, <= 2 lines, balanced break; 3 reserved) | `type.body`, `text.secondary` |
 | Action slot | 24, 326, 352, 40 | Button primary/secondary |
-| Action slot, two buttons (conflict) | 24, 326, 236, 40 + 268, 326, 108, 40 | primary + secondary |
-| Notice slot | 24, 375, 352, 48 (ends at 423) | Notice |
+| Notice slot | 24, 375, 352, 48 (ends at 423) | Notice; its text is one line, ended with "…" when it does not fit (decision 16.18) |
 | "n bildirim daha ›" link | 24, 433, auto, 20 (hit 24, 423, w, 40: the band 423-463) | `type.body`, `accent` |
 | Footer divider | 0, 463, 400, 1 | `border.subtle` |
 | Pause toggle (left) | 16, 476, auto, 32 | TextButton, icon 16; hidden in the states listed in 2.2 |
@@ -93,14 +92,14 @@ glued to it; the following word "ağında" is a separate word).
 | State (Figma frame) | Glyph | Headline | Sub-line | Action slot | Notice | Footer left |
 |---|---|---|---|---|---|---|
 | active | ok | Koruma açık | {ağ} ağında engelli siteler açılıyor. | secondary "Bir site açılmıyor mu?" (opens Site kontrolü) | - | Duraklat |
-| active-new-method | ok | Koruma açık | Sağlayıcı engelleme yöntemini değiştirdi; yeni yöntem bulundu. | secondary "Bir site açılmıyor mu?" | - | Duraklat |
-| (active, learned) | ok | Koruma açık | Bu ağ için öğrenilen yöntem kullanıldı. | secondary | - | Duraklat (string only, no frame) |
+| active-new-method (`g_ui.new_method`: a rescan ended on another method than the one that ran before it, on the same network; cleared at the next decision, so a re-check that ends on the same method is plain active) | ok | Koruma açık | Sağlayıcı engelleme yöntemini değiştirdi; yeni yöntem bulundu. | secondary "Bir site açılmıyor mu?" | - | Duraklat |
+| (active, learned: `g_ui.why` = WHY_KNOWN_NET) | ok | Koruma açık | Bu ağ için öğrenilen yöntem kullanıldı. | secondary | - | Duraklat (string only, no frame) |
 | partial | warn | Kısmen çalışıyor | {ağ} ağında bazı engelli siteler hâlâ açılmıyor. | primary "Yeniden dene" | - | Duraklat |
-| scanning (determinate) | busy (arc = fraction) | Yöntem aranıyor | {ağ} ağı için uygun yöntem deneniyor: {i} / {n}. | empty | - | Duraklat |
-| scanning-indeterminate | busy-indeterminate | Bağlantı denetleniyor | Birkaç saniye sürer. | empty | - | Duraklat |
-| scanning-long (after 15 s) | busy-indeterminate | Hâlâ deneniyor… | Bu ağ yavaş yanıt veriyor; biraz daha sürebilir. | empty | - | Duraklat |
-| first-run | busy | İlk kurulum | Bu ağ için en iyi yöntem aranıyor. Bir dakika sürebilir. | empty | - | Duraklat |
-| first-run-done | ok | Koruma açık | {ağ} ağında engelli siteler açılıyor. | secondary | info "Windows ile başlasın mı?" + action "Evet" + close | Duraklat |
+| scanning (determinate: only during a scan trial, `g_ui.phase` = PH_SCAN with a known step) | busy (arc = fraction) | Yöntem aranıyor | {ağ} ağı için uygun yöntem deneniyor: {i} / {n}. | empty | - | Duraklat |
+| scanning-indeterminate (every other busy phase: check, restart, site search, start; a step left over from a scan is never shown) | busy-indeterminate | Bağlantı denetleniyor | Birkaç saniye sürer. | empty | - | Duraklat |
+| scanning-long (after 15 s, in any of those busy phases) | busy-indeterminate | Hâlâ deneniyor… | Bu ağ yavaş yanıt veriyor; biraz daha sürebilir. | empty | - | Duraklat |
+| first-run (`g_ui.first_run`: latched when the scan's search begins with nothing learned on this network, kept until that scan ends - not lost when its first trial is recorded) | busy | İlk kurulum | Bu ağ için en iyi yöntem aranıyor. Bir dakika sürebilir. | empty | - | Duraklat |
+| first-run-done | ok | Koruma açık | {ağ} ağında engelli siteler açılıyor. | secondary | info "Windows ile başlasın mı?" + action "Evet" + close; offered once per installation (ini `AutostartOffered`, written when it is answered or closed) | Duraklat |
 | standby | idle (minus) | Engel görünmüyor | {ağ} ağında siteler TurkishDPI olmadan da açılıyor. | secondary "Bir site açılmıyor mu?" | - | Duraklat |
 | paused | paused | Duraklatıldı | Engelli siteler şu an açılmıyor. | primary "Devam et" | - | **Devam et** (accent, play icon) |
 | paused-1h | paused | Duraklatıldı | Saat {ss:dd} olunca kendiliğinden devam eder. | primary "Devam et" | - | Devam et (accent) |
@@ -108,14 +107,15 @@ glued to it; the following word "ağında" is a separate word).
 | captive | captive (globe) | Giriş gerekiyor | Bu ağa önce giriş yapmanız gerekiyor. | primary "Giriş sayfasını aç" | - | Duraklat |
 | clock-wrong | clock | Saat yanlış | Bilgisayarın saati yanlış; bu yüzden güvenli siteler açılmıyor. | primary "Saat ayarlarını aç" | - | Duraklat |
 | managed-network | managed (shield-off, warn tone); engine stopped | Bu ağda kapalı | Okul ya da kurum ağı bağlantıları denetliyor olabilir. TurkishDPI bu ağda kapalı kalır. | secondary "Yine de çalıştır" (asks for confirmation; then the engine runs on this network and the choice is remembered per network, as in 2.2.0) | - | none (hidden) |
-| error-driver | error | Sürücü yüklenemedi | TurkishDPI'ın ağ sürücüsü eksik ya da bozuk. Programı yeniden indirmek sorunu çözer. | primary "Nasıl düzeltilir?" | - | none (hidden) |
-| error-antivirus | error | Antivirüs engelledi | Antivirüs programı TurkishDPI'ın sürücüsünü durdurdu. | primary "Nasıl izin verilir?" | - | none (hidden) |
-| error-engine | error | Koruma durdu | Koruma beklenmedik biçimde kapandı. | primary "Yeniden dene" | - | Duraklat |
-| error-no-method | error | Yöntem bulunamadı | {ağ} ağında hiçbir yöntem engelli siteleri açamadı. | primary "Yeniden dene" | - | none (hidden) |
-| conflict | question | Çakışan program var | {ad} de aynı işi yapıyor; ikisi birlikte çalışamaz. | primary "{ad} programını durdur" (236) + secondary "Çıkış" (108; `home.exit`) | - | none (hidden) |
-| updated (one-time) | per state | per state | per state | per state | info "Sürüm {x.y.z} yüklendi" + close; fades after 6 s or first click | per state |
+| error-driver (driver error 2, 126, 193, 1006: files missing or wrong; decision 16.21) | error | Sürücü yüklenemedi | TurkishDPI'ın ağ sürücüsü eksik ya da bozuk. Programı yeniden indirmek sorunu çözer. | primary "Nasıl düzeltilir?" (asks, then opens the download page) | - | none (hidden) |
+| error-driver, any other code (5, 577, 1753, unknown, ...) | error | Sürücü yüklenemedi | the controller's own text for that code (`windivert_error_text`, with "(hata N)"), ended at a word with "…" if it needs more than three lines | empty: no download offer (a new download does not help) | - | none (hidden) |
+| error-antivirus (driver error 1275, 1920) | error | Antivirüs engelledi | Antivirüs programı TurkishDPI'ın sürücüsünü durdurdu. | primary "Nasıl izin verilir?" | - | none (hidden) |
+| error-engine | error | Koruma durdu | Koruma beklenmedik biçimde kapandı. | primary "Yeniden dene" | - | Duraklat only while the controller retries by itself (`g_ui.retry_due`); hidden in "Motor sürekli kapanıyor" and in "Başlatılamadı" after three refused starts |
+| error-no-method (`g_ui.no_method`) | error | Yöntem bulunamadı | {ağ} ağında hiçbir yöntem engelli siteleri açamadı. | primary "Yeniden dene" | - | none (hidden) |
+| conflict (`g_ui.conflict`; {ad} = `g_ui.conflict_name`, the service the open question asks about) | question | Çakışan program var | {ad} de aynı işi yapıyor; ikisi birlikte çalışamaz. (no name known: "Başka bir program da aynı işi yapıyor; ikisi birlikte çalışamaz.") | secondary "Soruyu göster" (brings the controller's question box to the front; shown only while that box exists; decision 16.19) | - | none (hidden) |
+| updated (one-time) | per state | per state | per state | per state | info "Sürüm {x.y.z} yüklendi" + close; fades after 6 s on screen (the hold stops while the window is hidden or minimised and starts again when it is shown) or at the first click | per state |
 | payment-off | per state | per state | per state | per state | warn "Banka siteleri korunmuyor." + action "Aç" | per state |
-| notices-several | per state | per state | per state | per state | highest-severity notice + link "{n} bildirim daha ›" (opens Ayrıntılar) | per state |
+| notices-several | per state | per state | per state | per state | the first notice by priority (decision 16.18) + link "{n} bildirim daha ›" (opens Ayrıntılar, which lists them all) | per state |
 
 Rules:
 - The pause toggle is always in the same place: "Duraklat" (pause icon, neutral)
@@ -127,13 +127,23 @@ Rules:
   "Ayrıntılar" keeps its place on the right (decision 16.1).
 - Paused shows a primary "Devam et" in the action slot as well as the footer
   toggle (decision 16.4): the most important recovery path gets the big target.
-- `{ad}` longer than 9 characters: button text becomes "Diğer programı durdur"
-  (the 28-character button limit; the name stays in the sub-line).
 - `{ağ}` longer than 24 characters: ellipsis in the middle ("Kafe Misafir…Kat 2").
-- Notice priority: error > warn (payment-off) > info (first-run question, updated).
-  Exactly one notice is drawn; the rest are counted in the link.
-- The conflict state replaces today's MessageBox; no spinner while the app waits
-  for the user.
+- Notice priority (decision 16.18): the update notice first (running, ready
+  "Şimdi kur", failed "Yeniden dene", rolled back "{tag} kurulamadı", package incomplete "{tag} dosyası eksik" - a running update is always the one shown, as in 2.x), then the proxy
+  repair ("Onar"), then the other bypass tool, then the one-time notes (first-run
+  question, updated), and "Banka siteleri korunmuyor." last. Exactly one notice is
+  drawn; the rest are counted in the link; every notice text is one line, ended
+  with "…" when it does not fit.
+- The conflict question stays the controller's message box (decision 16.19); home
+  shows the state with one secondary button "Soruyu göster" and no spinner while
+  the app waits for the user.
+- Every state above comes from the controller as a code (`g_ui.phase`,
+  `first_run`, `new_method`, `why`, `no_method`, `retry_due`, `conflict`,
+  `conflict_name`, `pause_until`, `driver_err`), never from its status or detail
+  text; the detail is shown verbatim only where a row says so.
+- A controller text shown on home (driver errors without a row, "Koruma durdu"
+  with a fatal start error) never ends mid-word: it is cut at a word boundary with
+  "…" when it would need more than three lines.
 - The managed-network state stops the engine, records nothing, and never repairs
   the proxy (plan 2.4). "Yine de çalıştır" is the way out of a wrong verdict
   (decision 16.15); the diagnostic report is reached from Ayarlar ("Tanı raporu").
@@ -163,6 +173,19 @@ Unknown values are "—" (em dash), never guessed. There is no counters line: th
 packet counters ("paket", "HTTPS") live in the diagnostic report only (decision
 16.11). More than 4 test sites: the list scrolls (rows 309..455) - not drawn in
 Figma (open item).
+
+### 3.1 What 3.0.0 builds (U3b)
+
+U3b keeps the 2.x rows (Yöntem, Mod, DNS, Bağlantı, Öğrenilen, test sites, the
+counters line) re-housed on this page; the row design above is for a later
+package. Added on top of them (decisions 16.18 and 16.20):
+
+| Element | x, y, w, h | Notes |
+|---|---|---|
+| Notice rows | 24, 52 + pitch i, 352, 32; pitch 36 (32 when all six notices are up) | one row per current notice, in home's priority order; tint of the notice's tone (none in high contrast: `border` outline), icon 16 at 40, text 56..(button - 8), one line with end ellipsis; the action button (same command as on home) right-aligned to 368, 32 high, `type.body-strong`; no close button (closing is done on home). Each row's text has its own screen-reader mirror, read before its button; the button's name is "{notice}: {action}" as on home |
+| Rows below | moved down by the rows' height | "Değiştir ▾" and "Yeniden tara" move with them |
+| Test sites | from 220 + rows' height, 20 per row, ending above 421 | a list that does not fit ends with "… ve {k} site daha"; with no room for a single row the heading reads "Test siteleri ({n})"; the mirror reads every site |
+| "Site kontrolü" | 12, 423, 376, 36 | ListRow nav (label at 24, chevron-right 16 at 360, `text.secondary`); opens Site kontrolü; present in every state (decision 16.20) |
 
 ## 4. Ayarlar (pushed page) and Sitelerim
 
@@ -304,8 +327,8 @@ a scaled GDI bitmap blurs ClearType text).
 
 | Page | Tab order (first item gets focus when the page opens) |
 |---|---|
-| Home | action slot (primary, then "Çıkış" in conflict) -> notice action -> notice close -> "n bildirim daha" -> pause toggle (skipped when hidden) -> Ayrıntılar -> Ayarlar (gear). With an empty action slot the pause toggle gets the first focus (Ayrıntılar when it is hidden). The action slot is always reachable in <= 1 Tab. |
-| Ayrıntılar | back -> "Otomatik" -> "Yeniden tara" -> "Günlüğü aç" (value rows are not focusable; their text is in STATIC mirrors) |
+| Home | action slot (one button; "Soruyu göster" in conflict) -> notice action -> notice close -> "n bildirim daha" -> pause toggle (skipped when hidden) -> Ayrıntılar -> Ayarlar (gear). With an empty action slot the pause toggle gets the first focus (Ayrıntılar when it is hidden). The action slot is always reachable in <= 1 Tab. When the window is shown (tray, second start) the focus goes to "Ayrıntılar", never to an action (decision 16.22). |
+| Ayrıntılar | back -> each notice row's action, top to bottom (rows without an action are skipped; their text is read before the next control) -> "Değiştir" -> "Yeniden tara" -> "Site kontrolü" (value rows are not focusable; their text is in STATIC mirrors). 3.0.0 has no "Günlüğü aç" here yet (it stays in Ayarlar). |
 | Ayarlar | back -> Sitelerim -> Banka sitelerine dokunma -> Windows açılışında başlat -> Otomatik güncelle -> Tanı raporu -> Antivirüs yardımı -> Denetle -> Kaldır… -> Çıkış |
 | Sitelerim | back -> remove buttons top to bottom -> Site ekle… |
 | Site kontrolü | field (focused on entry) -> Kontrol et -> card action ("İptal") -> back. After a "Bu engel aşılamıyor" result focus returns to the field with its text selected. |
@@ -401,7 +424,7 @@ cannot be met on one line; the limit here is tighter on purpose.
 | home.standby.sub | {ağ} ağında siteler TurkishDPI olmadan da açılıyor. | 46+{ağ} | 90 | 2 | home |
 | home.paused.head | Duraklatıldı | 12 | 22 | 1 | home, tray header |
 | home.paused.sub | Engelli siteler şu an açılmıyor. | 32 | 90 | 1 | home |
-| home.paused.sub.timed | Saat {ss:dd} olunca kendiliğinden devam eder. | 45 | 90 | 1 | home |
+| home.paused.sub.timed | Saat {ss:dd} olunca kendiliğinden devam eder. | 43 (with "14:30") | 90 | 1 | home; {ss:dd} = `g_ui.pause_until` in local time, two-digit hour and minute |
 | home.offline.head | İnternet yok | 12 | 22 | 1 | home |
 | home.offline.sub | Bağlantı gelince TurkishDPI kendiliğinden başlar. | 49 | 90 | 2 | home |
 | home.captive.head | Giriş gerekiyor | 15 | 22 | 1 | home |
@@ -426,9 +449,10 @@ cannot be met on one line; the limit here is tighter on purpose.
 | home.retry | Yeniden dene | 12 | 28 | 1 | home (primary) |
 | home.conflict.head | Çakışan program var | 19 | 22 | 1 | home |
 | home.conflict.sub | {ad} de aynı işi yapıyor; ikisi birlikte çalışamaz. | 47+{ad} | 90 | 2 | home |
-| home.conflict.stop | {ad} programını durdur | 19+{ad} | 28 ({ad} <= 9; else next row) | 1 | home (primary, 236 px) |
-| home.conflict.stop.long | Diğer programı durdur | 21 | 28 | 1 | home, when {ad} > 9 characters |
-| home.exit | Çıkış | 5 | 28 | 1 | home conflict (secondary), Ayarlar, tray |
+| home.conflict.sub.noname | Başka bir program da aynı işi yapıyor; ikisi birlikte çalışamaz. | 64 | 90 | 2 | home, when the controller names no service |
+| home.conflict.show | Soruyu göster | 13 | 28 | 1 | home conflict (secondary; only while the question box exists) |
+| home.exit | Çıkış | 5 | 28 | 1 | Ayarlar, tray |
+| home.err.driver.text | (the controller's text for the code, `windivert_error_text`, "(hata N)" added when it lacks the number) | - | 3 lines, word-boundary "…" | 3 | home, driver errors other than 2, 126, 193, 1006, 1275, 1920 |
 | home.sitecheck | Bir site açılmıyor mu? | 22 | 28 | 1 | home (secondary) |
 | home.pause | Duraklat | 8 | 28 | 1 | home footer, tray |
 | home.resume | Devam et | 8 | 28 | 1 | home footer, tray |
@@ -439,6 +463,16 @@ cannot be met on one line; the limit here is tighter on purpose.
 | notice.updated | Sürüm {x.y.z} yüklendi | 14+{x.y.z} | 40 | 1 | notice (info, close) |
 | notice.payoff | Banka siteleri korunmuyor. | 26 | 34 | 1 | notice (warn) |
 | notice.payoff.action | Aç | 2 | 12 | 1 | notice |
+| notice.upd.staged | {tag} kurulmaya hazır. | 17+{tag} | 34 | 1 | notice (info) + action "Şimdi kur" (9) |
+| notice.upd.failed | {why} (controller text, e.g. "Güncelleme yapılamadı.", 22) | - | 34 | 1 | notice (warn) + action "Yeniden dene" (12) |
+| notice.upd.rolledback | {tag} kurulamadı | 11+{tag} | 34 | 1 | notice (warn) + action "Yeniden dene"; fits beside the 12-character action at every scale with a tag as long as "v12.10.11" (20); the log keeps the full story (the new version did not start, the old one stayed) - no other page shows the update failure |
+| notice.upd.package | {tag} dosyası eksik | 14+{tag} | 34 | 1 | notice (warn) + action "Yeniden dene"; the downloaded package lacked a file (update.c ui_blocked); "dosyası", not "paketi" (paket is a banned word); fits beside the action with "v12.10.11" (23, preview scenario banner-update-package); the log keeps the details |
+| notice.proxy | Proxy ayarı bozuk. | 18 | 34 | 1 | notice (warn) + action "Onar" (4) |
+| notice.rival | {ad} çalışıyor; birini kapatın. | 27+{ad} | 40 | 1 | notice (warn), no action |
+| details.notice.row | (the notice's own text) | - | 1 line, end "…" | 1 | Ayrıntılar notice rows |
+| details.sitecheck | Site kontrolü | 13 | 28 | 1 | Ayrıntılar (ListRow nav) |
+| details.sites.more | … ve {k} site daha | 15+{k} | 40 | 1 | Ayrıntılar, last row of a list that does not fit |
+| details.sites.count | Test siteleri ({n}) | 16+{n} | 28 | 1 | Ayrıntılar heading when no site row fits |
 | notice.close.name | Kapat | 5 | - | - | accessible name |
 | site.title | Site kontrolü | 13 | - | 1 | page title, tray "Bir siteyi kontrol et…" opens it |
 | site.prompt | Açılmayan sitenin adresini yazın. | 33 | 60 | 1 | site check |
@@ -685,6 +719,38 @@ defaults.
     now and is to be judged on real renders in U3b.
 17. **The 460 px height is dropped:** the window is 400 x 520 only. The 460 frames
     stay in Figma as an archive (`archive home/dark/460/*`) and are not maintained.
+
+18. **Notice priority and the list on Ayrıntılar (U3b review, round 1).** Home
+    shows one notice, chosen in this order: the update (running, ready "Şimdi
+    kur", failed "Yeniden dene", rolled back "{tag} kurulamadı", package incomplete "{tag} dosyası eksik";
+    a running update is always the one shown, the 2.x rule), the proxy repair
+    ("Onar"), the other bypass tool, the one-time notes, and "Banka siteleri
+    korunmuyor." last - a lasting choice the user made must not hide something
+    that needs doing. "{n} bildirim daha ›" opens Ayrıntılar, which lists every
+    current notice at its top, each row with its text and its own action (the
+    same command as home's), reachable with Tab and mirrored for screen readers.
+    Every notice text is one line with an end ellipsis, never two lines.
+19. **The conflict question stays the controller's message box.** Home shows
+    "Çakışan program var" with one secondary button, "Soruyu göster", which brings
+    that box to the front. The box is found through the window handle the
+    controller records when it creates it (a CBT hook on the asking thread), never
+    by its title (any process can copy a title); while no such box exists the
+    button is not shown. No "Diğer programı durdur" and no second button: stopping
+    a service is the box's own Yes/No, asked by the code that does it.
+20. **"Site kontrolü" on Ayrıntılar in every state**, as a ListRow nav row at the
+    bottom of the page, in addition to home's action slot (active, standby) and
+    Ctrl+K - the states whose action slot holds something else (errors, paused,
+    busy) still reach it with the mouse.
+21. **Driver-error rows by code.** "eksik ya da bozuk … yeniden indirmek" and the
+    download question only for 2, 126, 193 and 1006 (missing or wrong files);
+    1275 and 1920 are the antivirus row; every other code (5 no rights, 577
+    signature, 1753 BFE off, unknown codes) shows the controller's own text for
+    it with no download offer, because a new download would not help.
+22. **On show the focus goes to "Ayrıntılar".** The window can be shown by a
+    tray message, and WM_TRAY is let through UIPI so any program can post it: a
+    forged message must never leave the focus on an action (Duraklat, Yeniden
+    dene, Şimdi kur, a switch) that a following Enter or Space would trigger.
+    "Ayrıntılar" only opens a page.
 
 Open questions 1-5 of section 15 are answered by decisions 4, 3, 12, 13 and 10/17.
 Not reviewed by the critic (Figma rate limit): tray icons and menus, the motion

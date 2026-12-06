@@ -1,12 +1,13 @@
 /* MSVC: /Isrc/app tests/uictl_test.c */
 /*
  * The window's control list (src/app/uictl.h), checked without a window:
- *   - every id from ID_TAB0 to ID_CTL_END-1 is in the list exactly once and
+ *   - every id from ID_BACK to ID_CTL_END-1 is in the list exactly once and
  *     the dispatcher's test (uictl_known) accepts it; nothing else passes;
- *   - every control lies inside the 400x520 page; on one page (the tabs
- *     count on every page) no two controls overlap - except the site-test
- *     button, which layout() moves at run time;
- *   - the four switches are switches on the settings page.
+ *   - every control lies inside the 400x520 page; on one page (the back
+ *     button counts on every pushed page, never on home) no two controls
+ *     overlap, at their nominal places;
+ *   - the four switches are switches on the settings page; the back button
+ *     is on every pushed page and not on home, the gear only on home.
  * Catches the "Otomatik güncelle" bug class: a control created and drawn
  * whose clicks the dispatcher never let through.
  */
@@ -27,11 +28,11 @@ static int overlap(const desc_t *a, const desc_t *b) {
 
 int main(void) {
     static const int toggles[] = { ID_T_AUTO, ID_T_START, ID_T_PAY, ID_T_UPD };
-    CHECK(N == ID_CTL_END - ID_TAB0, "list has %d controls, ids span %d", N, ID_CTL_END - ID_TAB0);
-    for (int id = ID_TAB0 - 50; id < ID_CTL_END + 50; id++) {
+    CHECK(N == ID_CTL_END - ID_BACK, "list has %d controls, ids span %d", N, ID_CTL_END - ID_BACK);
+    for (int id = ID_BACK - 50; id < ID_CTL_END + 50; id++) {
         int n = 0;
         for (int i = 0; i < N; i++) n += D[i].id == id;
-        if (id >= ID_TAB0 && id < ID_CTL_END) {
+        if (id >= ID_BACK && id < ID_CTL_END) {
             CHECK(n == 1, "id %d appears %d times", id, n);
             CHECK(uictl_known(id), "id %d not dispatched", id);
         } else {
@@ -44,8 +45,9 @@ int main(void) {
               a->y + a->h <= UICTL_BASE_H, "%s outside the page or smaller than a 32 px hit area", a->name);
         for (int j = i + 1; j < N; j++) {
             const desc_t *b = &D[j];
-            if (a->id == ID_TEST || b->id == ID_TEST) continue;
-            if (a->page != b->page && a->page != PG_ALL && b->page != PG_ALL) continue;
+            int shared = 0;
+            for (int p = 0; p < PG_COUNT; p++) shared |= uictl_on_page(a->page, p) && uictl_on_page(b->page, p);
+            if (!shared) continue;
             CHECK(!overlap(a, b), "%s overlaps %s", a->name, b->name);
         }
     }
@@ -57,6 +59,16 @@ int main(void) {
                 CHECK(D[i].kind == K_TOGGLE && D[i].page == PG_SETTINGS, "%s is not a settings switch", D[i].name);
             }
         CHECK(found && uictl_known(toggles[k]), "switch %d missing", toggles[k]);
+    }
+    for (int i = 0; i < N; i++) {
+        if (D[i].id == ID_BACK)
+            CHECK(!uictl_on_page(D[i].page, PG_HOME) && uictl_on_page(D[i].page, PG_DETAILS) &&
+                  uictl_on_page(D[i].page, PG_SETTINGS) && uictl_on_page(D[i].page, PG_SITE),
+                  "the back button is not on exactly the pushed pages");
+        if (D[i].id == ID_GEAR)
+            CHECK(D[i].page == PG_HOME && D[i].kind == K_ICON, "the gear is not a home icon button");
+        if (D[i].kind == K_ICON)
+            CHECK(D[i].w == 40 && D[i].h == 40, "%s: icon buttons have a 40 px hit area", D[i].name);
     }
     printf("uictl_test: %d checks, %d failures\n", checks, fails);
     return fails != 0;

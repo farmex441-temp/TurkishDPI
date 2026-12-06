@@ -5,11 +5,15 @@
  * GDI ClearType text. No framework, no web view: the window costs a few
  * hundred KB while open and nothing at all while hidden.
  *
- * Layout (docs/design/SCREENS.md, "Layout A"): one fixed 400x520 window with
- * three pages - Durum (status), Ayrıntılar (details), Ayarlar (settings).
- * Everything clickable is a native BUTTON with BS_OWNERDRAW, so Tab/Space/
- * Enter work through IsDialogMessageW and screen readers read the button
- * text. The parent only paints static content (texts, cards, lists).
+ * Layout (docs/design/V3-SPEC.md): one fixed 400x520 window. Home is the
+ * root (status glyph, headline, sub-line, action slot, one notice, footer);
+ * Ayrıntılar, Ayarlar and Site kontrolü are pages pushed on top of it with an
+ * app bar (back button + title); back = the button, Esc or Alt+Left. What
+ * home shows comes from uihome.c (pure, unit tested). Everything clickable
+ * is a native BUTTON with BS_OWNERDRAW, so Tab/Space/Enter work through
+ * IsDialogMessageW and screen readers read the button text. The parent
+ * paints the rest: a static layer (cached) and a live layer over it (status
+ * glyph, home texts, notice, focus rings) that animations repaint.
  */
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -34,6 +38,7 @@
 #include "diag.h"
 #include "learn.h"
 #include "motion.h"
+#include "uihome.h"
 #include "ui_tokens.h"
 
 /* ---------- minimal GDI+ flat API ---------- */
@@ -115,6 +120,12 @@ static GdipDrawPath_t p_GdipDrawPath;
 typedef int (GPAPI *GdipDeletePath_t)(GpPath *);
 static GdipDeletePath_t p_GdipDeletePath;
 #define GdipDeletePath p_GdipDeletePath
+typedef int (GPAPI *GdipSetPixelOffsetMode_t)(GpGraphics *, int);
+static GdipSetPixelOffsetMode_t p_GdipSetPixelOffsetMode;
+#define GdipSetPixelOffsetMode p_GdipSetPixelOffsetMode
+typedef int (GPAPI *GdipAddPathLine_t)(GpPath *, float, float, float, float);
+static GdipAddPathLine_t p_GdipAddPathLine;
+#define GdipAddPathLine p_GdipAddPathLine
 
 static int gdiplus_load(void) {
     HMODULE h = load_system_dll(L"gdiplus.dll");
@@ -142,7 +153,9 @@ static int gdiplus_load(void) {
     p_GdipFillPath = (GdipFillPath_t)(void *)GetProcAddress(h, "GdipFillPath");
     p_GdipDrawPath = (GdipDrawPath_t)(void *)GetProcAddress(h, "GdipDrawPath");
     p_GdipDeletePath = (GdipDeletePath_t)(void *)GetProcAddress(h, "GdipDeletePath");
-    return p_GdiplusStartup && p_GdipCreateFromHDC && p_GdipDeleteGraphics && p_GdipSetSmoothingMode && p_GdipCreateSolidFill && p_GdipDeleteBrush && p_GdipCreatePen1 && p_GdipSetPenStartCap && p_GdipSetPenEndCap && p_GdipSetPenLineJoin && p_GdipDeletePen && p_GdipFillEllipse && p_GdipDrawEllipse && p_GdipDrawArc && p_GdipDrawLine && p_GdipDrawLines && p_GdipFillPolygon && p_GdipCreatePath && p_GdipAddPathArc && p_GdipClosePathFigure && p_GdipFillPath && p_GdipDrawPath && p_GdipDeletePath;
+    p_GdipSetPixelOffsetMode = (GdipSetPixelOffsetMode_t)(void *)GetProcAddress(h, "GdipSetPixelOffsetMode");
+    p_GdipAddPathLine = (GdipAddPathLine_t)(void *)GetProcAddress(h, "GdipAddPathLine");
+    return p_GdiplusStartup && p_GdipCreateFromHDC && p_GdipDeleteGraphics && p_GdipSetSmoothingMode && p_GdipCreateSolidFill && p_GdipDeleteBrush && p_GdipCreatePen1 && p_GdipSetPenStartCap && p_GdipSetPenEndCap && p_GdipSetPenLineJoin && p_GdipDeletePen && p_GdipFillEllipse && p_GdipDrawEllipse && p_GdipDrawArc && p_GdipDrawLine && p_GdipDrawLines && p_GdipFillPolygon && p_GdipCreatePath && p_GdipAddPathArc && p_GdipClosePathFigure && p_GdipFillPath && p_GdipDrawPath && p_GdipDeletePath && p_GdipSetPixelOffsetMode && p_GdipAddPathLine;
 }
 
 
@@ -158,6 +171,11 @@ typedef struct {
     COLORREF control;    /* border of a control: secondary button, site box, switch-off track, busy track */
     COLORREF knob_off;   /* the knob of a switch that is off */
     COLORREF tint_busy, tint_warn;   /* notice fills */
+    COLORREF tint_ok, tint_error, tint_idle;   /* status glyph discs (and the other notice tones) */
+    COLORREF pressed;    /* bg.pressed: a pressed secondary / text / icon button */
+    COLORREF accent_pressed;   /* button.primary.pressed */
+    COLORREF brand;      /* brand.red: the brand mark only */
+    COLORREF accent_text;      /* accent: "n bildirim daha ›", "Devam et" in the footer */
 } palette_t;
 
 /*
@@ -184,6 +202,10 @@ typedef struct {
     .knob_on = TC(TOK_COLOR_##T##_SWITCH_KNOB), .disabled = TC(TOK_COLOR_##T##_TEXT_DISABLED),                \
     .control = TC(TOK_COLOR_##T##_BORDER_CONTROL), .knob_off = TC(TOK_COLOR_##T##_SWITCH_KNOB_OFF),           \
     .tint_busy = TC(TOK_COLOR_##T##_TINT_BUSY), .tint_warn = TC(TOK_COLOR_##T##_TINT_WARN),                   \
+    .tint_ok = TC(TOK_COLOR_##T##_TINT_OK), .tint_error = TC(TOK_COLOR_##T##_TINT_ERROR),                     \
+    .tint_idle = TC(TOK_COLOR_##T##_TINT_IDLE), .pressed = TC(TOK_COLOR_##T##_BG_PRESSED),                    \
+    .accent_pressed = TC(TOK_COLOR_##T##_BUTTON_PRIMARY_PRESSED), .brand = TC(TOK_COLOR_##T##_BRAND_RED),     \
+    .accent_text = TC(TOK_COLOR_##T##_ACCENT),                                                                \
 }
 static const palette_t PAL_DARK = PAL_FROM(DARK);
 static const palette_t PAL_LIGHT = PAL_FROM(LIGHT);
@@ -288,7 +310,11 @@ static int palette_refresh(void) {
         COLORREF win = sys_color(COLOR_WINDOW), txt = sys_color(COLOR_WINDOWTEXT);
         COLORREF hi = sys_color(COLOR_HIGHLIGHT), hitxt = sys_color(COLOR_HIGHLIGHTTEXT);
         n.bg = n.surface = n.sunken = win;
-        n.tint_busy = n.tint_warn = win;   /* no tints */
+        n.tint_busy = n.tint_warn = n.tint_ok = n.tint_error = n.tint_idle = win;   /* no tints */
+        n.pressed = hi;
+        n.accent_pressed = hi;
+        n.brand = txt;                     /* outline only (brand_mark) */
+        n.accent_text = sys_color(COLOR_HOTLIGHT);
         n.control = txt;
         n.knob_off = txt;
         n.hover = hi;
@@ -315,12 +341,6 @@ static int palette_refresh(void) {
 
 static DWORD AR(COLORREF c, int a) {
     return ((DWORD)a << 24) | ((DWORD)GetRValue(c) << 16) | ((DWORD)GetGValue(c) << 8) | GetBValue(c);
-}
-
-static COLORREF mix(COLORREF a, COLORREF b, int pct) {   /* pct of b over a */
-    return RGB((GetRValue(a) * (100 - pct) + GetRValue(b) * pct) / 100,
-               (GetGValue(a) * (100 - pct) + GetGValue(b) * pct) / 100,
-               (GetBValue(a) * (100 - pct) + GetBValue(b) * pct) / 100);
 }
 
 /* ---------- window state ---------- */
@@ -359,7 +379,13 @@ static void preview_action(const wchar_t *what);
 static void cache_drop(void);
 static void page_invalidate(const RECT *r);
 
-static int g_page = PG_STATUS;
+/* The page shown and how it was reached: home is the root, every other page
+ * is pushed on top of it (nav_push) and left with back (nav_back), which
+ * returns the focus to the control that opened it. */
+static int g_page = PG_HOME;
+typedef struct { int page, opener; } nav_t;
+static nav_t g_nav[4];
+static int g_nav_n;
 
 enum { IDM_AUTO = 1000, IDM_AUTOSTART, IDM_PAYMENT, IDM_LOG, IDM_INI, IDM_GITHUB,
        IDM_EXIT, IDM_SHOW, IDM_PAUSE, IDM_RESCAN, IDM_UNINSTALL, IDM_AVHELP, IDM_PROXY,
@@ -396,9 +422,9 @@ static ctl_t *ctl(int id) {
     return NULL;
 }
 
-/* switches and tabs: real check box / radio button, custom-drawn (ctl_style) */
+/* switches: real check boxes, custom-drawn (ctl_style) */
 static int ctl_custom(const ctl_t *c) {
-    return c->kind == K_TOGGLE || c->kind == K_TAB;
+    return c->kind == K_TOGGLE;
 }
 
 static RECT ctl_rect(const ctl_t *c) {
@@ -414,9 +440,12 @@ static RECT ctl_rect(const ctl_t *c) {
  * and takes no clicks (WS_CLIPCHILDREN keeps the parent's drawing), but its
  * bounds are on screen, so screen readers read it in place.
  */
-/* A_BANNER: the notices no enabled banner button carries (an inert notice,
- * the "+N" others), placed over the banner, right after its button. */
-enum { A_STATUS, A_DETAILS, A_TARGETS, A_SITE_LABEL, A_SITE_RESULT, A_SETTINGS, A_BANNER, A_COUNT };
+/* A_TITLE: the app bar's page title; A_HOME: "{headline}. {sub-line}" over
+ * the status glyph and the texts; A_NOTICE: the notice's text (its buttons
+ * follow it); A_SITE_LABEL: the site box's name ("Site adresi"); A_DN0..5:
+ * the text of Ayrıntılar's notice row n (its action button follows it). */
+enum { A_TITLE, A_HOME, A_NOTICE, A_DETAILS, A_TARGETS, A_SITE_LABEL, A_SITE_RESULT, A_SETTINGS,
+       A_DN0, A_DN1, A_DN2, A_DN3, A_DN4, A_DN5, A_COUNT };
 static HWND g_a11y[A_COUNT];
 static WNDPROC g_static_proc;
 
@@ -525,20 +554,6 @@ static void snapshot(ui_state_t *st) {
     }
 }
 
-static COLORREF state_color(state_kind_t k) {
-    switch (k) {
-    case ST_ACTIVE:   return P->ok;
-    case ST_PARTIAL:  return P->warn;
-    case ST_SCANNING:
-    case ST_STARTING: return P->busy;
-    case ST_STANDBY:
-    case ST_PAUSED:
-    case ST_OFFLINE:
-    case ST_MANAGED:  return P->idle;   /* a decision, not an error */
-    default:          return P->error;
-    }
-}
-
 /* tray icons: 1 ok, 2 busy, 3 idle, 4 error, 5 warn (0 = app icon) */
 static int tray_icon_index(state_kind_t k) {
     switch (k) {
@@ -558,8 +573,8 @@ static int driver_problem(const ui_state_t *st) {
     return st->kind == ST_ERROR && st->driver_err != 0;
 }
 
-/* Short, non-technical headline; the controller's own text stays in
- * Ayrıntılar and the tray tooltip. */
+/* The tray's short state (tooltip and the menu's first line; the tray is not
+ * part of the 3.0.0 home redesign). Home's own texts come from uihome.c. */
 static const wchar_t *kind_headline(const ui_state_t *st) {
     switch (st->kind) {
     case ST_ACTIVE:   return L"Koruma açık";
@@ -580,161 +595,8 @@ static const wchar_t *kind_headline(const ui_state_t *st) {
     }
 }
 
-static const wchar_t *kind_sub(const ui_state_t *st) {
-    switch (st->kind) {
-    case ST_ACTIVE:   return L"Engelli siteler açılıyor.";
-    case ST_PARTIAL:  return L"Bazı siteler açılmıyor olabilir.";
-    case ST_STARTING:
-        /* the only start that carries a detail is the quiet start held by a
-         * conflicting service: tell the user what it waits for */
-        if (st->detail[0]) return st->detail;
-        /* fall through */
-    case ST_SCANNING: return st->learned == 0
-                             ? L"Bu ağda ilk kez en iyi yöntem aranıyor. Bu bir dakika sürebilir."
-                             : L"En uygun yöntem aranıyor.";
-    case ST_STANDBY:  return L"Gerekirse kendiliğinden devreye girer.";
-    case ST_PAUSED:   return L"Koruma kapalı.";
-    case ST_OFFLINE:
-        if (st->net_note == NOTE_CAPTIVE)
-            return L"Ağın giriş sayfasını tarayıcıda açın. Ardından kendiliğinden başlar.";
-        if (st->net_note == NOTE_CLOCK)
-            return L"Bilgisayarın saatini ve tarihini düzeltin. Ardından kendiliğinden başlar.";
-        return L"Bağlantı gelince kendiliğinden başlar.";
-    case ST_MANAGED:
-        return L"Okul ya da kurum ağı bağlantıları denetliyor olabilir. TurkishDPI bu ağda kapalı kalır.";
-    default: {        /* errors: the controller's actionable text */
-        static wchar_t msg[300];   /* UI thread only */
-        /* the headline names it; the detail explains it (never twice) */
-        if (driver_problem(st) || (st->app_err && st->detail[0])) return st->detail;
-        if (st->detail[0] && wcscmp(st->detail, st->status) != 0) {
-            _snwprintf(msg, 299, L"%ls. %ls", st->status, st->detail);
-            msg[299] = 0;
-            return msg;
-        }
-        return st->status;
-    }
-    }
-}
-
 static const wchar_t *speed_word(int ms) {
     return ms < 250 ? L"iyi" : ms < 600 ? L"orta" : L"yavaş";
-}
-
-enum { A_NONE, A_SITE, A_RETRY, A_FIX, A_RESUME, A_DOWNLOAD, A_NETGATE };
-
-static int action_for(const ui_state_t *st) {
-    switch (st->kind) {
-    case ST_ACTIVE:
-    case ST_STANDBY: return A_SITE;
-    case ST_PARTIAL: return A_RETRY;
-    case ST_PAUSED:  return A_RESUME;
-    case ST_MANAGED: return A_NETGATE;
-    case ST_ERROR:
-        /* missing / blocked files: antivirus help; wrong or altered files:
-         * the download page; another WinDivert loaded: needs a reboot, a
-         * retry cannot help */
-        if (st->driver_err == 2 || st->driver_err == 126 || st->driver_err == 1275 ||
-            st->driver_err == 1920) return A_FIX;
-        if (st->driver_err == 193 || st->driver_err == 1006) return A_DOWNLOAD;
-        if (st->driver_err == 654 || st->driver_err == 50) return A_NONE;
-        /* no job object / a failed image check: TurkishDPI (or Windows) has
-         * to be restarted, a retry here cannot help */
-        if (st->app_err == 2) return A_NONE;
-        return A_RETRY;
-    default:         return A_NONE;
-    }
-}
-
-static const wchar_t *action_label(int a) {
-    switch (a) {
-    case A_SITE:   return L"Bir site açılmıyor mu?";
-    case A_RETRY:  return L"Yeniden dene";
-    case A_FIX:    return L"Nasıl düzeltilir?";
-    case A_RESUME: return L"Korumayı aç";
-    case A_DOWNLOAD: return L"İndirme sayfası";
-    case A_NETGATE: return L"Yine de çalıştır";
-    default:       return L"";
-    }
-}
-
-/*
- * Notice banner: one line at a time, the other notices are counted as "+N".
- * Kind: 0 none, 1 update (any step), 2 proxy, 3 rival tool.
- *
- *   rank  notice                        text                              click
- *   1     update working                Güncelleniyor: <sürüm>…           none (control disabled)
- *         (UPD_UI_BUSY: a download after  (Güncellemeler denetleniyor…
- *         a click, a check asked for,      while only checking)
- *         the install; or a click the
- *         controller has not answered)
- *   2     system proxy broken           Bozuk bir proxy ayarı bulundu     "Onar →": asks, then repairs
- *   3     rival bypass tool running     <araç> çalışıyor; …               none (nothing to press here;
- *                                                                          control disabled)
- *   4     update failed (UPD_UI_FAILED: <the reason, one short line>     "Yeniden dene →": checks and
- *         at once after a click, after                                    downloads again (no browser)
- *         3 failures in a row when
- *         automatic, or a rollback)
- *   5     update staged (UPD_UI_STAGED, <sürüm> hazır: uygun anda        "Şimdi kur →": installs and
- *         automatic mode)               kurulacak                         restarts now
- *   6     update offered (UPD_UI_OFFER, Yeni sürüm hazır: <sürüm>         "Güncelle →": downloads,
- *         one-click mode)                                                 installs, restarts
- *
- * Why: a running operation always stays visible, so the click that started it
- * is answered and nothing else takes its place mid-way; then what breaks the
- * connection (proxy, rival) before what is merely available (update). A
- * banner that has nothing to press is disabled, so it is not clickable by
- * mouse, Tab, Enter/Space or a screen reader's default action.
- */
-static int banner_kind(const ui_state_t *st, int *others) {
-    int upd = st->update_tag[0] != 0;
-    int n = (st->proxy_broken ? 1 : 0) + (st->rival[0] ? 1 : 0) + (upd ? 1 : 0);
-    *others = n > 0 ? n - 1 : 0;
-    if (upd && st->update_state == UPD_UI_BUSY) return 1;
-    return st->proxy_broken ? 2 : st->rival[0] ? 3 : upd ? 1 : 0;
-}
-
-/* Does the banner of this kind have an action right now? */
-static int banner_enabled(const ui_state_t *st, int bk) {
-    /* the proxy repair is not offered on a managed network (its proxy is the
-     * network's, netkind_allowed): the banner only says so */
-    return (bk == 2 && st->kind != ST_MANAGED) || (bk == 1 && st->update_state != UPD_UI_BUSY);
-}
-
-/* the tag shown; "-" is the placeholder of a check without a known tag */
-static const wchar_t *shown_tag(const ui_state_t *st) {
-    return wcscmp(st->update_tag, L"-") ? st->update_tag : L"";
-}
-
-static void banner_text(const ui_state_t *st, int kind, wchar_t *buf, int n) {
-    if (kind == 1 && st->update_state == UPD_UI_BUSY && !shown_tag(st)[0])
-        _snwprintf(buf, n - 1, L"%ls", L"Güncellemeler denetleniyor…");
-    else if (kind == 1 && st->update_state == UPD_UI_BUSY)
-        _snwprintf(buf, n - 1, L"Güncelleniyor: %ls…", st->update_tag);
-    else if (kind == 1 && st->update_state == UPD_UI_FAILED)
-        _snwprintf(buf, n - 1, L"%ls", st->update_why[0] ? st->update_why : L"Güncelleme yapılamadı");
-    else if (kind == 1 && st->update_state == UPD_UI_STAGED)
-        _snwprintf(buf, n - 1, L"%ls hazır: uygun anda kurulacak", st->update_tag);
-    else if (kind == 1)
-        _snwprintf(buf, n - 1, L"Yeni sürüm hazır: %ls", st->update_tag);
-    else if (kind == 2 && st->kind == ST_MANAGED)
-        _snwprintf(buf, n - 1, L"%ls", L"Bu ağda proxy ayarına dokunulmuyor");
-    else if (kind == 2)
-        _snwprintf(buf, n - 1, L"%ls", L"Bozuk bir proxy ayarı bulundu");
-    else if (kind == 3)
-        _snwprintf(buf, n - 1, L"%ls çalışıyor; çakışmayı önlemek için kapatın", st->rival);
-    else
-        buf[0] = 0;
-    buf[n - 1] = 0;
-}
-
-/* what the update banner's button does in each step */
-static const wchar_t *update_action(const ui_state_t *st) {
-    switch (st->update_state) {
-    case UPD_UI_BUSY:   return L"";
-    case UPD_UI_FAILED: return L"Yeniden dene →";
-    case UPD_UI_STAGED: return L"Şimdi kur →";
-    default:            return L"Güncelle →";
-    }
 }
 
 /* "." unless the text already ends a sentence ("…", ".", "!", "?") */
@@ -744,68 +606,23 @@ static const wchar_t *stop(const wchar_t *s) {
     return !n || c == L'.' || c == L'…' || c == L'!' || c == L'?' ? L"" : L".";
 }
 
-/* Accessible name of the banner button (only shown while it has an action):
- * the notice and, in words, what pressing it does - the arrow label alone
- * ("Güncelle →") does not say it. */
-static void banner_name(const ui_state_t *st, int kind, wchar_t *buf, int n) {
-    wchar_t t[200];
-    const wchar_t *what = kind == 2 && banner_enabled(st, 2) ? L"Onar: proxy ayarını kapatmayı sorar"
-                        : kind == 1 && st->update_state == UPD_UI_FAILED
-                              ? L"Yeniden dene: güncellemeyi yeniden denetler ve indirir"
-                        : kind == 1 && st->update_state == UPD_UI_STAGED
-                              ? L"Şimdi kur: güncellemeyi şimdi kurar, TurkishDPI birkaç saniyede yeniden başlar; "
-                                L"basılmazsa bilgisayar kilitliyken ya da sonraki açılışta kurulur"
-                        : kind == 1 && st->update_state == UPD_UI_OFFER
-                              ? L"Güncelle: yeni sürümü indirip kurar, sonra yeniden başlar"
-                        : L"";
-    banner_text(st, kind, t, 200);
-    if (what[0]) _snwprintf(buf, n - 1, L"%ls. %ls", t, what);
-    else _snwprintf(buf, n - 1, L"%ls", t);
-    buf[n - 1] = 0;
+/* the tag shown; "-" is the placeholder of a check without a known tag */
+static const wchar_t *shown_tag(const ui_state_t *st) {
+    return wcscmp(st->update_tag, L"-") ? st->update_tag : L"";
 }
 
-/* The notices no enabled banner button carries, in the banner's rank order:
- * an inert notice (installing, rival tool) and the ones behind "+N". */
-static void banner_rest(const ui_state_t *st, wchar_t *buf, int n) {
-    int others, bk = banner_kind(st, &others), cnt = 0, len;
-    int kinds[4], nk = 0;
-    wchar_t t[200], list[560];
-    list[0] = 0;
-    if (st->update_tag[0] && st->update_state == UPD_UI_BUSY) kinds[nk++] = 1;
-    if (st->proxy_broken) kinds[nk++] = 2;
-    if (st->rival[0]) kinds[nk++] = 3;
-    if (st->update_tag[0] && st->update_state != UPD_UI_BUSY) kinds[nk++] = 1;
-    for (int i = 0; i < nk; i++) {
-        if (kinds[i] == bk && banner_enabled(st, bk)) continue;   /* the button says it */
-        banner_text(st, kinds[i], t, 200);
-        len = (int)wcslen(list);
-        _snwprintf(list + len, 559 - len, L"%ls%ls%ls", cnt ? L" " : L"", t, stop(t));
-        list[559] = 0;
-        cnt++;
-    }
-    if (!cnt) buf[0] = 0;
-    else _snwprintf(buf, n - 1, L"%ls %ls", cnt > 1 ? L"Uyarılar:" : L"Uyarı:", list);
-    buf[n - 1] = 0;
-}
-
-/* "Açılan siteler x / n" counts the built-in targets only (the first nreq
- * rows; they decide - the user's sites below them are shown, not counted). */
-static int req_count(const ui_state_t *st) {
-    int n = st->nreq > 0 && st->nreq < st->ntargets ? st->nreq : st->ntargets;
-    return n < PROBE_MAX_HOSTS ? n : PROBE_MAX_HOSTS;
-}
+/* uihome.h numbers the controller's states and notes like app.h */
+_Static_assert(UH_ST_STARTING == ST_STARTING && UH_ST_SCANNING == ST_SCANNING && UH_ST_ACTIVE == ST_ACTIVE &&
+               UH_ST_PARTIAL == ST_PARTIAL && UH_ST_STANDBY == ST_STANDBY && UH_ST_PAUSED == ST_PAUSED &&
+               UH_ST_OFFLINE == ST_OFFLINE && UH_ST_ERROR == ST_ERROR && UH_ST_MANAGED == ST_MANAGED,
+               "uihome.h state numbers differ from app.h");
+_Static_assert(UH_NOTE_NONE == NOTE_NONE && UH_NOTE_CAPTIVE == NOTE_CAPTIVE && UH_NOTE_CLOCK == NOTE_CLOCK,
+               "uihome.h note numbers differ from app.h");
 
 /* The site check's hint while it has no result yet. */
 static const wchar_t *site_hint(const ui_state_t *st) {
     return st->kind == ST_MANAGED ? L"Açılmayan bir siteyi yazın; TurkishDPI bu ağda kapalıyken yalnızca denetler."
                                   : L"Açılmayan bir siteyi yazın; TurkishDPI uygun yöntemi arar.";
-}
-
-static int ok_count(const ui_state_t *st) {
-    int c = 0;
-    for (int i = 0; i < req_count(st); i++)
-        if (st->target_ok[i] == 1) c++;
-    return c;
 }
 
 /* what the two toggles show: the pending result of a click, else the real value */
@@ -837,10 +654,128 @@ static int ui_auto(void) {
     return g_pend_auto.on ? g_pend_auto.want : real;
 }
 
-/* Details page: y of the "Site kontrolü" section, below the target rows. */
-static int details_site_y(int ntargets) {
-    int n = ntargets < 1 ? 1 : ntargets > PROBE_MAX_HOSTS ? PROBE_MAX_HOSTS : ntargets;
-    return 220 + n * 20 + 12;
+/* ---------- home: the input of uihome.c ----------
+ * uh_map() decides every text, glyph and button of home from the controller
+ * state, which says everything as codes (g_ui.phase, first_run, new_method,
+ * why, no_method, retry_due, conflict, conflict_name, pause_until): nothing
+ * here reads the controller's texts. The few facts only the window knows are
+ * kept here: whether this session saw a first scan (the "Windows ile
+ * başlasın mı?" offer after it, unless the ini says it was answered once),
+ * which one-time notices were closed, how long the indeterminate wait has
+ * lasted ("Hâlâ deneniyor…" after still-trying). */
+static int g_fr_scan_seen;            /* a first scan (g_ui.first_run) was seen this session */
+static int g_fr_dismissed;            /* the first-run offer was answered or closed */
+static int g_updated_dismissed;       /* the "Sürüm x yüklendi" note was closed or has faded */
+static int g_still_trying;            /* the indeterminate wait has lasted still-trying */
+static ULONGLONG g_wait_since;        /* GetTickCount64() when it began; 0 = no such wait */
+static int g_pv_conflict_box;         /* --ui-preview: the conflict question's box counts as open */
+#define TIMER_STILL 6                 /* the still-trying moment */
+#define TIMER_NOTE 7                  /* the one-time note's hold */
+
+_Static_assert(UH_PH_NONE == PH_NONE && UH_PH_CHECK == PH_CHECK && UH_PH_SCAN == PH_SCAN &&
+               UH_PH_RESTART == PH_RESTART && UH_PH_SITE == PH_SITE && UH_PH_START == PH_START,
+               "uihome.h phase numbers differ from app.h");
+
+/* a scan trial with a known step: home shows "k / n" (uh_map) */
+static int scan_step_known(const ui_state_t *st) {
+    return st->kind == ST_SCANNING && st->phase == PH_SCAN && st->scan_total > 0 && st->scan_pos > 0;
+}
+
+/* busy without a known step, not the first run and not the conflict question:
+ * home's "Bağlantı denetleniyor" (uh_map), which becomes "Hâlâ deneniyor…" -
+ * in every busy phase (check, restart, site search, start) */
+static int waiting_blind(const ui_state_t *st) {
+    if (st->kind == ST_STARTING) return !st->conflict;
+    if (st->kind != ST_SCANNING || st->first_run) return 0;
+    return !scan_step_known(st);
+}
+
+/* Every status refresh, visible or not: the first scan and the wait's clock. */
+static void home_track(const ui_state_t *st) {
+    if (st->kind == ST_SCANNING && st->first_run) g_fr_scan_seen = 1;
+    if (waiting_blind(st)) {
+        if (!g_wait_since) {
+            g_wait_since = GetTickCount64();
+            g_still_trying = 0;
+            if (g_wnd) SetTimer(g_wnd, TIMER_STILL, TOK_MOTION_DURATION_STILL_TRYING, NULL);
+        }
+    } else if (g_wait_since) {
+        g_wait_since = 0;
+        g_still_trying = 0;
+        if (g_wnd) KillTimer(g_wnd, TIMER_STILL);
+    }
+}
+
+/* g_ui.pause_until (FILETIME, UTC) as local "ss:dd"; "" when not timed */
+static void pause_at_text(unsigned long long until, wchar_t *out, int n) {
+    FILETIME ft;
+    SYSTEMTIME utc, loc;
+    out[0] = 0;
+    if (!until) return;
+    ft.dwLowDateTime = (DWORD)until;
+    ft.dwHighDateTime = (DWORD)(until >> 32);
+    if (!FileTimeToSystemTime(&ft, &utc) || !SystemTimeToTzSpecificLocalTime(NULL, &utc, &loc)) return;
+    _snwprintf(out, n - 1, L"%02u:%02u", (unsigned)loc.wHour, (unsigned)loc.wMinute);
+    out[n - 1] = 0;
+}
+
+/* the conflict question's box is open (its button can bring it forward) */
+static int conflict_box_open(void) {
+    return g_ui_preview ? g_pv_conflict_box : app_conflict_box() != NULL;
+}
+
+/* the first-run offer: after a first scan this session, never once the ini
+ * says it was answered (AutostartOffered), only while autostart is off */
+static int firstrun_offer(const ui_state_t *st) {
+    return g_fr_scan_seen && !g_fr_dismissed && !st->autostart_offered && st->kind == ST_ACTIVE &&
+           ui_autostart() == 0;
+}
+
+/* pause_at points into buf (kept by the caller while in is used) */
+static void home_input(const ui_state_t *st, uh_in_t *in, wchar_t *pause_buf, int pause_n) {
+    memset(in, 0, sizeof(*in));
+    in->state = (int)st->kind;
+    in->net_note = st->net_note;
+    in->network = st->network;
+    in->phase = st->phase;
+    in->scan_pos = st->scan_pos;
+    in->scan_total = st->scan_total;
+    in->first_run = st->first_run;
+    in->still_trying = g_still_trying;
+    in->new_method = st->new_method;
+    in->learned_net = st->why == WHY_KNOWN_NET;
+    pause_at_text(st->kind == ST_PAUSED ? st->pause_until : 0, pause_buf, pause_n);
+    in->pause_at = pause_buf;
+    in->driver_err = st->driver_err;
+    in->app_err = st->app_err;
+    in->no_method = st->no_method;
+    in->retry_due = st->retry_due;
+    in->detail = st->detail;
+    in->conflict = st->conflict;
+    in->conflict_name = st->conflict_name;
+    in->conflict_box = st->conflict && conflict_box_open();
+    in->payment_off = !g_payment_shown;
+    in->firstrun_offer = firstrun_offer(st);
+    in->updated_ver = st->updated_from[0] && !g_updated_dismissed ? TURKISHDPI_VERSION_W : NULL;
+    in->proxy_broken = st->proxy_broken;
+    in->rival = st->rival;
+    if (st->update_tag[0]) {
+        switch (st->update_state) {
+        case UPD_UI_BUSY:   in->upd = shown_tag(st)[0] ? UH_UPD_BUSY : UH_UPD_CHECKING; break;
+        case UPD_UI_FAILED: in->upd = UH_UPD_FAILED; break;
+        case UPD_UI_STAGED: in->upd = UH_UPD_STAGED; break;
+        default:            in->upd = UH_UPD_OFFER; break;
+        }
+    }
+    in->upd_tag = shown_tag(st);
+    in->upd_why = st->update_why;
+}
+
+static void home_map(const ui_state_t *st, uh_out_t *out) {
+    uh_in_t in;
+    wchar_t at[16];
+    home_input(st, &in, at, 16);
+    uh_map(&in, out);
 }
 
 /* ---------- drawing primitives ---------- */
@@ -910,11 +845,21 @@ static void focus_ring(HDC dc, RECT r, float rad) {
     focus_ring_on(dc, r, rad, 0);
 }
 
-enum { GL_CHECK, GL_BANG, GL_PAUSE, GL_PLAY, GL_CROSS, GL_DASH, GL_SHIELD, GL_NOWIFI, GL_UP };
+/* Line icons (V3-SPEC section 1: outline, round caps and joins). */
+enum { GL_CHECK, GL_BANG, GL_PAUSE, GL_PLAY, GL_CROSS, GL_DASH, GL_SHIELD, GL_NOWIFI, GL_UP, GL_CHEVRON_L,
+       GL_CHEVRON_R, GL_GEAR, GL_INFO, GL_QUESTION, GL_GLOBE, GL_CLOCK, GL_SHIELD_OFF, GL_PLAY_O, GL_CIRCLE_BANG,
+       GL_CIRCLE_CROSS };
+
+/* the six corners of the shield (GL_SHIELD, GL_SHIELD_OFF) */
+static void shield_points(GpPointF *pts, float cx, float cy, float s) {
+    GpPointF p[7] = { { cx, cy - s * 0.48f }, { cx + s * 0.4f, cy - s * 0.32f }, { cx + s * 0.36f, cy + s * 0.1f },
+                      { cx, cy + s * 0.48f }, { cx - s * 0.36f, cy + s * 0.1f }, { cx - s * 0.4f, cy - s * 0.32f },
+                      { cx, cy - s * 0.48f } };
+    memcpy(pts, p, sizeof(p));
+}
 
 /* Line glyph centred on (cx, cy); s = glyph size, t = stroke width. */
-static void glyph(HDC dc, int kind, float cx, float cy, float s, float t, COLORREF col) {
-    GpGraphics *g = gp(dc);
+static void glyph_g(GpGraphics *g, int kind, float cx, float cy, float s, float t, COLORREF col) {
     GpPen *pen;
     GpBrush *b;
     GdipCreatePen1(AR(col, 255), t, 2, &pen);
@@ -923,20 +868,21 @@ static void glyph(HDC dc, int kind, float cx, float cy, float s, float t, COLORR
     GdipSetPenLineJoin(pen, 2);
     switch (kind) {
     case GL_CHECK: {
-        GpPointF pts[3] = { { cx - s * 0.45f, cy + s * 0.02f }, { cx - s * 0.12f, cy + s * 0.33f },
-                            { cx + s * 0.45f, cy - s * 0.32f } };
+        /* the 24-grid check: (4,12) (9,17) (20,6) */
+        GpPointF pts[3] = { { cx - s * 0.333f, cy }, { cx - s * 0.125f, cy + s * 0.208f },
+                            { cx + s * 0.333f, cy - s * 0.25f } };
         GdipDrawLines(g, pen, pts, 3);
         break;
     }
     case GL_BANG:
-        GdipDrawLine(g, pen, cx, cy - s * 0.45f, cx, cy + s * 0.12f);
+        GdipDrawLine(g, pen, cx, cy - s * 0.4f, cx, cy + s * 0.1f);
         GdipCreateSolidFill(AR(col, 255), &b);
-        GdipFillEllipse(g, b, cx - t * 0.7f, cy + s * 0.42f - t * 0.7f, t * 1.4f, t * 1.4f);
+        GdipFillEllipse(g, b, cx - t * 0.65f, cy + s * 0.36f - t * 0.65f, t * 1.3f, t * 1.3f);
         GdipDeleteBrush(b);
         break;
     case GL_PAUSE:
-        GdipDrawLine(g, pen, cx - s * 0.2f, cy - s * 0.4f, cx - s * 0.2f, cy + s * 0.4f);
-        GdipDrawLine(g, pen, cx + s * 0.2f, cy - s * 0.4f, cx + s * 0.2f, cy + s * 0.4f);
+        GdipDrawLine(g, pen, cx - s * 0.16f, cy - s * 0.32f, cx - s * 0.16f, cy + s * 0.32f);
+        GdipDrawLine(g, pen, cx + s * 0.16f, cy - s * 0.32f, cx + s * 0.16f, cy + s * 0.32f);
         break;
     case GL_PLAY: {
         GpPointF pts[3] = { { cx - s * 0.3f, cy - s * 0.42f }, { cx + s * 0.42f, cy },
@@ -946,28 +892,32 @@ static void glyph(HDC dc, int kind, float cx, float cy, float s, float t, COLORR
         GdipDeleteBrush(b);
         break;
     }
+    case GL_PLAY_O: {
+        GpPointF pts[4] = { { cx - s * 0.24f, cy - s * 0.34f }, { cx + s * 0.34f, cy },
+                            { cx - s * 0.24f, cy + s * 0.34f }, { cx - s * 0.24f, cy - s * 0.34f } };
+        GdipDrawLines(g, pen, pts, 4);
+        break;
+    }
     case GL_CROSS:
-        GdipDrawLine(g, pen, cx - s * 0.36f, cy - s * 0.36f, cx + s * 0.36f, cy + s * 0.36f);
-        GdipDrawLine(g, pen, cx + s * 0.36f, cy - s * 0.36f, cx - s * 0.36f, cy + s * 0.36f);
+        GdipDrawLine(g, pen, cx - s * 0.25f, cy - s * 0.25f, cx + s * 0.25f, cy + s * 0.25f);
+        GdipDrawLine(g, pen, cx + s * 0.25f, cy - s * 0.25f, cx - s * 0.25f, cy + s * 0.25f);
         break;
     case GL_DASH:
         GdipDrawLine(g, pen, cx - s * 0.3f, cy, cx + s * 0.3f, cy);
         break;
-    case GL_SHIELD: {
-        GpPointF pts[6] = { { cx, cy - s * 0.5f }, { cx + s * 0.42f, cy - s * 0.32f },
-                            { cx + s * 0.36f, cy + s * 0.12f }, { cx, cy + s * 0.5f },
-                            { cx - s * 0.36f, cy + s * 0.12f }, { cx - s * 0.42f, cy - s * 0.32f } };
-        GpPointF closed[7];
-        memcpy(closed, pts, sizeof(pts));
-        closed[6] = pts[0];
-        GdipDrawLines(g, pen, closed, 7);
+    case GL_SHIELD:
+    case GL_SHIELD_OFF: {
+        GpPointF pts[7];
+        shield_points(pts, cx, cy, s);
+        GdipDrawLines(g, pen, pts, 7);
+        if (kind == GL_SHIELD_OFF) GdipDrawLine(g, pen, cx - s * 0.5f, cy - s * 0.5f, cx + s * 0.5f, cy + s * 0.5f);
         break;
     }
     case GL_NOWIFI:
-        GdipDrawArc(g, pen, cx - s * 0.5f, cy - s * 0.3f, s, s, 225, 90);
-        GdipDrawArc(g, pen, cx - s * 0.28f, cy - s * 0.04f, s * 0.56f, s * 0.56f, 225, 90);
+        GdipDrawArc(g, pen, cx - s * 0.5f, cy - s * 0.28f, s, s, 225, 90);
+        GdipDrawArc(g, pen, cx - s * 0.28f, cy - s * 0.02f, s * 0.56f, s * 0.56f, 225, 90);
         GdipCreateSolidFill(AR(col, 255), &b);
-        GdipFillEllipse(g, b, cx - t * 0.7f, cy + s * 0.36f - t * 0.7f, t * 1.4f, t * 1.4f);
+        GdipFillEllipse(g, b, cx - t * 0.65f, cy + s * 0.36f - t * 0.65f, t * 1.3f, t * 1.3f);
         GdipDeleteBrush(b);
         GdipDrawLine(g, pen, cx - s * 0.45f, cy - s * 0.45f, cx + s * 0.45f, cy + s * 0.45f);
         break;
@@ -976,22 +926,212 @@ static void glyph(HDC dc, int kind, float cx, float cy, float s, float t, COLORR
         GdipDrawLine(g, pen, cx - s * 0.32f, cy - s * 0.08f, cx, cy - s * 0.4f);
         GdipDrawLine(g, pen, cx + s * 0.32f, cy - s * 0.08f, cx, cy - s * 0.4f);
         break;
+    case GL_CHEVRON_L:
+    case GL_CHEVRON_R: {
+        float d = kind == GL_CHEVRON_L ? 1.0f : -1.0f;
+        GpPointF pts[3] = { { cx + d * s * 0.16f, cy - s * 0.32f }, { cx - d * s * 0.16f, cy },
+                            { cx + d * s * 0.16f, cy + s * 0.32f } };
+        GdipDrawLines(g, pen, pts, 3);
+        break;
+    }
+    case GL_GEAR:
+    {
+        /* a cog: one outline with eight teeth, and the hub */
+        static const float tooth[4][2] = { { 0.33f, -17 }, { 0.46f, -9 }, { 0.46f, 9 }, { 0.33f, 17 } };
+        GpPointF cog[33];
+        for (int i = 0; i < 8; i++)
+            for (int j = 0; j < 4; j++) {
+                double a = (i * 45.0 + 22.5 + tooth[j][1]) * 3.14159265358979 / 180.0;
+                cog[i * 4 + j].X = cx + (float)cos(a) * s * tooth[j][0];
+                cog[i * 4 + j].Y = cy + (float)sin(a) * s * tooth[j][0];
+            }
+        cog[32] = cog[0];
+        GdipDrawLines(g, pen, cog, 33);
+        GdipDrawEllipse(g, pen, cx - s * 0.13f, cy - s * 0.13f, s * 0.26f, s * 0.26f);
+        break;
+    }
+    case GL_INFO:
+        GdipDrawEllipse(g, pen, cx - s * 0.45f, cy - s * 0.45f, s * 0.9f, s * 0.9f);
+        GdipDrawLine(g, pen, cx, cy - s * 0.02f, cx, cy + s * 0.22f);
+        GdipCreateSolidFill(AR(col, 255), &b);
+        GdipFillEllipse(g, b, cx - t * 0.6f, cy - s * 0.22f - t * 0.6f, t * 1.2f, t * 1.2f);
+        GdipDeleteBrush(b);
+        break;
+    case GL_CIRCLE_BANG:
+    case GL_CIRCLE_CROSS:
+        GdipDrawEllipse(g, pen, cx - s * 0.45f, cy - s * 0.45f, s * 0.9f, s * 0.9f);
+        if (kind == GL_CIRCLE_CROSS) {
+            GdipDrawLine(g, pen, cx - s * 0.16f, cy - s * 0.16f, cx + s * 0.16f, cy + s * 0.16f);
+            GdipDrawLine(g, pen, cx + s * 0.16f, cy - s * 0.16f, cx - s * 0.16f, cy + s * 0.16f);
+        } else {
+            GdipDrawLine(g, pen, cx, cy - s * 0.24f, cx, cy + s * 0.04f);
+            GdipCreateSolidFill(AR(col, 255), &b);
+            GdipFillEllipse(g, b, cx - t * 0.6f, cy + s * 0.22f - t * 0.6f, t * 1.2f, t * 1.2f);
+            GdipDeleteBrush(b);
+        }
+        break;
+    case GL_QUESTION: {
+        /* the hook: an arc from 9 o'clock over the top to half past four */
+        float r = s * 0.2f, ax = cx, ay = cy - s * 0.18f;
+        float ex = ax + r * 0.7071f, ey = ay + r * 0.7071f;
+        GdipDrawArc(g, pen, ax - r, ay - r, r * 2, r * 2, 180, 225);
+        GdipDrawLine(g, pen, ex, ey, cx, cy + s * 0.1f);
+        GdipDrawLine(g, pen, cx, cy + s * 0.1f, cx, cy + s * 0.14f);
+        GdipCreateSolidFill(AR(col, 255), &b);
+        GdipFillEllipse(g, b, cx - t * 0.65f, cy + s * 0.38f - t * 0.65f, t * 1.3f, t * 1.3f);
+        GdipDeleteBrush(b);
+        break;
+    }
+    case GL_GLOBE:
+        GdipDrawEllipse(g, pen, cx - s * 0.45f, cy - s * 0.45f, s * 0.9f, s * 0.9f);
+        GdipDrawEllipse(g, pen, cx - s * 0.19f, cy - s * 0.45f, s * 0.38f, s * 0.9f);
+        GdipDrawLine(g, pen, cx - s * 0.45f, cy, cx + s * 0.45f, cy);
+        break;
+    case GL_CLOCK:
+        GdipDrawEllipse(g, pen, cx - s * 0.45f, cy - s * 0.45f, s * 0.9f, s * 0.9f);
+        GdipDrawLine(g, pen, cx, cy, cx, cy - s * 0.26f);
+        GdipDrawLine(g, pen, cx, cy, cx + s * 0.18f, cy + s * 0.12f);
+        break;
     }
     GdipDeletePen(pen);
+}
+
+static void glyph(HDC dc, int kind, float cx, float cy, float s, float t, COLORREF col) {
+    GpGraphics *g = gp(dc);
+    glyph_g(g, kind, cx, cy, s, t, col);
     GdipDeleteGraphics(g);
 }
 
-static int state_glyph(state_kind_t k) {
-    switch (k) {
-    case ST_ACTIVE:  return GL_CHECK;
-    case ST_PARTIAL: return GL_BANG;
-    case ST_STANDBY: return GL_SHIELD;
-    case ST_PAUSED:  return GL_PAUSE;
-    case ST_OFFLINE: return GL_NOWIFI;
-    case ST_ERROR:   return GL_CROSS;
-    case ST_MANAGED: return GL_DASH;    /* off on purpose: neutral */
-    default:         return -1;   /* scanning: spinner only */
+/* A Graphics for the parts that must be pixel-snapped at fractional scales
+ * (decision 16.14): pixel centres at +0.5, so a shape whose edges lie on
+ * whole device pixels is drawn without a blurred edge. */
+static GpGraphics *gp_snap(HDC dc) {
+    GpGraphics *g = gp(dc);
+    GdipSetPixelOffsetMode(g, 4);   /* PixelOffsetModeHalf */
+    return g;
+}
+
+/* ---------- status glyph (V3-SPEC 6.1) ----------
+ * 96 x 96: a disc of 90 (tint), a 3 px ring (status colour), the mark 40 x
+ * 40 in the middle (4 px for check, cross, minus; 3 px for the others).
+ * Busy: a full track in border.control and an arc from 12 o'clock, clockwise,
+ * of `arc` of a turn; busy-indeterminate: a 90-degree arc at `spin` degrees
+ * (or the still 3/4 arc). One routine draws every variant and every
+ * animation frame; the caller lerps the colours. High contrast: no track (it
+ * would have the arc's colour), the meaning is in the mark's shape. */
+typedef struct {
+    int mark;          /* GL_* of the mark, -1 none */
+    int mark_bold;     /* 4 px (check, cross, minus) instead of 3 */
+    COLORREF ring, disc, mark_col;
+    int full;          /* the ring is closed */
+    double arc;        /* !full: the arc's length, a fraction of a turn from 12 o'clock */
+    double spin;       /* !full and >= 0: a 90-degree arc starting at this angle (indeterminate) */
+    int still;         /* !full: the still 3/4 arc (spin-max, reduced motion) */
+    int track;         /* draw the track under the arc */
+} glyph_look_t;
+
+/* (ox, oy): the device position of the 96 x 96 box's top-left corner */
+static void status_glyph(HDC dc, int ox, int oy, const glyph_look_t *l) {
+    GpGraphics *g = gp_snap(dc);
+    GpBrush *b;
+    GpPen *pen;
+    int c = S(48), cx = ox + c, cy = oy + c;
+    int sw = S(TOK_SIZE_GLYPH_RING_STROKE) > 0 ? S(TOK_SIZE_GLYPH_RING_STROKE) : 1;
+    float rr = (float)S(48) - sw / 2.0f, rd = (float)S(45);   /* ring centre line, disc radius */
+    if (!g) return;
+    GdipCreateSolidFill(AR(l->disc, 255), &b);
+    GdipFillEllipse(g, b, cx - rd, cy - rd, rd * 2, rd * 2);
+    GdipDeleteBrush(b);
+    if (l->track && !l->full && !g_hc) {
+        GdipCreatePen1(AR(P->control, 255), (float)sw, 2, &pen);
+        GdipDrawEllipse(g, pen, cx - rr, cy - rr, rr * 2, rr * 2);
+        GdipDeletePen(pen);
     }
+    GdipCreatePen1(AR(l->ring, 255), (float)sw, 2, &pen);
+    if (l->full) {
+        GdipDrawEllipse(g, pen, cx - rr, cy - rr, rr * 2, rr * 2);
+    } else {
+        GdipSetPenStartCap(pen, 2);
+        GdipSetPenEndCap(pen, 2);
+        if (l->still) GdipDrawArc(g, pen, cx - rr, cy - rr, rr * 2, rr * 2, 315, 270);   /* the gap at the top */
+        else if (l->spin >= 0) GdipDrawArc(g, pen, cx - rr, cy - rr, rr * 2, rr * 2, (float)l->spin, 90);
+        else if (l->arc > 0.0005) GdipDrawArc(g, pen, cx - rr, cy - rr, rr * 2, rr * 2, 270, (float)(l->arc * 360.0));
+    }
+    GdipDeletePen(pen);
+    if (l->mark >= 0) {
+        int t = S(l->mark_bold ? TOK_SIZE_GLYPH_ICON_STROKE : 3);
+        glyph_g(g, l->mark, (float)cx, (float)cy, (float)S(TOK_SIZE_GLYPH_ICON), (float)(t > 0 ? t : 1), l->mark_col);
+    }
+    GdipDeleteGraphics(g);
+}
+
+/* The mark of a status glyph variant (UH_GL_*); -1 none. */
+static int glyph_mark(int v, int *bold) {
+    *bold = v == UH_GL_OK || v == UH_GL_ERROR || v == UH_GL_IDLE;
+    switch (v) {
+    case UH_GL_OK:       return GL_CHECK;
+    case UH_GL_WARN:     return GL_BANG;
+    case UH_GL_ERROR:    return GL_CROSS;
+    case UH_GL_IDLE:     return GL_DASH;
+    case UH_GL_MANAGED:  return GL_SHIELD_OFF;
+    case UH_GL_PAUSED:   return GL_PAUSE;
+    case UH_GL_OFFLINE:  return GL_NOWIFI;
+    case UH_GL_QUESTION: return GL_QUESTION;
+    case UH_GL_CAPTIVE:  return GL_GLOBE;
+    case UH_GL_CLOCK:    return GL_CLOCK;
+    default:             return -1;   /* busy, busy-indeterminate, completing */
+    }
+}
+
+static COLORREF tone_color(int tone) {
+    switch (tone) {
+    case UH_TONE_OK:    return P->ok;
+    case UH_TONE_WARN:  return P->warn;
+    case UH_TONE_ERROR: return P->error;
+    case UH_TONE_BUSY:  return P->busy;
+    default:            return P->idle;
+    }
+}
+
+static COLORREF tone_tint(int tone) {
+    switch (tone) {
+    case UH_TONE_OK:    return P->tint_ok;
+    case UH_TONE_WARN:  return P->tint_warn;
+    case UH_TONE_ERROR: return P->tint_error;
+    case UH_TONE_BUSY:  return P->tint_busy;
+    default:            return P->tint_idle;
+    }
+}
+
+static int glyph_busy(int v) {
+    return v == UH_GL_BUSY || v == UH_GL_BUSY_IND;
+}
+
+/* The brand mark (V3-SPEC 2.1, decision 16.12): a notched shield, no inner
+ * mark, 20 x 20 at (x, y) logical; high contrast: an outline in WindowText. */
+static void brand_mark(HDC dc, int x, int y) {
+    static const float sp[10][2] = { { 2, 2.5f }, { 7.5f, 2.5f }, { 10, 4 }, { 12.5f, 2.5f }, { 18, 2.5f },
+                                     { 18, 9.5f }, { 16, 14 }, { 10, 18.5f }, { 4, 14 }, { 2, 9.5f } };
+    GpPointF pts[11];
+    GpGraphics *g = gp(dc);
+    for (int i = 0; i < 10; i++) {
+        pts[i].X = SF((float)x + sp[i][0]);
+        pts[i].Y = SF((float)y + sp[i][1]);
+    }
+    pts[10] = pts[0];
+    if (g_hc) {
+        GpPen *pen;
+        GdipCreatePen1(AR(P->brand, 255), SF(1.5f), 2, &pen);
+        GdipSetPenLineJoin(pen, 2);
+        GdipDrawLines(g, pen, pts, 11);
+        GdipDeletePen(pen);
+    } else {
+        GpBrush *b;
+        GdipCreateSolidFill(AR(P->brand, 255), &b);
+        GdipFillPolygon(g, b, pts, 10, 0);
+        GdipDeleteBrush(b);
+    }
+    GdipDeleteGraphics(g);
 }
 
 /*
@@ -1040,35 +1180,6 @@ static void text(HDC dc, HFONT f, COLORREF c, RECT r, const wchar_t *s, UINT fla
     DrawTextW(dc, s, -1, &r, flags | DT_NOPREFIX);
 }
 
-/* Centered, wrapped text with balanced lines (like CSS text-wrap: balance):
- * the narrowest width that keeps the same line count, so a short last
- * word is never left alone on its own line. */
-static void text_balanced(HDC dc, HFONT f, COLORREF c, RECT r, const wchar_t *s) {
-    const UINT fl = DT_CENTER | DT_WORDBREAK | DT_EDITCONTROL | DT_NOPREFIX;
-    int full = r.right - r.left, lo, hi, h0;
-    RECT m = { 0, 0, full, 0 };
-    SelectObject(dc, f);
-    DrawTextW(dc, s, -1, &m, fl | DT_CALCRECT);
-    h0 = m.bottom;
-    lo = full / 2;
-    hi = full;
-    if (h0 > 0) {
-        TEXTMETRICW tm;
-        GetTextMetricsW(dc, &tm);
-        if (h0 > tm.tmHeight) {               /* wraps: search the narrowest width */
-            while (hi - lo > 2) {
-                int mid = (lo + hi) / 2;
-                RECT t = { 0, 0, mid, 0 };
-                DrawTextW(dc, s, -1, &t, fl | DT_CALCRECT);
-                if (t.bottom > h0) lo = mid; else hi = mid;
-            }
-            r.left += (full - hi) / 2;
-            r.right = r.left + hi;
-        }
-    }
-    text(dc, f, c, r, s, fl | DT_END_ELLIPSIS);
-}
-
 static RECT rc(int x, int y, int w, int h) {
     RECT r = { S(x), S(y), S(x + w), S(y + h) };
     return r;
@@ -1088,54 +1199,124 @@ static int CALLBACK font_exists_cb(const LOGFONTW *lf, const TEXTMETRICW *tm, DW
     return 0;
 }
 
-static const wchar_t *font_face(void) {
-    static int checked = 0, variable = 0;
+/* Segoe UI Variable on Windows 11: the Text cut below 20 px, the Display cut
+ * from 20 px on, each asked for by its exact family name (decision 16.14);
+ * Segoe UI elsewhere. */
+static int font_family_exists(const wchar_t *name) {
+    LOGFONTW lf;
+    int found = 0;
+    HDC dc = GetDC(NULL);
+    ZeroMemory(&lf, sizeof(lf));
+    lf.lfCharSet = DEFAULT_CHARSET;
+    wcsncpy(lf.lfFaceName, name, LF_FACESIZE - 1);
+    EnumFontFamiliesExW(dc, &lf, font_exists_cb, (LPARAM)&found, 0);
+    ReleaseDC(NULL, dc);
+    return found;
+}
+
+static const wchar_t *font_face(int px) {
+    static int checked = 0, text_cut = 0, display_cut = 0;
     if (!checked) {
-        LOGFONTW lf;
-        HDC dc = GetDC(NULL);
-        ZeroMemory(&lf, sizeof(lf));
-        lf.lfCharSet = DEFAULT_CHARSET;
-        wcscpy(lf.lfFaceName, L"Segoe UI Variable Text");
-        EnumFontFamiliesExW(dc, &lf, font_exists_cb, (LPARAM)&variable, 0);
-        ReleaseDC(NULL, dc);
+        text_cut = font_family_exists(L"Segoe UI Variable Text");
+        display_cut = font_family_exists(L"Segoe UI Variable Display");
         checked = 1;
     }
-    return variable ? L"Segoe UI Variable Text" : L"Segoe UI";
+    if (px >= 20 && display_cut) return L"Segoe UI Variable Display";
+    return text_cut ? L"Segoe UI Variable Text" : L"Segoe UI";
 }
 
 static HFONT mkfont(int px, int weight) {
     return CreateFontW(-S(px), 0, 0, 0, weight, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
-                       CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, font_face());
+                       CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, font_face(px));
 }
 
+/* The five type styles (V3-SPEC section 1); f_label is the 2.x row label
+ * of the re-housed Ayrıntılar / Ayarlar pages (no redesign in 3.0.0). */
 static void fonts_create(void) {
     HFONT *all[] = { &f_display, &f_title, &f_body, &f_caption, &f_label, &f_button };
     for (size_t i = 0; i < sizeof(all) / sizeof(all[0]); i++)
         if (*all[i]) DeleteObject(*all[i]);
-    f_display = mkfont(24, FW_SEMIBOLD);
-    f_title   = mkfont(16, FW_SEMIBOLD);
-    f_body    = mkfont(14, FW_NORMAL);
-    f_caption = mkfont(12, FW_NORMAL);
+    f_display = mkfont(TOK_TYPE_DISPLAY_SIZE, TOK_TYPE_DISPLAY_WEIGHT);
+    f_title   = mkfont(TOK_TYPE_TITLE_SIZE, TOK_TYPE_TITLE_WEIGHT);
+    f_body    = mkfont(TOK_TYPE_BODY_SIZE, TOK_TYPE_BODY_WEIGHT);
+    f_caption = mkfont(TOK_TYPE_CAPTION_SIZE, TOK_TYPE_CAPTION_WEIGHT);
     f_label   = mkfont(12, FW_SEMIBOLD);
-    f_button  = mkfont(14, FW_SEMIBOLD);   /* primary button: body size, semibold */
+    f_button  = mkfont(TOK_TYPE_BODY_STRONG_SIZE, TOK_TYPE_BODY_STRONG_WEIGHT);   /* type.body-strong */
     if (g_edit) SendMessageW(g_edit, WM_SETFONT, (WPARAM)f_body, TRUE);
 }
 
 /* ---------- layout ---------- */
-static RECT a11y_rect(int i, int sy) {
+/*
+ * Ayrıntılar (decision 16.18, 16.20): every current notice as a row at the
+ * top (y 52, one row per notice, 32 high, pitch 36 - 32 with six rows, which
+ * only happens when every notice is up at once), the 2.x rows moved down by
+ * the rows' height, the test sites in what is left above the "Site kontrolü"
+ * row (y 423, 36 high): a list that does not fit ends with "… ve k site daha"
+ * (with no room for a single row: the header says how many). g_dn_n is the
+ * number of rows laid out (apply_view sets it; a change re-runs layout()).
+ */
+static int g_dn_n;
+_Static_assert(A_DN5 - A_DN0 + 1 == UH_MAX_NOTICES && ID_DN_ACT5 - ID_DN_ACT0 + 1 == UH_MAX_NOTICES,
+               "one notice row (text + button) per possible notice");
+#define DN_TOP 52
+#define DN_H 32
+#define DET_LIMIT 421                  /* the test-site rows end above the "Site kontrolü" row */
+static int dn_pitch(int n) { return n <= 5 ? 36 : 32; }
+static int dn_dy(int n) { return n * dn_pitch(n); }
+static int dn_row_y(int i, int n) { return DN_TOP + dn_pitch(n) * i; }
+
+/* the test-site rows that fit: *shown names, then (*more > 0) "… ve k site
+ * daha" in one more row when there is room for it */
+static void details_targets_fit(int ntargets, int n, int *shown, int *more) {
+    int first = 220 + dn_dy(n), cap = (DET_LIMIT - first) / 20;
+    int nt = ntargets > PROBE_MAX_HOSTS ? PROBE_MAX_HOSTS : ntargets < 0 ? 0 : ntargets;
+    if (cap < 0) cap = 0;
+    if (nt <= cap) { *shown = nt; *more = 0; }
+    else if (cap >= 1) { *shown = cap - 1; *more = nt - (cap - 1); }
+    else { *shown = 0; *more = nt; }
+}
+
+/* Ayrıntılar: y below the last test-site row */
+static int details_rows_end(int ntargets) {
+    int shown, more, rows, first = 220 + dn_dy(g_dn_n);
+    details_targets_fit(ntargets, g_dn_n, &shown, &more);
+    rows = shown + (more > 0 && first + 20 * (shown + 1) <= DET_LIMIT);
+    if (rows < 1) rows = 1;
+    return first + 20 * rows > DET_LIMIT ? DET_LIMIT : first + 20 * rows;
+}
+
+static RECT a11y_rect(int i) {
+    if (i >= A_DN0 && i <= A_DN5) {
+        int k = i - A_DN0;
+        /* inside notice row k, left of its button (empty and hidden when there is no row) */
+        return rc(52, k < g_dn_n ? dn_row_y(k, g_dn_n) : DN_TOP, 236, DN_H);
+    }
     switch (i) {
-    case A_STATUS:      return rc(24, 258, 352, 166);
-    case A_DETAILS:     return rc(24, 62, 256, 120);
-    case A_TARGETS:     return rc(24, 192, 224, sy - 6 - 192 > 20 ? sy - 6 - 192 : 20);
-    case A_SITE_LABEL:  return rc(24, sy, 256, 20);
-    case A_SITE_RESULT: return rc(24, sy + 62, 352, 52);
-    case A_BANNER:      return rc(24, 60, 352, 36);
-    default:            return rc(24, 366, 352, 104);
+    case A_TITLE:       return rc(52, 13, 300, 22);
+    case A_HOME:        return rc(24, 92, 352, 222);   /* the glyph, the headline and the sub-line */
+    case A_NOTICE:      return rc(24, 375, 240, 48);
+    case A_DETAILS:     return rc(24, 62 + dn_dy(g_dn_n), 256, 120);
+    case A_TARGETS: {
+        int top = 192 + dn_dy(g_dn_n), end = details_rows_end(g_layout_n);
+        return rc(24, top, 224, end - top > 24 ? end - top : 24);
+    }
+    case A_SITE_LABEL:  return rc(24, 64, 256, 32);
+    case A_SITE_RESULT: return rc(24, 104, 352, 52);
+    default:            return rc(24, 358, 352, 104);
     }
 }
 
-static int a11y_page(int i) {
-    return i == A_STATUS || i == A_BANNER ? PG_STATUS : i == A_SETTINGS ? PG_SETTINGS : PG_DETAILS;
+/* the page an element is read on (A_TITLE: every pushed page) */
+static int a11y_on(int i) {
+    switch (i) {
+    case A_TITLE:       return g_page != PG_HOME;
+    case A_HOME:
+    case A_NOTICE:      return g_page == PG_HOME;
+    case A_SETTINGS:    return g_page == PG_SETTINGS;
+    case A_SITE_LABEL:
+    case A_SITE_RESULT: return g_page == PG_SITE;
+    default:            return g_page == PG_DETAILS;
+    }
 }
 
 /* an empty text hides the element (nothing to read) */
@@ -1144,7 +1325,7 @@ static void a11y_set(int i, const wchar_t *text) {
     if (!g_a11y[i]) return;
     GetWindowTextW(g_a11y[i], cur, 600);
     if (wcscmp(cur, text)) SetWindowTextW(g_a11y[i], text);   /* raises a name-change event */
-    ShowWindow(g_a11y[i], a11y_page(i) == g_page && text[0] ? SW_SHOWNA : SW_HIDE);
+    ShowWindow(g_a11y[i], a11y_on(i) && text[0] ? SW_SHOWNA : SW_HIDE);
 }
 
 /*
@@ -1289,36 +1470,29 @@ static void announce_change(wchar_t *last, int n, int *known, const wchar_t *now
     *known = 1;
 }
 
+static const wchar_t *page_title(int p) {
+    return p == PG_DETAILS ? L"Ayrıntılar" : p == PG_SETTINGS ? L"Ayarlar" : p == PG_SITE ? L"Site kontrolü"
+                                                                                     : L"TurkishDPI";
+}
+
+/* home's mirror: "{headline}. {sub-line}" (V3-SPEC 6.1) */
+static void home_sentence(const uh_out_t *uo, wchar_t *b, int n) {
+    _snwprintf(b, n - 1, L"%ls%ls%ls%ls", uo->head, stop(uo->head), uo->sub[0] ? L" " : L"", uo->sub);
+    b[n - 1] = 0;
+}
+
 /* The same words the paint_* functions draw, as sentences. */
-static void a11y_update(const ui_state_t *st) {
+static void a11y_update(const ui_state_t *st, const uh_out_t *uo) {
     wchar_t b[600], line[200];
     size_t n;
-    const wchar_t *sub = kind_sub(st), *head = kind_headline(st);
 
     CNT(g_cnt_a11y);
-    /* status page */
-    _snwprintf(b, 599, L"Durum: %ls%ls%ls%ls%ls", head, stop(head), sub[0] ? L" " : L"", sub, stop(sub));
-    b[599] = 0;
-    if (st->kind == ST_ACTIVE || st->kind == ST_STANDBY || st->kind == ST_PARTIAL ||
-        st->kind == ST_SCANNING || st->kind == ST_STARTING) {
-        n = wcslen(b);
-        _snwprintf(b + n, 599 - n, L" Ağ: %ls.", st->network[0] ? st->network : L"bilinmiyor");
-        b[599] = 0;
-        n = wcslen(b);
-        if (st->kind == ST_SCANNING || st->kind == ST_STARTING) {
-            if (st->scan_total > 0 && st->scan_pos > 0)
-                _snwprintf(b + n, 599 - n, L" İlerleme: %d / %d.",
-                           st->scan_pos > st->scan_total ? st->scan_total : st->scan_pos, st->scan_total);
-            else
-                _snwprintf(b + n, 599 - n, L" İlerleme: hazırlanıyor.");
-        } else if (st->kind == ST_PARTIAL) {
-            _snwprintf(b + n, 599 - n, L" Açılan siteler: %d / %d.", ok_count(st), req_count(st));
-        } else if (st->avg_ms > 0) {
-            _snwprintf(b + n, 599 - n, L" Hız: %d ms, %ls.", st->avg_ms, speed_word(st->avg_ms));
-        }
-        b[599] = 0;
-    }
-    a11y_set(A_STATUS, b);
+    a11y_set(A_TITLE, page_title(g_page));
+    home_sentence(uo, b, 600);
+    a11y_set(A_HOME, b);
+    a11y_set(A_NOTICE, uo->nnotice ? uo->notice[0].text : L"");
+    for (int k = 0; k < UH_MAX_NOTICES; k++)   /* Ayrıntılar: every notice, each before its button */
+        a11y_set(A_DN0 + k, k < uo->nnotice ? uo->notice[k].text : L"");
 
     /* details: rows */
     if (st->preset >= 0 && st->preset < PRESET_COUNT)
@@ -1347,14 +1521,14 @@ static void a11y_update(const ui_state_t *st) {
     b[599] = 0;
     n = wcslen(b);
     if (st->avg_ms > 0)
-        _snwprintf(b + n, 599 - n, L" Bağlantı: %d ms, TCP ve TLS ortalaması.", st->avg_ms);
+        _snwprintf(b + n, 599 - n, L" Bağlantı: %d ms, TCP ve TLS ortalaması, %ls.", st->avg_ms, speed_word(st->avg_ms));
     b[599] = 0;
     n = wcslen(b);
     _snwprintf(b + n, 599 - n, L" Öğrenilen: %d / %d yöntem bu ağda denendi.", st->learned, PRESET_COUNT);
     b[599] = 0;
     a11y_set(A_DETAILS, b);
 
-    /* details: test sites */
+    /* details: test sites, then the engine's counters */
     wcscpy(b, L"Test siteleri:");
     for (int i = 0; i < st->ntargets && i < PROBE_MAX_HOSTS; i++) {
         int ok = st->target_ok[i];
@@ -1365,18 +1539,17 @@ static void a11y_update(const ui_state_t *st) {
         if (wcslen(b) + wcslen(line) < 599) wcscat(b, line);
     }
     if (!st->ntargets) wcscat(b, L" yok.");
-    a11y_set(A_TARGETS, b);
-
-    a11y_set(A_SITE_LABEL, L"Site kontrolü, site adresi");
-    _snwprintf(b, 599, L"%ls", st->site_result[0] ? st->site_result : site_hint(st));
-    b[599] = 0;
     if (st->st_packets) {
         n = wcslen(b);
         _snwprintf(b + n, 599 - n, L" İstatistik: %lu paket, %lu HTTPS, %lu HTTP, %lu DNS, %lu ödeme atlandı.",
                    st->st_packets, st->st_https, st->st_http, st->st_dns, st->st_excluded);
         b[599] = 0;
     }
-    a11y_set(A_SITE_RESULT, b);
+    a11y_set(A_TARGETS, b);
+
+    /* the label right before the site box is the box's accessible name */
+    a11y_set(A_SITE_LABEL, L"Site adresi");
+    a11y_set(A_SITE_RESULT, st->site_result[0] ? st->site_result : site_hint(st));
 
     {
         wchar_t upd[160];
@@ -1387,9 +1560,6 @@ static void a11y_update(const ui_state_t *st) {
         b[599] = 0;
         a11y_set(A_SETTINGS, b);
     }
-
-    banner_rest(st, b, 600);
-    a11y_set(A_BANNER, b);
 }
 
 /* Settings page, under the version: when GitHub was last asked and, after an
@@ -1419,19 +1589,17 @@ static void update_line(const ui_state_t *st, wchar_t *out, int n) {
 }
 
 static void layout(void) {
-    int sy = details_site_y(g_layout_n);
-    ctl(ID_TEST)->y = sy + 24;
     for (int i = 0; i < NCTL; i++) {
         RECT r = ctl_rect(&g_ctl[i]);
         if (g_ctl[i].hwnd)
             MoveWindow(g_ctl[i].hwnd, r.left, r.top, r.right - r.left, r.bottom - r.top, FALSE);
     }
     for (int i = 0; i < A_COUNT; i++) {
-        RECT r = a11y_rect(i, sy);
+        RECT r = a11y_rect(i);
         if (g_a11y[i]) MoveWindow(g_a11y[i], r.left, r.top, r.right - r.left, r.bottom - r.top, FALSE);
     }
-    if (g_edit) {
-        RECT r = rc(36, sy + 24, 236, 32);
+    if (g_edit) {   /* inside the site box (paint_site), as in 2.x */
+        RECT r = rc(36, 64, 236, 32);
         int fh = S(20);
         MoveWindow(g_edit, r.left, r.top + (r.bottom - r.top - fh) / 2, r.right - r.left, fh, FALSE);
         /* margins from the font, now that the box has its size: an edit
@@ -1454,6 +1622,7 @@ static void layout(void) {
 typedef struct {
     ui_state_t st;                 /* started_tick and the engine counters zeroed */
     int page, mode_auto, auto_shown, autostart_shown, pay_shown, upd_shown;
+    int home[5];                   /* what only the window knows (home_input) */
     unsigned long cnt[5];          /* engine counters, compared apart (last member) */
 } view_t;
 #define VIEW_CORE ((int)offsetof(view_t, cnt))
@@ -1474,6 +1643,11 @@ static void view_make(view_t *v) {
     v->autostart_shown = ui_autostart();
     v->pay_shown = g_payment_shown != 0;
     v->upd_shown = ui_autoupd();
+    v->home[0] = g_still_trying;
+    v->home[1] = g_fr_scan_seen;
+    v->home[2] = g_fr_dismissed;
+    v->home[3] = g_updated_dismissed;
+    v->home[4] = conflict_box_open();   /* the question's box appeared / went: "Soruyu göster" */
 }
 
 /* A window nobody can see (tray only, minimized) is not painted or updated;
@@ -1489,16 +1663,23 @@ static int view_visible(void) {
  * to its end state and the timer is killed; nothing starts while hidden, in
  * --ui-preview --shot (reproducible pictures) or with reduced motion
  * (SPI_GETCLIENTAREAANIMATION FALSE, re-read on WM_SETTINGCHANGE). Each
- * animation invalidates only its own rectangle.
+ * animation invalidates only its own rectangle; the live layer (paint_live)
+ * draws every frame over the cached static layer.
  *
- * Wired so far (U3a): the switch knob (switch 150 ms, out) and the busy
- * ring's indeterminate spinner (spin-turn 1200 ms per turn, linear, at most
- * fps.spin-cap frames a second; after spin-max, or with reduced motion, a
- * still 3/4 arc). UI thread only. */
+ * Wired: the switch knob (switch 150, out); on home the status glyph
+ * (protection turns on: ring-complete 300 out, status 200 in-out busy -> ok,
+ * check-in 150 out; busy -> warn / error: status-settle 240 in-out; any other
+ * change: status 200 in-out; a determinate step: progress 300 out; the
+ * indeterminate arc: spin-turn 1200 per turn, linear, at most fps.spin-cap,
+ * still 3/4 arc after spin-max), the headline / sub-line swap (text-out 100
+ * + text-in 150, out, colour toward the background, no movement; numbers in
+ * place), the notice (notice-in 200, notice-out 150, reflow: swap-out 150 then
+ * swap-in 200; the one-time note: note-hold 6000 or the first click, then
+ * note-fade 150), and the page crossfade (page 200, out). UI thread only. */
 #define TIMER_MOTION 5
 static int g_motion_timer;            /* TIMER_MOTION is set */
 static int g_reduced;                 /* reduced motion */
-static int g_spin_on;                 /* the busy ring is shown */
+static int g_spin_on;                 /* the indeterminate arc is shown */
 static motion_ms_t g_spin_start;      /* ... since */
 static long long g_spin_frame = -1;   /* the last frame number painted (fps cap) */
 static int g_spin_still;              /* the still arc after spin-max is drawn */
@@ -1530,23 +1711,308 @@ static RECT knob_track(RECT r) {
     return t;
 }
 
-/* the busy ring's circle inside the K_RING control (draw_ring) */
-static RECT spin_rect(void) {
-    ctl_t *c = ctl(ID_POWER);
-    int half = c->w / 2;
-    RECT r = { S(half - 64), S(c->h / 2 - 64), S(half + 64), S(c->h / 2 + 64) };
-    return r;
-}
+/* home's live places (V3-SPEC 2.1) */
+static RECT glyph_rect(void) { return rc(152, 92, TOK_SIZE_GLYPH_RING, TOK_SIZE_GLYPH_RING); }
+/* line 34 (type.display), but the Display cut is 35 px from ascent to descent:
+ * 36 keeps the descenders (ç, ş) unclipped; the sub-line starts at 254 */
+static RECT head_rect(void) { return rc(24, 212, 352, 36); }
+static RECT sub_rect(void) { return rc(24, 254, 352, 60); }
+static RECT notice_rect(void) { return rc(24, 375, 352, TOK_SIZE_NOTICE_HEIGHT); }
 
 static int spin_moving(motion_ms_t now) {
     return g_spin_on && !g_reduced && now - g_spin_start < TOK_MOTION_DURATION_SPIN_MAX;
 }
 
+/* What home shows: the target of every home animation. */
+static uh_out_t g_hout;
+static int g_hout_valid;
+/* The notice (UH_N_* id, -1 none) each notice button was laid out for
+ * (apply_view): a click acts on that notice, wherever the list has moved
+ * it since - never on whatever now holds the button's index. */
+enum { NS_HOME_ACT, NS_HOME_CLOSE, NS_DN_ACT0, NS_COUNT = NS_DN_ACT0 + UH_MAX_NOTICES };
+static int g_laid_notice[NS_COUNT] = { -1, -1, -1, -1, -1, -1, -1, -1 };
+_Static_assert(NS_COUNT == 8, "g_laid_notice's initialiser has one -1 per slot");
+
+/* -- status glyph -- */
+enum { GA_NONE, GA_SIGNATURE, GA_STATUS, GA_SETTLE, GA_PROGRESS };
+typedef struct {
+    int kind;                         /* GA_* */
+    motion_ms_t t0;
+    int from_v, from_tone;            /* the glyph it comes from */
+    double from_arc;
+} glyph_anim_t;
+static glyph_anim_t g_ga;
+static int g_gl_v = -1, g_gl_tone;    /* the glyph shown (at rest: exactly this) */
+static double g_gl_arc;               /* UH_GL_BUSY: its arc, a fraction of a turn */
+
+static int ga_duration(int kind) {
+    switch (kind) {
+    case GA_SIGNATURE: return TOK_MOTION_DURATION_RING_COMPLETE + TOK_MOTION_DURATION_STATUS +
+                              TOK_MOTION_DURATION_CHECK_IN;
+    case GA_SETTLE:    return TOK_MOTION_DURATION_STATUS_SETTLE;
+    case GA_PROGRESS:  return TOK_MOTION_DURATION_PROGRESS;
+    case GA_STATUS:    return TOK_MOTION_DURATION_STATUS;
+    default:           return 0;
+    }
+}
+
+static COLORREF lerp_c(COLORREF a, COLORREF b, double t) {
+    return (COLORREF)motion_lerp_rgb(a, b, t);
+}
+
+static double ease(motion_curve_t c, double num, double den) {
+    return motion_ease(c, den > 0 ? num / den : 1.0);
+}
+
+/* the arc a glyph stands on: busy its fraction, the indeterminate wait a
+ * quarter (where a transition starts from), anything else the full ring */
+static double glyph_arc_of(int v, double busy_arc) {
+    return v == UH_GL_BUSY ? busy_arc : v == UH_GL_BUSY_IND ? 0.25 : 1.0;
+}
+
+/* The glyph at now: the look at rest, or the frame of the running animation. */
+static void glyph_look(motion_ms_t now, glyph_look_t *l) {
+    int v = g_gl_v, bold;
+    COLORREF ring = tone_color(g_gl_tone), disc = tone_tint(g_gl_tone), fr, fd;
+    motion_ms_t t;
+    int d;
+    memset(l, 0, sizeof(*l));
+    l->mark = -1;
+    l->spin = -1;
+    l->ring = ring;
+    l->disc = disc;
+    if (glyph_busy(v)) {
+        l->track = 1;
+        if (v == UH_GL_BUSY) {
+            l->arc = g_gl_arc;
+        } else if (g_preview_shot) {
+            if (g_reduced) l->still = 1;
+            else l->spin = 310.0;    /* a fixed angle: reproducible pictures */
+        } else if (spin_moving(now)) {
+            l->spin = fmod(270.0 + 360.0 * motion_cycle(g_spin_start, now, TOK_MOTION_DURATION_SPIN_TURN), 360.0);
+        } else {
+            l->still = 1;
+        }
+    } else {
+        l->full = 1;
+        l->mark = glyph_mark(v, &l->mark_bold);
+        l->mark_col = ring;
+    }
+    if (g_ga.kind == GA_NONE) return;
+    t = now - g_ga.t0;
+    d = ga_duration(g_ga.kind);
+    if (t < 0) t = 0;
+    if (t >= d) return;               /* the last frame is the rest look */
+    fr = tone_color(g_ga.from_tone);
+    fd = tone_tint(g_ga.from_tone);
+    switch (g_ga.kind) {
+    case GA_PROGRESS:
+        l->arc = g_ga.from_arc + (g_gl_arc - g_ga.from_arc) * ease(MOTION_OUT, (double)t, d);
+        break;
+    case GA_SIGNATURE: {
+        const int R = TOK_MOTION_DURATION_RING_COMPLETE, C = TOK_MOTION_DURATION_STATUS;
+        l->spin = -1;
+        l->still = 0;
+        if (t < R) {                  /* the arc completes the ring, still busy */
+            l->full = 0;
+            l->track = 1;
+            l->arc = g_ga.from_arc + (1.0 - g_ga.from_arc) * ease(MOTION_OUT, (double)t, R);
+            l->ring = fr;
+            l->disc = fd;
+            l->mark = -1;
+        } else if (t < R + C) {       /* the closed ring turns to ok */
+            double q = ease(MOTION_IN_OUT, (double)(t - R), C);
+            l->full = 1;
+            l->ring = lerp_c(fr, ring, q);
+            l->disc = lerp_c(fd, disc, q);
+            l->mark = -1;
+        } else {                      /* the check fades in from the disc */
+            l->mark_col = lerp_c(disc, ring, ease(MOTION_OUT, (double)(t - R - C), TOK_MOTION_DURATION_CHECK_IN));
+        }
+        break;
+    }
+    case GA_SETTLE: {
+        int a = d * 2 / 3;
+        if (t < a) {                  /* the arc fills while the colour turns */
+            double p = ease(MOTION_IN_OUT, (double)t, a);
+            l->full = 0;
+            l->track = 1;
+            l->spin = -1;
+            l->still = 0;
+            l->arc = g_ga.from_arc + (1.0 - g_ga.from_arc) * p;
+            l->ring = lerp_c(fr, ring, p);
+            l->disc = lerp_c(fd, disc, p);
+            l->mark = -1;
+        } else {                      /* then the mark fades in from the tint */
+            l->mark_col = lerp_c(disc, ring, ease(MOTION_IN_OUT, (double)(t - a), d - a));
+        }
+        break;
+    }
+    case GA_STATUS: {
+        double q = ease(MOTION_IN_OUT, (double)t, d);
+        l->ring = lerp_c(fr, ring, q);
+        l->disc = lerp_c(fd, disc, q);
+        if (glyph_busy(g_ga.from_v) || glyph_busy(v)) {
+            double a0 = g_ga.from_arc, a1 = glyph_arc_of(v, g_gl_arc);
+            l->arc = a0 + (a1 - a0) * q;
+            l->full = l->arc >= 0.9995;
+            l->track = 1;
+            l->spin = -1;
+            l->still = 0;
+        }
+        if (q < 0.5) {                /* the old mark sinks into the disc ... */
+            l->mark = glyph_mark(g_ga.from_v, &bold);
+            l->mark_bold = bold;
+            l->mark_col = lerp_c(fr, l->disc, q * 2);
+        } else {                      /* ... and the new one rises from it */
+            l->mark = glyph_mark(v, &bold);
+            l->mark_bold = bold;
+            l->mark_col = lerp_c(l->disc, ring, (q - 0.5) * 2);
+        }
+        break;
+    }
+    }
+}
+
+/* -- headline / sub-line -- */
+typedef struct {
+    int on;
+    motion_ms_t t0;
+    int head, sub;                    /* which of the two swaps */
+    const wchar_t *old_head;          /* a literal of uihome.c */
+    wchar_t old_sub[UH_TEXT];
+} text_anim_t;
+static text_anim_t g_ta;
+
+/* the text and its colour at now; which: 0 headline, 1 sub-line */
+static const wchar_t *text_look(int which, motion_ms_t now, COLORREF base, COLORREF *col) {
+    const wchar_t *cur = which ? g_hout.sub : g_hout.head;
+    motion_ms_t t;
+    *col = base;
+    if (!g_ta.on || !(which ? g_ta.sub : g_ta.head)) return cur;
+    t = now - g_ta.t0;
+    if (t < 0) t = 0;
+    if (t < TOK_MOTION_DURATION_TEXT_OUT) {
+        *col = lerp_c(base, P->bg, ease(MOTION_OUT, (double)t, TOK_MOTION_DURATION_TEXT_OUT));
+        return which ? g_ta.old_sub : g_ta.old_head;
+    }
+    t -= TOK_MOTION_DURATION_TEXT_OUT;
+    if (t < TOK_MOTION_DURATION_TEXT_IN)
+        *col = lerp_c(P->bg, base, ease(MOTION_OUT, (double)t, TOK_MOTION_DURATION_TEXT_IN));
+    return cur;
+}
+
+/* -- notice -- */
+enum { NA_NONE, NA_IN, NA_OUT, NA_SWAP };
+typedef struct {
+    int phase;                        /* NA_* */
+    motion_ms_t t0;
+    int out_ms;                       /* NA_OUT: notice-out, or note-fade for the one-time note */
+    uh_notice_t old;                  /* NA_OUT / NA_SWAP: the notice leaving */
+} notice_anim_t;
+static notice_anim_t g_na;
+
+static int na_duration(void) {
+    switch (g_na.phase) {
+    case NA_IN:   return TOK_MOTION_DURATION_NOTICE_IN;
+    case NA_OUT:  return g_na.out_ms;
+    case NA_SWAP: return TOK_MOTION_DURATION_NOTICE_SWAP_OUT + TOK_MOTION_DURATION_NOTICE_SWAP_IN;
+    default:      return 0;
+    }
+}
+
+/* The notice drawn at now (NULL none) and how far it is in: 0 the
+ * background, 1 fully there. *target: the same for the notice home shows
+ * now (its buttons): 0 while another one is leaving. */
+static const uh_notice_t *notice_look(motion_ms_t now, double *a, double *target) {
+    const uh_notice_t *cur = g_hout_valid && g_hout.nnotice ? &g_hout.notice[0] : NULL;
+    motion_ms_t t = now - g_na.t0;
+    if (t < 0) t = 0;
+    *a = *target = 1.0;
+    if (g_na.phase == NA_NONE || t >= na_duration()) return cur;
+    switch (g_na.phase) {
+    case NA_IN:
+        *a = *target = ease(MOTION_OUT, (double)t, TOK_MOTION_DURATION_NOTICE_IN);
+        return cur;
+    case NA_OUT:
+        *a = 1.0 - ease(MOTION_OUT, (double)t, g_na.out_ms);
+        *target = 0;
+        return &g_na.old;
+    default:
+        if (t < TOK_MOTION_DURATION_NOTICE_SWAP_OUT) {
+            *a = 1.0 - ease(MOTION_OUT, (double)t, TOK_MOTION_DURATION_NOTICE_SWAP_OUT);
+            *target = 0;
+            return &g_na.old;
+        }
+        *a = *target = ease(MOTION_OUT, (double)(t - TOK_MOTION_DURATION_NOTICE_SWAP_OUT),
+                            TOK_MOTION_DURATION_NOTICE_SWAP_IN);
+        return cur;
+    }
+}
+
+static COLORREF notice_tint(int tone) {
+    return tone == UH_NT_ERROR ? P->tint_error : tone == UH_NT_WARN ? P->tint_warn : P->tint_busy;
+}
+
+static COLORREF notice_color(int tone) {
+    return tone == UH_NT_ERROR ? P->error : tone == UH_NT_WARN ? P->warn : P->busy;
+}
+
+/* the notice's fill at now where its buttons are (their "under" colour) */
+static COLORREF notice_fill_now(void) {
+    double a, ta;
+    const uh_notice_t *n = notice_look(now_ms(), &a, &ta);
+    return n ? lerp_c(P->bg, notice_tint(n->tone), a) : P->bg;
+}
+
+/* -- page crossfade -- */
+typedef struct {
+    int on;
+    motion_ms_t t0;
+    HWND ov;                          /* the overlay child that shows the blend */
+    HBITMAP bmp[3];                   /* the old page, the new page, the blend */
+    unsigned int *bits[3];
+    int w, h;
+} xfade_t;
+static xfade_t g_xf;
+
+static void xf_free(void) {
+    if (g_xf.ov) DestroyWindow(g_xf.ov);
+    g_xf.ov = NULL;
+    for (int i = 0; i < 3; i++) {
+        if (g_xf.bmp[i]) DeleteObject(g_xf.bmp[i]);
+        g_xf.bmp[i] = NULL;
+        g_xf.bits[i] = NULL;
+    }
+    g_xf.on = 0;
+}
+
+/* The crossfade's pictures were taken in the old theme / scale / size: a
+ * theme, high-contrast, DPI or size change during it ends it at once (the
+ * overlay freed, the page underneath painted in the new look). */
+static void xf_end(void) {
+    if (!g_xf.on && !g_xf.ov) return;
+    xf_free();
+    if (g_wnd) InvalidateRect(g_wnd, NULL, FALSE);
+}
+
 static void motion_kick(void) {
     int need = g_spin_on && spin_moving(now_ms());
     for (int i = 0; i < NKNOB; i++) need = need || g_knob[i].running;
+    need = need || g_ga.kind != GA_NONE || g_ta.on || g_na.phase != NA_NONE || g_xf.on;
     if (need && !g_motion_timer && motion_allowed() && SetTimer(g_wnd, TIMER_MOTION, TOK_MOTION_DURATION_TICK, NULL))
         g_motion_timer = 1;
+}
+
+/* the live layer changed in r (the static layer did not) */
+static void live_invalidate(RECT r) {
+    if (g_wnd) InvalidateRect(g_wnd, &r, FALSE);
+}
+
+static void notice_invalidate(void) {
+    live_invalidate(notice_rect());
+    if (ctl(ID_N_ACT)->hwnd) InvalidateRect(ctl(ID_N_ACT)->hwnd, NULL, FALSE);
+    if (ctl(ID_N_CLOSE)->hwnd) InvalidateRect(ctl(ID_N_CLOSE)->hwnd, NULL, FALSE);
 }
 
 /* hidden, minimised or reduced motion: everything at its end, no timer, the
@@ -1559,6 +2025,10 @@ static void motion_stop_all(void) {
             if (c->hwnd) InvalidateRect(c->hwnd, NULL, FALSE);
         }
     }
+    if (g_ga.kind != GA_NONE) { g_ga.kind = GA_NONE; live_invalidate(glyph_rect()); }
+    if (g_ta.on) { g_ta.on = 0; live_invalidate(head_rect()); live_invalidate(sub_rect()); }
+    if (g_na.phase != NA_NONE) { g_na.phase = NA_NONE; notice_invalidate(); }
+    if (g_xf.on) xf_free();
     if (g_motion_timer) KillTimer(g_wnd, TIMER_MOTION);
     g_motion_timer = 0;
     g_spin_on = 0;   /* still arc; spinner_update (ui_show, restore, status, page) starts it again */
@@ -1581,20 +2051,41 @@ static void motion_tick(void) {
         InvalidateRect(c->hwnd, &t, FALSE);    /* the last frame too: it snaps to the end */
         if (motion_settle(&g_knob[i], now)) any = 1;
     }
-    if (g_spin_on) {
-        HWND ring = ctl(ID_POWER)->hwnd;
-        RECT sr = spin_rect();
+    if (g_ga.kind != GA_NONE) {
+        live_invalidate(glyph_rect());         /* the last frame too: the rest look */
+        if (now - g_ga.t0 >= ga_duration(g_ga.kind)) g_ga.kind = GA_NONE;
+        else any = 1;
+    }
+    if (g_ta.on) {
+        if (g_ta.head) live_invalidate(head_rect());
+        if (g_ta.sub) live_invalidate(sub_rect());
+        if (now - g_ta.t0 >= TOK_MOTION_DURATION_TEXT_OUT + TOK_MOTION_DURATION_TEXT_IN) g_ta.on = 0;
+        else any = 1;
+    }
+    if (g_na.phase != NA_NONE) {
+        notice_invalidate();
+        if (now - g_na.t0 >= na_duration()) g_na.phase = NA_NONE;
+        else any = 1;
+    }
+    if (g_xf.on) {
+        if (now - g_xf.t0 >= TOK_MOTION_DURATION_PAGE) xf_free();   /* the page underneath is the end */
+        else { InvalidateRect(g_xf.ov, NULL, FALSE); any = 1; }
+    }
+    if (g_spin_on && g_ga.kind == GA_NONE) {
+        RECT sr = glyph_rect();
         if (spin_moving(now)) {
             long long fr = motion_frame(g_spin_start, now, TOK_MOTION_FPS_SPIN_CAP);
             if (fr != g_spin_frame) {
                 g_spin_frame = fr;
-                InvalidateRect(ring, &sr, FALSE);
+                live_invalidate(sr);
             }
             any = 1;
         } else if (!g_spin_still) {
             g_spin_still = 1;                  /* spin-max reached: the still arc, once */
-            InvalidateRect(ring, &sr, FALSE);
+            live_invalidate(sr);
         }
+    } else if (g_spin_on && spin_moving(now)) {
+        any = 1;                               /* a transition runs over the spinner: keep ticking */
     }
     if (!any) {
         KillTimer(g_wnd, TIMER_MOTION);
@@ -1616,9 +2107,9 @@ static void reduced_refresh(void) {
     if (g_reduced && !was && g_wnd) {
         int spun = g_spin_on;
         motion_stop_all();
-        if (spun) InvalidateRect(ctl(ID_POWER)->hwnd, NULL, FALSE);   /* the still arc */
+        if (spun) live_invalidate(glyph_rect());   /* the still arc */
     } else if (!g_reduced && was) {
-        spinner_update();              /* the ring may be up: it turns again */
+        spinner_update();              /* the arc may be up: it turns again */
         motion_kick();
     }
 }
@@ -1642,15 +2133,96 @@ static void knob_set(int id, int state, int shown) {
     if (g_knob[i].running) motion_kick();
 }
 
+/* Home's glyph becomes v (tone, busy arc): animated when animate, else at
+ * once. Which transition: busy -> ok is the signature moment, busy -> warn /
+ * error settles, a new busy step moves the arc, anything else crossfades. */
+static void glyph_set(int v, int tone, double arc, int animate) {
+    motion_ms_t now = now_ms();
+    glyph_look_t cur;
+    if (g_gl_v < 0 || !animate) {
+        g_ga.kind = GA_NONE;
+        g_gl_v = v;
+        g_gl_tone = tone;
+        g_gl_arc = arc;
+        return;
+    }
+    if (v == g_gl_v && tone == g_gl_tone) {
+        if (v == UH_GL_BUSY && arc != g_gl_arc) {
+            glyph_look(now, &cur);
+            g_ga.kind = GA_PROGRESS;
+            g_ga.t0 = now;
+            g_ga.from_v = v;
+            g_ga.from_tone = tone;
+            g_ga.from_arc = cur.full ? 1.0 : cur.arc;
+            g_gl_arc = arc;
+            live_invalidate(glyph_rect());
+            motion_kick();
+        } else {
+            g_gl_arc = arc;
+        }
+        return;
+    }
+    g_ga.kind = glyph_busy(g_gl_v) && v == UH_GL_OK ? GA_SIGNATURE
+              : glyph_busy(g_gl_v) && (v == UH_GL_WARN || v == UH_GL_ERROR) ? GA_SETTLE : GA_STATUS;
+    g_ga.t0 = now;
+    g_ga.from_v = g_gl_v;
+    g_ga.from_tone = g_gl_tone;
+    g_ga.from_arc = glyph_arc_of(g_gl_v, g_gl_arc);
+    g_gl_v = v;
+    g_gl_tone = tone;
+    g_gl_arc = arc;
+    live_invalidate(glyph_rect());
+    motion_kick();
+}
+
+/* The headline and / or the sub-line got another text (not merely other
+ * numbers or another network name: those are replaced in place). */
+static void text_set(const uh_out_t *was, const uh_out_t *now_out, int animate) {
+    int h = was->head_id != now_out->head_id, s = was->sub_id != now_out->sub_id;
+    if (!animate || (!h && !s)) {
+        if (!animate) g_ta.on = 0;
+        return;
+    }
+    g_ta.on = 1;
+    g_ta.t0 = now_ms();
+    g_ta.head = h;
+    g_ta.sub = s;
+    g_ta.old_head = was->head;
+    memcpy(g_ta.old_sub, was->sub, sizeof(g_ta.old_sub));
+    if (h) live_invalidate(head_rect());
+    if (s) live_invalidate(sub_rect());
+    motion_kick();
+}
+
+/* The top notice appeared, left or was replaced by another one. */
+static void notice_set(const uh_out_t *was, const uh_out_t *now_out, int animate) {
+    int had = was->nnotice > 0, has = now_out->nnotice > 0;
+    if (!animate) {
+        g_na.phase = NA_NONE;
+        return;
+    }
+    if (had && has && was->notice[0].id == now_out->notice[0].id) return;   /* in place */
+    if (!had && !has) return;
+    g_na.t0 = now_ms();
+    if (had) g_na.old = was->notice[0];
+    g_na.phase = !had ? NA_IN : !has ? NA_OUT : NA_SWAP;
+    g_na.out_ms = had && was->notice[0].id == UH_N_UPDATED ? TOK_MOTION_DURATION_NOTE_FADE
+                                                           : TOK_MOTION_DURATION_NOTICE_OUT;
+    notice_invalidate();
+    motion_kick();
+}
+
 /* ---------- the page's static layer ----------
- * The page (everything the parent window paints: texts, cards, rows) is
- * painted once into g_cache and blitted from there; the controls are child
+ * The page (everything the parent window paints that is not animated: the
+ * app bar, rows, dividers, cards) is painted once into g_cache and blitted
+ * from there; the live layer (paint_live: home's glyph, texts and notice, the
+ * focus ring) is drawn over it on every paint. The controls are child
  * windows (WS_CLIPCHILDREN) and an animation frame repaints only its own
- * rectangle of its own control, so the page is not painted again for it. The
- * cache is dropped on anything that changes the page: a view change
- * (apply_view), the counters line, the page, the layout (scale, DPI, target
- * rows), the theme, the size, the site box's focus border. --no-cache paints
- * directly every time (to compare). */
+ * rectangle, so the page is not painted again for it. The cache is dropped
+ * on anything that changes the page: a view change (apply_view), the
+ * counters line, the page, the layout (scale, DPI, target rows), the theme,
+ * the size, the site box's focus border. --no-cache paints directly every
+ * time (to compare). */
 static HBITMAP g_cache;
 static int g_cache_w, g_cache_h, g_cache_ok;
 /* the state the layer was painted from: paint() reads the live g_ui, which
@@ -1678,10 +2250,140 @@ static void page_invalidate(const RECT *r) {
     if (g_wnd) InvalidateRect(g_wnd, r, FALSE);
 }
 
+/* the static layer with the live layer over it (page_blit) */
+static HBITMAP g_comp;
+static int g_comp_w, g_comp_h;
+
 static void cache_free(void) {
     if (g_cache) DeleteObject(g_cache);
+    if (g_comp) DeleteObject(g_comp);
     g_cache = NULL;
+    g_comp = NULL;
     g_cache_ok = 0;
+}
+
+/* ---------- home: geometry that follows the texts ---------- */
+/* the width of s in f, in logical px (rounded up) */
+static int text_w(HFONT f, const wchar_t *s) {
+    HDC dc = GetDC(g_wnd);
+    SIZE sz = { 0, 0 };
+    HGDIOBJ o;
+    if (!dc) return 0;
+    o = SelectObject(dc, f);
+    GetTextExtentPoint32W(dc, s, (int)wcslen(s), &sz);
+    SelectObject(dc, o);
+    ReleaseDC(g_wnd, dc);
+    return (int)((float)sz.cx / g_scale + 0.999f);
+}
+
+/* a control's logical rectangle changes (moved at once, painted again) */
+static void ctl_geom(ctl_t *c, int x, int y, int w, int h) {
+    RECT r;
+    if (c->x == x && c->y == y && c->w == w && c->h == h) return;
+    c->x = x;
+    c->y = y;
+    c->w = w;
+    c->h = h;
+    if (!c->hwnd) return;
+    r = ctl_rect(c);
+    MoveWindow(c->hwnd, r.left, r.top, r.right - r.left, r.bottom - r.top, FALSE);
+    InvalidateRect(c->hwnd, NULL, FALSE);
+}
+
+/* The notice's inner layout (logical): its action button at *act_x (width
+ * *act_w, 0 none) and the right edge of its text. The close button sits at
+ * 336..368 (uictl.h). */
+static void notice_geom(const uh_notice_t *n, int *act_x, int *act_w, int *text_right) {
+    int right = n->closable ? 332 : 364;
+    *act_w = 0;
+    *act_x = right;
+    if (n->action_label && n->action_label[0]) {
+        *act_w = text_w(f_button, n->action_label) + 24;
+        if (*act_w < 56) *act_w = 56;
+        *act_x = right - *act_w;
+        *text_right = *act_x - 8;
+    } else {
+        *text_right = right;
+    }
+}
+
+/* a notice row's action button on Ayrıntılar (logical): x and width; 0 wide
+ * without an action. The row is 24..376; the button stays clear of its
+ * rounded corners (radius.control). */
+static void dn_geom(const uh_notice_t *n, int *act_x, int *act_w) {
+    *act_w = 0;
+    *act_x = 376 - TOK_RADIUS_CONTROL;
+    if (n->action_label && n->action_label[0]) {
+        *act_w = text_w(f_button, n->action_label) + 24;
+        if (*act_w < 56) *act_w = 56;
+        *act_x = 376 - TOK_RADIUS_CONTROL - *act_w;
+    }
+}
+
+/* the one-time "Sürüm x yüklendi" note: held note-hold while the window is
+ * on screen, then it fades out (or at the first click into the window).
+ * Hidden or minimised, the hold stops (note_pause) and starts again from the
+ * beginning when the window is shown: nobody saw the note meanwhile. */
+static int g_note_timer;
+
+static void note_pause(void) {
+    if (!g_note_timer) return;
+    KillTimer(g_wnd, TIMER_NOTE);
+    g_note_timer = 0;
+}
+
+static void note_hold(void) {
+    int has = 0;
+    for (int i = 0; g_hout_valid && i < g_hout.nnotice && i < UH_MAX_NOTICES; i++)
+        if (g_hout.notice[i].id == UH_N_UPDATED) has = 1;
+    if (g_note_timer && !view_visible()) {
+        note_pause();
+        return;
+    }
+    if (has && !g_note_timer && view_visible() && g_page == PG_HOME && !g_preview_shot) {
+        if (SetTimer(g_wnd, TIMER_NOTE, TOK_MOTION_DURATION_NOTE_HOLD, NULL)) g_note_timer = 1;
+    } else if (!has && g_note_timer) {
+        KillTimer(g_wnd, TIMER_NOTE);
+        g_note_timer = 0;
+    }
+}
+
+static void update_controls(void);
+
+static void note_end(void) {
+    if (!g_note_timer) return;
+    KillTimer(g_wnd, TIMER_NOTE);
+    g_note_timer = 0;
+    g_updated_dismissed = 1;
+    update_controls();
+}
+
+/* the control's window is shown and enabled */
+static int ctl_up(HWND w) {
+    return w && (GetWindowLongPtrW(w, GWL_STYLE) & WS_VISIBLE) && IsWindowEnabled(w);
+}
+
+/* The first control of a page (V3-SPEC section 7): home the action slot,
+ * else the pause toggle, else Ayrıntılar; Site kontrolü the field; every
+ * other pushed page back. */
+static HWND page_first(int p) {
+    if (p == PG_HOME) {
+        if (ctl_up(ctl(ID_ACTION)->hwnd)) return ctl(ID_ACTION)->hwnd;
+        if (ctl_up(ctl(ID_PAUSE)->hwnd)) return ctl(ID_PAUSE)->hwnd;
+        return ctl(ID_DETAILS)->hwnd;
+    }
+    if (p == PG_SITE) return g_edit;
+    return ctl(ID_BACK)->hwnd;
+}
+
+/* Where the focus goes when the window is shown or activated without a
+ * remembered control: a control whose activation is harmless (traypolicy.h:
+ * a forged WM_TRAY can show the window) - home's "Ayrıntılar", a pushed
+ * page's back button, the site field. */
+static HWND page_safe(int p) {
+    if (p == PG_HOME) return ctl(ID_DETAILS)->hwnd;
+    if (p == PG_SITE) return g_edit;
+    return ctl(ID_BACK)->hwnd;
 }
 
 /* Texts, visibility and positions that depend on the state. Does nothing
@@ -1690,20 +2392,22 @@ static void cache_free(void) {
 static void apply_view(int hidden_ok) {
     view_t cur;
     ui_state_t st;
+    uh_out_t uo, was;
     wchar_t buf[200], cur_txt[200];
-    int others, bk, act, vis;
+    int vis, anim;
     HWND focus;
 
     if (!g_wnd || (!hidden_ok && !view_visible())) return;
     vis = view_visible();
+    snapshot(&st);
+    home_track(&st);                   /* the first scan, the wait's clock */
     view_make(&cur);
     if (g_shown_valid && !memcmp(&cur, &g_shown, VIEW_CORE)) {
         if (!memcmp(cur.cnt, g_shown.cnt, sizeof(cur.cnt))) return;   /* nothing new */
         memcpy(g_shown.cnt, cur.cnt, sizeof(cur.cnt));
         if (g_page == PG_DETAILS) {   /* only the counters line (and its screen-reader text) */
-            RECT sr = rc(24, 496, 352, 18);
-            snapshot(&st);
-            a11y_update(&st);
+            RECT sr = rc(24, 480, 352, 20);
+            a11y_update(&st, &g_hout);
             page_invalidate(&sr);
         }
         return;
@@ -1712,50 +2416,116 @@ static void apply_view(int hidden_ok) {
     g_shown = cur;
     g_shown_valid = 1;
     focus = GetFocus();
-    snapshot(&st);
-    if (st.ntargets != g_layout_n) { g_layout_n = st.ntargets; layout(); }
-    bk = banner_kind(&st, &others);
-    act = action_for(&st);
+    /* home: what it shows now, and how it gets there from what it showed */
+    home_map(&st, &uo);
+    if (st.ntargets != g_layout_n || uo.nnotice != g_dn_n) {
+        g_layout_n = st.ntargets;
+        g_dn_n = uo.nnotice;           /* Ayrıntılar' notice rows move what is below them */
+        layout();
+    }
+    anim = vis && g_page == PG_HOME && g_hout_valid && motion_allowed();
+    was = g_hout;
+    glyph_set(uo.glyph, uo.tone,
+              uo.glyph == UH_GL_BUSY && uo.progress_den > 0 ? (double)uo.progress_num / uo.progress_den : 0.0,
+              anim);
+    if (g_hout_valid) {
+        text_set(&was, &uo, anim);
+        notice_set(&was, &uo, anim);
+    }
+    g_hout = uo;
+    g_hout_valid = 1;
 
     for (int i = 0; i < NCTL; i++) {
         ctl_t *c = &g_ctl[i];
-        int show = c->page == PG_ALL || c->page == g_page, enable = 1;
-        WPARAM check = BST_UNCHECKED;   /* switches and tabs: their check state */
+        int show = uictl_on_page(c->page, g_page), enable = 1;
+        WPARAM check = BST_UNCHECKED;   /* switches: their check state */
         buf[0] = 0;
         switch (c->id) {
-        case ID_TAB0: case ID_TAB1: case ID_TAB2: {
-            /* the selection is the radio button's check state, not a word in the name */
-            static const wchar_t *names[] = { L"Durum", L"Ayrıntılar", L"Ayarlar" };
-            int p = c->id - ID_TAB0;
-            wcscpy(buf, names[p]);
-            check = p == g_page ? BST_CHECKED : BST_UNCHECKED;
+        case ID_BACK:      wcscpy(buf, L"Geri"); break;
+        case ID_GEAR:      wcscpy(buf, L"Ayarlar"); break;
+        case ID_ACTION:
+        case ID_ACTION2: {
+            int k = c->id - ID_ACTION;
+            show = show && k < uo.nact;
+            if (k < uo.nact) {
+                _snwprintf(buf, 199, L"%ls", uo.act_label[k]);
+                c->kind = uo.act_kind[k] == UH_BTN_PRIMARY ? K_PRIMARY : K_SECONDARY;
+                if (k == 0) ctl_geom(c, 24, 326, uo.nact == 2 ? 236 : 352, 40);
+            }
             break;
         }
-        case ID_POWER:
-            wcscpy(buf, st.kind == ST_PAUSED ? L"Devam et" : L"Duraklat");
+        case ID_N_ACT: {
+            const uh_notice_t *n = uo.nnotice ? &uo.notice[0] : NULL;
+            show = show && n && n->action_label && n->action_label[0];
+            g_laid_notice[NS_HOME_ACT] = show ? (int)n->id : -1;
+            if (show) {
+                int ax, aw, tr;
+                size_t len;
+                notice_geom(n, &ax, &aw, &tr);
+                ctl_geom(c, ax, 383, aw, 32);
+                /* "{notice}: {action}" - the button says what it acts on */
+                _snwprintf(buf, 199, L"%ls", n->text);
+                buf[199] = 0;
+                len = wcslen(buf);
+                if (len && buf[len - 1] == L'.') buf[--len] = 0;
+                _snwprintf(buf + len, 199 - len, L": %ls", n->action_label);
+            }
             break;
-        case ID_ACTION:
-            wcscpy(buf, action_label(act));
-            c->kind = act == A_RESUME ? K_PRIMARY : K_SECONDARY;
-            show = show && act != A_NONE;
+        }
+        case ID_N_CLOSE:
+            show = show && uo.nnotice && uo.notice[0].closable;
+            g_laid_notice[NS_HOME_CLOSE] = show ? (int)uo.notice[0].id : -1;
+            wcscpy(buf, L"Kapat");
             break;
-        case ID_BANNER:
-            /* with an action: a button whose name says what it does; without
-             * one: hidden, painted by the parent, read from g_a11y[A_BANNER] */
-            enable = banner_enabled(&st, bk);
-            show = show && bk != 0 && enable;
-            banner_name(&st, bk, buf, 200);
+        case ID_MORE:
+            show = show && uo.more[0];
+            if (show) {
+                _snwprintf(buf, 199, L"%ls", uo.more_name);
+                ctl_geom(c, 24, 423, text_w(f_body, uo.more) + 8, 40);
+            }
             break;
-        case ID_PAYLINE:
-            if (g_payment_shown)
-                _snwprintf(buf, 199, L"Ödeme koruması açık · %d+ banka ve ödeme sitesi hariç",
-                           g_payment_domains);
-            else
-                wcscpy(buf, L"Ödeme koruması kapalı");
+        case ID_PAUSE:
+            show = show && uo.footer != UH_FOOT_NONE;
+            wcscpy(buf, uo.footer == UH_FOOT_RESUME ? L"Devam et" : L"Duraklat");
+            if (show) ctl_geom(c, 16, 476, 8 + 16 + 8 + text_w(f_body, buf) + 8, 32);
             break;
+        case ID_DETAILS: {
+            int w;
+            wcscpy(buf, L"Ayrıntılar");
+            w = text_w(f_body, buf) + 16;
+            ctl_geom(c, 384 - w, 476, w, 32);
+            break;
+        }
+        case ID_DN_ACT0: case ID_DN_ACT1: case ID_DN_ACT2:
+        case ID_DN_ACT3: case ID_DN_ACT4: case ID_DN_ACT5: {
+            /* Ayrıntılar' notice row k: its own action (the same command as home's) */
+            int k = c->id - ID_DN_ACT0;
+            const uh_notice_t *n = k < uo.nnotice ? &uo.notice[k] : NULL;
+            show = show && n && n->action_label && n->action_label[0];
+            g_laid_notice[NS_DN_ACT0 + k] = show ? (int)n->id : -1;
+            if (show) {
+                int ax, aw;
+                size_t len;
+                dn_geom(n, &ax, &aw);
+                ctl_geom(c, ax, dn_row_y(k, uo.nnotice), aw, DN_H);
+                _snwprintf(buf, 199, L"%ls", n->text);   /* "{notice}: {action}", as on home */
+                buf[199] = 0;
+                len = wcslen(buf);
+                if (len && buf[len - 1] == L'.') buf[--len] = 0;
+                _snwprintf(buf + len, 199 - len, L": %ls", n->action_label);
+            }
+            break;
+        }
         /* names without the glyphs the buttons show (paint_label) */
-        case ID_CHANGE:    wcscpy(buf, L"Yöntemi değiştir"); break;
-        case ID_RESCAN:    wcscpy(buf, L"Yeniden tara"); break;
+        case ID_CHANGE:
+            wcscpy(buf, L"Yöntemi değiştir");
+            ctl_geom(c, 288, 58 + dn_dy(uo.nnotice), 88, 32);
+            break;
+        case ID_RESCAN:
+            wcscpy(buf, L"Yeniden tara");
+            ctl_geom(c, 256, 188 + dn_dy(uo.nnotice), 120, 32);
+            break;
+        case ID_SITE_ROW:  wcscpy(buf, L"Site kontrolü"); break;
         case ID_TEST:      wcscpy(buf, L"Kontrol et"); break;
         /* switches: the name is the setting, on/off is the check state */
         case ID_T_AUTO:
@@ -1795,18 +2565,8 @@ static void apply_view(int hidden_ok) {
         buf[199] = 0;
         GetWindowTextW(c->hwnd, cur_txt, 200);
         if (wcscmp(cur_txt, buf)) SetWindowTextW(c->hwnd, buf);   /* also tells screen readers */
-        if (ctl_custom(c)) {
-            /* the control raises the state-change event itself (EVENT_OBJECT_
-             * STATECHANGE -> UIA ToggleState / IsSelected); a radio button also
-             * takes WS_TABSTOP when checked and drops it when not */
-            if ((WPARAM)SendMessageW(c->hwnd, BM_GETCHECK, 0, 0) != check)
-                SendMessageW(c->hwnd, BM_SETCHECK, check, 0);
-            if (c->kind == K_TAB) {
-                LONG_PTR s = GetWindowLongPtrW(c->hwnd, GWL_STYLE);
-                LONG_PTR want = check == BST_CHECKED ? (s | WS_TABSTOP) : (s & ~(LONG_PTR)WS_TABSTOP);
-                if (want != s) SetWindowLongPtrW(c->hwnd, GWL_STYLE, want);
-            }
-        }
+        if (ctl_custom(c) && (WPARAM)SendMessageW(c->hwnd, BM_GETCHECK, 0, 0) != check)
+            SendMessageW(c->hwnd, BM_SETCHECK, check, 0);   /* raises the state-change event itself */
         if (!show && g_hot == c->id) g_hot = 0;
         if (!show && focus == c->hwnd) focus = NULL;
         if ((IsWindowEnabled(c->hwnd) != 0) != (enable != 0)) {
@@ -1818,17 +2578,30 @@ static void apply_view(int hidden_ok) {
         }
         ShowWindow(c->hwnd, show ? SW_SHOWNA : SW_HIDE);
     }
-    ShowWindow(g_edit, g_page == PG_DETAILS ? SW_SHOWNA : SW_HIDE);
-    a11y_update(&st);
+    ShowWindow(g_edit, g_page == PG_SITE ? SW_SHOWNA : SW_HIDE);
+    if (g_page != PG_SITE && focus == g_edit) focus = NULL;
+    a11y_update(&st, &uo);
     {
-        /* said once when it appears or changes while the window is open */
-        static wchar_t said_banner[200], said_site[160];
-        static int known_banner, known_site;
-        banner_text(&st, bk, buf, 200);
-        announce_change(said_banner, 200, &known_banner, buf, vis);
-        announce_change(said_site, 160, &known_site, st.site_result, vis && g_page == PG_DETAILS);
+        /* said once when it appears or changes while the window is open:
+         * home's headline / sub-line when they become another text (not
+         * when only a number in them moves), the top notice, the site result */
+        static int said_head = -1, said_sub = -1;
+        static wchar_t said_notice[UH_TEXT], said_site[160];
+        static int known_notice, known_site;
+        if (said_head >= 0 && vis && g_page == PG_HOME && (uo.head_id != said_head || uo.sub_id != said_sub)) {
+            wchar_t b[600];
+            home_sentence(&uo, b, 600);
+            announce(b);
+        }
+        said_head = uo.head_id;
+        said_sub = uo.sub_id;
+        announce_change(said_notice, UH_TEXT, &known_notice, uo.nnotice ? uo.notice[0].text : L"",
+                        vis && g_page == PG_HOME);
+        announce_change(said_site, 160, &known_site, st.site_result, vis && g_page == PG_SITE);
     }
-    if (!focus && GetForegroundWindow() == g_wnd) SetFocus(ctl(ID_TAB0 + g_page)->hwnd);
+    if (!focus && GetForegroundWindow() == g_wnd) SetFocus(page_safe(g_page));
+    note_hold();
+    spinner_update();
     cache_drop();
     RedrawWindow(g_wnd, NULL, NULL, RDW_INVALIDATE | RDW_ALLCHILDREN);
 }
@@ -1837,18 +2610,12 @@ static void update_controls(void) {
     apply_view(0);
 }
 
-/* The busy ring is on screen (status page, window visible, a busy state):
- * its spinner runs from when it appeared - after spin-max it stands still as
- * a 3/4 arc; it starts again only when the ring disappears and comes back
- * (another state, page, hidden). Reduced motion: still at once (draw_ring). */
+/* The indeterminate arc is on screen (home, window visible): its spinner runs
+ * from when it appeared - after spin-max it stands still as a 3/4 arc; it
+ * starts again only when the arc disappears and comes back (another state,
+ * page, hidden). Reduced motion: still at once. */
 static void spinner_update(void) {
-    ui_state_t st;
-    int want;
-    want = view_visible() && !g_preview_shot && g_page == PG_STATUS;
-    if (want) {
-        snapshot(&st);
-        want = st.kind == ST_SCANNING || st.kind == ST_STARTING;
-    }
+    int want = view_visible() && !g_preview_shot && g_page == PG_HOME && g_gl_v == UH_GL_BUSY_IND;
     if (want && !g_spin_on) {
         g_spin_on = 1;
         g_spin_start = now_ms();
@@ -1859,17 +2626,229 @@ static void spinner_update(void) {
     if (!want) g_spin_on = 0;   /* the timer stops itself when nothing else moves */
 }
 
-static void show_page(int p) {
-    g_page = p;
-    update_controls();
-    spinner_update();
+/* ---------- navigation (V3-SPEC sections 2, 7) ----------
+ * Home is the root; Ayrıntılar, Ayarlar and Site kontrolü are pushed on it
+ * and left with back (the app bar's button, Esc, Alt+Left), which gives the
+ * focus back to the control that opened the page. A page change crossfades
+ * the two pages (motion.duration.page, out) over a child window that shows
+ * the blend of their pictures; with reduced motion, hidden, or in a
+ * --ui-preview shot it is instant. */
+static void do_click(int id);
+
+/* tab (z-) order of the back button: first on every pushed page, last on
+ * Site kontrolü (field, Kontrol et, back); the page title before it */
+static void nav_zorder(void) {
+    const UINT fl = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOREDRAW;
+    HWND back = ctl(ID_BACK)->hwnd;
+    if (!back || !g_a11y[A_TITLE]) return;
+    if (g_page == PG_SITE) {
+        SetWindowPos(back, g_a11y[A_SITE_RESULT], 0, 0, 0, 0, fl);
+        SetWindowPos(g_a11y[A_TITLE], HWND_TOP, 0, 0, 0, 0, fl);
+    } else {
+        SetWindowPos(back, HWND_TOP, 0, 0, 0, 0, fl);
+        SetWindowPos(g_a11y[A_TITLE], back, 0, 0, 0, 0, fl);   /* the title right after back */
+    }
 }
 
-/* ---------- painting: parent (static content) ---------- */
-static void paint_header(HDC dc) {
-    DrawIconEx(dc, S(24), S(16), g_logo, S(24), S(24), 0, NULL, DI_NORMAL);
-    text(dc, f_title, P->text, rc(56, 14, 90, 28), L"TurkishDPI", DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-    fill_round(dc, rc(148, 12, 228, 32), 8, P->surface, -1, 0);
+/* the client area as it is on screen now, into slot i of the crossfade */
+static int xf_capture(int i, int w, int h) {
+    BITMAPINFO bi;
+    HDC sdc = GetDC(NULL), mem;
+    HBITMAP old;
+    int ok;
+    void *bits = NULL;
+    ZeroMemory(&bi, sizeof(bi));
+    bi.bmiHeader.biSize = sizeof(bi.bmiHeader);
+    bi.bmiHeader.biWidth = w;
+    bi.bmiHeader.biHeight = -h;
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    bi.bmiHeader.biCompression = BI_RGB;
+    g_xf.bmp[i] = sdc ? CreateDIBSection(sdc, &bi, DIB_RGB_COLORS, &bits, NULL, 0) : NULL;
+    g_xf.bits[i] = (unsigned int *)bits;
+    mem = sdc ? CreateCompatibleDC(sdc) : NULL;
+    if (sdc) ReleaseDC(NULL, sdc);
+    if (!g_xf.bmp[i] || !mem) {
+        if (mem) DeleteDC(mem);
+        return 0;
+    }
+    if (i == 2) {                      /* the blend: filled by xf_paint */
+        DeleteDC(mem);
+        return 1;
+    }
+    old = (HBITMAP)SelectObject(mem, g_xf.bmp[i]);
+    ok = PrintWindow(g_wnd, mem, 1 /* PW_CLIENTONLY */) != 0;
+    SelectObject(mem, old);
+    DeleteDC(mem);
+    GdiFlush();
+    return ok;
+}
+
+static void xf_paint(HDC dc) {
+    unsigned int wb, wa, n;
+    motion_ms_t t;
+    HDC mem;
+    HBITMAP old;
+    if (!g_xf.on || !g_xf.bits[0] || !g_xf.bits[1] || !g_xf.bits[2]) return;
+    t = now_ms() - g_xf.t0;
+    if (t < 0) t = 0;
+    wb = (unsigned int)(ease(MOTION_OUT, (double)t, TOK_MOTION_DURATION_PAGE) * 256.0 + 0.5);
+    if (wb > 256) wb = 256;
+    wa = 256 - wb;
+    n = (unsigned int)g_xf.w * (unsigned int)g_xf.h;
+    GdiFlush();
+    for (unsigned int i = 0; i < n; i++) {
+        unsigned int a = g_xf.bits[0][i], b = g_xf.bits[1][i];
+        unsigned int rb = (((a & 0xff00ffu) * wa + (b & 0xff00ffu) * wb) >> 8) & 0xff00ffu;
+        unsigned int gg = (((a & 0x00ff00u) * wa + (b & 0x00ff00u) * wb) >> 8) & 0x00ff00u;
+        g_xf.bits[2][i] = rb | gg;
+    }
+    mem = CreateCompatibleDC(dc);
+    if (!mem) return;
+    old = (HBITMAP)SelectObject(mem, g_xf.bmp[2]);
+    BitBlt(dc, 0, 0, g_xf.w, g_xf.h, mem, 0, 0, SRCCOPY);
+    SelectObject(mem, old);
+    DeleteDC(mem);
+}
+
+/* the overlay: shows the blend, takes no clicks, is never printed */
+static LRESULT CALLBACK xf_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+    case WM_NCHITTEST:   return HTTRANSPARENT;
+    case WM_ERASEBKGND:  return 1;
+    case WM_PRINT:
+    case WM_PRINTCLIENT: return 0;
+    case WM_PAINT: {
+        PAINTSTRUCT ps;
+        HDC dc = BeginPaint(h, &ps);
+        xf_paint(dc);
+        EndPaint(h, &ps);
+        return 0;
+    }
+    }
+    return DefWindowProcW(h, msg, wp, lp);
+}
+
+static void page_switch(int p, HWND focus_to, int fade) {
+    RECT cr;
+    int can;
+    if (g_xf.on) xf_free();
+    GetClientRect(g_wnd, &cr);
+    can = fade && p != g_page && motion_allowed() && cr.right > 0 && cr.bottom > 0;
+    if (can) {
+        g_xf.w = cr.right;
+        g_xf.h = cr.bottom;
+        can = xf_capture(0, cr.right, cr.bottom);
+        if (!can) xf_free();
+    }
+    g_page = p;
+    g_hot = 0;
+    nav_zorder();
+    update_controls();
+    spinner_update();
+    if (focus_to && ctl_up(focus_to)) SetFocus(focus_to);
+    else if (GetForegroundWindow() == g_wnd || g_preview_shot) SetFocus(page_first(p));
+    if (!can) return;
+    if (!xf_capture(1, cr.right, cr.bottom) || !xf_capture(2, cr.right, cr.bottom)) {
+        xf_free();
+        return;
+    }
+    g_xf.ov = CreateWindowExW(0, L"TurkishDPI_xf", L"", WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS, 0, 0, cr.right,
+                              cr.bottom, g_wnd, NULL, g_inst, NULL);
+    if (!g_xf.ov) {
+        xf_free();
+        return;
+    }
+    SetWindowPos(g_xf.ov, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    g_xf.t0 = now_ms();
+    g_xf.on = 1;
+    InvalidateRect(g_xf.ov, NULL, FALSE);
+    motion_kick();
+}
+
+/* the control on the page below that opened this one */
+static int nav_opener_default(int p) {
+    return p == PG_SETTINGS ? ID_GEAR : p == PG_DETAILS ? ID_DETAILS : ID_ACTION;
+}
+
+static void nav_push(int p) {
+    HWND f = GetFocus();
+    int opener = f && GetParent(f) == g_wnd && uictl_known(GetDlgCtrlID(f)) ? GetDlgCtrlID(f)
+                                                                              : nav_opener_default(p);
+    if (p == g_page) return;
+    for (int i = 0; i < g_nav_n; i++) {
+        if (g_nav[i].page == p) {      /* already below: go back down to it */
+            HWND o = ctl(g_nav[i].opener) ? ctl(g_nav[i].opener)->hwnd : NULL;
+            g_nav_n = i;
+            page_switch(p, o, 1);
+            return;
+        }
+    }
+    if (p == PG_HOME) {
+        g_nav_n = 0;
+        page_switch(p, NULL, 1);
+        return;
+    }
+    if (g_nav_n >= (int)(sizeof(g_nav) / sizeof(g_nav[0]))) return;
+    g_nav[g_nav_n].page = g_page;
+    g_nav[g_nav_n].opener = opener;
+    g_nav_n++;
+    page_switch(p, page_first(p), 1);
+}
+
+static void nav_back(void) {
+    nav_t e;
+    ctl_t *o;
+    if (g_nav_n <= 0) return;
+    e = g_nav[--g_nav_n];
+    o = ctl(e.opener);
+    page_switch(e.page, o ? o->hwnd : NULL, 1);
+}
+
+/* --ui-preview --page and the like: the page at once, as if opened from home */
+static void show_page(int p) {
+    g_nav_n = 0;
+    if (p != PG_HOME) {
+        g_nav[0].page = PG_HOME;
+        g_nav[0].opener = nav_opener_default(p);
+        g_nav_n = 1;
+    }
+    page_switch(p, NULL, 0);
+}
+
+/* Alt+Left back, Ctrl+K Site kontrolü, Ctrl+, Ayarlar, F5 on Ayrıntılar
+ * "Yeniden tara" (V3-SPEC section 7); 1 = handled. Esc arrives as IDCANCEL. */
+static int nav_key(UINT msg, WPARAM wp) {
+    int ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0, alt = (GetKeyState(VK_MENU) & 0x8000) != 0;
+    if (msg == WM_SYSKEYDOWN && wp == VK_LEFT && alt && !ctrl) {
+        nav_back();
+        return 1;
+    }
+    if (msg != WM_KEYDOWN || alt) return 0;
+    if (ctrl && wp == 'K') {
+        nav_push(PG_SITE);
+        return 1;
+    }
+    if (ctrl && MapVirtualKeyW((UINT)wp, 2 /* MAPVK_VK_TO_CHAR */) == L',') {
+        nav_push(PG_SETTINGS);
+        return 1;
+    }
+    if (!ctrl && wp == VK_F5 && g_page == PG_DETAILS) {
+        do_click(ID_RESCAN);
+        return 1;
+    }
+    return 0;
+}
+
+/* ---------- painting: the page's static layer ---------- */
+static void paint_appbar(HDC dc) {
+    if (g_page == PG_HOME) {
+        brand_mark(dc, 24, 14);
+        text(dc, f_title, P->text, rc(52, 13, 200, 22), L"TurkishDPI", DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    } else {
+        text(dc, f_title, P->text, rc(52, 13, 300, 22), page_title(g_page),
+             DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    }
 }
 
 static void info_row(HDC dc, int y, const wchar_t *label, const wchar_t *value, COLORREF vcol, int vw) {
@@ -1877,96 +2856,39 @@ static void info_row(HDC dc, int y, const wchar_t *label, const wchar_t *value, 
     text(dc, f_body, vcol, rc(116, y, vw, 24), value, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 }
 
-static void draw_banner(HDC mem, RECT r, const ui_state_t *st, int hot);
-
-static void paint_status(HDC dc, const ui_state_t *st) {
-    const wchar_t *sub = kind_sub(st);
-    int err = st->kind == ST_ERROR, others, bk = banner_kind(st, &others);
-    wchar_t buf[160];
-
-    if (bk && !banner_enabled(st, bk)) {
-        /* A notice without an action is information, not a control: its
-         * button is hidden (no Tab stop, no "button" for a screen reader, which
-         * reads the text from g_a11y[A_BANNER]) and the same picture is drawn
-         * here, through a bitmap of the button's size like draw_item does. */
-        RECT br = ctl_rect(ctl(ID_BANNER)), lr = { 0, 0, br.right - br.left, br.bottom - br.top };
-        HDC m = CreateCompatibleDC(dc);
-        HBITMAP bmp = CreateCompatibleBitmap(dc, lr.right, lr.bottom);
-        HBITMAP old = (HBITMAP)SelectObject(m, bmp);
-        HBRUSH b = CreateSolidBrush(P->bg);
-        FillRect(m, &lr, b);
-        DeleteObject(b);
-        SetBkMode(m, TRANSPARENT);
-        draw_banner(m, lr, st, 0);
-        BitBlt(dc, br.left, br.top, lr.right, lr.bottom, m, 0, 0, SRCCOPY);
-        SelectObject(m, old);
-        DeleteObject(bmp);
-        DeleteDC(m);
-    }
-
-    text(dc, f_display, P->text, rc(24, 258, 352, 34), kind_headline(st),
-         DT_CENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-    /* errors carry an instruction: allow three lines and drop the card */
-    text_balanced(dc, f_body, P->text2, rc(40, 294, 320, err ? 84 : 40), sub);
-
-    if (st->kind == ST_ACTIVE || st->kind == ST_STANDBY || st->kind == ST_PARTIAL ||
-        st->kind == ST_SCANNING || st->kind == ST_STARTING) {
-        RECT card = rc(24, 344, 352, 80);
-        fill_round(dc, card, 12, P->surface, (long)P->border, SF(1));
-        text(dc, f_label, P->text3, rc(40, 360, 110, 24), L"Ağ", DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-        text(dc, f_body, P->text, rc(150, 360, 210, 24), st->network[0] ? st->network : L"—",
-             DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-        if (st->kind == ST_SCANNING || st->kind == ST_STARTING) {
-            text(dc, f_label, P->text3, rc(40, 384, 110, 24), L"İlerleme",
-                 DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-            if (st->scan_total > 0 && st->scan_pos > 0) {
-                RECT track = rc(150, 393, 150, 6), fillr = track;
-                int pos = st->scan_pos > st->scan_total ? st->scan_total : st->scan_pos;
-                /* high contrast: an outlined track with a Highlight fill */
-                if (g_hc) fill_round(dc, track, 3, P->bg, (long)P->border, SF(1));
-                else fill_round(dc, track, 3, P->border, -1, 0);
-                fillr.right = fillr.left + (track.right - track.left) * pos / st->scan_total;
-                if (fillr.right - fillr.left >= S(6)) fill_round(dc, fillr, 3, g_hc ? P->toggle_on : P->busy, -1, 0);
-                _snwprintf(buf, 31, L"%d / %d", pos, st->scan_total);
-                buf[31] = 0;
-                text(dc, f_body, P->text, rc(304, 384, 56, 24), buf, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
-            } else {
-                text(dc, f_body, P->text2, rc(150, 384, 210, 24), L"Hazırlanıyor",
-                     DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
-            }
-        } else if (st->kind == ST_PARTIAL) {
-            text(dc, f_label, P->text3, rc(40, 384, 110, 24), L"Açılan siteler",
-                 DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-            _snwprintf(buf, 31, L"%d / %d", ok_count(st), req_count(st));
-            buf[31] = 0;
-            text(dc, f_body, P->text, rc(150, 384, 210, 24), buf, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
-        } else {
-            text(dc, f_label, P->text3, rc(40, 384, 110, 24), L"Hız", DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-            if (st->avg_ms > 0) {
-                _snwprintf(buf, 63, L"%d ms · %ls", st->avg_ms, speed_word(st->avg_ms));
-                buf[63] = 0;
-            } else {
-                wcscpy(buf, L"—");
-            }
-            text(dc, f_body, P->text, rc(150, 384, 210, 24), buf, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
-        }
-    }
+/* Ayrıntılar' notice row k (decision 16.18): the notice's tint, its icon,
+ * its text on one line (ended with "…" when it does not fit; the screen-reader
+ * mirror has all of it) and room for its button (ID_DN_ACTk) */
+static void paint_dn_row(HDC dc, const uh_notice_t *n, int y) {
+    int ax, aw, kind = n->tone == UH_NT_ERROR ? GL_CIRCLE_CROSS : n->tone == UH_NT_WARN ? GL_CIRCLE_BANG : GL_INFO;
+    COLORREF fill = notice_tint(n->tone);
+    fill_round(dc, rc(24, y, 352, DN_H), TOK_RADIUS_CONTROL, fill, g_hc ? (long)P->border : -1, SF(1));
+    glyph(dc, kind, SF(40), SF(y + DN_H / 2.0f), SF(16), SF(1.5f), notice_color(n->tone));
+    dn_geom(n, &ax, &aw);
+    text(dc, f_body, P->text, rc(56, y, (aw ? ax - 8 : 368) - 56, DN_H), n->text,
+         DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 }
 
+/* Ayrıntılar: every current notice at the top, the 2.x rows (re-housed, no
+ * redesign) below them, the test sites in the room left above the "Site
+ * kontrolü" row, and the counters line above the footer divider */
 static void paint_details(HDC dc, const ui_state_t *st) {
     wchar_t buf[200];
-    int sy = details_site_y(st->ntargets);
+    int dy = dn_dy(g_dn_n), shown, more;
+
+    for (int k = 0; g_hout_valid && k < g_dn_n && k < g_hout.nnotice; k++)
+        paint_dn_row(dc, &g_hout.notice[k], dn_row_y(k, g_dn_n));
 
     if (st->preset >= 0 && st->preset < PRESET_COUNT)
-        info_row(dc, 62, L"Yöntem", PRESETS[st->preset].name, P->text, 164);
+        info_row(dc, 62 + dy, L"Yöntem", PRESETS[st->preset].name, P->text, 164);
     else
-        info_row(dc, 62, L"Yöntem", L"—", P->text2, 164);
+        info_row(dc, 62 + dy, L"Yöntem", L"—", P->text2, 164);
     if (st->preset >= 0 && st->reason[0]) {
         _snwprintf(buf, 199, L"%ls · %ls", g_auto ? L"Otomatik" : L"Elle", st->reason);
         buf[199] = 0;
-        info_row(dc, 86, L"Mod", buf, P->text, 260);
+        info_row(dc, 86 + dy, L"Mod", buf, P->text, 260);
     } else {
-        info_row(dc, 86, L"Mod", g_auto ? L"Otomatik" : L"Elle seçildi", P->text, 260);
+        info_row(dc, 86 + dy, L"Mod", g_auto ? L"Otomatik" : L"Elle seçildi", P->text, 260);
     }
     if (st->preset >= 0 && st->dns >= 0 && st->dns < DNS_SERVER_COUNT) {
         wchar_t ip[32];
@@ -1977,25 +2899,33 @@ static void paint_details(HDC dc, const ui_state_t *st) {
         else
             _snwprintf(buf, 199, L"%ls%ls", st->hybrid ? L"Hibrit · " : L"", ip);
         buf[199] = 0;
-        info_row(dc, 110, L"DNS", buf, P->text, 260);
+        info_row(dc, 110 + dy, L"DNS", buf, P->text, 260);
     } else {
-        info_row(dc, 110, L"DNS", L"—", P->text2, 260);
+        info_row(dc, 110 + dy, L"DNS", L"—", P->text2, 260);
     }
     if (st->avg_ms > 0) {
         _snwprintf(buf, 199, L"%d ms (TCP+TLS ortalaması)", st->avg_ms);
         buf[199] = 0;
-        info_row(dc, 134, L"Bağlantı", buf, P->text, 260);
+        info_row(dc, 134 + dy, L"Bağlantı", buf, P->text, 260);
     } else {
-        info_row(dc, 134, L"Bağlantı", L"—", P->text2, 260);
+        info_row(dc, 134 + dy, L"Bağlantı", L"—", P->text2, 260);
     }
     _snwprintf(buf, 199, L"%d / %d yöntem bu ağda denendi", st->learned, PRESET_COUNT);
     buf[199] = 0;
-    info_row(dc, 158, L"Öğrenilen", buf, P->text, 260);
+    info_row(dc, 158 + dy, L"Öğrenilen", buf, P->text, 260);
 
-    hline(dc, 24, 186, 352);
-    text(dc, f_label, P->text3, rc(24, 192, 200, 24), L"Test siteleri", DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-    for (int i = 0; i < st->ntargets && i < PROBE_MAX_HOSTS; i++) {
-        int y = 220 + i * 20;
+    hline(dc, 24, 186 + dy, 352);
+    details_targets_fit(st->ntargets, g_dn_n, &shown, &more);
+    if (more > 0 && shown == 0 && 220 + dy + 20 > DET_LIMIT) {
+        /* no room for a single row: the header says how many there are */
+        _snwprintf(buf, 199, L"Test siteleri (%d)", st->ntargets);
+        buf[199] = 0;
+    } else {
+        wcscpy(buf, L"Test siteleri");
+    }
+    text(dc, f_label, P->text3, rc(24, 192 + dy, 200, 24), buf, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    for (int i = 0; i < shown; i++) {
+        int y = 220 + dy + i * 20;
         int ok = st->target_ok[i];
         COLORREF gc = ok < 0 ? P->text3 : ok ? P->ok : P->error;
         glyph(dc, ok < 0 ? GL_DASH : ok ? GL_CHECK : GL_CROSS, SF(31), SF(y + 10.0f), SF(10), SF(1.5f), gc);
@@ -2007,40 +2937,50 @@ static void paint_details(HDC dc, const ui_state_t *st) {
         text(dc, f_body, ok == 0 ? P->error : P->text2, rc(288, y, 88, 20), buf,
              DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
     }
+    if (more > 0 && 220 + dy + 20 * (shown + 1) <= DET_LIMIT) {
+        _snwprintf(buf, 199, L"… ve %d site daha", more);
+        buf[199] = 0;
+        text(dc, f_body, P->text2, rc(44, 220 + dy + shown * 20, 332, 20), buf,
+             DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    }
     if (!st->ntargets)
-        text(dc, f_body, P->text2, rc(24, 220, 352, 20), L"Test sitesi yok", DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        text(dc, f_body, P->text2, rc(24, 220 + dy, 352, 20), L"Test sitesi yok", DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
-    hline(dc, 24, sy - 6, 352);
-    text(dc, f_label, P->text3, rc(24, sy, 352, 20), L"Site kontrolü", DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-    fill_round(dc, rc(24, sy + 24, 256, 32), 8, P->sunken,
-               (long)(GetFocus() == g_edit ? P->focus : P->control), SF(1));
-    text(dc, f_caption, P->text2, rc(24, sy + 62, 352, 34),
-         st->site_result[0] ? st->site_result : site_hint(st),
-         DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS | DT_EDITCONTROL);
+    hline(dc, 0, 463, 400);
     if (st->st_packets) {
         _snwprintf(buf, 199, L"%lu paket · %lu HTTPS · %lu HTTP · %lu DNS · %lu ödeme atlandı",
                    st->st_packets, st->st_https, st->st_http, st->st_dns, st->st_excluded);
         buf[199] = 0;
-        text(dc, f_caption, P->text3, rc(24, 496, 352, 18), buf, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+        text(dc, f_caption, P->text3, rc(24, 480, 352, 20), buf, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
     }
 }
 
+/* Ayarlar: the 2.x page (re-housed, no redesign), 8 px higher, the footer
+ * divider above "Kaldır" / "Çıkış" */
 static void paint_settings(HDC dc, const ui_state_t *st) {
     wchar_t upd[160];
     update_line(st, upd, 160);
-    hline(dc, 24, 290, 352);
-    hline(dc, 24, 360, 352);
+    hline(dc, 24, 282, 352);
+    hline(dc, 24, 352, 352);
     /* the diagnostic report row: its button (ID_REPORT) is on the right */
-    text(dc, f_label, P->text, rc(24, 362, 256, 32), L"Tanı raporu", DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-    hline(dc, 24, 397, 352);
-    text(dc, f_caption, P->text3, rc(24, 399, 352, 18),
+    text(dc, f_label, P->text, rc(24, 354, 256, 32), L"Tanı raporu", DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    hline(dc, 24, 389, 352);
+    text(dc, f_caption, P->text3, rc(24, 391, 352, 18),
          L"TurkishDPI " TURKISHDPI_VERSION_W L" · Apache-2.0 · Shroudly çekirdeğinden",
          DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-    text(dc, f_caption, P->text3, rc(24, 417, 352, 18), upd, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-    hline(dc, 24, 436, 352);
-    text(dc, f_caption, P->text2, rc(24, 438, 352, 32),
+    text(dc, f_caption, P->text3, rc(24, 409, 352, 18), upd, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    hline(dc, 24, 428, 352);
+    text(dc, f_caption, P->text2, rc(24, 430, 352, 32),
          L"Kaldırma: TurkishDPI durdurulur; başlangıç görevi, ayarlar, öğrenilen bilgiler, günlük ve "
          L"sürücü bu bilgisayardan silinir.", DT_LEFT | DT_WORDBREAK | DT_EDITCONTROL | DT_END_ELLIPSIS);
+    hline(dc, 0, 463, 400);
+}
+
+/* Site kontrolü: today's site box, button and result (no redesign) */
+static void paint_site(HDC dc, const ui_state_t *st) {
+    fill_round(dc, rc(24, 64, 256, 32), 8, P->sunken, (long)(GetFocus() == g_edit ? P->focus : P->control), SF(1));
+    text(dc, f_caption, P->text2, rc(24, 104, 352, 48), st->site_result[0] ? st->site_result : site_hint(st),
+         DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS | DT_EDITCONTROL);
 }
 
 static void paint(HDC dc, RECT client) {
@@ -2050,49 +2990,156 @@ static void paint(HDC dc, RECT client) {
     FillRect(dc, &client, bg);
     DeleteObject(bg);
     SetBkMode(dc, TRANSPARENT);
-    paint_header(dc);
-    if (g_page == PG_STATUS) paint_status(dc, &st);
+    paint_appbar(dc);
+    if (g_page == PG_HOME) hline(dc, 0, 463, 400);   /* the footer divider; the rest of home is live */
     else if (g_page == PG_DETAILS) paint_details(dc, &st);
-    else paint_settings(dc, &st);
+    else if (g_page == PG_SETTINGS) paint_settings(dc, &st);
+    else paint_site(dc, &st);
 }
 
-/* Puts the page's area r on dc: from the static layer (painted first if it
- * was dropped or the size changed), or painted directly with --no-cache. */
+/* ---------- painting: the live layer ---------- */
+static int measure_dc(void *ctx, const wchar_t *s, int len) {
+    SIZE sz = { 0, 0 };
+    GetTextExtentPoint32W((HDC)ctx, s, len, &sz);
+    return sz.cx;
+}
+
+/* home's sub-line: centred, broken by uh_wrap (balanced, at most three
+ * lines); a text that does not fit three lines (the controller's own detail
+ * can be long) ends at a word with "…" (uh_fit_words), never mid-word */
+static void paint_sub(HDC dc, const wchar_t *in, COLORREF col) {
+    int brk[2], lines, start = 0;
+    wchar_t s[UH_TEXT];
+    size_t len;
+    HGDIOBJ o = SelectObject(dc, f_body);
+    uh_fit_words(in, S(352), measure_dc, dc, 2, s, UH_TEXT);
+    len = wcslen(s);
+    lines = uh_wrap(s, S(352), measure_dc, dc, brk, 2);
+    SelectObject(dc, o);
+    for (int i = 0; i < lines && i < 3; i++) {
+        wchar_t line[UH_TEXT];
+        int end = i < lines - 1 ? brk[i] : (int)len, n = end - start;
+        if (n < 0) n = 0;
+        if (n > UH_TEXT - 1) n = UH_TEXT - 1;
+        memcpy(line, s + start, (size_t)n * sizeof(wchar_t));
+        line[n] = 0;
+        text(dc, f_body, col, rc(24, 254 + 20 * i, 352, 20), line, DT_CENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        start = end + 1;
+    }
+}
+
+/* the notice n, a of the way in (0 the background, 1 there) */
+static void paint_notice(HDC dc, const uh_notice_t *n, double a) {
+    RECT r = notice_rect();
+    COLORREF fill = lerp_c(P->bg, notice_tint(n->tone), a);
+    int ax, aw, tr, kind = n->tone == UH_NT_ERROR ? GL_CIRCLE_CROSS : n->tone == UH_NT_WARN ? GL_CIRCLE_BANG : GL_INFO;
+    RECT t;
+    fill_round(dc, r, TOK_RADIUS_CONTROL, fill, g_hc ? (long)P->border : -1, SF(1));
+    glyph(dc, kind, SF(46), SF(399), SF(16), SF(1.5f), lerp_c(fill, notice_color(n->tone), a));
+    notice_geom(n, &ax, &aw, &tr);
+    /* one line, ended with "…" when it does not fit (the mirror and
+     * Ayrıntılar' list have the whole text) */
+    t = rc(66, 375, tr - 66, 48);
+    text(dc, f_body, lerp_c(fill, P->text, a), t, n->text, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+}
+
+/* buttons whose focus ring lies outside them, drawn by the window (V3-SPEC
+ * section 1: 2 px, its outer edge 4 px outside the control) */
+static int ring_outside(int kind) {
+    return kind == K_PRIMARY || kind == K_SECONDARY || kind == K_DANGER || kind == K_TEXT;
+}
+
+static int focus_cues(void) {
+    return g_preview_shot || !(SendMessageW(g_wnd, WM_QUERYUISTATE, 0, 0) & UISF_HIDEFOCUS);
+}
+
+static RECT ring_rect(const ctl_t *c) {
+    RECT r = ctl_rect(c);
+    InflateRect(&r, S(4), S(4));
+    return r;
+}
+
+/* what changes on every frame: home's glyph, texts and notice, and the
+ * focus ring of the focused button */
+static void paint_live(HDC dc) {
+    motion_ms_t now = now_ms();
+    SetBkMode(dc, TRANSPARENT);
+    if (g_page == PG_HOME && g_hout_valid) {
+        glyph_look_t l;
+        COLORREF col;
+        const wchar_t *s;
+        double a, ta;
+        const uh_notice_t *n;
+        glyph_look(now, &l);
+        status_glyph(dc, S(152), S(92), &l);
+        s = text_look(0, now, P->text, &col);
+        text(dc, f_display, col, head_rect(), s, DT_CENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        s = text_look(1, now, P->text2, &col);
+        paint_sub(dc, s, col);
+        n = notice_look(now, &a, &ta);
+        if (n && a > 0) paint_notice(dc, n, a);
+    }
+    if (focus_cues()) {
+        HWND f = g_preview_shot ? (g_preview_focus && ctl(g_preview_focus) ? ctl(g_preview_focus)->hwnd : NULL)
+                                : GetFocus();
+        int id = f && GetParent(f) == g_wnd ? GetDlgCtrlID(f) : 0;
+        ctl_t *c = uictl_known(id) ? ctl(id) : NULL;
+        if (c && ring_outside(c->kind) && ctl_up(c->hwnd))
+            focus_ring(dc, ring_rect(c), TOK_RADIUS_CONTROL + 4);
+    }
+}
+
+/* the focus moved to or from control h: its outside ring */
+static void ring_invalidate(HWND h) {
+    int id = h ? GetDlgCtrlID(h) : 0;
+    ctl_t *c = uictl_known(id) ? ctl(id) : NULL;
+    if (c && ring_outside(c->kind)) live_invalidate(ring_rect(c));
+}
+
+/* Puts the window's area r on dc: the static layer (from the cache, painted
+ * first if it was dropped or the size changed; or painted directly with
+ * --no-cache) with the live layer over it, composed off screen. */
 static void page_blit(HDC dc, const RECT *r) {
     RECT cr;
-    HDC mem;
-    HBITMAP old;
+    HDC mem, comp;
+    HBITMAP old, oldc;
     GetClientRect(g_wnd, &cr);
     if (cr.right <= 0 || cr.bottom <= 0) return;
-    mem = CreateCompatibleDC(dc);
-    if (!mem) return;
-    if (g_no_cache) {
-        HBITMAP bmp = CreateCompatibleBitmap(dc, cr.right, cr.bottom);
-        if (bmp) {
-            old = (HBITMAP)SelectObject(mem, bmp);
-            paint(mem, cr);
-            BitBlt(dc, r->left, r->top, r->right - r->left, r->bottom - r->top, mem, r->left, r->top, SRCCOPY);
-            SelectObject(mem, old);
-            DeleteObject(bmp);
-        }
-        DeleteDC(mem);
-        return;
+    if (g_comp && (g_comp_w != cr.right || g_comp_h != cr.bottom)) {
+        DeleteObject(g_comp);
+        g_comp = NULL;
     }
-    if (g_cache && (g_cache_w != cr.right || g_cache_h != cr.bottom)) cache_free();
-    if (!g_cache) {
+    if (!g_comp) {
+        g_comp = CreateCompatibleBitmap(dc, cr.right, cr.bottom);
+        g_comp_w = cr.right;
+        g_comp_h = cr.bottom;
+    }
+    if (g_cache && (g_cache_w != cr.right || g_cache_h != cr.bottom)) {
+        DeleteObject(g_cache);
+        g_cache = NULL;
+        g_cache_ok = 0;
+    }
+    if (!g_cache && !g_no_cache) {
         g_cache = CreateCompatibleBitmap(dc, cr.right, cr.bottom);
         g_cache_w = cr.right;
         g_cache_h = cr.bottom;
         g_cache_ok = 0;
     }
-    if (!g_cache) {                    /* out of GDI memory: paint without the layer */
-        DeleteDC(mem);
+    mem = CreateCompatibleDC(dc);
+    comp = CreateCompatibleDC(dc);
+    if (!mem || !comp || !g_comp || (!g_cache && !g_no_cache)) {   /* out of GDI memory: directly */
+        if (mem) DeleteDC(mem);
+        if (comp) DeleteDC(comp);
         paint(dc, cr);
+        paint_live(dc);
         return;
     }
-    old = (HBITMAP)SelectObject(mem, g_cache);
-    {
+    oldc = (HBITMAP)SelectObject(comp, g_comp);
+    if (g_no_cache) {
+        paint(comp, cr);
+    } else {
         ui_state_t st;
+        old = (HBITMAP)SelectObject(mem, g_cache);
         cache_state(&st);
         if (g_cache_ok && (g_cache_page != g_page || memcmp(&st, &g_cache_st, sizeof(st)))) {
             g_cache_ok = 0;            /* painted from another state */
@@ -2105,9 +3152,15 @@ static void page_blit(HDC dc, const RECT *r) {
             paint(mem, cr);
             g_cache_ok = 1;
         }
+        BitBlt(comp, r->left, r->top, r->right - r->left, r->bottom - r->top, mem, r->left, r->top, SRCCOPY);
+        SelectObject(mem, old);
     }
-    BitBlt(dc, r->left, r->top, r->right - r->left, r->bottom - r->top, mem, r->left, r->top, SRCCOPY);
-    SelectObject(mem, old);
+    IntersectClipRect(comp, r->left, r->top, r->right, r->bottom);
+    paint_live(comp);
+    SelectClipRgn(comp, NULL);
+    BitBlt(dc, r->left, r->top, r->right - r->left, r->bottom - r->top, comp, r->left, r->top, SRCCOPY);
+    SelectObject(comp, oldc);
+    DeleteDC(comp);
     DeleteDC(mem);
 }
 
@@ -2131,117 +3184,27 @@ static int toggle_state(int id) {
          : id == ID_T_UPD ? ui_autoupd() : g_payment_shown != 0;
 }
 
-/* The notice banner, drawn into r (local coordinates of a bitmap of the
- * banner's size): by the banner button when it has an action, by the parent
- * when it has none (see apply_view), so both look the same. */
-static void draw_banner(HDC mem, RECT r, const ui_state_t *st, int hot) {
-    int others, bk = banner_kind(st, &others);
-    wchar_t label[200];
-    RECT tr = r;
-    COLORREF col = bk == 1 ? P->busy : P->warn, tint = bk == 1 ? P->tint_busy : P->tint_warn;
-    banner_text(st, bk, label, 200);
-    if (g_hc) fill_round(mem, r, 8, hot ? P->hover : P->bg, (long)P->border, SF(1));
-    else fill_round(mem, r, 8, hot ? mix(tint, col, 8) : tint, (long)mix(P->bg, col, 40), SF(1));
-    glyph(mem, bk == 1 ? GL_UP : GL_BANG, SF(20), r.bottom / 2.0f, SF(14), SF(1.5f), on_fill(hot, col));
-    tr.left = S(36);
-    int noact = bk != 1 && !banner_enabled(st, bk);   /* rival, or a proxy notice without repair */
-    tr.right -= S(noact ? (others ? 40 : 12) : (others ? 96 : 64));
-    text(mem, f_caption, on_fill(hot, P->text), tr, label, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-    if (!noact || others) {
-        wchar_t act[24];
-        RECT ar = r;
-        ar.right -= S(12);
-        if (noact) _snwprintf(act, 23, L"+%d", others);
-        else if (others) _snwprintf(act, 23, L"+%d  %ls", others, bk == 1 ? update_action(st) : L"Onar →");
-        else _snwprintf(act, 23, L"%ls", bk == 1 ? update_action(st) : L"Onar →");
-        act[23] = 0;
-        text(mem, f_label, on_fill(hot, noact ? P->text2 : P->link), ar, act, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
-    }
-}
-
 /* What a button shows when that differs from its accessible name (the
- * window text): glyphs a screen reader would read out literally. */
+ * window text): glyphs a screen reader would read out literally, and the
+ * notice's action, whose name also says what it acts on. */
 static void paint_label(int id, wchar_t *label, int n) {
     if (id == ID_CHANGE) _snwprintf(label, n - 1, L"%ls", L"Değiştir ▾");
     else if (id == ID_REPORT) _snwprintf(label, n - 1, L"%ls", L"Göster");
     else if (id == ID_RESCAN) _snwprintf(label, n - 1, L"%ls", L"⟳  Yeniden tara");
+    else if (id == ID_MORE && g_hout_valid) _snwprintf(label, n - 1, L"%ls", g_hout.more);
+    else if (id == ID_N_ACT && g_hout_valid && g_hout.nnotice && g_hout.notice[0].action_label)
+        _snwprintf(label, n - 1, L"%ls", g_hout.notice[0].action_label);
+    else if (id >= ID_DN_ACT0 && id <= ID_DN_ACT5 && g_hout_valid && id - ID_DN_ACT0 < g_hout.nnotice &&
+             g_hout.notice[id - ID_DN_ACT0].action_label)
+        _snwprintf(label, n - 1, L"%ls", g_hout.notice[id - ID_DN_ACT0].action_label);
     else return;
     label[n - 1] = 0;
 }
 
-static void draw_ring(HDC dc, RECT r, const ui_state_t *st, int hot, int focus, int pressed) {
-    COLORREF col = state_color(st->kind);
-    float cx = (r.left + r.right) / 2.0f, cy = (r.top + r.bottom) / 2.0f;
-    float k = pressed ? 0.96f : 1.0f;              /* press feedback */
-    float rad = SF(60) * k, halo = SF(72) * k;
-    GpGraphics *g = gp(dc);
-    GpBrush *b;
-    GpPen *pen;
-    int spin = st->kind == ST_SCANNING || st->kind == ST_STARTING;
-    int gl;
-
-    if (!g_hc) {                                   /* no translucent tint in high contrast */
-        GdipCreateSolidFill(AR(col, 26), &b);
-        GdipFillEllipse(g, b, cx - halo, cy - halo, halo * 2, halo * 2);
-        GdipDeleteBrush(b);
-    }
-    GdipCreateSolidFill(AR(hot ? P->hover : P->surface, 255), &b);
-    GdipFillEllipse(g, b, cx - rad, cy - rad, rad * 2, rad * 2);
-    GdipDeleteBrush(b);
-    GdipCreatePen1(AR(on_fill(hot, col), 255), SF(4), 2, &pen);
-    GdipSetPenStartCap(pen, 2);
-    GdipSetPenEndCap(pen, 2);
-    if (spin) {
-        /* indeterminate: two arcs turning once per spin-turn on a track in
-         * border.control (decision 16.8; none in high contrast, where it would
-         * have the arcs' colour); still as one 3/4 arc after spin-max or with
-         * reduced motion. --shot: a fixed angle (reproducible pictures). */
-        float d = (rad - SF(2)) * 2, ang;
-        int moving;
-        if (g_preview_shot) {
-            moving = !g_reduced;
-            ang = 40.0f;
-        } else {
-            motion_ms_t now = now_ms();
-            moving = spin_moving(now);
-            ang = (float)(360.0 * motion_cycle(g_spin_start, now, TOK_MOTION_DURATION_SPIN_TURN));
-        }
-        if (!g_hc) {
-            GpPen *track;
-            GdipCreatePen1(AR(P->control, 255), SF(4), 2, &track);
-            GdipDrawEllipse(g, track, cx - rad + SF(2), cy - rad + SF(2), d, d);
-            GdipDeletePen(track);
-        }
-        if (moving) {
-            GdipDrawArc(g, pen, cx - rad + SF(2), cy - rad + SF(2), d, d, ang, 100);
-            GdipDrawArc(g, pen, cx - rad + SF(2), cy - rad + SF(2), d, d, ang + 180, 100);
-        } else {
-            GdipDrawArc(g, pen, cx - rad + SF(2), cy - rad + SF(2), d, d, 315, 270);   /* the gap at the top */
-        }
-    } else {
-        GdipDrawEllipse(g, pen, cx - rad + SF(2), cy - rad + SF(2), (rad - SF(2)) * 2, (rad - SF(2)) * 2);
-    }
-    GdipDeletePen(pen);
-    if (focus) {
-        GdipCreatePen1(AR(P->focus, 255), SF(2), 2, &pen);
-        GdipDrawEllipse(g, pen, cx - rad - SF(6), cy - rad - SF(6), (rad + SF(6)) * 2, (rad + SF(6)) * 2);
-        GdipDeletePen(pen);
-    }
-    GdipDeleteGraphics(g);
-
-    /* hover shows what a click does; otherwise the state glyph */
-    gl = hot ? (st->kind == ST_PAUSED ? GL_PLAY : GL_PAUSE) : state_glyph(st->kind);
-    if (gl >= 0) {
-        /* 5 px on this 120 px ring with its 4 px stroke (2.1); size.glyph.icon-stroke
-         * (4) belongs to the new 96 px glyph with a 3 px ring (U3b, decision 16.8) */
-        glyph(dc, gl, cx, cy, SF(40) * k, SF(5), hot ? on_fill(1, P->text) : col);
-    } else if (st->scan_total > 0 && st->scan_pos > 0) {
-        wchar_t buf[16];
-        RECT tr = { (LONG)(cx - SF(50)), (LONG)(cy - SF(14)), (LONG)(cx + SF(50)), (LONG)(cy + SF(14)) };
-        _snwprintf(buf, 15, L"%d/%d", st->scan_pos, st->scan_total);
-        buf[15] = 0;
-        text(dc, f_title, P->text, tr, buf, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-    }
+/* the fill of a neutral button: pressed, hovered or at rest (hover and
+ * pressed switch at once, no animation, no scale - V3-SPEC 2.1) */
+static COLORREF btn_fill(int pressed, int hot, COLORREF rest) {
+    return pressed ? P->pressed : hot ? P->hover : rest;
 }
 
 static void draw_item(const DRAWITEMSTRUCT *d) {
@@ -2251,8 +3214,9 @@ static void draw_item(const DRAWITEMSTRUCT *d) {
     HBITMAP bmp, old;
     HBRUSH under;
     wchar_t label[200];
-    int hot, pressed, focus;
-    COLORREF under_col;
+    int hot, pressed, focus, dis;
+    COLORREF under_col = P->bg;
+    double na = 1.0;                   /* the notice's buttons: how far in (notice_look) */
 
     if (!c) return;
     CNT(g_cnt_item);
@@ -2261,67 +3225,133 @@ static void draw_item(const DRAWITEMSTRUCT *d) {
         g_lr_org.x = g_lr_org.y = 0;
         MapWindowPoints(d->hwndItem, g_wnd, &g_lr_org, 1);
     }
-    hot = g_hot == c->id && IsWindowEnabled(d->hwndItem);
-    pressed = (d->itemState & ODS_SELECTED) != 0 || c->id == g_preview_press;
+    dis = (d->itemState & ODS_DISABLED) != 0;
+    hot = g_hot == c->id && !dis;
+    pressed = ((d->itemState & ODS_SELECTED) != 0 || c->id == g_preview_press) && !dis;
     focus = ((d->itemState & ODS_FOCUS) && !(d->itemState & ODS_NOFOCUSRECT)) ||
             c->id == g_preview_focus;
     GetWindowTextW(d->hwndItem, label, 200);
     paint_label(c->id, label, 200);
+    if (c->kind == K_NOTICE_ACT || c->kind == K_CLOSE) {
+        double a;
+        under_col = notice_fill_now();
+        (void)notice_look(now_ms(), &a, &na);
+    }
+    if (c->kind == K_ROW_ACT && g_hout_valid && c->id - ID_DN_ACT0 < g_hout.nnotice)
+        under_col = notice_tint(g_hout.notice[c->id - ID_DN_ACT0].tone);   /* on its row's tint, no motion */
 
     mem = CreateCompatibleDC(d->hDC);
     bmp = CreateCompatibleBitmap(d->hDC, r.right, r.bottom);
     old = SelectObject(mem, bmp);
-    under_col = c->kind == K_TAB ? P->surface : P->bg;
     under = CreateSolidBrush(under_col);
     FillRect(mem, &r, under);
     DeleteObject(under);
     SetBkMode(mem, TRANSPARENT);
 
-    /* v = visible shape. Tabs and small buttons get a taller hit area than
-     * they look (control rect >= 32 px); pressed buttons shrink to 96 %. */
+    /* v = visible shape: small buttons and the icon buttons look smaller than
+     * their hit area */
     v = r;
-    if (c->kind == K_TAB) InflateRect(&v, 0, -S(2));
     if (c->kind == K_SMALL) InflateRect(&v, 0, -S(4));
-    if (pressed && c->kind != K_TOGGLE && c->kind != K_LINK && c->kind != K_PAYLINE &&
-        c->kind != K_BANNER && c->kind != K_RING)
-        InflateRect(&v, -(int)((v.right - v.left) * 0.02f + 0.5f), -(int)((v.bottom - v.top) * 0.02f + 0.5f));
+    if (c->kind == K_ICON) InflateRect(&v, -S(4), -S(4));
 
     switch (c->kind) {
-    case K_TAB: {
-        static const wchar_t *names[] = { L"Durum", L"Ayrıntılar", L"Ayarlar" };
-        int sel = c->id - ID_TAB0 == g_page;
-        if (g_hc) {
-            /* selected: Highlight fill; hovered: Highlight outline */
-            if (sel) fill_round(mem, v, 6, P->hover, -1, 0);
-            else if (hot) fill_round(mem, v, 6, P->bg, (long)P->hover, SF(1));
-        } else if (sel || hot) {
-            fill_round(mem, v, 6, sel ? P->hover : mix(P->surface, P->hover, 50), -1, 0);
-        }
-        text(mem, sel ? f_label : f_body, sel ? on_fill(1, P->text) : P->text2, v, names[c->id - ID_TAB0],
-             DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-        if (focus) focus_ring_on(mem, v, 6, sel);
+    case K_ICON: {
+        int gl = c->id == ID_BACK ? GL_CHEVRON_L : GL_GEAR;
+        if (pressed || hot) fill_round(mem, v, TOK_RADIUS_CONTROL, btn_fill(pressed, hot, P->bg), -1, 0);
+        glyph(mem, gl, r.right / 2.0f, r.bottom / 2.0f, SF(TOK_SIZE_ICON_MD), SF(1.5f),
+              on_fill(hot || pressed, P->text));
+        if (focus) focus_ring_on(mem, r, TOK_RADIUS_CONTROL + 4, 0);
         break;
     }
-    case K_RING: {
-        ui_state_t st;
-        snapshot(&st);
-        draw_ring(mem, r, &st, hot, focus, pressed);
-        break;
-    }
-    case K_PRIMARY:
+    case K_PRIMARY: {
         /* high contrast: a ButtonFace button with a ButtonText border */
-        fill_round(mem, v, 8, hot ? P->accent_hover : P->accent, g_hc ? (long)P->on_accent : -1, g_hc ? SF(1) : 0);
-        text(mem, f_button, on_fill(hot, P->on_accent), v, label, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-        if (focus) focus_ring_on(mem, v, 8, hot);
+        COLORREF f = dis ? P->pressed : pressed ? P->accent_pressed : hot ? P->accent_hover : P->accent;
+        fill_round(mem, v, TOK_RADIUS_CONTROL, f, g_hc ? (long)P->on_accent : -1, g_hc ? SF(1) : 0);
+        text(mem, f_button, dis ? P->disabled : on_fill(hot || pressed, P->on_accent), v, label,
+             DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
         break;
+    }
     case K_SECONDARY:
     case K_SMALL:
-    case K_DANGER:
-        fill_round(mem, v, c->kind == K_SMALL ? 6.0f : 8.0f, hot ? P->hover : P->surface, (long)P->control, SF(1));
-        text(mem, c->kind == K_SMALL ? f_caption : f_body, on_fill(hot, c->kind == K_DANGER ? P->error : P->text),
+    case K_DANGER: {
+        float rad = c->kind == K_SMALL ? 6.0f : (float)TOK_RADIUS_CONTROL;
+        fill_round(mem, v, rad, btn_fill(pressed, hot, P->surface), (long)P->control, SF(1));
+        text(mem, c->kind == K_SMALL ? f_caption : f_body,
+             dis ? P->disabled : on_fill(hot || pressed, c->kind == K_DANGER ? P->error : P->text),
              v, label, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-        if (focus) focus_ring_on(mem, v, c->kind == K_SMALL ? 6.0f : 8.0f, hot);
+        if (focus && c->kind == K_SMALL) focus_ring_on(mem, v, rad, hot);
         break;
+    }
+    case K_TEXT: {
+        /* the footer's text buttons: "Duraklat" / "Devam et" with an icon,
+         * "Ayrıntılar" without */
+        int resume = c->id == ID_PAUSE && g_hout_valid && g_hout.footer == UH_FOOT_RESUME;
+        COLORREF col = dis ? P->disabled : on_fill(hot || pressed, resume ? P->accent_text : P->text);
+        RECT tr = r;
+        if (pressed || hot) fill_round(mem, r, TOK_RADIUS_CONTROL, btn_fill(pressed, hot, P->bg), -1, 0);
+        if (c->id == ID_PAUSE) {
+            glyph(mem, resume ? GL_PLAY_O : GL_PAUSE, SF(16), r.bottom / 2.0f, SF(TOK_SIZE_ICON_SM), SF(1.5f), col);
+            tr.left = S(32);
+            text(mem, f_body, col, tr, label, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        } else {
+            text(mem, f_body, col, tr, label, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        }
+        break;
+    }
+    case K_MORE: {
+        RECT tr = r;
+        SIZE sz;
+        COLORREF col = on_fill(0, P->accent_text);
+        text(mem, f_body, col, tr, label, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        SelectObject(mem, f_body);
+        GetTextExtentPoint32W(mem, label, (int)wcslen(label), &sz);
+        if (hot || pressed) {
+            RECT ul = { tr.left, (r.bottom + sz.cy) / 2, tr.left + sz.cx, (r.bottom + sz.cy) / 2 + S(1) };
+            HBRUSH b = CreateSolidBrush(col);
+            FillRect(mem, &ul, b);
+            DeleteObject(b);
+        }
+        if (focus) focus_ring(mem, r, 6);
+        break;
+    }
+    case K_NOTICE_ACT:
+    case K_CLOSE: {
+        /* on the notice's fill, coming and going with it (na) */
+        COLORREF col = c->kind == K_CLOSE ? P->text2 : P->text;
+        if (na > 0) {
+            if (pressed || hot)
+                fill_round(mem, r, TOK_RADIUS_CONTROL, lerp_c(under_col, btn_fill(pressed, hot, P->bg), na), -1, 0);
+            col = lerp_c(under_col, on_fill(hot || pressed, col), na);
+            if (c->kind == K_CLOSE)
+                glyph(mem, GL_CROSS, r.right / 2.0f, r.bottom / 2.0f, SF(12), SF(1.5f), col);
+            else
+                text(mem, f_button, col, r, label, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+            if (focus) focus_ring_on(mem, r, TOK_RADIUS_CONTROL, hot);
+        }
+        break;
+    }
+    case K_ROW_ACT: {
+        /* a notice row's action on Ayrıntılar: like home's notice action */
+        COLORREF col = dis ? P->disabled : on_fill(hot || pressed, P->text);
+        if (pressed || hot) fill_round(mem, r, TOK_RADIUS_CONTROL, btn_fill(pressed, hot, P->bg), -1, 0);
+        text(mem, f_button, col, r, label, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        if (focus) focus_ring_on(mem, r, TOK_RADIUS_CONTROL, hot);
+        break;
+    }
+    case K_NAV: {
+        /* a list row that opens a page (ListRow): label left, chevron right,
+         * the hover fill over the whole row */
+        COLORREF col = dis ? P->disabled : on_fill(hot || pressed, P->text);
+        RECT tr = r;
+        if (pressed || hot) fill_round(mem, r, TOK_RADIUS_CONTROL, btn_fill(pressed, hot, P->bg), -1, 0);
+        tr.left = S(12);
+        tr.right -= S(36);
+        text(mem, f_body, col, tr, label, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        glyph(mem, GL_CHEVRON_R, r.right - SF(20), r.bottom / 2.0f, SF(TOK_SIZE_ICON_SM), SF(1.5f),
+              on_fill(hot || pressed, P->text2));
+        if (focus) focus_ring_on(mem, r, TOK_RADIUS_CONTROL, hot);
+        break;
+    }
     case K_LINK: {
         RECT tr = r;
         SIZE sz;
@@ -2380,23 +3410,6 @@ static void draw_item(const DRAWITEMSTRUCT *d) {
         GdipDeleteBrush(b);
         GdipDeleteGraphics(g);
         if (focus) focus_ring_on(mem, r, 8, hot);
-        break;
-    }
-    case K_BANNER: {
-        ui_state_t st;
-        snapshot(&st);
-        draw_banner(mem, r, &st, hot);
-        if (focus) focus_ring_on(mem, r, 8, hot);
-        break;
-    }
-    case K_PAYLINE: {
-        RECT tr = r;
-        COLORREF col = g_payment_shown ? P->ok : P->warn;
-        glyph(mem, g_payment_shown ? GL_CHECK : GL_BANG, SF(8), r.bottom / 2.0f, SF(10), SF(1.5f), col);
-        tr.left = S(20);
-        text(mem, f_caption, g_payment_shown ? (hot ? P->text : P->text2) : P->warn, tr, label,
-             DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-        if (focus) focus_ring(mem, r, 6);
         break;
     }
     }
@@ -2683,6 +3696,7 @@ static LRESULT CALLBACK edit_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     }
     if (msg == WM_CHAR && (wp == L'\r' || wp == L'\n')) return 0;
+    if ((msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) && nav_key(msg, wp)) return 0;
     if (msg == WM_SETFOCUS || msg == WM_KILLFOCUS) page_invalidate(NULL);  /* focus border */
     return CallWindowProcW(g_edit_proc, h, msg, wp, lp);
 }
@@ -2808,8 +3822,8 @@ static LRESULT btn_proc_inner(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_GETDLGCODE:
         /* The arrow keys come here instead of the dialog manager, which
          * would move the focus to the next window in the group - also onto
-         * the invisible screen-reader texts, where the focus disappears. On
-         * the tabs they switch the page (below); elsewhere they do nothing. */
+         * the invisible screen-reader texts, where the focus disappears.
+         * They do nothing (below). */
     {
         LRESULT code = CallWindowProcW(g_btn_proc, h, msg, wp, lp) | DLGC_WANTARROWS;
         const MSG *m = (const MSG *)lp;
@@ -2824,16 +3838,16 @@ static LRESULT btn_proc_inner(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         /* auto-repeat of Enter / Space never activates a button (Space only
          * clicks on its key-up after a key-down the button saw) */
         if ((wp == VK_RETURN || wp == VK_SPACE) && (lp & 0x40000000)) return 0;
-        if (wp == VK_LEFT || wp == VK_RIGHT || wp == VK_UP || wp == VK_DOWN) {
-            if (id >= ID_TAB0 && id <= ID_TAB2) {
-                /* tab row: the next / previous tab, wrapping, selected at once
-                 * (checked before it takes the focus, so it reports no click) */
-                int p = id - ID_TAB0, n = (wp == VK_LEFT || wp == VK_UP) ? (p + 2) % 3 : (p + 1) % 3;
-                show_page(n);
-                SetFocus(ctl(ID_TAB0 + n)->hwnd);
-            }
-            return 0;
-        }
+        if (nav_key(msg, wp)) return 0;
+        if (wp == VK_LEFT || wp == VK_RIGHT || wp == VK_UP || wp == VK_DOWN) return 0;
+        break;
+    case WM_SYSKEYDOWN:
+        if (nav_key(msg, wp)) return 0;
+        break;
+    case WM_SETFOCUS:
+    case WM_KILLFOCUS:
+    case WM_UPDATEUISTATE:
+        ring_invalidate(h);            /* the ring outside the button (paint_live) */
         break;
     }
     return CallWindowProcW(g_btn_proc, h, msg, wp, lp);
@@ -3070,39 +4084,141 @@ static void preview_report(void);   /* --ui-preview: the sample report */
 
 static int g_pv_paygate;             /* --sim-paygate: the preview asks before payment protection goes off */
 
-static void do_click(int id) {
-    ui_state_t st;
-    snapshot(&st);
-    /* page switches and menus are UI only; everything else is an action */
-    switch (id) {
-    case ID_TAB0: case ID_TAB1: case ID_TAB2: show_page(id - ID_TAB0); return;
-    case ID_PAYLINE: show_page(PG_SETTINGS); return;
-    case ID_CHANGE:  profile_menu(); return;
-    case ID_ACTION:
-        if (action_for(&st) == A_SITE) {
-            show_page(PG_DETAILS);
-            SetFocus(g_edit);
-            return;
-        }
+/* "Windows ile başlasın mı?" was answered (Evet) or closed: not offered
+ * again this session, and the controller writes AutostartOffered=1 to the
+ * ini so it is not offered again at all (decision 16.8) */
+static void firstrun_answered(void) {
+    g_fr_dismissed = 1;
+    ui_post(CMD_AUTOSTART_OFFERED, 0);
+}
+
+/* home's action slot: what button k (0, 1) does */
+static void home_action(int k, const ui_state_t *st) {
+    int a = g_hout_valid && k < g_hout.nact ? g_hout.act[k] : UH_A_NONE;
+    switch (a) {
+    case UH_A_SITECHECK: nav_push(PG_SITE); return;
+    }
+    if (g_ui_preview) {
+        wchar_t n[200];
+        GetWindowTextW(ctl(ID_ACTION + k)->hwnd, n, 200);
+        preview_action(n);
+        return;
+    }
+    switch (a) {
+    case UH_A_RETRY:       ui_post(CMD_RESCAN, 0); break;
+    case UH_A_RESUME:      post_pause_or_resume(1); break;
+    case UH_A_CAPTIVE:     app_open_url(L"http://www.msftconnecttest.com/redirect"); break;   /* the network's sign-in page */
+    case UH_A_CLOCK:       app_open_url(L"ms-settings:dateandtime"); break;
+    case UH_A_AV_HELP:     command(IDM_AVHELP); break;
+    case UH_A_NETGATE:
+        /* the user's choice for this network, remembered: say what it means */
+        if (MessageBoxW(g_wnd, L"Bu ağ bağlantıları denetliyor olabilir. TurkishDPI bu ağda yine de "
+                               L"çalıştırılsın mı?\n\nBu seçim bu ağ için hatırlanır.",
+                        L"TurkishDPI", MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) == IDYES)
+            ui_post(CMD_NETGATE_RUN, 0);
+        break;
+    case UH_A_DRIVER_HELP: {
+        wchar_t b[700];
+        _snwprintf(b, 699, L"%ls%ls\n\nTurkishDPI'ı indirme sayfasından yeniden indirip zip dosyasının tamamını "
+                           L"bir klasöre çıkarın. İndirme sayfası açılsın mı?",
+                   st->detail[0] ? st->detail : L"TurkishDPI'ın ağ sürücüsü eksik ya da bozuk.", stop(st->detail));
+        b[699] = 0;
+        if (MessageBoxW(g_wnd, b, L"TurkishDPI", MB_YESNO | MB_ICONINFORMATION) == IDYES)
+            command(IDM_DOWNLOAD_PAGE);
         break;
     }
-    /* The three clicks that are answered later behave the same in the real app
+    case UH_A_CONFLICT: {
+        /* "Soruyu göster": the controller's question box to the front - the
+         * window handle app.c recorded when it created the box (a CBT hook on
+         * its thread), never a window found by its title */
+        HWND box = app_conflict_box();
+        if (box) SetForegroundWindow(box);
+        break;
+    }
+    }
+}
+
+/* The notice with id in the current list (NULL: gone since it was laid out) */
+static const uh_notice_t *notice_by_id(int id) {
+    if (!g_hout_valid || id < 0) return NULL;
+    for (int i = 0; i < g_hout.nnotice && i < UH_MAX_NOTICES; i++)
+        if ((int)g_hout.notice[i].id == id) return &g_hout.notice[i];
+    return NULL;
+}
+
+/* A notice button's action (slot NS_*): home's top notice and every row of
+ * Ayrıntılar' list run the same command, for the notice the button was laid
+ * out for (g_laid_notice) */
+static void notice_action(int slot) {
+    const uh_notice_t *n = slot >= 0 && slot < NS_COUNT ? notice_by_id(g_laid_notice[slot]) : NULL;
+    ui_state_t st;
+    if (!n || !n->action_label) return;
+    switch (n->action) {
+    case UH_NA_AUTOSTART: {
+        /* "Windows ile başlasın mı?" - Evet: the same as the switch, then the
+         * offer is answered */
+        int was = autostart_real();
+        unsigned t;
+        firstrun_answered();
+        if (g_pend_start.on || was != 0) { update_controls(); return; }
+        t = ui_post(CMD_AUTOSTART, 1);
+        if (t) pend_start(&g_pend_start, 1, t);
+        update_controls();
+        return;
+    }
+    case UH_NA_UPD_INSTALL:
+    case UH_NA_UPD_RETRY: {
+        unsigned t;
+        snapshot(&st);
+        if (st.update_state == UPD_UI_BUSY) return;
+        t = n->action == UH_NA_UPD_RETRY ? ui_post(CMD_UPDATE_CHECK, UPD_CHECK_RETRY) : ui_post(CMD_UPDATE, UPD_CMD_USER);
+        if (t) { pend_start(&g_pend_update, st.update_state, t); update_controls(); }
+        return;
+    }
+    case UH_NA_PAYMENT:
+        if (g_ui_preview) { g_payment_shown = 1; update_controls(); return; }
+        if (!g_payment_shown) { set_payment_protect(1); update_controls(); }
+        return;
+    case UH_NA_PROXY:
+        command(IDM_PROXY);
+        return;
+    }
+}
+
+static void do_click(int id) {
+    note_end();                        /* the first click ends the one-time note's hold */
+    /* navigation and menus are UI only; everything else is an action */
+    switch (id) {
+    case ID_BACK:    nav_back(); return;
+    case ID_GEAR:    nav_push(PG_SETTINGS); return;
+    case ID_DETAILS:
+    case ID_MORE:    nav_push(PG_DETAILS); return;
+    case ID_CHANGE:  profile_menu(); return;
+    case ID_N_CLOSE: {
+        const uh_notice_t *n = notice_by_id(g_laid_notice[NS_HOME_CLOSE]);
+        if (n && n->id == UH_N_FIRSTRUN) firstrun_answered();
+        if (n && n->id == UH_N_UPDATED) g_updated_dismissed = 1;
+        update_controls();
+        return;
+    }
+    case ID_ACTION:
+    case ID_ACTION2: {
+        ui_state_t st;
+        snapshot(&st);
+        home_action(id - ID_ACTION, &st);
+        return;
+    }
+    case ID_N_ACT:   notice_action(NS_HOME_ACT); return;
+    case ID_DN_ACT0: case ID_DN_ACT1: case ID_DN_ACT2:
+    case ID_DN_ACT3: case ID_DN_ACT4: case ID_DN_ACT5:
+        notice_action(NS_DN_ACT0 + id - ID_DN_ACT0);
+        return;
+    case ID_SITE_ROW: nav_push(PG_SITE); return;
+    }
+    /* The clicks that are answered later behave the same in the real app
      * and in the preview (whose mock controller answers): the result is shown
      * at once, with the accessible name, and repeat clicks wait. */
     switch (id) {
-    case ID_BANNER: {
-        int others, bk = banner_kind(&st, &others);
-        if (bk == 1 && st.update_state != UPD_UI_BUSY) {
-            /* offered / staged: install (one-click mode downloads first);
-             * failed: check and download again - never a browser. want =
-             * the state the click starts from: the item ends when it changes */
-            unsigned t = st.update_state == UPD_UI_FAILED ? ui_post(CMD_UPDATE_CHECK, UPD_CHECK_RETRY)
-                                                          : ui_post(CMD_UPDATE, UPD_CMD_USER);
-            if (t) { pend_start(&g_pend_update, st.update_state, t); update_controls(); }
-            return;
-        }
-        break;
-    }
     case ID_T_AUTO: {
         /* off = stay on the current method (manual), on = automatic scan */
         int was = g_auto != 0;
@@ -3147,32 +4263,15 @@ static void do_click(int id) {
             g_payment_shown = !g_payment_shown;
         }
         else if (id == ID_EXIT) { PostMessageW(g_wnd, WM_CLOSE, 0, 0); return; }
+        else if (id == ID_REPORT) { preview_report(); return; }
         else { wchar_t n[200]; GetWindowTextW(ctl(id)->hwnd, n, 200); preview_action(n); return; }
         update_controls();
         return;
     }
     switch (id) {
-    case ID_POWER:  post_pause_or_resume(st.kind == ST_PAUSED); break;
-    case ID_ACTION:
-        switch (action_for(&st)) {
-        case A_RETRY:  ui_post(CMD_RESCAN, 0); break;
-        case A_FIX:    command(IDM_AVHELP); break;
-        case A_RESUME: post_pause_or_resume(1); break;
-        case A_DOWNLOAD: command(IDM_DOWNLOAD_PAGE); break;
-        case A_NETGATE:
-            /* the user's choice for this network, remembered: say what it means */
-            if (MessageBoxW(g_wnd, L"Bu ağ bağlantıları denetliyor olabilir. TurkishDPI bu ağda yine de "
-                                   L"çalıştırılsın mı?\n\nBu seçim bu ağ için hatırlanır.",
-                            L"TurkishDPI", MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) == IDYES)
-                ui_post(CMD_NETGATE_RUN, 0);
-            break;
-        }
+    case ID_PAUSE:
+        post_pause_or_resume(g_hout_valid && g_hout.footer == UH_FOOT_RESUME);
         break;
-    case ID_BANNER: {
-        int others, bk = banner_kind(&st, &others);
-        if (bk == 2 && banner_enabled(&st, bk)) command(IDM_PROXY);
-        break;
-    }
     case ID_RESCAN:    ui_post(CMD_RESCAN, 0); break;
     case ID_TEST:      do_site_test(); break;
     case ID_T_PAY:     command(IDM_PAYMENT); break;
@@ -3180,11 +4279,7 @@ static void do_click(int id) {
     case ID_L_INI:     command(IDM_INI); break;
     case ID_L_AV:      command(IDM_AVHELP); break;
     case ID_L_GH:      command(IDM_GITHUB); break;
-    case ID_REPORT:
-        /* the controller builds it and answers with WM_REPORT */
-        if (g_ui_preview) preview_report();
-        else ui_post(CMD_REPORT, 0);
-        break;
+    case ID_REPORT:    ui_post(CMD_REPORT, 0); break;   /* the controller builds it and answers with WM_REPORT */
     case ID_UNINSTALL: command(IDM_UNINSTALL); break;
     case ID_EXIT:      command(IDM_EXIT); break;
     }
@@ -3280,6 +4375,7 @@ static void load_logo(void) {
 
 /* g_scale decides every size, font and position: set it in one place */
 static void apply_scale(float sc) {
+    xf_end();            /* the crossfade's pictures have the old scale */
     g_scale = sc;
     g_shown_valid = 0;   /* the controls are re-laid out below: apply the view again */
     fonts_create();
@@ -3482,6 +4578,7 @@ static void caption_theme(HWND h) {
  * keeps the system colours) and the view applied again. */
 static void theme_changed(void) {
     if (!palette_refresh()) return;
+    xf_end();                            /* the crossfade's pictures have the old colours */
     if (g_sunken_brush) DeleteObject(g_sunken_brush);
     g_sunken_brush = CreateSolidBrush(P->sunken);
     menu_theme();
@@ -3496,60 +4593,60 @@ static void theme_changed(void) {
 }
 
 /*
- * Button styles. Push buttons are BS_OWNERDRAW. The switches are BS_3STATE
- * and the page tabs BS_RADIOBUTTON, painted through NM_CUSTOMDRAW (the same
- * draw_item): a real check box / radio button keeps its check state
- * (BM_SETCHECK), so UI Automation sees a CheckBox with the Toggle pattern
- * (On / Off / Indeterminate) and the tabs as RadioButtons with SelectionItem,
- * MSAA sees "checked", and the control itself raises the state-change event a
- * screen reader announces. Neither style changes its state by itself (not
- * AUTO): apply_view sets it from what is shown, a click only posts.
- * Only the selected tab is a Tab stop and the arrow keys move between the
- * tabs (btn_proc): an unchecked radio button that gets the focus reports a
- * click, so Tab must never land on one.
+ * Button styles. Push buttons are BS_OWNERDRAW. The switches are BS_3STATE,
+ * painted through NM_CUSTOMDRAW (the same draw_item): a real check box keeps
+ * its check state (BM_SETCHECK), so UI Automation sees a CheckBox with the
+ * Toggle pattern (On / Off / Indeterminate), MSAA sees "checked", and the
+ * control itself raises the state-change event a screen reader announces. It
+ * does not change its state by itself (not AUTO): apply_view sets it from
+ * what is shown, a click only posts.
  */
 static DWORD ctl_style(const ctl_t *c) {
     if (c->kind == K_TOGGLE) return BS_3STATE;
-    if (c->kind == K_TAB) return BS_RADIOBUTTON;
     return BS_OWNERDRAW;
 }
 
 static void create_controls(HWND h) {
+    const UINT zf = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+    /* tab order = creation (z-) order = uictl.h's list: home's action slot,
+     * notice, "n bildirim daha", pause, Ayrıntılar, gear (V3-SPEC section 7) */
     for (int i = 0; i < NCTL; i++) {
         RECT r = ctl_rect(&g_ctl[i]);
-        int tabstop = g_ctl[i].kind != K_TAB || g_ctl[i].id - ID_TAB0 == g_page;
-        g_ctl[i].hwnd = CreateWindowExW(0, L"BUTTON", L"",
-                                        WS_CHILD | (tabstop ? WS_TABSTOP : 0) | ctl_style(&g_ctl[i]),
+        g_ctl[i].hwnd = CreateWindowExW(0, L"BUTTON", L"", WS_CHILD | WS_CLIPSIBLINGS | WS_TABSTOP | ctl_style(&g_ctl[i]),
                                         r.left, r.top, r.right - r.left, r.bottom - r.top,
                                         h, (HMENU)(INT_PTR)g_ctl[i].id, g_inst, NULL);
         g_btn_proc = (WNDPROC)SetWindowLongPtrW(g_ctl[i].hwnd, GWLP_WNDPROC, (LONG_PTR)btn_proc);
     }
-    g_edit = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | WS_TABSTOP | ES_AUTOHSCROLL,
+    g_edit = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | WS_CLIPSIBLINGS | WS_TABSTOP | ES_AUTOHSCROLL,
                              0, 0, 10, 10, h, (HMENU)100, g_inst, NULL);
     SendMessageW(g_edit, WM_SETFONT, (WPARAM)f_body, FALSE);
     SendMessageW(g_edit, EM_SETCUEBANNER, TRUE, (LPARAM)L"ör. discord.com");
     SendMessageW(g_edit, EM_SETLIMITTEXT, 200, 0);
     g_edit_proc = (WNDPROC)SetWindowLongPtrW(g_edit, GWLP_WNDPROC, (LONG_PTR)edit_proc);
-    /* tab order follows creation order; the edit belongs before "Kontrol et" */
-    SetWindowPos(g_edit, ctl(ID_RESCAN)->hwnd, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
 
     /* screen-reader text, inserted into the reading (z-) order after the
      * control that precedes it on screen; the label right before the edit
      * also becomes the edit's accessible name */
-    {
-        static const int after[A_COUNT] = { ID_POWER, ID_TAB2, ID_RESCAN, 0, ID_TEST, ID_L_GH, ID_BANNER };
-        for (int i = 0; i < A_COUNT; i++) {
-            g_a11y[i] = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | SS_LEFT | SS_NOPREFIX,
-                                        0, 0, 10, 10, h, NULL, g_inst, NULL);
-            SetWindowRgn(g_a11y[i], CreateRectRgn(0, 0, 0, 0), FALSE);
-            g_static_proc = (WNDPROC)SetWindowLongPtrW(g_a11y[i], GWLP_WNDPROC, (LONG_PTR)a11y_proc);
-        }
-        for (int i = 0; i < A_COUNT; i++) {
-            HWND prev = i == A_SITE_LABEL ? g_a11y[A_TARGETS] : ctl(after[i])->hwnd;
-            SetWindowPos(g_a11y[i], prev, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-        }
-        SetWindowPos(g_edit, g_a11y[A_SITE_LABEL], 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    for (int i = 0; i < A_COUNT; i++) {
+        g_a11y[i] = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_CLIPSIBLINGS | SS_LEFT | SS_NOPREFIX,
+                                    0, 0, 10, 10, h, NULL, g_inst, NULL);
+        SetWindowRgn(g_a11y[i], CreateRectRgn(0, 0, 0, 0), FALSE);
+        g_static_proc = (WNDPROC)SetWindowLongPtrW(g_a11y[i], GWLP_WNDPROC, (LONG_PTR)a11y_proc);
     }
+    SetWindowPos(g_a11y[A_TITLE], ctl(ID_BACK)->hwnd, 0, 0, 0, 0, zf);
+    SetWindowPos(g_a11y[A_HOME], g_a11y[A_TITLE], 0, 0, 0, 0, zf);
+    SetWindowPos(g_a11y[A_NOTICE], ctl(ID_ACTION2)->hwnd, 0, 0, 0, 0, zf);
+    /* Ayrıntılar: each notice row's text, then its button; then the rows */
+    SetWindowPos(g_a11y[A_DN0], ctl(ID_GEAR)->hwnd, 0, 0, 0, 0, zf);
+    for (int k = 1; k < UH_MAX_NOTICES; k++)
+        SetWindowPos(g_a11y[A_DN0 + k], ctl(ID_DN_ACT0 + k - 1)->hwnd, 0, 0, 0, 0, zf);
+    SetWindowPos(g_a11y[A_DETAILS], ctl(ID_DN_ACT5)->hwnd, 0, 0, 0, 0, zf);
+    SetWindowPos(g_a11y[A_TARGETS], ctl(ID_RESCAN)->hwnd, 0, 0, 0, 0, zf);
+    SetWindowPos(g_a11y[A_SETTINGS], ctl(ID_L_GH)->hwnd, 0, 0, 0, 0, zf);
+    SetWindowPos(g_a11y[A_SITE_LABEL], ctl(ID_EXIT)->hwnd, 0, 0, 0, 0, zf);
+    SetWindowPos(g_edit, g_a11y[A_SITE_LABEL], 0, 0, 0, 0, zf);
+    SetWindowPos(g_a11y[A_SITE_RESULT], ctl(ID_TEST)->hwnd, 0, 0, 0, 0, zf);
+    nav_zorder();
 }
 
 static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
@@ -3572,6 +4669,7 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_DPICHANGED: {
         RECT *r = (RECT *)lp;
         if (g_force_scale > 0) return 0;   /* preview pins the scale */
+        xf_end();
         SetWindowPos(h, NULL, r->left, r->top, r->right - r->left, r->bottom - r->top,
                      SWP_NOZORDER | SWP_NOACTIVATE);
         if (g_moving) {
@@ -3606,7 +4704,7 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         if (lp && !wcscmp((const wchar_t *)lp, L"ImmersiveColorSet")) theme_changed();
         break;
     case WM_SHOWWINDOW:
-        if (!wp) motion_stop_all();       /* hidden: every animation at its end, no timer */
+        if (!wp) { motion_stop_all(); note_pause(); }   /* hidden: every animation at its end, no timer */
         break;
     case WM_ERASEBKGND:
         return 1;
@@ -3618,13 +4716,22 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         EndPaint(h, &ps);
         return 0;
     }
-    case WM_PRINTCLIENT: {             /* PrintWindow (preview screenshots) */
+    case WM_PRINTCLIENT: {             /* PrintWindow (preview screenshots, the page crossfade) */
         RECT cr;
         GetClientRect(h, &cr);
-        if (g_no_cache) paint((HDC)wp, cr);
-        else page_blit((HDC)wp, &cr);
+        page_blit((HDC)wp, &cr);
         return 0;
     }
+    case WM_UPDATEUISTATE:             /* focus cues shown or hidden: the outside ring */
+        ring_invalidate(GetFocus());
+        break;
+    case WM_KEYDOWN:
+    case WM_SYSKEYDOWN:                /* no control has the focus */
+        if (nav_key(msg, wp)) return 0;
+        break;
+    case WM_LBUTTONDOWN:
+        note_end();                    /* the first click ends the one-time note's hold */
+        return 0;
     case WM_DRAWITEM:
         draw_item((const DRAWITEMSTRUCT *)lp);
         return TRUE;
@@ -3642,15 +4749,15 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         break;
     case WM_ACTIVATE: {
         /* like a dialog: remember the focused control, restore it (or the
-         * current tab) on activation so the keyboard always has a target. A
-         * control that was disabled or hidden meanwhile (a banner that went
-         * "Güncelleniyor") cannot take the focus: the tab gets it instead.
-         * Only a visible window that is merely re-activated (Alt+Tab, a
-         * click) gets its last focus back: a window that was hidden or
-         * minimized, or is shown by ui_show (tray, second start - which a
-         * forged WM_TRAY can cause), starts on the selected tab, whose
-         * activation is harmless, never on "Çıkış", "Duraklat" or a switch
-         * (traypolicy.h). */
+         * page's safe control) on activation so the keyboard always has a
+         * target. A control that was disabled or hidden meanwhile cannot
+         * take the focus: the safe control gets it instead. Only a visible
+         * window that is merely re-activated (Alt+Tab, a click) gets its
+         * last focus back: a window that was hidden or minimized, or is
+         * shown by ui_show (tray, second start - which a forged WM_TRAY can
+         * cause), starts on page_safe(): home's "Ayrıntılar", a pushed
+         * page's back button, the site field - whose activation is harmless,
+         * never on "Çıkış", "Duraklat" or a switch (traypolicy.h). */
         /* the app mode's WM_SETTINGCHANGE comes from a medium-integrity
          * process and UIPI may drop it: check on activation too (returns at
          * once, no repaint, when nothing changed) */
@@ -3664,7 +4771,7 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             }
         } else if (!g_preview_shot) {
             HWND f = g_last_focus && IsWindowVisible(g_last_focus) && IsWindowEnabled(g_last_focus)
-                         ? g_last_focus : ctl(ID_TAB0 + g_page)->hwnd;
+                         ? g_last_focus : page_safe(g_page);
             SetFocus(f);
         }
         return 0;
@@ -3676,11 +4783,10 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_COMMAND: {
         int id = LOWORD(wp), code = HIWORD(wp);
         if (id == IDCANCEL) {              /* Esc (IsDialogMessage) */
-            /* in the site box: back to the tab; anywhere else: the same as the
-             * close button (to the tray). An open menu or message box takes
-             * Esc itself before it gets here. */
-            if (GetFocus() == g_edit) SetFocus(ctl(ID_TAB0 + g_page)->hwnd);
-            else SendMessageW(h, WM_CLOSE, 0, 0);
+            /* back on a pushed page; nothing on home (V3-SPEC section 7: the
+             * caption's close button takes the window to the tray). An open
+             * menu or message box takes Esc itself before it gets here. */
+            if (g_page != PG_HOME) nav_back();
         } else if (id == IDOK) {           /* Enter (IsDialogMessage) */
             HWND f = GetFocus();
             int fid = f ? GetDlgCtrlID(f) : 0;
@@ -3722,9 +4828,11 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             g_was_min = 1;
             g_last_focus = NULL;
             motion_stop_all();   /* every animation at its end, no timer */
+            note_pause();        /* the one-time note's hold waits for the window */
             cache_free();        /* nothing to show: the static layer costs nothing while minimised */
             return 0;
         }
+        xf_end();                /* the crossfade's pictures have the old size */
         cache_drop();            /* a new size (or back from minimised) */
         if (g_was_min && !g_moving) {
             /* the DPI or the work area may have changed while minimized (refit
@@ -3734,6 +4842,7 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             refit_window(0, 0, 0);
         }
         update_controls();
+        note_hold();             /* restored: the one-time note's hold starts again */
         return 0;
     case WM_TIMER:
         if (wp == TIMER_TRAY) { tray_add(); tray_update(); return 0; }
@@ -3746,6 +4855,22 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         if (wp == TIMER_MOTION) motion_tick();
+        if (wp == TIMER_STILL) {           /* the indeterminate wait has lasted still-trying */
+            KillTimer(h, TIMER_STILL);
+            if (g_wait_since && GetTickCount64() - g_wait_since >= TOK_MOTION_DURATION_STILL_TRYING - 50) {
+                g_still_trying = 1;
+                update_controls();
+            }
+        }
+        if (wp == TIMER_NOTE) {            /* the one-time note was held long enough: it fades */
+            if (!view_visible()) {         /* not on screen (hidden meanwhile): held again when shown */
+                g_note_timer = 1;
+                note_pause();
+            } else {
+                g_note_timer = 1;
+                note_end();
+            }
+        }
         return 0;
     case WM_TRAY: {
         /* WM_TRAY is let through UIPI, so any program could post it: what it
@@ -3769,12 +4894,17 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         }
         return 0;
     }
-    case WM_STATUS:
+    case WM_STATUS: {
+        ui_state_t st;
         CNT(g_cnt_status);
+        snapshot(&st);
+        home_track(&st);     /* visible or not: the first scan, the wait's clock */
         tray_update();
         update_controls();   /* nothing if hidden, minimized or unchanged */
         spinner_update();
+        note_hold();         /* shown again with the view unchanged: the note's hold starts */
         return 0;
+    }
     case WM_UPDATE_DONE:   /* posted by our own controller thread only */
         if (!g_ui_preview) app_update_done((int)wp, (int)lp);
         return 0;
@@ -3793,6 +4923,7 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         g_last_focus = NULL;    /* shown again: starts on the selected tab */
         spinner_update();
         motion_stop_all();
+        note_pause();
         cache_free();           /* the hidden window keeps no page bitmap */
         SetProcessWorkingSetSize(GetCurrentProcess(), (SIZE_T)-1, (SIZE_T)-1);
         return 0;
@@ -3850,6 +4981,14 @@ int ui_init(HINSTANCE inst) {
     /* the preview must not be found by the real app's FindWindowW() */
     wc.lpszClassName = g_ui_preview ? L"TurkishDPI_preview" : L"TurkishDPI_main";
     if (!RegisterClassExW(&wc)) return ui_fail(UI_FAIL_WINDOW);
+    /* the page crossfade's overlay (page_switch); without it pages switch at once */
+    wc.lpfnWndProc = xf_proc;
+    wc.hIcon = NULL;
+    wc.hIconSm = NULL;
+    wc.hCursor = NULL;
+    wc.lpszClassName = L"TurkishDPI_xf";
+    RegisterClassExW(&wc);
+    wc.lpszClassName = g_ui_preview ? L"TurkishDPI_preview" : L"TurkishDPI_main";
 
     g_wnd = CreateWindowExW((g_preview_shot ? WS_EX_TOOLWINDOW : 0) | WS_EX_CONTROLPARENT,
                             wc.lpszClassName,
@@ -3900,7 +5039,7 @@ void ui_show(void) {
     }
     spinner_update();                    /* the ring turns from the first frame on */
     SetForegroundWindow(g_wnd);
-    if (GetForegroundWindow() == g_wnd) SetFocus(ctl(ID_TAB0 + g_page)->hwnd);   /* already active: no WM_ACTIVATE */
+    if (GetForegroundWindow() == g_wnd) SetFocus(page_safe(g_page));   /* already active: no WM_ACTIVATE */
     PostMessageW(g_wnd, WM_STATUS, 0, 0);
 }
 
@@ -3949,7 +5088,7 @@ void ui_restore_after_update(int show) {
  *
  *   TurkishDPI.exe --ui-preview <scenario> [options]
  *     --scale F            pin the scale (0.5 .. 4)
- *     --page status|details|settings
+ *     --page home|details|settings|site  (status = home)
  *     --shot out.bmp       render off-screen, write the client area, exit
  *     --report             open the "Tanı raporu" window with a sample report
  *                          (with --shot: that window's client area is written)
@@ -3968,18 +5107,20 @@ void ui_restore_after_update(int show) {
  *     --sim-dpi-move out.txt  scripted WM_ENTERSIZEMOVE / WM_DPICHANGED /
  *                          WM_EXITSIZEMOVE / WM_DISPLAYCHANGE / minimize /
  *                          show sequence (use with --workarea); rects to out.txt
- *     --sim-focus out.txt  focus restore with a banner disabled while inactive
+ *     --sim-focus out.txt  focus restore with the notice's action gone while inactive
  *     --hc black|white|system  force the high-contrast palette (fixed tables or
  *                          GetSysColor); the user's theme is not touched
  *     --sim-hc prefix      capture normal, then high contrast switched on live,
  *                          then off again: prefix-0/-1/-2.bmp (with --hc colours)
  *     --sim-keys K,K out.txt  key presses through IsDialogMessage (TAB STAB SPACE
- *                          ENTER ESC LEFT RIGHT UP DOWN, P0-P2 page jumps), focus log
+ *                          ENTER ESC LEFT RIGHT UP DOWN BACK CTRLK CTRLCOMMA F5,
+ *                          P0-P3 page jumps), focus log
  *     --sim-pend out.txt   the pending feedback against the mock controller:
  *                          never answered, answered, failed, two clicks, repeat,
  *                          dropped, merged rescan
  *     --sim-motion out.txt the motion clock: switch knob, hidden mid-slide, reduced
- *                          motion, spinner repaints per second, spin-max, minimise
+ *                          motion, spinner repaints per second, spin-max, minimise,
+ *                          every home transition and the page crossfade
  *     --sim-paygate out.txt  the payment switch clicked (mouse, BM_CLICK) with a modal
  *                          confirmation box open: region, hit test, repaint
  *     --sim-menu out.txt   the tray menu opened from the preview, keys typed into
@@ -4031,8 +5172,8 @@ static void pv_targets(int n, const wchar_t *const *names, const int *ok, const 
     g_ui.ntargets = n;
     g_ui.nreq = n;
     for (int i = 0; i < n; i++) {
-        _snwprintf(g_ui.target[i], 63, L"%ls", names[i]);
-        g_ui.target[i][63] = 0;
+        _snwprintf(g_ui.target[i], UI_HOST_CAP - 1, L"%ls", names[i]);
+        g_ui.target[i][UI_HOST_CAP - 1] = 0;
         g_ui.target_ok[i] = ok ? ok[i] : -1;
         g_ui.target_ms[i] = ms ? ms[i] : -1;
         if (ok && ok[i] == 1 && ms && ms[i] > 0) { sum += ms[i]; cnt++; }
@@ -4040,7 +5181,44 @@ static void pv_targets(int n, const wchar_t *const *names, const int *ok, const 
     g_ui.avg_ms = cnt ? sum / cnt : -1;
 }
 
-/* Returns 0 for an unknown scenario. All values are mock data. */
+/* the controller's window text for a driver error (engine_proc.c; app_int.h
+ * is not included here) - the preview shows exactly what the app would */
+const wchar_t *windivert_error_text(long e);
+
+/* g_ui.pause_until for a timed pause that ends at hh:mm local time today:
+ * a fixed clock time, so the shot reads the same on every machine */
+static unsigned long long pv_local_filetime(int hh, int mm) {
+    SYSTEMTIME loc, utc;
+    FILETIME ft;
+    GetLocalTime(&loc);
+    loc.wHour = (WORD)hh;
+    loc.wMinute = (WORD)mm;
+    loc.wSecond = loc.wMilliseconds = 0;
+    if (!TzSpecificLocalTimeToSystemTime(NULL, &loc, &utc) || !SystemTimeToFileTime(&utc, &ft)) return 1;
+    return ((unsigned long long)ft.dwHighDateTime << 32) | ft.dwLowDateTime;
+}
+
+/* the controller's driver-error state for code e (app.c engine_fatal) */
+static void pv_driver(long e) {
+    wchar_t st[64], code[24], det[160];
+    const wchar_t *msg = windivert_error_text(e);
+    g_ui.preset = -1;
+    g_ui.driver_err = e;
+    g_ui.st_packets = 0;
+    g_ui.retry_due = 1;
+    _snwprintf(st, 63, L"Sürücü başlatılamadı (%ld)", e);
+    st[63] = 0;
+    _snwprintf(code, 23, L"hata %ld", e);
+    code[23] = 0;
+    if (wcsstr(msg, code)) _snwprintf(det, 159, L"%ls", msg);
+    else _snwprintf(det, 159, L"%ls (%ls)", msg, code);
+    det[159] = 0;
+    pv_state(ST_ERROR, st, det);
+}
+
+/* Returns 0 for an unknown scenario. All values are mock data; the codes
+ * (phase, first_run, new_method, why, no_method, retry_due, conflict, ...)
+ * are what the controller sets with those states. */
 static int preview_fill(const char *name) {
     static const wchar_t *t3[] = { L"discord.com", L"www.roblox.com", L"www.wattpad.com" };
     static const wchar_t *t8[] = { L"discord.com", L"www.roblox.com", L"www.wattpad.com",
@@ -4063,6 +5241,11 @@ static int preview_fill(const char *name) {
     g_ui.scan_total = 10;
     wcscpy(g_ui.network, L"Ev Wi-Fi");
     g_auto = 1; g_preset = 4; g_paused = 0; g_payment_shown = 1;
+    /* what only the window knows (home_input) */
+    g_fr_scan_seen = g_fr_dismissed = g_updated_dismissed = g_still_trying = 0;
+    g_wait_since = 0;
+    g_pv_conflict_box = 0;
+    g_auto_update = 1;
     pv_targets(3, t3, ok3, ms3);
     g_ui.st_packets = 18432; g_ui.st_https = 812; g_ui.st_http = 37;
     g_ui.st_dns = 655; g_ui.st_excluded = 6;
@@ -4070,6 +5253,57 @@ static int preview_fill(const char *name) {
 
     if (!strcmp(name, "active")) {
         /* defaults above */
+    } else if (!strcmp(name, "active-new-method") || !strcmp(name, "active-learned")) {
+        /* a rescan (watchdog) ended on another preset / the network's record
+         * chose it; the reason texts are app.c's, the window reads the codes */
+        if (!strcmp(name, "active-new-method")) {
+            g_ui.why = WHY_WATCHDOG;
+            g_ui.new_method = 1;
+            wcscpy(g_ui.reason, L"bekçi sorun bulunca seçildi");
+        } else {
+            g_ui.why = WHY_KNOWN_NET;
+            wcscpy(g_ui.reason, L"bilinen ağda hızlı seçildi");
+        }
+    } else if (!strcmp(name, "first-run-done") || !strcmp(name, "first-run-offered")) {
+        /* the first scan of this session ended, the logon task is off and the
+         * offer was never answered (ini AutostartOffered=0); -offered: it was
+         * answered on an earlier day, so it is not made again */
+        g_ui.learned = 1;
+        g_ui.autostart = 0;
+        g_ui.autostart_offered = !strcmp(name, "first-run-offered");
+        g_fr_scan_seen = 1;
+    } else if (!strcmp(name, "starting") || !strcmp(name, "scanning-indeterminate") ||
+               !strcmp(name, "scanning-long") || !strcmp(name, "restarting") ||
+               !strcmp(name, "site-search")) {
+        /* busy without a known step; -long: after motion.duration.still-trying;
+         * restarting / site-search: a busy phase after a scan, with the
+         * scan's step numbers (3 / 10) left over - they must not show */
+        pv_targets(3, t3, unk, NULL);
+        g_ui.preset = -1;
+        g_ui.st_packets = 0;
+        g_ui.scan_total = 0;
+        if (!strcmp(name, "starting")) {
+            pv_state(ST_STARTING, L"Başlatılıyor…", L"");
+            g_ui.phase = PH_START;
+        } else if (!strcmp(name, "restarting")) {
+            pv_state(ST_SCANNING, L"Yeniden başlatılıyor…", L"");
+            g_ui.phase = PH_RESTART;
+            g_ui.scan_pos = 3;
+            g_ui.scan_total = 10;
+            g_ui.preset = 4;
+        } else if (!strcmp(name, "site-search")) {
+            pv_state(ST_SCANNING, L"Site için çözüm aranıyor…", L"");
+            g_ui.phase = PH_SITE;
+            g_ui.scan_pos = 3;
+            g_ui.scan_total = 10;
+        } else {
+            pv_state(ST_SCANNING, L"Hazırlanıyor…", L"");
+            g_ui.phase = PH_CHECK;
+        }
+        if (!strcmp(name, "scanning-long")) {
+            g_wait_since = GetTickCount64() - TOK_MOTION_DURATION_STILL_TRYING - 5000;
+            g_still_trying = 1;
+        }
     } else if (!strcmp(name, "active-long")) {
         wcscpy(g_ui.network, L"Çok Uzun Bir Kablosuz Ağ Adı (5 GHz) – Misafir");
         pv_targets(8, t8, ok8, ms8);
@@ -4086,12 +5320,19 @@ static int preview_fill(const char *name) {
         pv_targets(3, t3, okp, msp);
         pv_state(ST_PARTIAL, L"Kısmen aktif", L"Türkiye Standart (-5, TTL 5, DNS)");
         g_ui.preset = 0; g_preset = 0;
-    } else if (!strcmp(name, "scanning") || !strcmp(name, "first-run")) {
+    } else if (!strcmp(name, "scanning") || !strcmp(name, "first-run") || !strcmp(name, "first-run-later")) {
+        /* first-run-later: the first scan after its first trial was recorded
+         * (learned 1): still "İlk kurulum" - the latch holds to the scan's end */
         pv_targets(3, t3, unk, NULL);
         g_ui.preset = -1;
         g_ui.scan_pos = 3;
         g_ui.st_packets = 0;
-        if (name[0] == 'f') { g_ui.learned = 0; g_ui.dns_ms = 0; }
+        g_ui.phase = PH_SCAN;
+        if (strcmp(name, "scanning")) {
+            g_ui.learned = !strcmp(name, "first-run-later");
+            g_ui.dns_ms = 0;
+            g_ui.first_run = 1;
+        }
         pv_state(ST_SCANNING, L"Yöntem 3/10 deneniyor…", L"Auto-TTL (-5, DNS)");
     } else if (!strcmp(name, "standby")) {
         g_ui.preset = -1;
@@ -4102,13 +5343,20 @@ static int preview_fill(const char *name) {
         g_ui.preset = -1; g_paused = 1;
         g_ui.st_packets = 0;
         pv_state(ST_PAUSED, L"Duraklatıldı", L"Açmak için düğmeye basın");
+    } else if (!strcmp(name, "paused-1h")) {
+        /* a timed pause (CMD_PAUSE_FOR, 1 hour) that ends at 14:30 local */
+        pv_targets(3, t3, unk, NULL);
+        g_ui.preset = -1; g_paused = 1;
+        g_ui.st_packets = 0;
+        g_ui.pause_until = pv_local_filetime(14, 30);
+        pv_state(ST_PAUSED, L"Duraklatıldı", L"Açmak için düğmeye basın");
     } else if (!strcmp(name, "offline")) {
         pv_targets(3, t3, unk, NULL);
         g_ui.preset = -1;
         g_ui.network[0] = 0;
         g_ui.st_packets = 0;
         pv_state(ST_OFFLINE, L"İnternet bağlantısı yok", L"Bağlantı gelince otomatik başlayacak");
-    } else if (!strcmp(name, "captive") || !strcmp(name, "clock")) {
+    } else if (!strcmp(name, "captive") || !strcmp(name, "clock") || !strcmp(name, "clock-wrong")) {
         /* offline with the network-kind note (netgate.h) */
         pv_targets(3, t3, unk, NULL);
         g_ui.preset = -1;
@@ -4122,7 +5370,7 @@ static int preview_fill(const char *name) {
             pv_state(ST_OFFLINE, L"Bilgisayarın saati yanlış olabilir",
                      L"Saati düzeltin; bağlantı gelince otomatik başlayacak");
         }
-    } else if (!strcmp(name, "managed")) {
+    } else if (!strcmp(name, "managed") || !strcmp(name, "managed-network")) {
         /* a school / company network that inspects connections (netgate.h) */
         pv_targets(3, t3, unk, NULL);
         g_ui.preset = -1;
@@ -4132,29 +5380,49 @@ static int preview_fill(const char *name) {
                  L"Okul ya da kurum ağı bağlantıları denetliyor olabilir. TurkishDPI bu ağda kapalı kalır.");
     } else if (!strcmp(name, "error-driver")) {
         pv_targets(3, t3, unk, NULL);
-        g_ui.preset = -1; g_ui.driver_err = 2;
-        g_ui.st_packets = 0;
-        pv_state(ST_ERROR, L"Sürücü başlatılamadı (2)",
-                 L"WinDivert64.sys bulunamadı. Zip'teki tüm dosyaları TurkishDPI.exe ile aynı "
-                 L"klasöre çıkarın; dosya oradaysa antivirüs karantinasına bakın.");
-    } else if (!strcmp(name, "error-av")) {
+        pv_driver(2);
+    } else if (!strncmp(name, "error-driver-", 13) && name[13] >= '0' && name[13] <= '9') {
+        /* any code: 2 126 193 1006 (files: the download question), 1275 1920
+         * (antivirus), every other (5, 577, 1753, unknown): the controller's text */
         pv_targets(3, t3, unk, NULL);
-        g_ui.preset = -1; g_ui.driver_err = 1275;
-        g_ui.st_packets = 0;
-        pv_state(ST_ERROR, L"Sürücü başlatılamadı (1275)",
-                 L"Sürücü bir güvenlik yazılımı tarafından engellendi (ör. Kaspersky).");
+        pv_driver(atol(name + 13));
+    } else if (!strcmp(name, "error-av") || !strcmp(name, "error-antivirus")) {
+        pv_targets(3, t3, unk, NULL);
+        pv_driver(1275);
     } else if (!strcmp(name, "error-engine")) {
+        /* refused three times ("Başlatılamadı"): no retry by itself */
+        pv_targets(3, t3, unk, NULL);
+        g_ui.preset = -1; g_ui.app_err = 1;
+        g_ui.st_packets = 0;
+        pv_state(ST_ERROR, L"Başlatılamadı", L"Motor üç kez başlatılamadı; Yeniden dene'ye basın.");
+    } else if (!strcmp(name, "error-engine-loop")) {
+        /* the engine keeps exiting: the controller does not retry by itself */
+        pv_targets(3, t3, unk, NULL);
+        g_ui.preset = -1;
+        g_ui.st_packets = 0;
+        pv_state(ST_ERROR, L"Motor sürekli kapanıyor", L"Motor art arda kapandı; Yeniden dene'ye basın.");
+    } else if (!strcmp(name, "error-retrying")) {
+        /* an error the controller retries by itself (watchdog): pause offered */
+        pv_targets(3, t3, unk, NULL);
+        g_ui.preset = -1; g_ui.app_err = 1;
+        g_ui.retry_due = 1;
+        g_ui.st_packets = 0;
+        pv_state(ST_ERROR, L"Motor başlatılamadı", L"Motor başlatılamadı; biraz sonra yeniden denenecek.");
+    } else if (!strcmp(name, "error-engine-fatal")) {
         /* an app-defined start error (ENGINE_ERR_IMAGE): no retry offered */
         pv_targets(3, t3, unk, NULL);
         g_ui.preset = -1; g_ui.app_err = 2;
+        g_ui.retry_due = 1;             /* app.c sets every error but the two named ones so (watchdog) */
         g_ui.st_packets = 0;
         pv_state(ST_ERROR, L"Motor başlatılamadı",
                  L"Motor başlatılmadı: başlatılan dosya çalışan TurkishDPI.exe değildi (güvenlik "
                  L"denetimi). TurkishDPI'ı kapatıp yeniden açın.");
-    } else if (!strcmp(name, "error-noprofile")) {
+    } else if (!strcmp(name, "error-noprofile") || !strcmp(name, "error-no-method")) {
         pv_targets(3, t3, none, NULL);
         g_ui.preset = -1;
         g_ui.st_packets = 0;
+        g_ui.no_method = 1;
+        g_ui.retry_due = 1;
         pv_state(ST_ERROR, L"Çalışan yöntem bulunamadı", L"Engel bu ağda aşılamadı; biraz sonra Yeniden dene'ye basın.");
     } else if (!strcmp(name, "banner-update")) {
         wcscpy(g_ui.update_tag, L"v2.0.2");
@@ -4166,9 +5434,15 @@ static int preview_fill(const char *name) {
         g_ui.update_state = UPD_UI_FAILED;
         wcscpy(g_ui.update_why, L"Güncelleme indirilemedi");
     } else if (!strcmp(name, "banner-update-rolledback")) {
-        wcscpy(g_ui.update_tag, L"v2.1.1");
+        /* the longest tag the notice must fit beside "Yeniden dene" */
+        wcscpy(g_ui.update_tag, L"v12.10.11");
         g_ui.update_state = UPD_UI_FAILED;
-        wcscpy(g_ui.update_why, L"v2.1.1 açılmadı; eski sürüme dönüldü");
+        wcscpy(g_ui.update_why, L"v12.10.11 kurulamadı");
+    } else if (!strcmp(name, "banner-update-package")) {
+        /* update.c ui_blocked for a package that lacked a file, same tag */
+        wcscpy(g_ui.update_tag, L"v12.10.11");
+        g_ui.update_state = UPD_UI_FAILED;
+        wcscpy(g_ui.update_why, L"v12.10.11 dosyası eksik");
     } else if (!strcmp(name, "banner-update-staged")) {
         wcscpy(g_ui.update_tag, L"v2.1.1");
         g_ui.update_state = UPD_UI_STAGED;
@@ -4196,9 +5470,32 @@ static int preview_fill(const char *name) {
         pv_state(ST_ACTIVE, L"Koruma aktif", L"Superonline (-9)");
     } else if (!strcmp(name, "payment-off")) {
         g_payment_shown = 0;
-    } else if (!strcmp(name, "conflict")) {
-        /* quiet start held by a conflicting service: the texts app.c sets
-         * (CONFLICT_STATUS / CONFLICT_DETAIL) while its question is open */
+    } else if (!strcmp(name, "notices-several") || !strcmp(name, "notices-all")) {
+        /* several notices at once: home shows the first by priority (decision
+         * 16.18: the update first, payment-off last) and "n bildirim daha",
+         * Ayrıntılar lists them all. The update is a ready one ("Şimdi kur",
+         * automatic updates on: Ayarlar says the same), the check time fixed.
+         * notices-all: every notice there can be (six rows) */
+        g_payment_shown = 0;
+        g_ui.proxy_broken = 1;
+        wcscpy(g_ui.rival, L"GoodbyeDPI");
+        wcscpy(g_ui.update_tag, L"v3.0.1");
+        g_ui.update_state = UPD_UI_STAGED;
+        g_ui.update_checked = 1796220000;   /* 2026-12-02 (fixed: reproducible shots) */
+        if (!strcmp(name, "notices-all")) {
+            wcscpy(g_ui.updated_from, L"2.1.0");
+            g_ui.learned = 1;
+            g_ui.autostart = 0;
+            g_fr_scan_seen = 1;
+        }
+    } else if (!strcmp(name, "conflict") || !strcmp(name, "conflict-named") || !strcmp(name, "conflict-nobox")) {
+        /* quiet start held by a conflicting service while its question box is
+         * open (conflict-nobox: the box is not there - no button); the texts
+         * app.c sets (CONFLICT_STATUS / CONFLICT_DETAIL) are not read */
+        g_ui.conflict = 1;
+        g_ui.phase = PH_START;
+        g_pv_conflict_box = strcmp(name, "conflict-nobox") != 0;
+        if (!strcmp(name, "conflict-named")) wcscpy(g_ui.conflict_name, L"zapret");
         pv_targets(3, t3, unk, NULL);
         g_ui.preset = -1;
         g_ui.st_packets = 0;
@@ -4313,6 +5610,7 @@ static void pv_tick(void) {
         if (c.cmd == CMD_AUTOSTART) g_ui.autostart = c.arg != 0;
         else if (c.cmd == CMD_UPDATE || c.cmd == CMD_UPDATE_CHECK) g_ui.update_state = UPD_UI_BUSY;
         else if (c.cmd == CMD_AUTOUPDATE) g_auto_update = c.arg != 0;
+        else if (c.cmd == CMD_AUTOSTART_OFFERED) g_ui.autostart_offered = 1;
     } else if (c.cmd == CMD_UPDATE || c.cmd == CMD_UPDATE_CHECK) {
         g_ui.update_state = UPD_UI_FAILED;
         wcscpy(g_ui.update_why, L"Güncelleme indirilemedi");
@@ -4452,10 +5750,10 @@ static const char *u8(const wchar_t *w, char *buf, int n) {
     return buf;
 }
 
-/* --sim-focus: the focus was on the update banner when the window went
- * inactive; the click that took its action away came meanwhile (the banner
- * button is hidden now, the notice is painted); the window is activated
- * again. */
+/* --sim-focus: the focus was on the update notice's action when the window
+ * went inactive; the click that took the action away came meanwhile (the
+ * button is hidden now, the notice says "Güncelleniyor"); the window is
+ * activated again. */
 static int preview_sim_focus(const char *out) {
     FILE *f = fopen(out, "wb");
     wchar_t t[200];
@@ -4464,18 +5762,18 @@ static int preview_sim_focus(const char *out) {
     if (!f) return 4;
     ui_show();
     pump();
-    SetFocus(ctl(ID_BANNER)->hwnd);
+    SetFocus(ctl(ID_N_ACT)->hwnd);
     fh = GetFocus();
     GetWindowTextW(fh, t, 200);
     fprintf(f, "focus before: '%s' enabled=%d\n", u8(t, a, 600), IsWindowEnabled(fh) != 0);
     SendMessageW(g_wnd, WM_ACTIVATE, WA_INACTIVE, 0);
     SetFocus(NULL);
-    do_click(ID_BANNER);
+    do_click(ID_N_ACT);
     pump();
     SetFocus(NULL);                       /* inactive window: nothing has the focus */
-    fprintf(f, "banner now enabled=%d visible=%d, focus=%p\n", IsWindowEnabled(ctl(ID_BANNER)->hwnd) != 0,
-            IsWindowVisible(ctl(ID_BANNER)->hwnd) != 0, (void *)GetFocus());
-    GetWindowTextW(g_a11y[A_BANNER], t, 200);
+    fprintf(f, "notice action now enabled=%d visible=%d, focus=%p\n", IsWindowEnabled(ctl(ID_N_ACT)->hwnd) != 0,
+            IsWindowVisible(ctl(ID_N_ACT)->hwnd) != 0, (void *)GetFocus());
+    GetWindowTextW(g_a11y[A_NOTICE], t, 200);
     fprintf(f, "notice text for screen readers: '%s'\n", u8(t, a, 600));
     SendMessageW(g_wnd, WM_ACTIVATE, WA_ACTIVE, 0);
     fh = GetFocus();
@@ -4492,13 +5790,13 @@ static int preview_sim_focus(const char *out) {
     }
     /* the focus rule (traypolicy.h): re-activation keeps the last focus, a
      * window shown by ui_show (tray, second start) or after being hidden
-     * starts on the selected tab */
+     * starts on the page's safe control (page_safe) */
     {
         static const struct { const char *how; int hide; } cases[] = {
             { "re-activated (Alt+Tab)", 0 }, { "hidden, then ui_show", 1 }, { "visible, ui_show (tray)", 2 },
         };
         for (int i = 0; i < 3; i++) {
-            SetFocus(ctl(ID_POWER)->hwnd);   /* "Duraklat" */
+            SetFocus(ctl(ID_PAUSE)->hwnd);   /* "Duraklat" */
             SendMessageW(g_wnd, WM_ACTIVATE, WA_INACTIVE, 0);
             if (cases[i].hide == 1) ShowWindow(g_wnd, SW_HIDE);
             SetFocus(NULL);
@@ -4551,22 +5849,23 @@ static void sim_focus_line(FILE *f, const char *key) {
 /* --sim-keys K1,K2,... out.txt: presses keys in the window the way the user
  * would (WM_KEYDOWN / WM_KEYUP to the focused control, through
  * IsDialogMessage; Shift via the thread's keyboard state) and logs where the
- * focus is after each. Keys: TAB STAB SPACE ENTER ESC LEFT RIGHT UP DOWN, or
- * a page jump P0/P1/P2 (no key: show_page, for walking each page). */
+ * focus is after each. Keys: TAB STAB SPACE ENTER ESC LEFT RIGHT UP DOWN,
+ * BACK (Alt+Left), CTRLK, CTRLCOMMA (Ctrl+,), F5, or a page jump P0..P3
+ * (home, Ayrıntılar, Ayarlar, Site kontrolü; no key: show_page). */
 static int preview_sim_keys(const char *keys, const char *out) {
     FILE *f = fopen(out, "wb");
     char list[1000], *k, *next;
     if (!f) return 4;
     ui_show();
     pump_dlg();
-    SetFocus(ctl(ID_TAB0 + g_page)->hwnd);
+    SetFocus(page_first(g_page));
     pump_dlg();
     sim_focus_line(f, "start");
     _snprintf(list, 999, "%s", keys);
     list[999] = 0;
     for (k = list; k && *k; k = next) {
         UINT vk = 0;
-        int shift = 0, rep = 0;
+        int shift = 0, rep = 0, ctrl = 0, alt = 0;
         BYTE ks[256];
         HWND to;
         wchar_t before[160];
@@ -4584,9 +5883,9 @@ static int preview_sim_keys(const char *keys, const char *out) {
             fprintf(f, "%-6s parent paints %lu, control draws %lu\n", k, g_cnt_paint - p0, g_cnt_item - i0);
             continue;
         }
-        if (k[0] == 'P' && k[1] >= '0' && k[1] <= '2') {
+        if (k[0] == 'P' && k[1] >= '0' && k[1] <= '3' && !k[2]) {
             show_page(k[1] - '0');
-            SetFocus(ctl(ID_TAB0 + g_page)->hwnd);
+            SetFocus(page_first(g_page));
             pump_dlg();
             sim_focus_line(f, k);
             continue;
@@ -4602,9 +5901,15 @@ static int preview_sim_keys(const char *keys, const char *out) {
         else if (!strcmp(k, "DOWN")) vk = VK_DOWN;
         else if (!strcmp(k, "RENTER")) { vk = VK_RETURN; rep = 1; }   /* auto-repeat only: the key went */
         else if (!strcmp(k, "RSPACE")) { vk = VK_SPACE; rep = 1; }    /* down in another program */
+        else if (!strcmp(k, "BACK")) { vk = VK_LEFT; alt = 1; }
+        else if (!strcmp(k, "CTRLK")) { vk = 'K'; ctrl = 1; }
+        else if (!strcmp(k, "CTRLCOMMA")) { vk = VK_OEM_COMMA; ctrl = 1; }
+        else if (!strcmp(k, "F5")) vk = VK_F5;
         else { fclose(f); return 2; }
         GetKeyboardState(ks);
         ks[VK_SHIFT] = shift ? 0x80 : 0;
+        ks[VK_CONTROL] = ctrl ? 0x80 : 0;
+        ks[VK_MENU] = alt ? 0x80 : 0;
         SetKeyboardState(ks);
         to = GetFocus() ? GetFocus() : g_wnd;
         EnterCriticalSection(&g_lock);
@@ -4617,15 +5922,17 @@ static int preview_sim_keys(const char *keys, const char *out) {
                 PostMessageW(to, WM_KEYDOWN, vk, 0x40000001);
                 PostMessageW(to, WM_CHAR, vk == VK_SPACE ? L' ' : L'\r', 0x40000001);
             }
+        } else if (alt) {
+            PostMessageW(to, WM_SYSKEYDOWN, vk, 0x20000001);   /* bit 29: Alt is down */
         } else {
             PostMessageW(to, WM_KEYDOWN, vk, 1);
             if (vk == VK_SPACE) PostMessageW(to, WM_CHAR, L' ', 1);
             if (vk == VK_RETURN) PostMessageW(to, WM_CHAR, L'\r', 1);
             if (vk == VK_ESCAPE) PostMessageW(to, WM_CHAR, 27, 1);
         }
-        PostMessageW(to, WM_KEYUP, vk, 0xC0000001);
+        PostMessageW(to, alt ? WM_SYSKEYUP : WM_KEYUP, vk, alt ? 0xE0000001 : 0xC0000001);
         pump_dlg();
-        ks[VK_SHIFT] = 0;
+        ks[VK_SHIFT] = ks[VK_CONTROL] = ks[VK_MENU] = 0;
         SetKeyboardState(ks);
         if (!IsWindow(g_wnd) || !IsWindowVisible(g_wnd)) { fprintf(f, "%-6s window closed\n", k); break; }
         sim_focus_line(f, k);
@@ -4861,12 +6168,61 @@ static int preview_sim_paygate(const char *out) {
  * payment switch's knob after a click (sampled while it slides), a click
  * then the window hidden mid-slide, a click with reduced motion, the busy
  * spinner's repaints in one second, the spinner after spin-max, a minimise
- * while it spins. Logs the knob value, whether it runs, the timer, repaints. */
+ * while it spins; then every home transition of V3-SPEC section 8 (which
+ * animations start, the glyph's ring colour at the start and at the end
+ * against the target, how long until nothing moves, the timer afterwards)
+ * and the page crossfade. Logs the knob value, whether it runs, the timer,
+ * repaints. */
 static void sm_line(FILE *f, const char *what, motion_ms_t t0) {
     motion_ms_t now = now_ms();
     int i = knob_index(ID_T_PAY);
     fprintf(f, "%-34s t=%4d ms knob=%.4f running=%d timer=%d visible=%d\n", what, (int)(now - t0),
             motion_value(&g_knob[i], now), g_knob[i].running, g_motion_timer, view_visible());
+}
+
+static int sm_any(void) {
+    return g_ga.kind != GA_NONE || g_ta.on || g_na.phase != NA_NONE || g_xf.on;
+}
+
+static void sm_set(const char *scn, int scan_pos) {
+    EnterCriticalSection(&g_lock);
+    preview_fill(scn);
+    if (scan_pos) g_ui.scan_pos = scan_pos;
+    LeaveCriticalSection(&g_lock);
+}
+
+/* waits until nothing moves (at most 3 s); the time it took, -1 never */
+static int sm_settle(motion_ms_t t0) {
+    while (now_ms() - t0 < 3000) {
+        if (!sm_any()) return (int)(now_ms() - t0);
+        sim_wait(4);
+    }
+    return -1;
+}
+
+/* home goes from scenario `from` to `to` (scan step to_pos if not 0) */
+static void sm_trans(FILE *f, const char *label, const char *from, const char *to, int to_pos, int want_ms) {
+    glyph_look_t l0, l1;
+    motion_ms_t t0;
+    int ms, ga, ta, na;
+    sm_set(from, 0);
+    update_controls();
+    motion_stop_all();
+    spinner_update();
+    sim_wait(30);
+    sm_set(to, to_pos);
+    t0 = now_ms();
+    update_controls();
+    ga = g_ga.kind;
+    ta = g_ta.on;
+    na = g_na.phase;
+    glyph_look(t0, &l0);
+    ms = sm_settle(t0);
+    sim_wait(40);
+    glyph_look(now_ms(), &l1);
+    fprintf(f, "%-30s glyph=%d text=%d notice=%d | ring start %06lx end %06lx want %06lx | settled after %d ms "
+               "(expected %d) | timer=%d spinner=%d\n", label, ga, ta, na, (unsigned long)l0.ring,
+            (unsigned long)l1.ring, (unsigned long)tone_color(g_gl_tone), ms, want_ms, g_motion_timer, g_spin_on);
 }
 
 static int preview_sim_motion(const char *out) {
@@ -4911,26 +6267,24 @@ static int preview_sim_motion(const char *out) {
     sm_line(f, "3 reduced motion: click", t0);
     g_force_reduced = keep_force;
     reduced_refresh();
-    /* the busy spinner */
-    EnterCriticalSection(&g_lock);
-    preview_fill("scanning");
-    LeaveCriticalSection(&g_lock);
-    show_page(PG_STATUS);
+    /* the busy spinner (home's indeterminate arc: the window repaints the glyph) */
+    sm_set("scanning-indeterminate", 0);
+    show_page(PG_HOME);
     ui_refresh();
     sim_wait(100);
-    d0 = g_cnt_item;
+    d0 = g_cnt_paint;
     t0 = now_ms();
     sim_wait(1000);
-    fprintf(f, "4 spinner: %lu control repaints in %d ms (cap %d fps), timer=%d on=%d\n", g_cnt_item - d0,
+    fprintf(f, "4 spinner: %lu window repaints in %d ms (cap %d fps), timer=%d on=%d\n", g_cnt_paint - d0,
             (int)(now_ms() - t0), TOK_MOTION_FPS_SPIN_CAP, g_motion_timer, g_spin_on);
     g_spin_start -= TOK_MOTION_DURATION_SPIN_MAX;   /* as if it had run for spin-max */
     sim_wait(100);
-    d0 = g_cnt_item;
+    d0 = g_cnt_paint;
     sim_wait(500);
     fprintf(f, "5 after spin-max: still=%d timer=%d, %lu repaints in 500 ms\n", g_spin_still, g_motion_timer,
-            g_cnt_item - d0);
-    show_page(PG_DETAILS);                        /* the ring disappears and comes back: it spins again */
-    show_page(PG_STATUS);
+            g_cnt_paint - d0);
+    show_page(PG_DETAILS);                        /* the arc disappears and comes back: it spins again */
+    show_page(PG_HOME);
     sim_wait(100);
     fprintf(f, "6 page away and back: on=%d moving=%d timer=%d\n", g_spin_on, spin_moving(now_ms()), g_motion_timer);
     ShowWindow(g_wnd, SW_MINIMIZE);
@@ -4944,14 +6298,124 @@ static int preview_sim_motion(const char *out) {
     ui_show();                                    /* its WM_STATUS is still in the queue */
     fprintf(f, "8c ui_show, before WM_STATUS: on=%d moving=%d timer=%d\n", g_spin_on,
             spin_moving(now_ms()), g_motion_timer);
-    d0 = g_cnt_item;
+    d0 = g_cnt_paint;
     sim_wait(500);
     fprintf(f, "8d 500 ms later: on=%d timer=%d, %lu repaints\n", g_spin_on, g_motion_timer,
-            g_cnt_item - d0);
+            g_cnt_paint - d0);
     g_force_reduced = 1;
     reduced_refresh();
     sim_wait(100);
     fprintf(f, "9 reduced motion while spinning: moving=%d timer=%d\n", spin_moving(now_ms()), g_motion_timer);
+
+    /* home's transitions (V3-SPEC section 8), with motion on */
+    g_force_reduced = 2;
+    reduced_refresh();
+    sm_trans(f, "10 scanning -> active", "scanning", "active", 0,
+             TOK_MOTION_DURATION_RING_COMPLETE + TOK_MOTION_DURATION_STATUS + TOK_MOTION_DURATION_CHECK_IN);
+    sm_trans(f, "11 scanning -> no method", "scanning", "error-no-method", 0, TOK_MOTION_DURATION_STATUS_SETTLE);
+    sm_trans(f, "12 active -> partial", "active", "partial", 0, TOK_MOTION_DURATION_STATUS);
+    sm_trans(f, "13 scanning 3/10 -> 4/10", "scanning", "scanning", 4, TOK_MOTION_DURATION_PROGRESS);
+    sm_trans(f, "14 active -> new method", "active", "active-new-method", 0,
+             TOK_MOTION_DURATION_TEXT_OUT + TOK_MOTION_DURATION_TEXT_IN);
+    sm_trans(f, "15 notice in", "active", "payment-off", 0, TOK_MOTION_DURATION_NOTICE_IN);
+    sm_trans(f, "16 notice out", "payment-off", "active", 0, TOK_MOTION_DURATION_NOTICE_OUT);
+    sm_trans(f, "17 notice swap", "banner-proxy", "banner-update", 0,
+             TOK_MOTION_DURATION_NOTICE_SWAP_OUT + TOK_MOTION_DURATION_NOTICE_SWAP_IN);
+    sm_trans(f, "18 paused -> active", "paused", "active", 0, TOK_MOTION_DURATION_STATUS);
+    /* the one-time note: held (timer), then at its end it fades */
+    sm_set("updated", 0);
+    update_controls();
+    sm_settle(now_ms());
+    fprintf(f, "19 updated note shown: hold timer=%d (hold %d ms)\n", g_note_timer, TOK_MOTION_DURATION_NOTE_HOLD);
+    t0 = now_ms();
+    SendMessageW(g_wnd, WM_TIMER, TIMER_NOTE, 0);   /* as if note-hold had passed */
+    fprintf(f, "19 note-hold over: notice=%d out=%d ms, settled after %d ms (expected %d), dismissed=%d timer=%d\n",
+            g_na.phase, g_na.out_ms, sm_settle(t0), TOK_MOTION_DURATION_NOTE_FADE, g_updated_dismissed,
+            g_motion_timer);
+    /* the hold does not run while nobody can see the note: hidden, it stops
+     * (the note stays); shown again, it starts again */
+    sm_set("updated", 0);
+    update_controls();
+    sm_settle(now_ms());
+    {
+        int before = g_note_timer, hid, dis_hid, shown;
+        ShowWindow(g_wnd, SW_HIDE);
+        hid = g_note_timer;
+        SendMessageW(g_wnd, WM_TIMER, TIMER_NOTE, 0);   /* a hold timer that fired while hidden */
+        dis_hid = g_updated_dismissed;
+        ShowWindow(g_wnd, SW_SHOW);
+        SendMessageW(g_wnd, WM_STATUS, 0, 0);
+        shown = g_note_timer;
+        fprintf(f, "19b note hold while hidden: timer %d -> hidden %d (dismissed %d) -> shown %d, dismissed=%d\n",
+                before, hid, dis_hid, shown, g_updated_dismissed);
+        ShowWindow(g_wnd, SW_MINIMIZE);
+        hid = g_note_timer;
+        ShowWindow(g_wnd, SW_RESTORE);
+        fprintf(f, "19c note hold while minimised: timer=%d, restored timer=%d dismissed=%d\n", hid, g_note_timer,
+                g_updated_dismissed);
+    }
+    /* "Hâlâ deneniyor…" after still-trying */
+    sm_set("scanning-indeterminate", 0);
+    update_controls();
+    motion_stop_all();
+    spinner_update();
+    g_wait_since = GetTickCount64() - TOK_MOTION_DURATION_STILL_TRYING - 1000;
+    t0 = now_ms();
+    SendMessageW(g_wnd, WM_TIMER, TIMER_STILL, 0);
+    {
+        int ta = g_ta.on, ms = sm_settle(t0);
+        char a[200];
+        fprintf(f, "20 still-trying: text=%d settled after %d ms (expected %d), headline '%s', spinner=%d\n", ta, ms,
+                TOK_MOTION_DURATION_TEXT_OUT + TOK_MOTION_DURATION_TEXT_IN, u8(g_hout.head, a, 200), g_spin_on);
+    }
+    /* the page crossfade there and back */
+    sm_set("active", 0);
+    update_controls();
+    motion_stop_all();
+    t0 = now_ms();
+    nav_push(PG_DETAILS);
+    {
+        int on = g_xf.on, ms = sm_settle(t0);
+        fprintf(f, "21 home -> Ayrıntılar: crossfade=%d settled after %d ms (expected %d) page=%d overlay=%d timer=%d\n",
+                on, ms, TOK_MOTION_DURATION_PAGE, g_page, g_xf.ov != NULL, g_motion_timer);
+    }
+    t0 = now_ms();
+    nav_back();
+    {
+        int on = g_xf.on, ms = sm_settle(t0);
+        HWND fo = GetFocus();
+        fprintf(f, "22 back: crossfade=%d settled after %d ms page=%d focus id=%d (opener %d) timer=%d\n", on, ms,
+                g_page, fo ? GetDlgCtrlID(fo) : 0, ID_DETAILS, g_motion_timer);
+    }
+    /* a size or scale change during the crossfade ends it at once (its
+     * pictures have the old size / scale); a theme change does the same
+     * (theme_changed -> xf_end, not simulated: the palette comes from the system) */
+    nav_push(PG_DETAILS);
+    {
+        int on = g_xf.on;
+        RECT cr;
+        GetClientRect(g_wnd, &cr);
+        SendMessageW(g_wnd, WM_SIZE, SIZE_RESTORED, MAKELPARAM(cr.right, cr.bottom));
+        fprintf(f, "22b size change mid-crossfade: crossfade %d -> %d overlay=%d page=%d\n", on, g_xf.on,
+                g_xf.ov != NULL, g_page);
+    }
+    nav_back();
+    {
+        int on = g_xf.on;
+        apply_scale(g_scale);
+        fprintf(f, "22c scale change mid-crossfade: crossfade %d -> %d overlay=%d page=%d\n", on, g_xf.on,
+                g_xf.ov != NULL, g_page);
+    }
+    /* reduced motion: every change at once */
+    g_force_reduced = 1;
+    reduced_refresh();
+    sm_trans(f, "23 reduced: scanning -> active", "scanning", "active", 0, 0);
+    t0 = now_ms();
+    nav_push(PG_SETTINGS);
+    fprintf(f, "24 reduced: page change crossfade=%d page=%d\n", g_xf.on, g_page);
+    nav_back();
+    g_force_reduced = keep_force;
+    reduced_refresh();
     return fclose(f) == 0 ? 0 : 4;
 }
 
@@ -5079,7 +6543,7 @@ static const char *ctl_name(int id) {
  * every control reaching outside the client area. Logical px (device px /
  * scale). Returns the number of findings. */
 static int lr_report(FILE *f, const char *scenario, const char *theme) {
-    static const char *pages[] = { "status", "details", "settings" };
+    static const char *pages[] = { "home", "details", "settings", "site" };
     HWND w[NCTL + 1];
     int id[NCTL + 1], n = 0, found = 0;
     RECT cr;
@@ -5119,6 +6583,15 @@ static int lr_report(FILE *f, const char *scenario, const char *theme) {
     return found;
 }
 
+/* --page / --from's page names; "status" is home's 2.x name; -1 unknown */
+static int page_by_name(const char *p) {
+    if (!strcmp(p, "home") || !strcmp(p, "status")) return PG_HOME;
+    if (!strcmp(p, "details")) return PG_DETAILS;
+    if (!strcmp(p, "settings")) return PG_SETTINGS;
+    if (!strcmp(p, "site")) return PG_SITE;
+    return -1;
+}
+
 /* "scenario[,page[,theme[,scale]]]" of --from; 0 if malformed */
 static int parse_from(const char *arg, char *scen, int n, int *page, int *theme, float *scale) {
     char buf[200], *part[4] = { NULL, NULL, NULL, NULL }, *q;
@@ -5137,10 +6610,8 @@ static int parse_from(const char *arg, char *scen, int n, int *page, int *theme,
     _snprintf(scen, n - 1, "%s", part[0]);
     scen[n - 1] = 0;
     if (part[1] && part[1][0]) {
-        if (!strcmp(part[1], "status")) *page = PG_STATUS;
-        else if (!strcmp(part[1], "details")) *page = PG_DETAILS;
-        else if (!strcmp(part[1], "settings")) *page = PG_SETTINGS;
-        else return 0;
+        *page = page_by_name(part[1]);
+        if (*page < 0) return 0;
     }
     if (part[2] && part[2][0]) {
         if (!strcmp(part[2], "dark")) *theme = 1;
@@ -5160,7 +6631,7 @@ int ui_preview_main(int argc, char **argv) {
     const char *scenario, *shot = NULL, *churn_out = NULL, *sim_dpi = NULL, *sim_focus = NULL;
     const char *sim_keys = NULL, *sim_keys_out = NULL, *sim_pend = NULL, *sim_hc = NULL, *sim_menu = NULL, *sim_paygate = NULL;
     const char *sim_motion = NULL;
-    int page = PG_STATUS, churn = 0, churn_hidden = 0, hc_arg = 0, unthemed = 0, report = 0;
+    int page = PG_HOME, churn = 0, churn_hidden = 0, hc_arg = 0, unthemed = 0, report = 0;
     int theme = 1, layout_report = 0, from_page = -1, from_theme = -1;
     float from_scale = 0.0f;
     char from[64] = "";
@@ -5175,13 +6646,12 @@ int ui_preview_main(int argc, char **argv) {
             g_force_scale = (float)atof(argv[++i]);
             if (g_force_scale < 0.5f || g_force_scale > 4.0f) return 2;
         } else if (!strcmp(argv[i], "--page") && i + 1 < argc) {
-            const char *p = argv[++i];
-            if (strcmp(p, "status") && strcmp(p, "details") && strcmp(p, "settings")) return 2;
-            page = !strcmp(p, "details") ? PG_DETAILS : !strcmp(p, "settings") ? PG_SETTINGS : PG_STATUS;
+            page = page_by_name(argv[++i]);
+            if (page < 0) return 2;
         } else if (!strcmp(argv[i], "--shot") && i + 1 < argc) {
             shot = argv[++i];
         } else if (!strcmp(argv[i], "--focus") && i + 1 < argc) {
-            g_preview_focus = ID_TAB0 + atoi(argv[++i]);   /* index into g_ctl ids */
+            g_preview_focus = ID_BACK + atoi(argv[++i]);   /* index into g_ctl ids */
             if (!ctl(g_preview_focus)) return 2;
         } else if (!strcmp(argv[i], "--churn") && i + 2 < argc) {
             churn = atoi(argv[++i]);
@@ -5202,7 +6672,7 @@ int ui_preview_main(int argc, char **argv) {
         } else if (!strcmp(argv[i], "--churn-hidden")) {
             churn_hidden = 1;
         } else if (!strcmp(argv[i], "--press") && i + 1 < argc) {
-            g_preview_press = ID_TAB0 + atoi(argv[++i]);
+            g_preview_press = ID_BACK + atoi(argv[++i]);
             if (!ctl(g_preview_press)) return 2;
         } else if (!strcmp(argv[i], "--hc") && i + 1 < argc) {
             const char *v = argv[++i];
