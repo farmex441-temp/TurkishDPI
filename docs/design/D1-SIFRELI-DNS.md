@@ -1,14 +1,56 @@
 # D1 - Encrypted DNS for TurkishDPI 3.1.0 (design, no code)
 
 Date: 2026-12-06. Base: `fe701a1` (`dev/v3`). Package D1 of `docs/GELISTIRME-PLANI-V3.md`
-(section 2.6, "Şifreli DNS (v3.1.0)"). This document decides *what* to build and in which
-order; packages D2-D7 build it. Every claim about the code cites `file:line` at `fe701a1`.
-Public facts carry a URL and the date read (all read 2026-12-06 unless noted).
-"[unconfirmed]" marks what I could not confirm from a public source or the repo; each such
-item is either a question for the spike (D2) or for the owner (section 8).
+(section 2.6, "Şifreli DNS (v3.1.0)"). Revision 2 follows an independent critique, adopted
+by the coordinator, and the claims below were re-checked against the code at `fe701a1`. Every
+claim about the code cites `file:line` at that commit. Public facts carry a URL and the date
+read (all read 2026-12-06). "[unconfirmed]" marks what I could not confirm.
 
-Contents: 1 Problem - 2 Options - 3 Recommendation - 4 Detailed design - 5 Threat model
-delta - 6 Test plan - 7 Work packages - 8 Open questions - Appendix A sources.
+Contents:
+- 0 Decision after critique
+- 1 Problem
+- 2 Options
+- 3 Recommendation
+- 4 M1: the measurement that ships in 3.1.0
+- 5 The deferred DoH leg (reduced design)
+- 6 Threat model delta
+- 7 Test plan
+- 8 Work packages
+- 9 Open questions
+- Appendix A: sources
+- Appendix B: what was cut or deferred from revision 1, and why
+- Appendix C: dissent notes
+
+---
+
+## 0. Decision after critique (2026-12-06)
+
+**3.1.0 ships measurement only (package M1). No DoH leg runs in 3.1.0.**
+
+- **What ships.** Where `pick_dns` already runs (`src/app/app.c:514-549`), the app records two
+  things:
+  - whether any clean UDP resolver answered truthfully;
+  - at most once per network per 24 h, whether one DoH POST each to Cloudflare and to Google
+    works: a fixed name, a strict certificate check against the DoH name, and a total deadline.
+
+  The results go only into three diagnostic-report fields (`udp_clean_ok`, `doh_ok`,
+  `dns_forged`) and one `EV` line. Nothing is sent anywhere else. A stand-alone, non-elevated
+  `doh_probe` tool lets friends on Windows 7/8.1 check the certificate path.
+- **What is deferred.** The DoH leg itself: packages L1-L4 in section 8, reduced design in
+  section 5. They are built only after evidence.
+- **The exact evidence that un-defers it.** Diagnostic reports from real networks with
+  `udp_clean_ok=no` **and** `doh_ok=yes`. That combination says the UDP clean leg fails there
+  while DoH works, so the leg would change what the user sees. I propose a threshold of at least
+  3 such reports from at least 2 different providers (report `provider` label), or 1 report from
+  a network type the owner wants to support (e.g. KYK) (Q1). Reports with `udp_clean_ok=yes`
+  are evidence *against* building it.
+- **Why.** The gain is unmeasured. On the one measured line (Türk Telekom) it is zero: the UDP
+  clean leg works there (self-test PASS 3/3, CLAUDE.md Status v2.0.2), and in hybrid mode the
+  ISP's resolver sees every name anyway (section 1.2, W6). Building about 11 agent-days of
+  elevated network code as unobserved insurance is not justified while one small measurement can
+  tell whether it is ever needed.
+- **Default** stays `SecureDns=0` whenever the leg exists. If it is ever on by default, the
+  settings caption must name the change of resolver operator explicitly (5.9).
 
 ---
 
@@ -17,671 +59,779 @@ delta - 6 Test plan - 7 Work packages - 8 Open questions - Appendix A sources.
 ### 1.1 What the program does with DNS today
 
 - The engine diverts every outbound UDP 53 question and the answers to it
-  (`src/engine/policy.c:100-112`). In hybrid mode (the default, `DnsHybrid=1`) it sends the
-  question unchanged to the system resolver **and** a rewritten copy to one clean resolver on a
-  non-standard UDP port (`src/engine/engine.c:351-376`). The first trustworthy answer wins
-  (`src/engine/dns.c:515-581`).
+  (`src/engine/policy.c:100-112`).
+- In hybrid mode (the default, `DnsHybrid=1`) it sends the question unchanged to the system
+  resolver **and** a rewritten copy to one clean resolver on a non-standard UDP port
+  (`src/engine/engine.c:351-376`). The first trustworthy answer wins (`src/engine/dns.c:515-581`).
 - The clean resolvers are plain UDP on ports 1253 / 5353 / 443: Yandex, AdGuard unfiltered,
-  OpenDNS (`src/app/presets.h:63-70`). The app measures all of them in parallel with two
-  queries for `discord.com` each and keeps the fastest truthful one (`src/app/app.c:494-549`).
-- The system resolver's answer is dropped when it is forged: an error rcode, a block-page
-  address (built-in `195.175.254.2`, `2a01:358:4014:a00::3`, plus up to 30 learned per network),
-  a bogon, or malformed (`src/engine/dns.c:73-82`, `200-226`). The clean answer is delivered
-  as it is, any rcode, with no address check, except that its NXDOMAIN is held for a bounded
-  time while the system resolver may still answer (`src/engine/dns.c:524-550`, `dns.h:90-131`).
-- Payment protection learns bank addresses from DNS answers that the engine judged
-  trustworthy (`src/engine/engine.c:431-433`, `src/engine/exclude.c:255-292`), but these
-  addresses only count when the connection carries no name or an ECH public name. The visible
-  SNI decides first (`src/engine/policy.c:154-161`).
+  OpenDNS (`src/app/presets.h:63-70`). The app measures all of them with two `discord.com`
+  queries each and keeps the fastest truthful one (`src/app/app.c:494-549`; no truthful answer
+  at all: `app.c:534-537` logs and keeps the old choice).
+- A system answer is dropped as forged in these cases (`src/engine/dns.c:73-82`, `200-226`):
+  - an error rcode;
+  - a block-page address: the built-in `195.175.254.2` / `2a01:358:4014:a00::3`, plus learned
+    ones;
+  - a bogon;
+  - a malformed message.
+- The clean answer is delivered as it is, with no address check, except that its NXDOMAIN may
+  be held for a bounded time (`dns.c:524-550`).
+- Payment protection learns bank addresses from DNS answers judged trustworthy
+  (`engine.c:431-433`, `src/engine/exclude.c:255-292`). Those addresses only count when the
+  connection carries no name or an ECH public name (`policy.c:154-161`).
 
 ### 1.2 What plain-DNS redirection cannot do (facts vs assumptions)
 
-| # | Weakness of the plain UDP clean leg | Status |
+| # | Weakness of the UDP clean leg | Status |
 |---|---|---|
-| W1 | **Visible to the ISP.** Every question and answer of the clean leg crosses the ISP in clear text. | Fact, by construction. |
-| W2 | **Forgeable by an on-path ISP.** An ISP can inject an answer from `77.88.8.8:1253` faster than Yandex. The forged-answer check only catches block-list addresses, bogons and error rcodes (`dns.c:200-226`), and it is not applied to the clean leg at all (`dns.c:524-550`). A forged answer that carries a plausible public address (a sinkhole outside the block list) is delivered. | Capability fact. No evidence that any Turkish ISP does it today. |
-| W3 | **Blockable.** The leg depends on UDP to 6 known address:port pairs. An ISP or a network that allows only 53/80/443 (school, dorm, hotel) or blocks these resolvers' IPs breaks it. Then every blocked name fails, because the system leg is forged and nothing else answers. The research notes call this "fails silently" (`docs/arastirma/okul-aglari.md:67`). | Plausible. Not measured on any network. On the developer's Türk Telekom line the leg works: self-test PASS 3/3 (CLAUDE.md, Status v2.0.2). The clean RTTs were OpenDNS 42 ms and Yandex 96 ms (CLAUDE.md, "Verified on the developer's network"). |
-| W4 | **Port 53 interception is real in Turkey and has been since at least 2014.** In March 2014 Turkish ISPs announced a /32 route for Google Public DNS and ran servers that pretended to be 8.8.8.8 [S1, S2]. In April 2018 queries for blocked names sent to the then-new 1.1.1.1 on UDP 53 were "silently dropped", the same as for 8.8.8.8 and Quad9, while DNS-over-TLS to 1.1.1.1 was **not** affected [S3]. | Fact (historic). This is why the clean leg already avoids port 53 (`presets.h:55`). Encrypted DNS does not add anything here: the alternate port solves it today. |
-| W5 | **Truncated answers.** When the clean answer has the TC bit set, the client retries over TCP 53 to the *asked* resolver (the ISP). TCP 53 is not diverted (`policy.c:103`), so that retry is poisoned. | Code fact. Rare for A/AAAA records. Encrypted DNS can fix it only if the stub never forwards TC (section 4.6). |
-| W6 | **Privacy.** In hybrid mode the system resolver (the ISP) is asked every question anyway (`engine.c:368`). | Fact. **Encrypted DNS in hybrid mode hides nothing from the ISP's resolver.** It hides only the clean leg's copy, and the ISP sees the same names in SNI. |
+| W1 | Visible to the ISP | Fact. |
+| W2 | Forgeable by an on-path ISP: an injected answer with a plausible public address is delivered unchecked (`dns.c:524-550`) | Capability fact. **Not observed** in Turkey. |
+| W3 | Blockable: UDP to 6 known address:port pairs; networks that allow only 53/80/443 break it (`docs/arastirma/okul-aglari.md:67`, "fails silently") | Plausible, **not measured**. Works on Türk Telekom. |
+| W4 | Port 53 interception in Turkey: 2014 route hijack of 8.8.8.8 with fake servers [S1, S2]; 2018: UDP 53 queries for blocked names to 1.1.1.1 "silently dropped", DoT unaffected [S3] | Fact (historic). Already avoided by the alternate ports (`presets.h:55`). |
+| W5 | A truncated clean answer makes the client retry over TCP 53 to the ISP, which is not diverted (`policy.c:103`) | Code fact. Rare for A/AAAA. |
+| W6 | In hybrid mode the ISP's resolver is asked every question anyway (`engine.c:368`) | Fact. Encrypted DNS in hybrid mode hides nothing from the ISP. |
 
-### 1.3 What encrypted DNS would actually add for a user in Turkey
+### 1.3 What encrypted DNS would add
 
-- **Availability (W3):** it uses TCP 443 to resolvers that host big services, which is the
-  hardest kind of traffic to block. With an IP-literal URL (section 4.4) there is no SNI to filter.
-  The only remaining handle for a blocker is the resolver's IP address. Gain: large on networks
-  that block the UDP alternate ports. Zero on Türk Telekom today, where the UDP leg works.
-- **Integrity (W2):** answers are authenticated by TLS, so an on-path injector can no longer
-  forge them. Gain: insurance, because injection has not been observed.
-- **W5:** fixable as part of the design (the stub never hands a TC answer to the client).
-- **Privacy:** none in the default hybrid mode (W6). It would need hybrid off, which breaks LAN,
-  VPN and split-DNS names and is not proposed.
-
-**Honest summary.** On the one measured ISP, encrypted DNS changes nothing that a user can see
-today. It is insurance against an ISP that blocks or forges the alternate-port leg, and it
-helps on networks that allow only web ports. Users report such networks: KYK dorms, where "a
-local encrypted-DNS proxy solved that user's DNS block" (`docs/arastirma/okul-aglari.md:40`, a
-user report). That is why the recommendation in section 3 is staged and has a measurement gate
-before it becomes the default.
+- **Availability** where W3 happens, using TCP 443 to large anycast resolvers with no SNI
+  (IP-literal URL).
+- **Integrity** against W2, which has not been observed.
+- **No privacy gain** in hybrid mode (W6). With the leg on, the set of third parties that see
+  every name actually *grows* (5.9).
+- On Türk Telekom today: **zero**. This is why section 0 defers the leg behind measurement.
 
 ---
 
-## 2. Options
+## 2. Options (unchanged comparison from revision 1)
 
-### 2.1 Comparison
+Legend: ++ good, + acceptable, - weak, -- disqualifying.
 
-Legend: **Cov** = Windows coverage. **Size** = exe growth estimate. **Lat** = added latency per
-blocked-name lookup compared with today's UDP leg. Ratings: ++ good, + acceptable, - weak, -- disqualifying.
-
-| | (a) DoH via WinHTTP, engine leg over a private pipe | (b) DoT via own Schannel (SSPI) client | (c) Windows' own DoH (netsh / registry / Settings) | (d) Harden plain UDP only | (e1) Local loopback stub socket | (e2) `DnsQueryEx` + `DNS_CUSTOM_SERVER` (Win11) | (e3) Bundled TLS/QUIC lib (DoQ, DNSCrypt, own DoH) |
+| | (a) DoH via WinHTTP, engine leg over a private pipe | (b) DoT via own Schannel (SSPI) | (c) Windows' own DoH | (d) Harden plain UDP only | (e1) Loopback stub socket | (e2) `DnsQueryEx` + `DNS_CUSTOM_SERVER` | (e3) Bundled TLS/QUIC/crypto lib |
 |---|---|---|---|---|---|---|---|
-| Cov | ++ 7 SP1-11 (TLS 1.2 on 7 needs KB3140245, already handled by `sysdll_winhttp_tls`, `src/app/sysdll.c:90-104`) | ++ 7-11 | -- Win11 / Server 2022 only [S4, S5] | ++ all | ++ all | -- build 22000+ only [S6] | + all, but at a high cost |
-| Blockability | + 443, IP-literal = no SNI. Blockable by resolver IP only | - port 853 is trivially blockable, and the 2018 Turkish filter already ran "additional TCP filtering" [S3] | + 443 | -- unchanged | as (a) | as (a) | DoQ: UDP 853 is easy to block |
-| Integrity (W2) | ++ | ++ | ++ | -- | ++ | ++ | ++ |
-| Footprint | + about 1.5-2 kLOC C, +30-50 KB exe [estimate], about +1-2 MB working set, no new DLL (WinHTTP and crypt32 are already loaded at run time) | - about 2.5 kLOC: TLS record loop, renegotiation, close_notify, own cert check. Hard elevated code | ++ 0 code, but **persistent system settings** | ++ less than 200 LOC | + like (a) plus a socket server | + small, plus a new wire **encoder** from `DNS_RECORD` | -- 300 KB-1 MB, licences, a second TLS stack to patch, AV heuristics |
-| New attack surface | pure frame parser in the engine, DoH response validator in the app; HTTP itself is parsed by Windows | own TLS state machine in an elevated process | none of ours, but we would change the user's DNS | none | **a listening socket**: an unprivileged same-user process can squat the port or query it (threat model, CLAUDE.md "Conventions") | `DNS_RECORD` → wire encoder | a whole library |
-| Fit with hybrid race | ++ becomes the clean leg; race code reused | ++ same | -- the engine sees no UDP 53 any more, so the race and payment learning go blind | ++ unchanged | + | + | + |
-| LAN names, captive portal, managed gate | ++ system leg unchanged; DoH runs only inside the engine path, which the gate stops | ++ | -- replaces the system resolver: LAN/VPN/split DNS and portal detection break unless "fallback" is allowed, which is silent [S5] | ++ | ++ | + | ++ |
-| Payment learning | ++ the engine sees the answers it injects | ++ | -- blind | ++ | ++ | ++ | ++ |
-| Lat (warm / cold) | about 0 / +2-3 RTT (TCP + TLS) [estimate; D2 measures] | about 0 / +2-3 RTT | about 0 / +2-3 RTT | 0 | as (a) | unknown | as (a) |
-| Testability without a line | ++ wire, frames and state are pure; WinHTTP runs against a loopback HTTPS fake (probe_loop pattern) | + the TLS loop is not pure | - | ++ | + | - Win11 machines only | - |
-| Work (agent-days, impl.) | about 11 | about 15 | about 3, and rejected | about 2 | about 12 | about 8 | about 20+ |
+| Coverage | ++ 7 SP1-11 (TLS 1.2 on 7: `sysdll.c:90-104`); 7/8.1 may end up "off" (5.4) | ++ | -- Win11 / Server 2022 only [S4, S5] | ++ | ++ | -- build 22000+ [S6] | + |
+| Blockability | + 443, IP literal, no SNI | - port 853 | + | -- | as (a) | as (a) | DoQ: UDP 853 |
+| Integrity (W2) | ++ only if the UDP copy cannot win; see 5.2 | ++ | ++ | -- | ++ | ++ | ++ |
+| Footprint | + about 1.2 kLOC (reduced), no new DLL | - own TLS loop, about 2.5 kLOC | ++ 0 code, but persistent system settings | ++ | + plus a socket server | + plus a `DNS_RECORD` → wire encoder | -- 300 KB-1 MB, licences, AV |
+| New attack surface | pure frame parser (engine), response validator (app); HTTP parsed by Windows | own TLS state machine, elevated | we would change the user's DNS | none | a squattable listening socket | encoder | a whole library |
+| Fit with the race / payment learning / LAN names | ++ | ++ | -- engine blind, LAN/VPN/portal break [S5] | ++ | + | + | + |
+| Testability | ++ pure parts + fake transport | + | - | ++ | + | - | - |
 
-### 2.2 Discussion
-
-**(a) DoH through WinHTTP in the app, handed to the engine over a private pipe.** Packet by packet:
-the client's UDP question to the system resolver is diverted (unchanged filter). The engine
-passes it to the system resolver (hybrid). Instead of rewriting a copy to the UDP clean resolver,
-it writes a question frame to the app over an anonymous pipe. The app sends an HTTP/1.1 POST
-`application/dns-message` [S7] to `https://1.1.1.1/dns-query` on a kept-alive TLS connection,
-validates the response, and writes an answer frame back. The engine builds the UDP answer packet
-from the stored question header and gives it to the same race logic that judges a clean answer
-today. If no answer frame arrives in time, the engine sends the old UDP clean copy for that
-question (automatic fallback).
-- The DoH connection's own ClientHello goes to 443 and therefore passes through the engine's
-  ClientHello clause (`policy.c:83-94`), where the active preset's desync is applied. That would
-  protect it if it carried a filtered SNI. It carries none, because of the IP literal.
-- Bootstrap needs no DNS: the endpoints are IP literals.
-- Failure modes and how the design reacts:
-  - resolver IP blocked → connection timeout → next endpoint, then DEGRADED (today's leg);
-  - fake resolver (BGP hijack as in 2014 [S1]) → certificate check fails → never trusted;
-  - captive portal / wrong clock → TLS fails → DEGRADED, and the netkind gate (`netkind.c:122-133`)
-    normally stops the engine anyway;
-  - explicit proxy → direct 443 fails (requests go without a proxy, like every probe:
-    `probe.c:461-463`) → DEGRADED, and MANAGED_PROXY stops everything;
-  - IPv6-only / NAT64 networks → see 4.11.
-- Why the app and not the engine: the engine is restarted on every scan trial and preset change
-  (`engine_proc.c`). A DoH connection inside it would be cold after every restart, and the
-  engine would gain WinHTTP, crypt32 and a certificate policy. In the app, the connection
-  survives engine restarts and reuses the certificate code (`probe.c:280-370`) that the netkind
-  gate already uses.
-
-**(b) DoT over SSPI/Schannel.** No HTTP is involved (2-byte length framing [S8]), and the
-program controls SNI and the target address fully. It loses on two counts. First, port 853 is a
-dedicated DNS port and the easiest thing for a filter to drop (in 2018 DoT passed the Turkish
-DNS filter [S3], but nothing says it still does). Second, the program would carry its own TLS
-record loop (`InitializeSecurityContext` / `EncryptMessage` / `DecryptMessage`, partial records,
-renegotiation, close) in an elevated process. That is about 1 kLOC of the riskiest kind of C.
-WinHTTP gives the same TLS stack (Schannel) without that code.
-
-**(c) Windows' own DoH.** Supported only on Windows 11 and Server 2022. Windows 10 22H2 lacks
-the netsh commands [S4, S5]. It works only if the adapter's DNS server is changed to a known DoH
-server: Cloudflare, Google or Quad9 [S5]. That is a persistent system change. It must be undone
-on exit, on crash (impossible to guarantee: power loss, kill, BSOD) and on uninstall. It replaces
-the network's resolver, so LAN names, VPN split DNS and captive-portal login break, unless
-"encrypted preferred, unencrypted allowed" is used, which falls back "without any
-notification" [S5]. It also blinds the engine: no UDP 53 any more, so no race and no payment
-learning. **Rejected.** It can be mentioned in the README as something a user may configure
-themselves.
-
-**(d) Harden only the UDP path.** TCP 53 fallback is useless: port 53 is the intercepted port
-(W4). More resolvers and ports help only against a blocker that lists specific address:port
-pairs, and they help nobody on 80/443-only networks. W2 is unchanged. Worth keeping as small
-items: the report fields (4.10) and the W5 fix are part of the recommended design anyway.
-**Not sufficient alone.**
-
-**(e1) A local stub on a loopback socket** (the engine redirects queries to `127.0.0.1:N` where
-the app listens). WinDivert cannot simply send an outbound packet to loopback. The usual trick is
-to reflect it as inbound to the local address, which needs extra filter clauses for the reply
-path. The real problem is the socket itself. A same-user unprivileged process can bind the port
-first or race it, and then it receives every DNS question of the machine and answers them. That
-is exactly the attacker of our threat model (CLAUDE.md, "Elevated code must not trust …").
-`SO_EXCLUSIVEADDRUSE` and checks narrow the risk but do not remove the class. The anonymous pipe
-in (a) has no name and cannot be opened by anyone else (`engine.c:562-570` already relies on
-this). **Rejected.**
-
-**(e2) `DnsQueryEx` with `DNS_QUERY_REQUEST3` / `DNS_CUSTOM_SERVER_TYPE_DOH`.** Windows'
-resolver does the DoH per query, with no system setting changed. It requires build 22000 or later
-[S6], so Windows 7/8.1/10 get nothing. It returns parsed `DNS_RECORD` lists, not wire bytes, so a
-new encoder would be needed. Its behaviour on DoH failure (silent UDP fallback?) is
-[unconfirmed], and NRPT rules override it [S6]. **Rejected for 3.1.0.** It could become an
-alternative transport for Windows 11 later if WinHTTP shows a problem there.
-
-**(e3) Bundled libraries** (DoQ needs QUIC; DNSCrypt needs X25519 and XSalsa20, which BCrypt
-does not provide; an own TLS stack for SNI or ECH control). Each adds 300 KB-1 MB to a 1.16 MB
-exe (plan section 3, `GELISTIRME-PLANI-V3.md:181`), a second TLS stack to patch, and new AV
-heuristics. The plan's values and option (a) make this unnecessary. **Rejected.** No case was
-found where (a) fails and (e3) succeeds that is worth that cost.
+The discussion is in Appendix B.1 (kept from revision 1). Short version:
+- (c) changes persistent system settings and blinds the race and payment learning;
+- (b) needs an own TLS loop on a blockable port;
+- (e1) adds a listening socket that a same-user process can squat;
+- (e2) is Windows 11 only;
+- (e3) means bundled crypto;
+- (d) cannot fix W2 or W3.
 
 ---
 
 ## 3. Recommendation
 
-**Build (a): DoH over WinHTTP in the app as the clean leg of the existing hybrid race, handed to
-the engine over a dedicated private pipe, with automatic per-question and per-network fallback to
-today's UDP leg. Stage it:**
+1. **3.1.0: M1 only** (section 4), plus the `doh_probe` tool.
+2. **Later, only on the section 0 evidence:** option (a) in its reduced form (section 5),
+   packages L1-L4, default `SecureDns=0`.
 
-1. **3.1.0-a (D2-D5, inert by default):** spike and measurement tool, pure wire/frame code, the
-   engine leg behind `--dns-doh` (off = byte-identical to today), the app client, state machine,
-   measurement, log/EV/report. Default `SecureDns=0`.
-2. **3.1.0-b (D6-D7):** UI row and docs. The default becomes `SecureDns=1` ("Otomatik") only if
-   the real-line gate (6.3) passes. If it does not, 3.1.0 ships with the option off and visible
-   as "deneysel", or the branch is held. That is the owner's call (Q1).
-
-Why the others lose: (c) changes system settings and breaks LAN/portal names; (b) means own TLS
-code on a blockable port; (e1) adds a squattable socket; (e2) is Windows 11 only; (e3) means
-bundled crypto; (d) does not address W2 or W3.
-
-Biggest risk: **the gain is not measurable on the developer's line** (section 1.3). The value
-rests on networks nobody here can test (other ISPs, KYK, mobile), and on Windows 7/8.1
-certificate behaviour for IP-literal endpoints (4.4, Q-spike 1). The staging keeps a failure
-cheap: nothing changes for users until the gate passes.
-
-### Do not build
-
-- Windows' own DoH configuration, or any change to adapter DNS, hosts file, NRPT or registry DNS settings.
+**Do not build** (any version):
+- Windows' own DoH configuration, or any adapter / hosts / NRPT / registry DNS change.
 - DoT, DoQ, DNSCrypt, ODoH; any bundled TLS / HTTP / QUIC / crypto library.
-- A listening socket of any kind (loopback stub, local DoH proxy for browsers).
-- An own DNS cache in the first version (4.7).
-- A user-editable resolver URL or address (new elevated input surface; revisit later).
-- Rotation through little-known DoH endpoints to dodge blocks: the plan forbids it (`GELISTIRME-PLANI-V3.md:105`).
-- A strict "encrypted only" mode that fails resolution instead of falling back.
-- DNSSEC validation, ECH/HTTPS-record synthesis, rewriting of answers (TTLs, addresses).
-- Encrypted DNS on a managed, captive or clock-wrong network, or with the engine stopped.
-- DoH GET with base64url (POST needs no encoder). HTTP/2-only code paths.
+- A listening socket; a local DoH proxy for browsers.
+- An own DNS cache.
+- A user-editable resolver URL or address.
+- Rotation through little-known endpoints (`GELISTIRME-PLANI-V3.md:105`).
+- A strict "encrypted only" mode.
+- DNSSEC validation, ECH/HTTPS-record synthesis, answer rewriting.
+- Encrypted DNS (or M1) on a managed, pending, captive or clock-wrong network.
+- DoH GET; HTTP/2-only paths.
+- A fallback timer in the engine (Appendix B.3).
+- A multi-state health machine (Appendix B.4).
+- Quad9 (Appendix B.5).
+- `SecureDns=2` (Appendix B.6).
+- An own checksum code path (Appendix B.7).
 
 ---
 
-## 4. Detailed design of the recommended option
+## 4. M1: the measurement that ships in 3.1.0
 
-### 4.1 Components
+### 4.1 What it records
 
-| Component | Where | Pure? | What |
-|---|---|---|---|
-| `dohwire.c/.h` | `src/app/` | pure | builds the DoH query (any qtype, id 0, RD, CD/DO copied, EDNS padding); validates the response; fits it to the client's size limit; block-list check |
-| `dohipc.c/.h` | `src/engine/` (linked into both roles; the exe is one binary) | pure | frame format and parser for both directions; engine pending table; synthesis of the answer packet (IPv4/IPv6 + UDP, own checksum function) |
-| `dns.c` additions | `src/engine/` | pure | the clean-leg verdict refactored into one function used for UDP and DoH answers; a leg flag per entry; fallback due times |
-| engine glue | `src/engine/engine.c` | Win32 | `--dns-doh` option, frame writer thread, frame reader thread, fallback timer (in the existing `hold_releaser` loop, `engine.c:302-319`), STATS counters |
-| `sdns.c/.h` | `src/app/` | pure | state machine, health window, back-off, activation rule, resolver choice |
-| `dohsvc.c/.h` | `src/app/` | Win32 | WinHTTP session, workers, certificate checks, measurement, engine pipe I/O |
-| spawn change | `src/app/engine_proc.c` | Win32 | second anonymous pipe pair, handed over in the existing handle list (`engine_proc.c:382-431`) |
-| UI / ini / EV / report | `ui*.c`, `config.c`, `evline.c`, `report.c`, `app.c` | mixed | one settings row, one details line, keys, codes |
-
-### 4.2 Data flow
-
-```
- program ──UDP q──► [WinDivert: outbound udp.DstPort==53]  (filter unchanged, policy.c:103)
-                         │
-                   engine dns_outbound (engine.c:351)
-                         ├─ pass original to the system resolver   (hybrid, unchanged)
-                         ├─ dns_handle_outgoing(...) entry         (dns.c:465, unchanged)
-                         └─ DoH leg on?  ──yes──► pending[seq] = {IP+UDP header, WINDIVERT_ADDRESS,
-                                         │                       client txid, qname bytes, due}
-                                         │        frame Q(seq, flags, qtype, qclass, qname) ─► pipe ─┐
-                                         └─no───► rewrite to the UDP clean resolver (today)         │
-                                                                                                     ▼
- app dohsvc reader ◄────────────────────────────────────────────────────────────────── private pipe
-   └► queue (≤128) ─► worker (≤4) ─► WinHTTP POST https://<ip>/dns-query (keep-alive, no proxy)
-        └► WinHTTP checks: chain trust + dates (+ name on Win10+, see 4.4)
-        └► own checks: cert name == endpoint's DoH name; status 200; Content-Type; body ≤ 4096
-        └► dohwire_check_response (question echo, sections, rcode, TC=0)
-        └► dohwire_fit (client EDNS size / no OPT) ; block-list check
-        └► frame A(seq, flags{trusted_root}, answer) ─► pipe ─┐
-                                                              ▼
- engine frame reader ─► dohipc_take(seq) ─► synthesize UDP answer (src = asked resolver:53,
-        dst = client), txid := client txid, qname bytes := client's (0x20 case kept)
-        └► dns_handle_clean_answer(entry, DOH) ─► REWRITE / HOLD / DROP  (same rules as dns.c:524-550)
-        └► payment learning if trusted_root && !dns_answer_is_forged (engine.c:433 rule)
-        └► WinDivertSend (inbound, original IfIdx)
-
- fallback timer (hold_releaser thread): pending[seq] due and unanswered ─► send the UDP clean copy
-        (exactly today's rewrite); a later A frame for it ─► DROP (entry answered) ; counter dohfb
-```
-
-### 4.3 Engine ↔ app channel
-
-- **A second anonymous pipe pair**, not the stdout/stdin pipes. Stdout lines are copied into the
-  log (`engine_proc.c:133-136`) with a 514-byte line buffer that splits long lines
-  (`engine_proc.c:119-129`). Question frames carry names and must never be able to reach the log.
-  Stdout is also written with `printf` from several threads. A separate binary pipe makes "names
-  never logged" true by construction.
-- Handed over through the existing `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` (`engine_proc.c:382-431`),
-  so the list grows from 2 to 4 handles. The handle values are passed as
-  `--dns-doh <in>,<out>`. The engine checks `GetFileType == FILE_TYPE_PIPE` for both and
-  otherwise prints `DoH leg: unavailable (no pipe)` and runs as today. No name, so no other
-  process can open the pipe; both ends live only in elevated processes of ours.
-- **Frames** (little-endian, fixed header 8 bytes): `u16 len` (whole frame, ≤ 1400), `u8 type`,
-  `u8 flags`, `u32 seq`, then a body.
-  - `Q` (engine→app): `u16 qtype, u16 qclass, u16 client_edns_size (0 = no OPT)`, flags
-    `{v6, do, cd}`, `u8 qname_len`, qname in uncompressed wire form (≤ 255, validated by the
-    engine with the name rules of `dns.c:130-139`).
-  - `A` (app→engine): flags `{trusted_root}`, the answer message (≤ 1232).
-  - `S` (app→engine): state, flags `{on}`, `u16 srtt_ms`. Sent after every engine start
-    ("Filter activated") and on every state change. **The engine starts with the DoH leg off**
-    until `S on` arrives, so a fresh engine behaves exactly like today.
-- The engine sends only questions with QDCOUNT=1, opcode QUERY, class IN, and a parseable name.
-  Anything else takes today's UDP path.
-- Bounds: engine pending table 256 slots (oldest replaced, counted as `dohfb`); engine frame
-  queue to the app 64 entries (full → UDP path at once); app queue 128 (full → no answer, and
-  the engine falls back on its timer). Writes never block the packet loop: the loop only enqueues,
-  a writer thread does `WriteFile`. The reader thread does blocking `ReadFile` into a 2 KB buffer
-  and parses frames with `dohipc_parse` (pure; any malformed frame → close the leg: `S off`
-  locally, log `DoH leg: bad frame`, UDP from then on).
-
-### 4.4 Resolver endpoints, bootstrap and certificate checks
-
-Fixed list, embedded as address + DoH name. These are the three providers Windows itself ships
-as "known DoH servers" [S5], all big anycast operators:
-
-| # | Address (v4) | DoH name checked in the certificate | Notes |
-|---|---|---|---|
-| 0 | 1.1.1.1 | cloudflare-dns.com | `https://1.1.1.1/dns-query` is a documented endpoint (OONI tests it by that URL [S9]) |
-| 1 | 1.0.0.1 | cloudflare-dns.com | |
-| 2 | 8.8.8.8 | dns.google | 2014 BGP hijack target in Turkey [S1]: the certificate check is what makes this safe |
-| 3 | 8.8.4.4 | dns.google | |
-| 4 | 9.9.9.9 | dns.quad9.net | Quad9 blocks malware domains (it returns NXDOMAIN for them) [unconfirmed detail]; ordered last; Q4 |
-| 5 | 149.112.112.112 | dns.quad9.net | |
-
-IPv6 literals (`2606:4700:4700::1111`, `2001:4860:4860::8888`, `2620:fe::fe`) are used only
-when the machine has no IPv4 default route (4.11).
-
-**Bootstrap:** none needed, because the URL host is the IP literal. The DoH connection never
-causes a DNS lookup, so it cannot loop through the engine.
-
-**Certificate checking (the delicate part):**
-- WinHTTP always checks chain trust and dates. `SECURITY_FLAG_IGNORE_UNKNOWN_CA` and
-  `IGNORE_CERT_DATE_INVALID` are **never** set.
-- An IP-literal host makes Schannel match the certificate's iPAddress SAN entries. The CA/Browser
-  Forum notes that some legacy implementations, "mainly on Windows versions before 10", cannot
-  handle the iPAddress form [S10]. So:
-  - **Windows 10+:** default WinHTTP checks, no ignore flag (to be confirmed by D2: Q-spike 1).
-  - **Windows 7/8.1** (or wherever D2 shows a failure): `SECURITY_FLAG_IGNORE_CERT_CN_INVALID`
-    only [S11]. Then, **before the response body is used**, the app reads
-    `WINHTTP_OPTION_SERVER_CERT_CONTEXT` [S11], builds the chain, and runs
-    `CertVerifyCertificateChainPolicy(CERT_CHAIN_POLICY_SSL)` with `pwszServerName` = the
-    endpoint's DoH name. Residual risk: the *question* has already been sent when the name is
-    checked. An attacker who hijacks the resolver IP and holds any publicly trusted certificate
-    learns that one question, and the answer is rejected. The ISP sees every name through the
-    system leg anyway (W6). D2 checks whether the certificate is readable in the
-    `SENDING_REQUEST` callback so the request can be aborted earlier (Q-spike 3).
-  - **Always** (all versions), the app also checks the name with the same policy call, so one
-    code path decides. That costs one chain build per *new connection*, identified by the local
-    port from `WINHTTP_OPTION_CONNECTION_INFO` [unconfirmed availability on 7: D2], not per
-    request.
-- **Root program:** the chain's root is classified with the existing code (`probe.c:280-370`:
-  Microsoft root list / local AV / foreign). The `A` frame carries `trusted_root=1` only for a
-  Microsoft-root-program root. Payment learning needs it (plan 2.6). A local-AV root (HTTPS
-  scanning) still lets DoH work, but answers do not feed payment learning.
-
-### 4.5 State machine (app, pure in `sdns.c`)
-
-```
-           setting off / gate disallows / engine stopped / no evidence
-   ┌──────────────────────────────────────────────────────────────────────┐
-   ▼                                                                      │
-  OFF ──(network known, evidence, gate ok, engine running)──► BOOTSTRAP ──┤
-                                                               │  measure all 6 endpoints in
-                                                               │  parallel, 4 s total deadline
-                                          none valid ◄─────────┤
-                                               │               └─ ≥1 valid ─► HEALTHY (S on)
-                                               ▼                                 │
-                                          DEGRADED (S off) ◄── 3 consecutive failures, or
-                                               │               < 70% success over ≥ 10 requests
-                                               │               in 60 s, or 2 different endpoints
-                                               │               failed a trust/name check
-                                               │  retry after 30 s, 2 min, 10 min, then every 30 min;
-                                               │  at once on network change / resume
-                                               └──────────► BOOTSTRAP
-   In HEALTHY: one endpoint fails (connect, TLS, HTTP ≠ 200, malformed) → next endpoint in measured
-   order, without leaving HEALTHY; a trust/name failure moves that endpoint to the end of the list
-   for this network.
-```
-
-- **Activation ("Otomatik", `SecureDns=1`)** needs all of:
-  - the engine is running with hybrid DNS (`DnsHybrid=1`);
-  - the gate allows it: a new bit `NK_ALLOW_SECURE_DNS` (0x10) next to `netkind.h:164-168`,
-    granted only by the default branch of `netkind_allowed` (`netkind.c:130-131`). Never for
-    MANAGED_*, CAPTIVE or CLOCK;
-  - **evidence of poisoning on this network:** a non-empty learned block-page list for the
-    network (`[net_<id>] b0..b7`) or a `dns_poison` site verdict in this session. That is plan
-    2.6's rule. The canary-name veto was dropped in the plan for good reasons
-    (`GELISTIRME-PLANI-V3.md:316`).
-- `SecureDns=2` ("Açık") skips only the evidence rule; the gate still applies (Q3).
-- **Every transition is logged** (4.9). The fallback is automatic and never silent: it shows in
-  Ayrıntılar and in the EV/report. This reconciles plan 2.6 ("sessizce düz DNS'e düşülmez") with
-  "fallback must be automatic".
-
-### 4.6 Wire format handling
-
-- **Query (app, `dohwire_build_query`):** a header with id 0 (RFC 8484 recommends id 0 [S7]),
-  RD=1, CD as the client sent it. One question: the client's qname lower-cased, qtype, qclass.
-  One OPT RR: UDP size 1232, DO bit as the client sent it, and a Padding option (RFC 7830) so the
-  message length is a multiple of 128 (RFC 8467's recommended query block [unconfirmed exact
-  figure, from memory]). Nothing else from the client's message is copied: no ECS, cookies or
-  other options. Today's `dnsw_build_query` is A-only (`src/app/dnswire.h:15-18`). The new
-  builder is a separate function; the existing one stays for the probes.
-- **Response (`dohwire_check_response`):** QR=1, opcode 0, TC=0 (a DoH answer must not be
-  truncated), id 0; QDCOUNT=1 and the question equals ours, name case-insensitively. Every RR of
-  all four sections parses: names with backward-only pointers, at most 16 jumps, ≤ 255 bytes, as
-  `dnsw_read_name` already does (`dnswire.h:26-30`). RDLENGTH stays within the message; at most
-  one OPT; trailing bytes are rejected. Total ≤ 4096 bytes (read cap 4097, so oversize is
-  detected).
-  - rcode NOERROR or NXDOMAIN → usable.
-  - SERVFAIL / REFUSED / others → "no answer from DoH" for this question. The engine falls back
-    to UDP. This counts as a per-question failure, not an endpoint health failure, unless more
-    than 50% of a window are SERVFAIL.
-  - Malformed → endpoint failure (and counted as forged, CLAUDE.md "malformed = forged").
-- **Block-list check:** an A/AAAA record equal to a known block-page address (built-in + learned,
-  the same list the app passes as `--dns-block-ip`) → the answer is dropped, and the endpoint is
-  marked `filtered` and moved to the end of the list. A filtered public resolver must not be used.
-  Private addresses are **not** rejected: today's clean leg delivers them on purpose (plex.direct,
-  `dns.c:525-532`). This keeps the plan's "every answer passes the forged-answer check"
-  (`GELISTIRME-PLANI-V3.md:153`) for block pages, error rcodes and malformed messages; Q5 asks
-  the owner about bogons.
-- **Fit to the client (`dohwire_fit`):** if the client sent no OPT, every OPT is removed and the
-  limit is 512. Otherwise the limit is `max(512, min(client_size, 1232))`. If the answer is too
-  big, the additional records go first (except OPT), then the authority section. If it still does
-  not fit, **no answer** is returned, and the engine's UDP fallback handles it as today. A TC answer
-  is never produced: this closes W5 for the DoH leg.
-- **Engine side:** the pending entry keeps the client's txid and the exact qname bytes. The answer
-  gets the client's txid, and its question name bytes are replaced by the client's (same length,
-  as checked by the app: only case can differ). The IP/UDP header is built from the stored
-  question header with addresses and ports swapped and lengths set. The checksums come from a
-  pure function in `dohipc.c` (unit tested), then `WinDivertHelperCalcChecksums` as today
-  (`engine.c:417`).
-- **Reuse:** `dns.c`'s clean-answer branch (`dns.c:524-550`) becomes
-  `static int clean_answer(dns_entry *e, data, len, now, ci)`, used by the UDP path and the new
-  `dns_handle_doh_answer(local_ip, local_port, txid, data, len, ci, v6, now)`. NXDOMAIN hold,
-  silence accounting and "first clean answer wins, later ones DROP" behave identically for both
-  legs. The system leg is untouched.
-
-### 4.7 Cache rules
-
-**No own cache in 3.1.0.** Windows' DNS Client service already caches every answer the engine
-delivers, honouring TTLs. A second cache in the app would add memory (up to about 300 KB for 256
-answers), a staleness surface and poisoning questions, and it would gain only repeated questions
-within one TTL, which the Windows cache already absorbs. TTLs pass through unchanged. If D7 shows
-many identical questions per second (e.g. A + AAAA + HTTPS bursts from several processes), add
-one in a later version with these bounds, written down now so it is not reinvented:
-- at most 256 entries and 256 KB in total;
-- key (qname lower, qtype, qclass, DO, CD);
-- TTL clamp [0, 300] s, negative answers (NXDOMAIN/NODATA) [0, 30] s (RFC 2308 SOA-minimum
-  bounded);
-- flushed on network change and on any state change.
-
-### 4.8 Timeouts and deadlines
-
-| What | Value | Why |
+| Field | Values | Source |
 |---|---|---|
-| Engine: wait for an `A` frame before the UDP fallback | `clamp(2*srtt + 40, 150, 450)` ms, srtt from the last `S` frame; 300 ms when unknown | Warm DoH ≈ 1 RTT; a cold connection (TCP + TLS 1.2 = 3 RTT + request) often misses this, and then UDP answers. The loss is ≤ 450 ms once per idle period |
-| App: new connection (TCP + TLS) | 1500 ms | the same order as the probes |
-| App: request on a warm connection | 1000 ms | |
-| App: whole question, including retries on the next endpoint | 1800 ms, then dropped (the engine fell back long ago) | bounded |
-| App: measurement round | 4000 ms total, all 6 endpoints in parallel, 1 cold + 1 warm query each, `discord.com` A (the same name `pick_dns` uses, `app.c:501`) | |
-| Keep warm | while questions arrive (≥ 1 in the last 5 min) and the connection is idle for 45 s: one `A` query for a fixed public name (`example.com`) to the current endpoint | prevents a cold first lookup after short pauses; server idle timeouts [unconfirmed, D2 measures] |
-| Engine pending entry lifetime | 6000 ms (`DNS_TTL_MS`, `dns.c:21`) | the same as the question table |
+| `udp_clean_ok` | tri-state: 0 unknown, 1 no, 2 yes | the last `pick_dns` round: `best >= 0` (`app.c:531-534`); `probe_dns_ms` only counts an answer that `dnsw_check_answer` accepts, i.e. not bogus or block page (`dnswire.c:93-104`, `157`). Recorded every time `pick_dns` completes (not cancelled) |
+| `doh_ok` | tri-state: 0 unknown/not run, 1 no, 2 yes | yes = at least one of the two DoH contacts returned a valid answer (4.3) |
+| `dns_forged` | tri-state, already in the report struct (`src/app/report.h:142`), left 0 by `report_fill` today (CLAUDE.md, Diagnostic report) | yes when the network has learned block-page addresses or the system resolver's answer to the M1 name is forged |
 
-Every WinHTTP call sets `WinHttpSetTimeouts` from the remaining deadline, as `req_run` does
-(`probe.c:451-466`), and is bounded by the cancel event pattern (`probe.c:90-96`).
+These three fields are the whole report delta. No per-operator detail goes into the report.
+The `EV` line (4.6) carries per-operator codes and times for the log only.
 
-### 4.9 Settings, UI text, log and EV lines
+### 4.2 When it runs
 
-- **ini:** `[TurkishDPI] SecureDns=0|1|2` (0 off, 1 automatic, 2 on; the default depends on the
-  release gate, Q1). `[net_<id>] sd=<endpoint index + 1>` is the last good endpoint for a fast
-  start, and `sdt=<seconds since 1601>` is the last time DoH failed completely, which suppresses
-  BOOTSTRAP for 1 h on this network unless the user changes the setting. Both are written only
-  when `NK_ALLOW_LEARN` is set.
-- **Ayarlar, one row** (Turkish, plan wording rules: "DNS" is acceptable on the settings page,
-  not on the home screen):
-  - Row: **"Şifreli DNS"**, values *Otomatik* / *Açık* / *Kapalı*.
-  - Caption: *"Engelli adresleri sorarken şifreli bağlantı kullanır. Ağ izin vermezse eski
-    yönteme kendiliğinden döner."*
-- **Ayrıntılar, DNS line** (extends today's "{name} · {ms} ms"):
-  - *"Cloudflare · şifreli · 18 ms"*
-  - *"Yandex · şifresiz (şifreli DNS bu ağda çalışmadı)"*
-  - *"Yandex · şifresiz (şifreli DNS kapalı)"*
-  - On a managed network the existing "Bu ağda kapalı" state covers it; no extra text.
-- **Log lines** (codes only, never names or addresses of queried sites; endpoint index only):
-  - `sdns: state=<off|boot|up|degraded> ep=<i> ms=<n> why=<code>`
-  - engine: `DoH leg: on|off|paused (<n> fallbacks)`, `DoH leg: bad frame`, `DoH leg: unavailable (<why>)`.
-- **EV line** (new type, appended to the app.h format block, `app.h:41-65`):
-  `EV type=sdns act=<boot|up|down|retry|off> ep=<i> ms=<n> cold=<n> why=<connect|timeout|trust|name|date|http|malformed|filtered|servfail|none> ok=<n> fail=<n> fb=<n>`.
-- **STATS** (engine, appended after the existing fields, so the app's 5-field `sscanf` at
-  `engine_proc.c:140` is unaffected): `doh=<answers injected> dohfb=<fallbacks> dohlate=<late
-  dropped> dohbad=<bad frames>`.
+All of the following must hold:
+- `pick_dns` just completed in `auto_scan` (`app.c:1798`) or in the deferred DNS re-measure
+  (`app.c:3192`), not cancelled. M1 runs right after it, on the controller thread's existing
+  cancellable path, under the same cancel signal (`probe.c:90-96`).
+- The gate state, through a new pure predicate `m1_allowed(const netgate_t*)` in
+  `netgate.c` (`netgate_t`: `netgate.h:54-61`):
+  - `phase == NG_IDLE` (never NG_PENDING, never NG_MANAGED);
+  - `!override_on`;
+  - `note == NET_UNKNOWN` (no captive or clock note).
 
-### 4.10 Diagnostic report
+  `netgate_allowed` cannot be used: it returns `NK_ALLOW_ALL` for NG_PENDING, for an
+  overridden managed state and for every non-managed kind (`netgate.c:105-109`).
+- If a network-kind run in this session on this network said INTERCEPT_LOCAL_AV and the vendor
+  is a parental-control or filtering product (`qustodio`, `netnanny`, `adguard`:
+  `netkind.c:154-156`), M1 is skipped. A family filter is the household's own policy.
+- `[net_<id>] dm=` (time of the last M1 DoH contact, seconds since 1601) is older than 24 h,
+  or absent. The UDP part (`udp_clean_ok`) costs nothing extra and is always updated.
+- `[TurkishDPI] DohMeasure` is not `0` (default `1`).
+- The network id is known (not `unknown`), and the prelude found a route (`route_up`).
+- The ini values `dm`, `du`, `dd` (last tri-states) are written only when `NK_ALLOW_LEARN`
+  is set, like `bt` today (`app.c:1799`).
 
-New enum/number fields in `report_in_t` (no text, following the report.h rules in CLAUDE.md):
-- `sdns_setting` (off / auto / on);
-- `sdns_state` (off / no_evidence / gated / healthy / degraded);
-- `sdns_ep` (index + 1);
-- `sdns_ms` (bucket);
-- `sdns_why` (code);
-- `sdns_fb_pct` (bucket);
-- `sdns_trusted_root` (tri);
-- `udp_clean_ok` (tri: did the UDP clean leg answer the last measurement).
+### 4.3 What is sent, exactly
 
-It also fills `dns_forged`, which `report_fill` leaves 0 today (CLAUDE.md, "Diagnostic report"),
-from the block-list learning result. This is the data that answers "on which networks does the
-UDP leg fail?" from friends' reports.
+Two HTTPS requests, in parallel, under one total deadline of **3000 ms**:
 
-### 4.11 Interactions
-
-- **Hybrid DNS:** the DoH leg is only the clean leg. The system leg, the forged check, the LAN
-  exception (`dns.c:551-578`) and the NXDOMAIN hold are unchanged.
-- **Non-hybrid redirect mode** (`DnsHybrid=0`): the DoH leg is not used in 3.1.0. It would be the
-  only mode with a privacy gain (W6), but it breaks LAN names. Revisit only if the owner asks.
-- **LAN names:** resolved by the system leg as today. A DoH NXDOMAIN is held exactly like a UDP
-  one.
-- **Captive portal, clock, proxy, managed network:** the gate bit (4.5) keeps the leg off; if
-  it was on, the TLS failure leads to DEGRADED within 3 questions.
-- **Payment protection:** unchanged precedence (SNI first, `policy.c:154-161`). Learning continues
-  from every answer the engine injects, if `trusted_root` and not forged. That matters more as ECH
-  spreads, because then learned addresses are all that is left (`policy.c:136-160`). **Browsers
-  with their own DoH** (Chrome/Edge custom Secure DNS, Firefox TRR) bypass the engine completely,
-  so neither leg sees their names. That is the known S6 gap (`docs/SECURITY-REVIEW.md:28`),
-  unchanged. Chrome's automatic mode only upgrades providers on its own list, so it stays on the
-  system resolver for an ISP resolver [S12, inference]. Firefox's default-on regions are
-  [unconfirmed] for Turkey.
-- **IPv6:** questions over IPv6 get IPv6 answer packets (the pending entry stores the v6 header).
-  The DoH transport uses IPv4 endpoints, or IPv6 literals when there is no IPv4 route. On
-  NAT64/DNS64 networks a public resolver does not synthesise AAAA. Today's UDP leg has the same
-  problem, and the system leg answers first in most cases. The leg is therefore off when the
-  machine has no IPv4 default route (`route_up` exists for v4).
-- **tlsrec presets:** the DoH connection's sequence numbers are translated by the engine. An
-  engine restart mid-connection breaks it (as for any browser connection). The worker retries
-  once on a new connection.
-- **Self-test:** adds `SELFTEST sdns=<state> served=<n> fb=<n>`. With `SecureDns` on, PASS needs
-  `served > 0` and a fallback rate under 10%.
-
-### 4.12 Privacy statement (for README / BENIOKU)
-
-- The chosen DoH provider (Cloudflare, Google or Quad9) sees the names this computer looks up
-  while the leg is on, and the computer's public address. That is the same set of names the UDP
-  clean resolver (Yandex/AdGuard/OpenDNS) sees today.
-- The ISP still sees every name through its own resolver (hybrid mode) and in the connections'
-  SNI. Encrypted DNS here is about getting *correct* answers, not about hiding from the ISP.
-- Nothing is stored: no names on disk, in the log, in EV lines or in the report. The ini holds
-  only the endpoint index and a time per network. No cookies; the user agent is the same generic
-  string the probes use (`probe.c:461`); no ECS.
-
----
-
-## 5. Threat model delta
-
-| Attacker | Today (UDP clean leg) | With the DoH leg (HEALTHY) | Net |
-|---|---|---|---|
-| On-path ISP: read | sees all names twice (system leg + clean leg) | sees all names once (system leg) + SNI | equal for privacy in practice |
-| On-path ISP: forge | can inject a plausible public-address answer on the clean leg; delivered unchecked (`dns.c:524-550`) | cannot forge (TLS); can only forge the system leg, as today | **better** |
-| On-path ISP: block | drop UDP to 6 address:port pairs → blocked names fail | must block 443 to 1.1.1.1 / 8.8.8.8 / 9.9.9.9 (+3), collateral to big services; then fallback = today | **better** |
-| On-path ISP: downgrade | n/a | blocking DoH forces the fallback = today's behaviour, visible in UI/log | not worse |
-| On-path ISP with a hijacked resolver IP + any public cert (2014-style) | n/a | Win7/8.1 path: learns the queries sent before the name check, answers rejected → DEGRADED | small residual, documented |
-| Malicious / compromised resolver | Yandex/AdGuard/OpenDNS can lie about anything, also feed payment learning | Cloudflare/Google/Quad9 can lie about anything; payment learning needs a root-program chain; block-page answers rejected | equal (a trust shift between providers) |
-| Local unprivileged process (same user) | cannot touch the engine's pipes or filter | same: anonymous pipes, no socket, no named object; DoH runs in the elevated app with no user-writable input (fixed endpoint list, no URL setting) | equal |
-| Local admin / malware with admin | owns the machine anyway | same | equal |
-| Hostile network bytes (parser) | dns.c (fuzzed), dnswire | + `dohwire` response validator (app), `dohipc` frame parser (engine; input from our own app only, fuzzed anyway); HTTP parsed by WinHTTP | new surface, small, pure, fuzzed |
-| Resource exhaustion | engine tables bounded | + app queue 128, 4 workers, 4 KB per body, engine pending 256 | bounded |
-
----
-
-## 6. Test plan
-
-### 6.1 Unit tests (pure; added to `.github/scripts/build-tests.sh`)
-
-- `dohwire_test`:
-  - query bytes (golden) for A/AAAA/HTTPS/TXT, DO/CD copied, padding length a multiple of 128,
-    id 0;
-  - validator tables: question mismatch (name, type, class), id ≠ 0, TC set, QR=0, counts that
-    lie, pointer loops / forward pointers, labels over 63, names over 255, RDLENGTH past the end,
-    two OPTs, trailing bytes, 4097 bytes;
-  - rcode handling;
-  - block-list hits;
-  - fit: no-OPT client → OPT stripped; 512 limit trimming order; too big → refused, never TC.
-- `dohipc_test`:
-  - frame round trip; every truncation and length lie rejected; unknown type → closes the leg;
-  - pending table: replace oldest, expiry, seq reuse;
-  - packet synthesis IPv4 and IPv6: the exact bytes and checksums against hand-computed vectors,
-    txid and qname-case restore.
-- `dns_test` additions:
-  - DoH answer first → REWRITE; system answer first → PASS and the DoH answer DROPs;
-  - DoH NXDOMAIN held and released exactly like UDP;
-  - fallback after the due time sends UDP; a late DoH answer after the UDP answer → DROP;
-  - both clean legs answer → only the first is delivered;
-  - silence accounting unchanged.
-- `sdns_test`:
-  - every transition of 4.5; back-off sequence; a network change resets it;
-  - the gate bit and the evidence rule (including "no evidence → OFF", "managed → OFF");
-  - trust failure ordering.
-- `evline_test` / `report_test`: new type and fields, the anonymity self-check over all
-  combinations.
-- **No-change proof:** with `--dns-doh` absent, the engine's output for the existing
-  `decide_test` / `desync_test` / `pieces_test` vectors is byte-identical, and the
-  filtercase/presets tests are unchanged (the filter does not change).
-
-### 6.2 Fuzz targets (`tests/fuzz/`, added to `targets.txt` and the Fuzz workflow)
-
-- `fuzz_dohwire`: response validator plus fit, with invariants: the output length ≤ the limit,
-  the output re-validates, and the question is unchanged.
-- `fuzz_dohipc`: the engine-side frame stream parser (split reads at arbitrary boundaries).
-- `fuzz_dns` extended with a mode that interleaves outgoing / UDP-clean / DoH / system answers
-  and timer ticks, checking the invariant "at most one clean answer delivered per question".
-- Seed corpus: real DoH responses captured by the D2 tool (only for fixed public names such as
-  `discord.com` and `example.com`, never a user's browsing).
-
-### 6.3 Real-line measurement before the default changes (Türk Telekom, developer's machine)
-
-| Step | How | Pass |
+| Operator | URL | TLS name checked |
 |---|---|---|
-| M1 not elevated | `tests/doh_probe.exe` (D2): each of the 6 endpoints, 20 cold + 20 warm queries for 5 blocked names (the built-in targets) + 5 unblocked names, plus the same names over the UDP clean resolvers | ≥ 1 Cloudflare or Google endpoint ≥ 95% success; warm median ≤ UDP clean median + 20 ms; no block-list address in any DoH answer; blocked names resolve to addresses that open over HTTPS with the engine |
-| M2 elevated | `--selftest` x64 and x86 with `SecureDns=2` | PASS as today (3/3 targets, latency delta ±10 ms) + `sdns=up served>0 fb<10%` |
-| M3 elevated, 30 min of real use | Chromium with Secure DNS off: 20 sites including the 5 blocked ones and 3 bank sites; one sleep/resume; one Wi-Fi↔Ethernet switch | every site that opens with `SecureDns=0` opens; STATS `dohfb/doh < 5%`; `excluded > 0` on the bank sites (learning works); re-BOOTSTRAP after the switch within 5 s; log and EV contain no names (grep for the visited names: 0 hits) |
-| M4 failure injection | a test build whose endpoint list is TEST-NET addresses (192.0.2.1 etc., unroutable; no system setting changed) | DEGRADED within 3 questions; every name still resolves through UDP; the UI shows the "çalışmadı" text; `EV type=sdns act=down why=timeout` |
-| M5 LAN | the router's admin name and any LAN host name the developer has | resolves identically with `SecureDns` 0 and 2 |
-| M6 cost | idle and active working set, exe size | app WS ≤ +2 MB, exe ≤ +60 KB (x64) |
+| Cloudflare | `https://1.1.1.1/dns-query` | `cloudflare-dns.com` |
+| Google | `https://8.8.8.8/dns-query` | `dns.google` |
 
-### 6.4 What the developer cannot test alone
+- Method `POST`, `Content-Type: application/dns-message`, `Accept: application/dns-message`
+  [S7], and the probes' generic user agent (`probe.c:461`). Body: one DNS query built by the
+  existing `dnsw_build_query(q, cap, "discord.com", 0)` (`dnswire.h:15-18`; id 0 as RFC 8484
+  recommends): QTYPE A, RD set, no EDNS, no client data of any kind.
+- Why `discord.com`: it is the name `pick_dns` already asks every clean resolver
+  (`app.c:501`). It is blocked by name in Turkey, so a truthful answer proves the path gets
+  around the block (a block page fails `dnsw_check_answer`). It is a fixed constant, and it
+  tells the operator nothing about the user except "a TurkishDPI install".
+- Request flags exactly as `req_run` (`probe.c:461-505`):
+  - `WINHTTP_ACCESS_TYPE_NO_PROXY`;
+  - `WINHTTP_DISABLE_REDIRECTS`;
+  - `WINHTTP_DISABLE_COOKIES`;
+  - `WINHTTP_AUTOLOGON_SECURITY_LEVEL_HIGH`;
+  - `WINHTTP_FLAG_REFRESH`;
+  - `sysdll_winhttp_tls`.
+  
+  One difference: keep-alive stays disabled. It is a single request per operator, so this
+  matches `req_run`.
+- Certificate check: section 5.4, the same code the deferred leg would use. WinHTTP checks
+  chain trust and dates. `SECURITY_FLAG_IGNORE_CERT_CN_INVALID` is set, because the host is an
+  IP literal. In the `WINHTTP_CALLBACK_STATUS_SENDING_REQUEST` callback, the app reads
+  `WINHTTP_OPTION_SERVER_CERT_CONTEXT`, checks the DoH **name**, and closes the request handle on
+  failure before the query leaves.
+- Response:
+  - status 200;
+  - body read with a hard cap of 4096 bytes (a 4097th byte = failure, whatever
+    `Content-Length` or chunking said);
+  - `dnsw_check_answer(body, len, 0, "discord.com", …) == DNSW_OK` (`dnswire.h:52-53`).
+  
+  `Content-Type` is checked but is not decisive on its own (5.6).
+- Frequency: at most once per network per 24 h, i.e. at most two HTTPS requests a day for a
+  user on one network.
+- Nothing is stored about the answer except the tri-state and the time.
 
-- Other ISPs (Superonline, Vodafone, TurkNet, mobile operators): whether the UDP alternate ports
-  are blocked there, which is the actual reason for this feature. Source: friends' diagnostic
-  reports (4.10).
-- Windows 7 SP1 / 8.1: TLS 1.2 to the endpoints and iPAddress-SAN handling (Q-spike 1). This needs
-  a VM, or a friend with such a system.
-- KYK and other dorm/hotel networks; IPv6-only/NAT64 networks; real managed networks (the gate's
-  behaviour with the leg on).
+### 4.4 Switching it off
+
+`[TurkishDPI] DohMeasure=0` in `%ProgramData%\TurkishDPI\TurkishDPI.ini` (read by `config.c` like
+`CheckUpdates`). With 0, no DoH contact is ever made and `doh_ok` stays 0 (unknown);
+`udp_clean_ok` is still recorded because it costs no new contact. A settings row is not added
+in 3.1.0 (Q8).
+
+### 4.5 What README / BENIOKU must say (Turkish, draft)
+
+> **Şifreli DNS ölçümü.** TurkishDPI bir ağda ilk kez (ve en çok günde bir kez) DNS ölçümü
+> yaparken Cloudflare (1.1.1.1) ve Google'ın (8.8.8.8) şifreli DNS hizmetine birer sorgu
+> gönderir. Sorulan ad her zaman `discord.com`'dur; senin ziyaret ettiğin sitelerle ilgili hiçbir
+> bilgi gönderilmez. Bu iki şirket bilgisayarının genel IP adresini ve bu tek sorguyu görür.
+> Sonuç ("şifreli DNS bu ağda çalışıyor mu") yalnızca bilgisayarında, tanı raporunda durur;
+> sen kopyalayıp göndermedikçe hiçbir yere gitmez. Kapatmak için `TurkishDPI.ini` dosyasına
+> `DohMeasure=0` yaz.
+
+The release notes carry the same paragraph.
+
+### 4.6 Log and EV
+
+- `EV type=dohm udp=<0|1|2> cf=<0|1|2> gg=<0|1|2> cfms=<n> ggms=<n> cfwhy=<code> ggwhy=<code>`.
+  Codes: `ok connect timeout trust name date http size malformed forged cancel`.
+- Append the type to the format block (`app.h:41-65`) and to `evline.c`.
+- No address, no name. The operators are identified only by the keys `cf`/`gg`.
+
+### 4.7 `doh_probe` (manual tool, not elevated)
+
+`tests/doh_probe.c`, built like `tests/probe_test.c` (not in `build-tests.sh`). It runs the
+same requests as M1 through the same functions, one request at a time, and prints for each
+operator:
+- the Windows version;
+- TLS set-up ms;
+- whether WinHTTP accepted the chain;
+- whether the certificate was readable in `SENDING_REQUEST`;
+- whether the DoH name matched;
+- whether closing the handle in the callback prevented the send. The tool's own fake mode
+  (plain HTTP on loopback) counts the bytes the server received;
+- the final result.
+
+It writes nothing, needs no admin, and installs nothing. This is what a friend on Windows 7/8.1
+runs (Q7).
 
 ---
 
-## 7. Work packages
+## 5. The deferred DoH leg (reduced design)
 
-Ordered so that each one merges inert or useful on its own. Estimates are agent-days of
-implementation; add about 1 day of independent review per package (plan section 5).
+Built only after the section 0 evidence. Each package is inert on its own (section 8).
 
-| Pkg | Scope | Files | Depends | Est. | Acceptance |
-|---|---|---|---|---|---|
-| **D2** Spike + measurement tool | Manual tool `tests/doh_probe.c` (not in the build list): WinHTTP POST to the 6 endpoints, prints cold/warm ms, certificate SANs, whether default checks accept the IP literal, whether the cert context is readable in `SENDING_REQUEST`, keep-alive reuse and server idle close time, HTTP/2 availability (Win10+). Writes nothing. Run by the developer, not elevated (M1) | `tests/doh_probe.c` | — | 1 | Answers Q-spike 1-5 in a short note appended to this doc; M1 numbers |
-| **D3** Pure wire + frames | `dohwire.c/.h`, `dohipc.c/.h`, tests, fuzz targets | new files, `build-tests.sh`, `tests/fuzz/*` | — | 2.5 | 6.1/6.2 tests green on native, cross and ASan/UBSan; fuzz 60 s per target clean; nothing linked into the exe yet |
-| **D4** Engine leg (inert unless flag) | `dns.c` refactor + `dns_handle_doh_answer`, pending table use, frame reader/writer threads, fallback in `hold_releaser`, `--dns-doh <in>,<out>`, STATS fields; `engine_args.c` parsing + `--check-args` | `src/engine/dns.c/.h`, `engine.c`, `engine_args.c/.h`, `tests/dns_test.c` | D3 | 3 | Without the flag: byte-identical behaviour (existing tests + filtercase); with the flag and no `S on`: today's behaviour; dns_test DoH cases green; MSVC ASan dns_test |
-| **D5** App client | `dohsvc.c/.h`, `sdns.c/.h` (+ test), spawn with 4 handles, measurement next to `pick_dns`, gate bit, ini keys, log/EV/STATS parsing, report fields, self-test line | `src/app/*`, `engine_proc.c`, `netkind.h/.c`, `evline.c`, `report.c/.h`, `config.c`, `app.c` | D3, D4 | 4 | `sdns_test`, `report_test`, `evline_test`, `engproc_test` green; a loopback HTTPS fake (probe_loop pattern) serves DoH: answers delivered and fallback works; import table unchanged (CI "Check imports"); no name in log/EV under the test |
-| **D6** UI + docs | settings row, Ayrıntılar text, `--ui-preview` scenarios (healthy/degraded/off), README/BENIOKU privacy and limits text, release notes, CLAUDE.md | `ui*.c`, `uidetails.c`, docs | D5 | 1.5 | layout report 0 findings; UIA names present (`uia_probe`); texts as in 4.9 |
-| **D7** Real-line gate | M1-M6 (elevated parts need the owner's OK) | — | D2-D6 | 1 + owner time | 6.3 pass criteria; the result decides the default (Q1) |
+### 5.1 Trigger (replaces revision 1's "poisoning evidence")
 
-Total about 13 agent-days + about 5 review days. D2 can run in parallel with D3.
+The leg is turned on for a network only when `SecureDns=1` and **all** of these hold:
+1. **The UDP clean leg is broken on this network.** Either:
+   - the last `pick_dns` round found no clean UDP resolver that answered truthfully
+     (`best < 0`, `app.c:534-537`); or
+   - the engine reports that the UDP clean leg delivers forged-looking answers. That needs a new
+     STATS counter `cleanbad`: clean answers with rcode 0 that contain a block-list address.
+     Private addresses do not count; see 5.6 and Q5.
+
+   "The ISP poisons" is not used. It is true for every Turkish ISP, and on a network that blocks
+   the clean UDP leg the block-page learning cannot succeed: `dnsw_pick_block_ips` needs
+   usable clean answers for at least two sites (`dnswire.c:189-195`), and a failed clean query
+   gives `nclean = -1` (`probe.c:933-935`). Appendix C, D-1 notes one nuance in this argument.
+2. **DoH works there:** M1's `doh_ok=yes` within the last 24 h on this network, or a fresh
+   M1 run says so.
+3. **The gate grants `NK_ALLOW_SECURE_DNS` (0x10).** This bit is not part of `NK_ALLOW_ALL`
+   (`netkind.h:164-168`) and is computed by a new pure function, `sdns_allowed(gate, last_kind,
+   last_vendor, age)`. Granted **only** when all of these hold:
+   - `phase == NG_IDLE` and `!override_on`;
+   - no captive/clock note;
+   - a network-kind run on *this* network, not older than 30 min, said **NET_OPEN**.
+
+   netkind does not run on the healthy path (CLAUDE.md, network-kind diagnosis), so the app runs
+   one (source `sdns`, at most 5 connections, existing cost) right before turning the leg on;
+   condition 1 means the network is already unhealthy for DNS. Never granted for:
+   - NG_PENDING;
+   - MANAGED_* (also not under the "Yine de çalıştır" override: the override covers the engine,
+     not DoH);
+   - CAPTIVE, CLOCK;
+   - **UNKNOWN**;
+   - INTERCEPT_LOCAL_AV. This includes ordinary antivirus HTTPS scanning, so the parental-filter
+     vendors are excluded automatically. Allowing non-parental AV is a possible later relaxation;
+     then the `trusted_root=0` consequence of 5.7 applies.
+4. **After a network change** the app sends `S off` at once. Nothing starts again until the new
+   network's id, gate state and netkind verdict are in.
+
+**Off switch (automatic, per network):** 5 consecutive DoH failures (connect, timeout, trust,
+name, date, HTTP, size, malformed) turn the leg off for this network for 1 h. The app sends
+`S off`, writes `[net_<id>] sdt=`, and logs `sdns: off why=<code>` plus `EV type=sdns act=off`.
+**Kill switch:** `SecureDns=0`, the default, means the leg is never on. There is no other state.
+
+### 5.2 Data flow (no fallback timer)
+
+When the leg is on, the engine sends **both** at the same moment:
+- the old rewritten UDP copy to the clean resolver, unchanged (`engine.c:369-373`);
+- a `Q` frame to the app.
+
+The existing race picks the first trustworthy answer. DoH helps exactly where the UDP copy
+never answers (trigger 1).
+
+What is given up compared with revision 1: **integrity against on-path forging of the UDP
+copy** (W2). A forged UDP answer that arrives first still wins, as today. One mitigation is cheap
+and needed for the second trigger to mean anything: while the leg is on, a clean answer
+(either leg) with rcode 0 that contains a block-list address gets the DROP verdict instead of
+REWRITE. The other leg's answer can then win. W2 protection beyond block-list addresses was
+unobserved insurance and is dropped.
+
+```
+ program ─UDP q─► engine dns_outbound (engine.c:351)
+                    ├─ original → system resolver            (unchanged)
+                    ├─ rewritten copy → UDP clean resolver    (unchanged)
+                    └─ leg on: pending[seq] = {IP/UDP header, WINDIVERT_ADDRESS, txid, qname bytes,
+                       qtype, qclass, gen}; Q frame → writer queue (≤ 64; full: skipped)
+ app reader ─► queue ≤ 128 ─► ≤ 2 workers ─► transport.post (WinHTTP, 5.4) ─► dohwire checks (5.6)
+          └─► A frame (seq, gen, flags{trusted_root}, answer) ─► engine reader thread
+ engine reader thread:  EnterCriticalSection(&dns_cs)
+          pending lookup (seq, gen) ; question equal? (qname case-insensitive, qtype, qclass)
+          synthesize UDP answer from the stored header (txid, client qname bytes)
+          v = dns_handle_doh_answer(...)   (same clean-answer rules as dns.c:524-550)
+          REWRITE → WinDivertHelperCalcChecksums + send ; HOLD → dns_hold_put ; DROP → count
+          hold_send_due(now) ; LeaveCriticalSection(&dns_cs)
+          payment learning outside the lock (as engine.c:431-433)
+ pending entries expire with the question table (DNS_TTL_MS = 6000, dns.c:21); no deadlines,
+ no timer, no late-answer counter: an A frame for an answered question gets DROP from the race.
+```
+
+### 5.3 The engine ↔ app channel
+
+- **A second pipe pair**, separate from stdout/stdin:
+  - stdout lines are copied into the log (`engine_proc.c:133-136`) through a 514-byte line buffer
+    (`engine_proc.c:119-129`), so names must never travel there;
+  - stdout is written with `printf` from several threads.
+- **Protection: explicit security attributes, not "no name".** Anonymous pipes *are* named pipes
+  with a generated name in the named-pipe file system [unconfirmed exact name format; the
+  mechanism is documented behaviour of `CreatePipe`]. What protects them today is the default
+  DACL of the elevated token that `CreatePipe(…, NULL, 0)` uses (`engine_proc.c:587-588`). The
+  new pair gets explicit `SECURITY_ATTRIBUTES`:
+  - DACL protected: SYSTEM and BUILTIN\Administrators full access, nothing else;
+  - owner BUILTIN\Administrators;
+  - `bInheritHandle = FALSE`.
+
+  The two child ends are made inheritable only inside the spawn lock and handed over through
+  the existing `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` (`engine_proc.c:180-189`, `382-431`), so the
+  list grows from 2 to 4 handles.
+- **The same wrong claim exists in code.** `engine.c:567-568` ("Nothing is named: no other process
+  can open the pipe") argues the same way. That comment is to be corrected in package L2, and the
+  stdin pair should get the same explicit attributes there.
+- **Handle values** go on the engine's command line as `--dns-doh <in>,<out>`, added in
+  `create_engine` like `--stop-on-stdin-eof` (`engine_proc.c:422`). They **never enter `args` or
+  `g_running_args`** (`engine_proc.c:45`, `695`); otherwise "keep the engine when the arguments are
+  identical" (`engine_proc.c:555-561`) would never match. The engine checks
+  `GetFileType == FILE_TYPE_PIPE` on both, else prints `DoH leg: unavailable (no pipe)`.
+- **Frames:** 8-byte header `u16 len (≤ 1400), u8 type, u8 flags, u32 seq`.
+  - `Q`: `u32 gen`, qtype, qclass, `u16 client_edns_size`, flags `{v6, do, cd}`, qname in wire
+    form (≤ 255, validated with the `dns.c:130-139` rules).
+  - `A`: `u32 gen`, flags `{trusted_root}`, answer ≤ 1232 bytes.
+  - `S`: flags `{on}`. **The engine starts with the leg off** until `S on`.
+- **Generations.** The app binds every in-flight request to the engine generation
+  (`reader_ctx.gen`, `engine_proc.c:108-110`; `g_engine_gen`) and the pipe pair it came from.
+  An answer finished after the engine was replaced is discarded, never written to the new
+  engine's pipe. The engine checks `gen` too, as defence in depth.
+- **The engine trusts nothing in an `A` frame beyond its bytes.** It needs a live pending entry
+  for `seq`/`gen` and an equal question (qname case-insensitively, qtype, qclass) before it
+  synthesizes anything. A malformed frame closes the leg for this engine run
+  (`DoH leg: bad frame`); the UDP leg continues.
+
+### 5.4 Certificate check (one design for every Windows version)
+
+- **Endpoints:** two operators only.
+
+  | Addresses | TLS name |
+  |---|---|
+  | Cloudflare 1.1.1.1 / 1.0.0.1 | `cloudflare-dns.com` |
+  | Google 8.8.8.8 / 8.8.4.4 | `dns.google` |
+
+  IP literals, so there is no bootstrap lookup.
+- **WinHTTP:**
+  - never `IGNORE_UNKNOWN_CA` or `IGNORE_CERT_DATE_INVALID`;
+  - always `SECURITY_FLAG_IGNORE_CERT_CN_INVALID` [S11], because the host is an IP literal and
+    iPAddress-SAN handling before Windows 10 is unreliable [S10]. The *name* decision is ours, on
+    every version.
+- **In `WINHTTP_CALLBACK_STATUS_SENDING_REQUEST`:** query `WINHTTP_OPTION_SERVER_CERT_CONTEXT`
+  [S11] and run the name check (below). On failure, close the request handle; the request is
+  then aborted before the question is sent.
+  - Prior art: .NET's WinHttpHandler does exactly this. `OnRequestSendingRequest` queries
+    `WINHTTP_OPTION_SERVER_CERT_CONTEXT`, builds and verifies the chain with the request host
+    as the name, and on failure throws; the caller disposes the request handle, which aborts
+    the pending operation [S13].
+  - Whether *no* request bytes leave when the handle is closed in that callback is
+    [unconfirmed]. `doh_probe`'s loopback fake measures it, and on real servers it is inferred
+    from the .NET behaviour.
+  - Revision 1's identification of connections by local port is dropped: with the check in this
+  callback every request is checked.
+- **Name check** `dohcert_name_ok(cert, name)`:
+  - `CertGetCertificateChain`, then `CertVerifyCertificateChainPolicy(CERT_CHAIN_POLICY_SSL)`
+    with `HTTPSPolicyCallbackData{ dwAuthType = AUTHTYPE_SERVER, pwszServerName = name,
+    fdwChecks = SECURITY_FLAG_IGNORE_UNKNOWN_CA }`.
+  - Ignoring the CA here is correct in production and is not a test switch: trust is enforced by
+    WinHTTP itself (never relaxed) before the callback. This function decides only the name. That
+    also makes it testable with fixed certificate blobs (7.1).
+  - `CertVerifyCertificateChainPolicy` must be added to the crypt32 functions `sysdll` resolves
+    (`sysdll.c:32-38`, `110-127`; today: `CertGetCertificateChain`, `CertFreeCertificateChain`,
+    `CertFreeCertificateContext`, `CertGetNameStringW`, and the three CTL functions). Also add
+    `CertCreateCertificateContext` if the blob tests use the wrapper.
+- **Windows 7 / 8.1:** if `doh_probe` shows that the certificate cannot be read in the callback,
+  or that the abort does not prevent the send, the leg and M1's DoH contacts are **off** on
+  those versions: `doh_ok` stays unknown there. That is an acceptable outcome.
+
+### 5.5 Endpoint use
+
+Order is measured by M1 (lower ms first), with the second address of the same operator as the
+retry. No rotation beyond these four addresses. No HTTP/2. HTTP/1.1 keep-alive is allowed on the
+leg's session. No keep-warm requests: a cold first lookup is simply won by the UDP copy, if that
+works, or waits (5.2).
+
+### 5.6 Wire handling (`dohwire.c`, pure)
+
+- **Query:**
+  - id 0, RD, CD/DO copied;
+  - the client's qname lower-cased, qtype, qclass;
+  - one OPT with UDP size 1232 and a Padding option (RFC 7830) to a multiple of 128 [S7-related,
+    from memory: RFC 8467 block size];
+  - nothing else copied from the client.
+- **Response validation:**
+  - QR=1, opcode 0, id 0, TC=0;
+  - QDCOUNT=1 and the question equal to ours;
+  - all four sections parse: backward-only pointers, ≤ 16 jumps, names ≤ 255 bytes, RDLENGTH
+    inside the message;
+  - at most one OPT; no trailing bytes;
+  - rcode NOERROR/NXDOMAIN usable; others mean no answer for this question;
+  - malformed counts as forged.
+- **HTTP body:**
+  - read with a cap of 4096 bytes. Reading continues to one byte past the cap whatever
+    `Content-Length` says; WinHTTP removes chunked framing, and the cap applies to the decoded
+    body;
+  - a body longer than the cap, or shorter than a valid message, fails;
+  - `Content-Length` is never used to size a buffer;
+  - `Content-Type` must be `application/dns-message`, but passing it proves nothing: the DNS
+    validation decides.
+- **Fit to the client:**
+  1. Strip the padding option (and every other OPT option) from the answer's OPT first.
+  2. If the client sent no OPT, remove the OPT RR; the limit is 512.
+  3. Otherwise the limit is `max(512, min(client_size, 1232))`.
+  4. If the answer is too big: drop additional records (except OPT), then authority.
+  5. If it still does not fit, give no answer. The UDP copy decides as today. The TC fix (W5) is
+     deferred (Appendix B.8).
+- **Block-list check:** an A/AAAA record equal to a known block-page address (built-in + the
+  network's learned list) means no answer, and counts as a failure (`filtered`). Private addresses
+  are delivered as from the UDP clean leg today (Q5).
+
+### 5.7 Payment learning
+
+- **DoH answers** feed `exclude_learn_dns` when not forged **and** `trusted_root=1`, i.e. the
+  chain ends in a root in Microsoft's root program (the root classification of
+  `probe.c:280-370`).
+  - "In Microsoft's root list" is not "currently trusted by this machine". Windows' disallowed
+    list or a policy-restricted root are not consulted by that classification. That is acceptable
+    for a *learning* gate: WinHTTP already required a chain trusted on this machine before the
+    answer existed. The root-program test only separates public roots from locally added ones,
+    such as AV scanners or interceptors.
+  - **Consequence for machines with AV HTTPS scanning:** the AV re-signs with its local root, so
+    `trusted_root=0` and DoH answers teach payment learning nothing. Under 5.1 such networks do
+    not get the leg at all (INTERCEPT_LOCAL_AV), so the case only arises if that rule is relaxed
+    later.
+- **System-leg answers that lose the race** (new, only while the leg is on). Today a DROP returns
+  before learning (`engine.c:393-397`), and a late system answer gets DROP as "a late duplicate"
+  (`dns.c:569-570`). While the leg is on, a system answer that `dns_answer_matches` the question
+  (server and port as asked, `dns.c:583-590`) and is not forged is passed to `exclude_learn_dns`
+  before it is dropped. Bank names are not blocked, so the ISP's honest answer is the best local
+  (CDN-near) source. This keeps learning complete when DoH wins the race.
+- Browsers with their own DoH remain the known S6 gap (`docs/SECURITY-REVIEW.md:28`), unchanged.
+
+### 5.8 Settings, UI, report
+
+- One switch: `[TurkishDPI] SecureDns=0|1`, default 0. Ayarlar row "Şifreli DNS"
+  (*Otomatik* / *Kapalı*).
+- Ayrıntılar DNS line while on: *"Yandex + Cloudflare (şifreli)"*; while off after failures:
+  *"Yandex · şifreli DNS bu ağda çalışmadı"*.
+- Report fields: only M1's three (4.1) plus, once the leg exists, no new ones. The leg's state
+  is visible in the log, `EV type=sdns`, and STATS `doh=<injected> dohbad=<bad frames>`
+  (appended after the five fields `engine_proc.c:140` parses).
+
+### 5.9 Privacy (must be stated if the leg ships)
+
+- With the leg on, **two clean resolver operators see every name** this computer looks up: the
+  UDP clean resolver (Yandex/AdGuard/OpenDNS, as today) **and** the DoH operator
+  (Cloudflare/Google). The ISP still sees every name through its resolver and in SNI. Which
+  outside operators learn the user's names therefore changes, and grows, for every name.
+- If `SecureDns` is ever on by default, the settings caption must say so in plain words, e.g.:
+  *"Açıkken, baktığın sitelerin adları Cloudflare veya Google'a da şifreli olarak sorulur."*
+- Nothing is stored: no name in the log, EV lines, report or ini.
 
 ---
 
-## 8. Open questions for the owner (each with the default I apply)
+## 6. Threat model delta
+
+| Attacker | Today | M1 (3.1.0) | Deferred leg (reduced) |
+|---|---|---|---|
+| On-path ISP: read | all names (system leg + clean UDP copy) | + sees two TLS connections to 1.1.1.1 / 8.8.8.8 per network per day | unchanged (the UDP copy still goes out) |
+| On-path ISP: forge | can forge the UDP clean answer (`dns.c:524-550`) | n/a | still can, unless the forgery carries a block-list address (5.2) |
+| On-path ISP: block | blocking the alternate UDP ports breaks blocked names | — | DoH answers where the UDP copy is blocked; blocking DoH as well = today |
+| IP hijack + public cert (2014-style) | n/a | name check in `SENDING_REQUEST`: no query leaves; result `trust`/`name` | same |
+| Malicious resolver operator | Yandex/AdGuard/OpenDNS can lie | sees one fixed query a day | Cloudflare/Google can lie too; their answers feed payment learning only with a root-program chain |
+| Local unprivileged process (same user) | engine pipes protected by the default DACL | — | new pair with an explicit SY/BA-only DACL; no socket; no user-writable input |
+| Hostile bytes | dns.c, dnswire | M1 reuses `dnsw_check_answer` only (already tested/fuzzed via `dnswire_test`); HTTP is parsed by WinHTTP | + `dohwire` validator, `dohipc` frame parser (fuzzed, threaded) |
+| Exhaustion | bounded | 2 requests, 3 s deadline, 4 KB cap | queues 64/128, 2 workers, 4 KB cap |
+
+---
+
+## 7. Test plan
+
+### 7.1 Unit tests
+
+**M1 (3.1.0):**
+- `m1_test` (pure):
+  - `m1_allowed` over every netgate phase/note/override combination;
+  - the 24 h rule with clock jumps: a stored time in the future (clock set back) counts as due,
+    so a wrong clock can never suppress the measurement for good;
+  - tri-state encoding;
+  - the parental-vendor skip.
+- `dohm` response handling against an **in-process fake transport**: the transport is the
+  interface `doh_post(ep, body, len, out, cap, *outlen, deadline, *why)`, implemented by WinHTTP
+  in production and by a table-driven fake in tests. Cases:
+  - status ≠ 200;
+  - body 4097 bytes;
+  - a body that claims less than it sends;
+  - block-page answer → `forged`;
+  - id ≠ 0, wrong question;
+  - timeout → `timeout`;
+  - cancel → nothing recorded.
+- WinHTTP plumbing (session, flags, deadline, body cap) against **plain HTTP on loopback**
+  (the probe_loop pattern; no TLS, no certificate, nothing installed).
+- `dohcert_name_ok` with **fixed certificate blobs** in the test tree: a leaf for `dns.google`,
+  one for another name, one with only an IP SAN, an expired one (the name check must not care).
+  No root is installed, and production code has no test switch: the function ignores the CA by
+  design (5.4).
+- `report_test` / `evline_test`: new fields and type, anonymity self-check.
+
+**Deferred leg:**
+- `dohwire_test`: query bytes, padding, every validation case, padding stripped before fitting,
+  fit ordering.
+- `dohipc_test`: frames, truncation, length lies, `gen` mismatch, question mismatch.
+- `dns_test`: DoH/UDP/system interleavings, block-list DROP while on, at most one clean answer
+  delivered per question.
+- `sdns_test`: trigger rule, gate predicate incl. UNKNOWN/override/pending, 5-failure off, 1 h,
+  network-change reset.
+- Byte-identical engine behaviour without `--dns-doh`.
+
+### 7.2 Fuzzing
+
+- M1 adds no new parser, but it feeds a third party's bytes into `dnsw_check_answer`, which
+  today has unit tests (`dnswire_test`) and **no fuzz target** (`tests/fuzz/` has none for
+  dnswire at `fe701a1`). M1 adds `fuzz_dnswire` (`dnsw_check_answer`, `dnsw_read_name`; invariant:
+  OK implies every returned address is not bogus) to `targets.txt`.
+- Deferred leg: `fuzz_dohwire` (validator + fit; invariants: output ≤ limit, output
+  re-validates, question unchanged), `fuzz_dohipc` (stream split at arbitrary points), and a
+  **threaded** harness: a reader thread feeding `A` frames under `dns_cs` while a second thread
+  drives `dns_handle_outgoing` / UDP answers / `hold_send_due`, run under ThreadSanitizer on
+  Linux (clang) with a lock-order check. Invariants: no data race, at most one delivered clean
+  answer per question.
+
+### 7.3 Real-line checks
+
+**M1, before 3.1.0, developer's machine.** Non-elevated parts through `doh_probe`; the
+elevated part with the owner's OK.
+
+| Step | Pass |
+|---|---|
+| `doh_probe` on Türk Telekom, Windows 11 | both operators: chain accepted, cert readable in `SENDING_REQUEST`, name OK, answer valid; with a wrong expected name the loopback fake receives 0 request bytes |
+| Elevated app, fresh network id | exactly one `EV type=dohm` with `udp=2 cf=2 gg=2`; a second start within 24 h makes no DoH contact (no `dohm` line; packet capture or the Windows firewall log shows no 443 to 1.1.1.1/8.8.8.8 from the app) |
+| `DohMeasure=0` | no DoH contact, `cf=`/`gg=` absent, report `doh_ok` unknown |
+| Report | shows the three fields; `report_selfcheck` passes |
+
+**Cannot be tested by the developer alone:**
+- Windows 7/8.1 (friends with `doh_probe`);
+- other ISPs, KYK, mobile networks: these are exactly the networks whose reports decide
+  section 0;
+- managed networks (M1 must not run there; covered by `m1_test`).
+
+---
+
+## 8. Work packages
+
+| Pkg | Release | Scope | Files | Depends | Est. | Acceptance |
+|---|---|---|---|---|---|---|
+| **M1** | 3.1.0 | section 4 + `doh_probe` | see the M1 brief below | — | 2.5 | see the brief |
+| **L1** pure wire + frames | deferred | `dohwire.c/.h`, `dohipc.c/.h`, tests, fuzz | new files, `build-tests.sh`, `tests/fuzz/*` | evidence | 2 | 7.1/7.2 green under ASan/UBSan; nothing linked into the exe |
+| **L2** engine leg | deferred | `dns.c` clean-answer refactor + `dns_handle_doh_answer` + block-list DROP while on; reader/writer threads (reader under `dns_cs`); `--dns-doh`; payment learning of losing system answers; STATS; fix the `engine.c:562-570` comment, explicit SA on both pipe pairs | `src/engine/*`, `engine_proc.c` | L1 | 3 | without the flag byte-identical (existing tests, filtercase unchanged); threaded fuzz clean; MSVC ASan `dns_test` |
+| **L3** app client | deferred | `dohsvc.c` on the M1 transport, `sdns.c` (trigger, gate predicate, 5-failure off), spawn with 4 handles outside `g_running_args`, generations | `src/app/*` | L1, L2, M1 | 3 | `sdns_test`, `engproc_test` green; fake transport end to end; no name in log/EV; import table unchanged |
+| **L4** UI, docs, real line | deferred | the switch, Ayrıntılar text, privacy caption (5.9), README/BENIOKU; elevated checks M2-M6 of revision 1 (Appendix B.9) on a network where the trigger holds | `ui*.c`, docs | L3 | 1.5 + owner | trigger fires only where `udp_clean_ok=no`; leg turns itself off after 5 failures; `SecureDns=0` = byte-identical behaviour |
+
+Total for 3.1.0: about 2.5 agent-days plus 1 review. Deferred: about 9.5 plus about 4 reviews.
+
+**Rollback / kill switch** for the deferred leg:
+- `SecureDns=0` (the default) → the app never sends `S on`, and the engine is byte-identical to
+  today;
+- the automatic per-network off after 5 failures (5.1);
+- the engine starts every run with the leg off.
+
+For M1: `DohMeasure=0`.
+
+### M1 brief (as handed to an implementer)
+
+**Goal.** Record, per network, whether the UDP clean leg works and whether DoH to Cloudflare
+and Google works, for the diagnostic report only. No behaviour changes; no DoH leg.
+
+**Scope.**
+1. After every completed `pick_dns` (`app.c:1798`, `app.c:3192`), set `udp_clean_ok` from the
+   round (`best >= 0`). Store `[net_<id>] du=` only with `NK_ALLOW_LEARN`.
+2. If `DohMeasure != 0`, `m1_allowed(&g_gate)` (NG_IDLE, no override, no captive/clock note),
+   no parental-vendor LOCAL_AV verdict this session, a route out, a known network id, and
+   `dm=` older than 24 h (age < 0 counts as due): run the two DoH contacts of 4.3 in parallel
+   under one 3000 ms deadline and the cancel signal. Store `dm=` (now) and `dd=` (tri-state)
+   with `NK_ALLOW_LEARN`.
+3. Transport `doh_post()` (new `src/app/dohm.c/.h`): WinHTTP exactly as `req_run`
+   (`probe.c:446-594`):
+   - flags no proxy / no redirects / no cookies / autologon high / refresh / TLS 1.2 helper,
+     keep-alive off, async with the callback context pattern;
+   - `SECURITY_FLAG_IGNORE_CERT_CN_INVALID` only;
+   - `SENDING_REQUEST` callback with `WINHTTP_OPTION_SERVER_CERT_CONTEXT` → `dohcert_name_ok`
+     → on failure close the request handle (why=`name`/`trust`);
+   - body cap 4096 (+1 detection);
+   - status 200; `dnsw_check_answer(..., id 0, "discord.com", ...)`.
+4. `dohcert_name_ok` in its own file (`src/app/dohcert.c/.h`).
+   `sysdll`: add `CertVerifyCertificateChainPolicy` (+ `CertCreateCertificateContext` for
+   tests) to the crypt32 set (`sysdll.c:32-38`, `110-127`, `sysdll.h:60+`).
+5. Report: fill `dns_forged` (block list non-empty for the network, or the system answer to the
+   M1 name forged), add `udp_clean_ok`, `doh_ok` (tri-state, 0 = unknown) to `report_in_t`,
+   `report_build`, `report_fill`. No text fields.
+6. `EV type=dohm …` (4.6); app.h format block; evline.
+7. `config.c`: read `DohMeasure` (default 1).
+8. `tests/doh_probe.c` (manual, not elevated, prints the 4.7 facts; loopback fake mode counts
+   the request bytes received after an aborted send).
+9. Fuzz: `tests/fuzz/fuzz_dnswire.c` + `targets.txt` entry (7.2).
+10. Docs: README / BENIOKU paragraph 4.5, release notes, CLAUDE.md (keys `DohMeasure`, `du`,
+   `dd`, `dm`; EV type; report fields).
+
+**Files.**
+- New: `src/app/dohm.c/.h`, `src/app/dohcert.c/.h`, `tests/m1_test.c`, `tests/dohcert_test.c`
+  (+ fixed `.der` blobs under `tests/data/`), `tests/doh_probe.c`, `tests/fuzz/fuzz_dnswire.c`.
+- Changed: `src/app/app.c` (two call sites, report_fill), `config.c`, `netgate.c/.h`
+  (`m1_allowed`), `sysdll.c/.h`, `report.c/.h`, `evline.c`, `app.h`, `Makefile`,
+  `.github/scripts/build-tests.sh`, README.md, docs/BENIOKU.txt, CLAUDE.md.
+
+**Acceptance.**
+- `m1_test`, `dohcert_test`, `report_test`, `evline_test` and every existing test pass on native,
+  x64/x86 cross and the sanitizer jobs; x64 and x86 build warning-free.
+- The fake-transport tests cover every `why` code; nothing is recorded on cancel.
+- The CI "Check imports" step: the import table is unchanged (crypt32 only through `sysdll`).
+- No DoH contact when:
+  - `DohMeasure=0`;
+  - phase is NG_PENDING or NG_MANAGED;
+  - the override is on;
+  - a captive/clock note is shown;
+  - the last contact was within 24 h.
+
+  Each is a unit test on the pure decision.
+- With a wrong expected name, the loopback fake shows that the request was aborted before any
+  request byte arrived (`doh_probe`). If that fails on a version, DoH contacts are disabled on
+  that version.
+- Grep of the log and report after an M1 run: no address and no `discord.com`; the EV line only
+  has codes and numbers.
+- Exe growth ≤ 20 KB (x64); no new thread lives beyond the measurement.
+- Elevated check on the developer's line (owner's OK): one `EV type=dohm udp=2 cf=2 gg=2`, none
+  on the next start the same day.
+
+---
+
+## 9. Open questions for the owner (with the default applied)
 
 | # | Question | Default |
 |---|---|---|
-| Q1 | Default of `SecureDns` in 3.1.0? | `0` until D7 passes; then `1` (Otomatik). If D7 shows no gain and no harm: ship `1` anyway as insurance; if any harm: `0` |
-| Q2 | KYK/dorm networks filter DNS themselves (the network owner's policy, not the national block). Hybrid DNS already bypasses that today when the alternate port is open; DoH would bypass it where only 443 is open. Should a recognised KYK block page (wifi.kyk.gov.tr) count as "managed" and stop the program? | No special case: same behaviour as today's hybrid DNS, not advertised. Revisit with reports |
-| Q3 | Offer `SecureDns=2` ("Açık", without the poisoning evidence)? | Yes, in the settings row; the gate still applies |
-| Q4 | Include Quad9 (malware filtering returns NXDOMAIN for some domains)? | Yes, but last in order; an NXDOMAIN from it is held like any clean NXDOMAIN |
-| Q5 | Should DoH answers with private (RFC 1918) addresses be dropped (stricter than today's clean leg)? | No: deliver as today (plex.direct-style names); only block-page addresses are rejected |
-| Q6 | BTK "Güvenli İnternet" family profile: DoH would bypass it like hybrid DNS probably does today (plan 2.4, open question there) | Today's behaviour; no detection |
-| Q7 | Can a friend with Windows 7 or 8.1 run the D2 tool (not elevated, nothing installed)? | Ask when D2 is ready; until then 7/8.1 use the IGNORE_CN + own-name-check path |
+| Q1 | Threshold that un-defers the leg | ≥ 3 reports with `udp_clean_ok=no` and `doh_ok=yes` from ≥ 2 providers, or 1 from a network type you want to support |
+| Q2 | KYK/dorm networks filter DNS themselves | No special case. The KYK block page (`wifi.kyk.gov.tr` answers) is recorded as a weak signal in the report (an enum flag next to `dns_forged`; no name in the report) |
+| Q3 | A "force on" mode without the trigger | No (one switch: Otomatik / Kapalı) |
+| Q4 | Quad9 | Dropped |
+| Q5 | Drop private (RFC 1918) addresses in DoH answers? | No, deliver as the UDP clean leg does (plex.direct-style names) |
+| Q6 | BTK "Güvenli İnternet" family profile | Today's behaviour, no detection; parental-control vendors on the machine exclude M1 and the leg (4.2, 5.1) |
+| Q7 | Windows 7/8.1 verification | A friend runs `doh_probe`; "DoH off on 7/8.1" is acceptable if the `SENDING_REQUEST` path cannot be verified there |
+| Q8 | A settings row for `DohMeasure` in 3.1.0? | No; ini key + README text (the UI is being redone in 3.0.0/3.1.0) |
 
 ---
 
 ## Appendix A - Sources (read 2026-12-06)
 
 - [S1] Google Security Blog, "Google's Public DNS intercepted in Turkey", 2014-03-29 —
-  https://security.googleblog.com/2014/03/googles-public-dns-intercepted-in-turkey.html (via search summary)
-- [S2] Internet Society, "Turkish ISPs Hijacking Traffic: This is How an Internet Breaks", 2014-04 —
+  https://security.googleblog.com/2014/03/googles-public-dns-intercepted-in-turkey.html (search summary)
+- [S2] Internet Society, "Turkish ISPs Hijacking Traffic …", 2014-04 —
   https://www.internetsociety.org/blog/2014/04/turkish-isps-hijacking-traffic-this-is-how-an-internet-breaks/ ;
-  RIPE Labs, E. Aben, "A RIPE Atlas view of internet meddling in Turkey" —
-  https://labs.ripe.net/Members/emileaben/a-ripe-atlas-view-of-internet-meddling-in-turkey (via search summary)
-- [S3] Turkey Blocks, "New Cloudflare DNS service filtered in Turkey", 2018-04-02 (updated 04-08) —
-  https://turkeyblocks.org/2018/04/02/new-cloudflare-dns-service-filtered-turkey/ (read): UDP queries
-  for blocked names to 1.1.1.1 "silently dropped", like 8.8.8.8 and Quad9; DoT not affected; DoH not tested
-- [S4] Microsoft Q&A, "netsh encryption commands are missing" (community answer, Windows 10 22H2) —
-  https://learn.microsoft.com/answers/a/8270780 (search summary; unverified community statement)
-- [S5] Microsoft Learn, "Secure DNS Client over HTTPS (DoH)" (updated 2026-10-12) —
-  https://learn.microsoft.com/windows-server/networking/dns/doh-client-support (read): DoH starting
-  with Windows Server 2022 / Windows 11; only for servers in the known list (Cloudflare, Google, Quad9);
-  "encrypted preferred" falls back without notification
-- [S6] Microsoft Learn, `DNS_CUSTOM_SERVER` / `DNS_QUERY_REQUEST3`: minimum Windows build 22000 —
+  RIPE Labs, E. Aben — https://labs.ripe.net/Members/emileaben/a-ripe-atlas-view-of-internet-meddling-in-turkey (search summary)
+- [S3] Turkey Blocks, "New Cloudflare DNS service filtered in Turkey", 2018-04-02 —
+  https://turkeyblocks.org/2018/04/02/new-cloudflare-dns-service-filtered-turkey/ (read)
+- [S4] Microsoft Q&A, netsh encryption commands missing on Windows 10 22H2 (community answer) —
+  https://learn.microsoft.com/answers/a/8270780 (search summary, unverified)
+- [S5] Microsoft Learn, "Secure DNS Client over HTTPS (DoH)" —
+  https://learn.microsoft.com/windows-server/networking/dns/doh-client-support (read)
+- [S6] Microsoft Learn, `DNS_CUSTOM_SERVER` / `DNS_QUERY_REQUEST3` (build 22000) —
   https://learn.microsoft.com/en-us/windows/win32/api/windnsdef/ns-windnsdef-dns_custom_server ,
   https://learn.microsoft.com/en-us/windows/win32/api/windns/ns-windns-dns_query_request3 (search summary)
-- [S7] RFC 8484, DNS Queries over HTTPS — https://www.rfc-editor.org/rfc/rfc8484 (from knowledge, not
-  re-read today: `application/dns-message`, POST and GET, id 0 recommended)
-- [S8] RFC 7858, DNS over TLS (port 853, 2-byte length prefix) — https://www.rfc-editor.org/rfc/rfc7858
-  (from knowledge); RFC 9250 DoQ — https://www.rfc-editor.org/rfc/rfc9250 (from knowledge)
-- [S9] OONI, "Measuring DoT/DoH Blocking Using OONI Probe: A Preliminary Study" —
-  https://ooni.org/post/2022-doh-dot-paper-dnsprivacy21/ (search summary: tests `https://1.1.1.1/dns-query`)
-- [S10] CA/Browser Forum, "Guidance on IP addresses in certificates" —
-  https://cabforum.org/working-groups/server/guidance-ip-addresses-certificates (search summary:
-  legacy implementations "mainly on Windows versions before 10" cannot handle the iPAddress SAN form)
-- [S11] Microsoft Learn, WinHTTP "Option flags" (updated 2026-03-27) —
-  https://learn.microsoft.com/en-us/windows/win32/winhttp/option-flags (read):
-  `SECURITY_FLAG_IGNORE_CERT_CN_INVALID`, `WINHTTP_OPTION_SERVER_CERT_CONTEXT` (no minimum version),
-  `WINHTTP_OPTION_SERVER_CERT_CHAIN_CONTEXT` (Windows 10 2004), `WINHTTP_OPTION_ENABLE_HTTP_PROTOCOL`
-  (HTTP/2, Windows 10 1607); no option to set SNI or to pin a host name to an address
-- [S12] Chromium, "DNS over HTTPS" — https://www.chromium.org/developers/dns-over-https/ (read: the
-  included providers are "for the auto-upgrade mechanism"; that an ISP resolver is not upgraded is my inference)
-- Repo research notes: `docs/arastirma/okul-aglari.md` (KYK user reports, FortiGate DoH/DoT handling, port policy).
+- [S7] RFC 8484 — https://www.rfc-editor.org/rfc/rfc8484 (from knowledge, not re-read)
+- [S8] RFC 7858, RFC 9250 — https://www.rfc-editor.org/rfc/rfc7858 , https://www.rfc-editor.org/rfc/rfc9250 (from knowledge)
+- [S9] OONI, "Measuring DoT/DoH Blocking Using OONI Probe" —
+  https://ooni.org/post/2022-doh-dot-paper-dnsprivacy21/ (search summary: `https://1.1.1.1/dns-query`)
+- [S10] CA/Browser Forum, IP addresses in certificates —
+  https://cabforum.org/working-groups/server/guidance-ip-addresses-certificates (search summary: legacy
+  implementations "mainly on Windows versions before 10" mishandle the iPAddress SAN form)
+- [S11] Microsoft Learn, WinHTTP "Option flags" —
+  https://learn.microsoft.com/en-us/windows/win32/winhttp/option-flags (read)
+- [S12] Chromium, "DNS over HTTPS" — https://www.chromium.org/developers/dns-over-https/ (read)
+- [S13] dotnet/runtime, `System.Net.Http.WinHttpHandler/.../WinHttpRequestCallback.cs`,
+  `OnRequestSendingRequest` — https://source.dot.net/System.Net.Http.WinHttpHandler/System/Net/Http/WinHttpRequestCallback.cs.html
+  (read: queries `WINHTTP_OPTION_SERVER_CERT_CONTEXT`, verifies chain + host name, on failure throws a
+  secure-failure exception; the caller disposes the request handle, aborting the operation)
 
-### Not confirmed from public sources (D2 or later; "Q-spike n" in the text = item n)
+**Not confirmed** (`doh_probe` / M1 answer these):
+1. whether Windows 7/8.1 expose the certificate in `SENDING_REQUEST`;
+2. whether closing the handle there prevents every request byte;
+3. the providers' SAN lists contain the DoH names;
+4. Google's `https://8.8.8.8/dns-query` by IP literal (Cloudflare's is documented via OONI);
+5. current Turkish blocking of DoH (no current OONI data found);
+6. RFC 8467 block size (from memory);
+7. the exact naming of anonymous pipes.
 
-1. Whether Windows 10/11 Schannel/WinHTTP accepts `https://1.1.1.1/`, `https://8.8.8.8/`,
-   `https://9.9.9.9/` with default checks (iPAddress SAN), and that Windows 7/8.1 do not (Q-spike 1).
-2. The exact SAN lists of the three providers' certificates (the DoH names in 4.4 must be present).
-3. Whether the server certificate is readable in the `SENDING_REQUEST` callback, so a request can be
-   aborted before the question is sent (Q-spike 3); and `WINHTTP_OPTION_CONNECTION_INFO` on Windows 7.
-4. Server idle timeouts for HTTP/1.1 keep-alive at the three providers; `https://<ip>/dns-query`
-   support at Google and Quad9 by IP literal (Cloudflare is documented via OONI).
-5. Current Turkish blocking of DoH/DoT endpoints: no current OONI data was found; one third-party
-   project page claims 1.1.1.1 DoH is not blocked (2026), with no measurement behind it.
-6. Firefox TRR default-on regions (Turkey included or not); Windows DNS client's EDNS buffer size.
-7. RFC 8467 block sizes (128 for queries) and Quad9's malware-filter behaviour were stated from memory.
+---
+
+## Appendix B - Cut or deferred from revision 1 (reasoning kept)
+
+**B.1 Option discussion (from revision 1).**
+- **(a)** was preferred over doing DoH in the engine because the engine restarts on every
+  scan trial. That would leave connections cold and pull WinHTTP and crypt32 into the engine.
+- **(b)** DoT: own SSPI record loop (about 1 kLOC of elevated TLS code) and port 853, the easiest
+  thing to drop. In 2018 DoT passed the Turkish filter [S3], but nothing says it still does.
+- **(c)** Windows' DoH:
+  - needs the adapter's DNS changed to a known provider [S5];
+  - that change persists through crashes;
+  - it breaks LAN, VPN and captive-portal names, or falls back "without any notification" [S5];
+  - it blinds the engine.
+- **(d)** TCP 53 is the intercepted port (W4); more UDP ports do not help 80/443-only networks.
+- **(e1)** A loopback socket can be squatted by same-user code. It also needs reflected
+  inbound injection.
+- **(e2)** Windows 11 only, parsed records instead of wire bytes, fallback behaviour unknown,
+  overridden by NRPT [S6].
+- **(e3)** 300 KB-1 MB on a 1.16 MB exe (`GELISTIRME-PLANI-V3.md:181`).
+
+**B.2 Revision 1 activation rule** ("learned block-page list non-empty or a `dns_poison` site
+verdict"). Replaced in 5.1: true on every Turkish ISP, and block-page learning cannot succeed
+where the UDP clean leg is blocked (`dnswire.c:189-195`, `probe.c:933-935`). See Appendix C, D-1.
+
+**B.3 The fallback timer.** Revision 1 handed the question only to DoH and sent the UDP copy
+after `clamp(2*srtt+40, 150, 450)` ms, with srtt in `S` frames, per-entry deadlines, a `dohlate`
+counter and keep-warm queries. This bought integrity against on-path forging of the UDP copy
+(W2). Cut because W2 is unobserved, and the timer added latency on cold connections, state, and
+a new due-time source in `hold_releaser`.
+
+**B.4 Four-state machine** (OFF / BOOTSTRAP / HEALTHY / DEGRADED with back-off 30 s, 2 min,
+10 min, 30 min and windowed success rates). Replaced by "5 consecutive failures → off for 1 h on
+this network".
+
+**B.5 Quad9.** It filters malware domains (NXDOMAIN) [unconfirmed detail]. A third operator added
+little; cut.
+
+**B.6 `SecureDns=2`** (on without evidence). Cut: one switch.
+
+**B.7 Own checksum function.** The engine uses `WinDivertHelperCalcChecksums` as everywhere
+(`engine.c:372`, `417`). Packet synthesis tests check header fields, not checksums.
+
+**B.8 TC fix (W5).** Revision 1 never handed a TC answer to the client. Deferred: rare, and the
+leg itself is deferred.
+
+**B.9 Revision 1 real-line plan M1-M6.** M1 there = `doh_probe`. M2 = self-test with
+`sdns=up served>0`. M3 = 30 min browsing, banks `excluded>0`, no names in the log. M4 = TEST-NET
+endpoints → off. M5 = LAN names. M6 = cost (WS ≤ +2 MB, exe ≤ +60 KB). Kept as L4's checklist,
+on a network where the trigger holds.
+
+**B.10 Own cache bounds** (if ever): ≤ 256 entries / 256 KB, TTL clamp [0, 300] s, negative
+answers [0, 30] s, flushed on network or state change. Still "do not build".
+
+**B.11 Connection identification by local port** (`WINHTTP_OPTION_CONNECTION_INFO`) to check
+each new connection once. Replaced by the per-request check in `SENDING_REQUEST` (5.4).
+
+---
+
+## Appendix C - Dissent notes
+
+**D-1 (finding F1, partly).** The conclusion stands: the new trigger is better, and block-page
+learning indeed cannot succeed without clean answers (`dnswire.c:189-195`, `probe.c:933-935`).
+But the citation of `diag.c:18` overstates it. A site test reaches `DIAG_DNS_POISON` when every
+system answer is bogus (`f->sys_n > 0 && f->sys_bogus == f->sys_n`). `sys_bogus` comes from
+`dnsw_bogus_ipv4` (`probe.c:1321`), which knows the Türk Telekom block pages built in
+(`dnswire.c:94-97`), and that needs no clean answer at all. So on a network that blocks the UDP
+clean leg and answers with a built-in block page, revision 1's rule *could* have fired through a
+user's site test. It would fire only then, never on its own, and never for an ISP with another
+block-page address. This does not change the decision.
+
+**D-2 (finding F4).** No dissent on the requirement. Note only that the default DACL of an
+elevated administrator token already restricts the existing pipes in practice. The finding is
+about the *argument* in `engine.c:567-568`, and about not relying on defaults for a channel that
+carries names. Agreed.
+
+**D-3 (decision 4, the gate).** "Granted only for NET_OPEN" means the leg needs an explicit
+network-kind run first. On the healthy path netkind never runs, and `netgate_t` keeps no last
+verdict outside NG_PENDING/NG_MANAGED (`netgate.h:54-61`). 5.1 adds that run (source `sdns`).
+The trigger already implies an unhealthy DNS path, so it costs no extra traffic on healthy
+networks. This is a consequence of the decision, not a dissent; recorded so that L3 does not
+discover it late.
