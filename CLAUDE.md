@@ -73,7 +73,9 @@ network name), `details-unknown` (nothing known: every value "—") and the
 (BM_CLICK, as UI Automation's Invoke: reveals, then runs), `FOCUS<id>` (SetFocus
 without the mouse, as UIA SetFocus: reveals), `MOUSE<id>` (a mouse click on the
 visible part with a view refresh while pressed: keeps the focus, no scroll,
-runs); on Ayrıntılar each focus line ends with
+runs), `MOUSEWHEEL<id>` (three wheel notches while pressed: hand-on after the
+button-up); the preview wheel is 3 lines per notch unless `--wheel-lines N|page`;
+on Ayrıntılar each focus line ends with
 `scroll=a/b` and in-view / PARTLY / OUT-OF-VIEW, and a key that reached
 `do_click` adds "click: ran id=N" or "click: BLOCKED id=N (out of view)"; more
 developer options - `--workarea`, `--hc`, `--churn`, `--pv-*`, `--sim-*` -

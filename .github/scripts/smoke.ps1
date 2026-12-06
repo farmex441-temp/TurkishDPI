@@ -211,9 +211,12 @@ foreach ($w in 'x64', 'x86') {
     # view. Focus without the mouse (FOCUS: UI Automation's SetFocus) and
     # Invoke (CLICK: BM_CLICK) on a hidden control scroll it into view first;
     # a mouse click on a partly visible one (MOUSE, with a view refresh while
-    # pressed) keeps the focus and runs; Invoke while the page is not shown is
-    # refused. Per case: scenario, keys, extra arguments, lines that must
-    # appear, lines that must not.
+    # pressed) keeps the focus and runs; a wheel scroll while pressed
+    # (MOUSEWHEEL) hands the focus on only after the button-up; Invoke while
+    # the page is not shown is refused. The preview wheel is 3 lines per notch
+    # whatever the machine says; --wheel-lines page covers one page per notch.
+    # Per case: scenario, keys, extra arguments, lines that must appear, lines
+    # that must not.
     foreach ($k in @(@('details-notices-many', 'TAB,TAB,STAB,WHEELDN,WHEELHR,WHEELHR,ENTER', '', @(), @()),
                      @('details-notices-many', 'TAB,PGDN,PGDN,PGUP,PGUP,END,HOME', '', @(), @()),
                      @('details-notices-many', 'TAB,DEACT,WHEELDN,WHEELDN,WHEELDN,ACT,ENTER', '',
@@ -225,7 +228,11 @@ foreach ($w in 'x64', 'x86') {
                      @('details-notices-many', 'MOUSE224', ' --scroll 60',
                        @('^MOUSE224 .*focus id=224 .* scroll=60/.* PARTLY', 'click: ran id=224'), @()),
                      @('details-notices-many', 'P0,CLICK223', ' --scroll end',
-                       @('click: BLOCKED id=223'), @('click: ran')))) {
+                       @('click: BLOCKED id=223'), @('click: ran')),
+                     @('details-notices-many', 'MOUSEWHEEL223', '',
+                       @('pressed, after the wheel: focus id=223 scroll=180', '^MOUSEWHEEL223 .*focus id=228 .*scroll=180/.* in-view'), @('click: ran')),
+                     @('details-notices-many', 'TAB,WHEELDN,WHEELDN', ' --wheel-lines page',
+                       @('^WHEELDN .*focus id=210 .*scroll=337/.* in-view', '^WHEELDN .*scroll=376/'), @()))) {
         $out = Join-Path $shotDir ("keys-" + ($k[1] -replace '[^A-Z0-9]', '') + ".txt")
         $code = Invoke-Timed $exe "--ui-preview $($k[0]) --page details$($k[2]) --sim-keys $($k[1]) `"$out`"" 60 $null
         if ($code -ne 0 -or -not (Test-Path $out)) { Fail "${w}: --sim-keys $($k[1]) exit code $code"; continue }
