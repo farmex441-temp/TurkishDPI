@@ -831,11 +831,12 @@ static int conflict_box_open(void) {
     return g_ui_preview ? g_pv_conflict_box : app_conflict_box() != NULL;
 }
 
-/* the first-run offer: after a first scan this session, never once the ini
- * says it was answered (AutostartOffered), only while autostart is off */
+/* the first-run offer (uh_firstrun_offer): after a first scan this session,
+ * never once the ini says it was answered (AutostartOffered), only while
+ * autostart is off, never while nothing verifies the method */
 static int firstrun_offer(const ui_state_t *st) {
-    return g_fr_scan_seen && !g_fr_dismissed && !st->autostart_offered && st->kind == ST_ACTIVE &&
-           ui_autostart() == 0;
+    return uh_firstrun_offer(g_fr_scan_seen, g_fr_dismissed, st->autostart_offered, (int)st->kind, st->reach_empty,
+                             ui_autostart());
 }
 
 /* pause_at points into buf (kept by the caller while in is used) */

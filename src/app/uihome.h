@@ -108,6 +108,14 @@ typedef struct {
 /* The mapping (one row of V3-SPEC 2.2 per state). */
 void uh_map(const uh_in_t *in, uh_out_t *out);
 
+/* The first-run "Windows ile başlasın mı?" offer (uh_in_t.firstrun_offer):
+ * after a first scan this session (scan_seen), never once it was answered or
+ * closed (dismissed) or the ini says it was answered once (answered), only
+ * while autostart is off (autostart 0: off, 1 on, -1 unknown) and only in the
+ * active state with something verified - an active state in which nothing
+ * verifies the method (unverified, 3.0.0 L2) waits for a check that does. */
+int uh_firstrun_offer(int scan_seen, int dismissed, int answered, int state, int unverified, int autostart);
+
 /* The driver-error row a WinDivert error gets (V3-SPEC 16.21). */
 enum { UH_DRV_NONE, UH_DRV_DOWNLOAD /* 2, 126, 193, 1006: files missing / wrong */,
        UH_DRV_AV /* 1275, 1920 */, UH_DRV_TEXT /* any other: the controller's text, no button */ };

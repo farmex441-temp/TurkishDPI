@@ -191,6 +191,11 @@ typedef struct {
        bank / payment sites were used. */
     int counters_known;        /* 1 = the engine's first STATS line arrived */
     unsigned long cnt_packets, cnt_https, cnt_http, cnt_dns;
+
+    /* 3.0.0 (L2): tri (REPORT_TRI_*): every built-in test site is unreachable
+       on this network, so nothing verifies the running method (home's
+       "Doğrulanamıyor"); printed in the Durum section */
+    int unverified;
 } report_in_t;
 
 /*

@@ -120,9 +120,11 @@ int  probe_collect_facts(const wchar_t *host, const char *clean_v4, unsigned sho
  * manual-reset event, watched like the cancel signal by every wait of the
  * test) and joins its jobs; stop NULL: no budget (every job runs to its own
  * deadlines, about 5.5 s). Returns 0 - out[i].finished tells which targets'
- * tests ran to their end (the others are zeroed and must not be used) - or
- * PROBE_CANCELLED (a command or exit: out zeroed). Names that are not ASCII
- * are not asked (complete = 0). */
+ * tests ran to their end (the others are zeroed and must not be used) -,
+ * PROBE_REACH_NOT_RUN (no usable clean DNS server or control name: nothing
+ * was sent, out zeroed) or PROBE_CANCELLED (a command or exit: out zeroed).
+ * Names that are not ASCII are not asked (complete = 0). */
+#define PROBE_REACH_NOT_RUN (-2)
 int  probe_reach_many(const wchar_t *const *hosts, int n, const char *clean_v4, unsigned short clean_port,
                       const char (*block_ips)[16], int nblock, const wchar_t *control, HANDLE stop,
                       DWORD budget_ms, struct reach_facts *out);

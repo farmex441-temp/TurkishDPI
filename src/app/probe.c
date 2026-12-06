@@ -1608,7 +1608,7 @@ int probe_reach_many(const wchar_t *const *hosts, int n, const char *clean_v4, u
     if (n < 0) n = 0;
     if (n > PROBE_MAX_HOSTS) n = PROBE_MAX_HOSTS;
     for (int i = 0; i < n; i++) memset(&out[i], 0, sizeof(out[i]));
-    if (!clean_v4 || strlen(clean_v4) >= sizeof(job[0].clean_v4) || !control) return 0;
+    if (!clean_v4 || strlen(clean_v4) >= sizeof(job[0].clean_v4) || !control) return PROBE_REACH_NOT_RUN;
     if (probe_cancelled() || stopped(stop)) return PROBE_CANCELLED;
     /* jobs 0..n-1: the targets, job n: the control name */
     for (int i = 0; i <= n; i++) {

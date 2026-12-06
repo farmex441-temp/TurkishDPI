@@ -811,7 +811,29 @@ static void test_fit(void) {
     }
 }
 
+/* L2: the first-run offer waits for a state that verified something */
+static void test_firstrun_offer(void) {
+    CHECK(uh_firstrun_offer(1, 0, 0, UH_ST_ACTIVE, 0, 0) == 1, "offer: first scan, active, verified, autostart off");
+    CHECK(uh_firstrun_offer(1, 0, 0, UH_ST_ACTIVE, 1, 0) == 0, "offer: not while unverified");
+    CHECK(uh_firstrun_offer(0, 0, 0, UH_ST_ACTIVE, 0, 0) == 0, "offer: no first scan this session");
+    CHECK(uh_firstrun_offer(1, 1, 0, UH_ST_ACTIVE, 0, 0) == 0, "offer: dismissed");
+    CHECK(uh_firstrun_offer(1, 0, 1, UH_ST_ACTIVE, 0, 0) == 0, "offer: answered once (ini)");
+    CHECK(uh_firstrun_offer(1, 0, 0, UH_ST_ACTIVE, 0, 1) == 0, "offer: autostart on");
+    CHECK(uh_firstrun_offer(1, 0, 0, UH_ST_ACTIVE, 0, -1) == 0, "offer: autostart unknown");
+    {
+        static const int other[] = { UH_ST_STARTING, UH_ST_SCANNING, UH_ST_PARTIAL, UH_ST_STANDBY, UH_ST_PAUSED,
+                                     UH_ST_OFFLINE, UH_ST_ERROR, UH_ST_MANAGED };
+        for (size_t k = 0; k < sizeof(other) / sizeof(other[0]); k++)
+            CHECK(uh_firstrun_offer(1, 0, 0, other[k], 0, 0) == 0, "offer: state %d", other[k]);
+    }
+    /* the sequence: a first scan ends unverified (no offer), a later check
+     * verifies (the offer appears) */
+    CHECK(!uh_firstrun_offer(1, 0, 0, UH_ST_ACTIVE, 1, 0) && uh_firstrun_offer(1, 0, 0, UH_ST_ACTIVE, 0, 0),
+          "offer: after unverified, once verified");
+}
+
 int main(void) {
+    test_firstrun_offer();
     test_rows();
     test_gaps();
     test_limits();

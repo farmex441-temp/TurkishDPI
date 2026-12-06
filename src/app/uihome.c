@@ -247,6 +247,10 @@ static void map_notices(const uh_in_t *in, uh_out_t *o) {
     }
 }
 
+int uh_firstrun_offer(int scan_seen, int dismissed, int answered, int state, int unverified, int autostart) {
+    return scan_seen && !dismissed && !answered && state == UH_ST_ACTIVE && !unverified && autostart == 0;
+}
+
 void uh_map(const uh_in_t *in, uh_out_t *o) {
     sb_t sub;
     memset(o, 0, sizeof(*o));

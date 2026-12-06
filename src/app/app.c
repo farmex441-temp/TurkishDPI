@@ -515,6 +515,18 @@ static void reach_publish(void) {
         g_ui.reach_since[i] = out ? g_reach[i].since : 0;
     }
     g_ui.reach_empty = empty;
+    /* the old text field follows the condition (announce sets it at a
+     * decision; the condition can begin or end between decisions). Only
+     * ui_snap_take / ui_snap_put read it back - home, the tray tooltip, the
+     * screen-reader text and the report go by codes (kind, reach_empty) -
+     * but a state put back must not carry a stale text. */
+    if (g_ui.kind == ST_ACTIVE) {
+        const wchar_t *want = empty ? L"Doğrulanamıyor" : L"Koruma aktif";
+        if ((empty || !wcscmp(g_ui.status, L"Doğrulanamıyor")) && wcscmp(g_ui.status, want)) {
+            wcsncpy(g_ui.status, want, 127);
+            g_ui.status[127] = 0;
+        }
+    }
     LeaveCriticalSection(&g_lock);
 }
 
@@ -707,6 +719,10 @@ static int reach_apply(const reach_plan_t *p, const char *src) {
     if (p->r == CANCELLED) {
         log_line("reach: test interrupted, nothing changed");
         return CANCELLED;
+    }
+    if (p->r == PROBE_REACH_NOT_RUN) {   /* nothing was sent: no stamps, targets unchanged */
+        log_line("reach: test not run (no clean DNS / control name), nothing changed");
+        return 0;
     }
     for (int k = 0; k < p->n; k++) {
         int i = p->idx[k], v;
@@ -2092,10 +2108,12 @@ static DWORD WINAPI mdiag_thread(LPVOID arg) {
         break;
     case MDIAG_RETRY: {
         HANDLE c = probe_cancel_event();
-        int left;
+        int left, rounds = 0;
         /* not before CTL_DIAG_GAP_MS after the diagnosis' start (QPC, so no
-         * timer tick makes it early); the wait may end a little late */
-        while ((left = CTL_DIAG_GAP_MS - mdiag_ms(j->t0, mdiag_qpc())) > 0) {
+         * timer tick makes it early); the wait may end a little late. At most
+         * 4 rounds: a counter that does not move (frequency 0) cannot make
+         * the wait repeat for ever */
+        while ((left = CTL_DIAG_GAP_MS - mdiag_ms(j->t0, mdiag_qpc())) > 0 && rounds++ < 4) {
             if (c) {
                 if (WaitForSingleObject(c, (DWORD)left) == WAIT_OBJECT_0) { j->r = CANCELLED; break; }
             } else {
@@ -4268,6 +4286,7 @@ static void report_fill(report_in_t *in) {
     in->reason = (int)g_reason_why;
     in->mode = g_auto ? REPORT_MODE_AUTO : REPORT_MODE_MANUAL;
     in->paused = g_paused != 0;
+    in->unverified = ui.reach_empty ? REPORT_TRI_YES : REPORT_TRI_NO;   /* L2: nothing verifies the method */
 
     if (g_nk_last.valid) {
         const netkind_facts_t *f = &g_nk_last.f;
