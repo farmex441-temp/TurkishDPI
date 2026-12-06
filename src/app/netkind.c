@@ -11,12 +11,19 @@ typedef struct {
     int all_conn_fail;            /* every site failed at connect / time-out / reset level */
 } nk_sum_t;
 
+/* certificate errors that say "Windows does not trust this chain": an
+ * interceptor whose root is not installed always produces UNKNOWN_CA. A
+ * name, date, usage or revocation error alone says nothing about who signed
+ * it (a valid public certificate for another name, e.g. an ISP's "quota
+ * exceeded" redirect on a machine without the root list). */
+#define NK_TRUST_FLAGS (DIAG_CERT_UNKNOWN_CA | DIAG_CERT_INVALID)
+
 /* A site that may take part in an agreeing pair: its leaf issuer is known
- * and either Windows refused the certificate, or it answered over a FOREIGN
- * root. A PUBLIC root never takes part. */
+ * and either Windows refused the certificate for trust reasons, or it
+ * answered over a FOREIGN root. A PUBLIC root never takes part. */
 static int pair_candidate(const nk_site_t *s) {
     if (s->issuer_id == 0 || s->root == NK_ROOT_PUBLIC || s->root == NK_ROOT_AV) return 0;
-    if (s->https == DIAG_HTTPS_CERT) return 1;
+    if (s->https == DIAG_HTTPS_CERT) return (s->cert_flags & NK_TRUST_FLAGS) != 0;
     return s->https == DIAG_HTTPS_OK && s->root == NK_ROOT_FOREIGN;
 }
 
@@ -449,5 +456,35 @@ int netkind_same_operator(const char *a, const char *b) {
     if (ae - ab != be - bb) return 0;
     for (const char *p = ab, *q = bb; p < ae; p++, q++)
         if (lc((unsigned char)*p) != lc((unsigned char)*q)) return 0;
+    return 1;
+}
+
+/* ---------- resolvers ---------- */
+
+static int v4_local(const unsigned char *a) {
+    return a[0] == 0 ||                                   /* 0/8: unspecified */
+           a[0] == 10 ||                                  /* 10/8 */
+           a[0] == 127 ||                                 /* 127/8 */
+           (a[0] == 172 && (a[1] & 0xF0) == 16) ||        /* 172.16/12 */
+           (a[0] == 192 && a[1] == 168) ||                /* 192.168/16 */
+           (a[0] == 169 && a[1] == 254);                  /* 169.254/16 */
+}
+
+int netkind_resolver_local(int family, const unsigned char *addr) {
+    if (!addr) return 1;
+    if (family == 4) return v4_local(addr);
+    if (family == 6) {
+        static const unsigned char mapped[12] = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF };
+        int zero = 1;
+        for (int i = 0; i < 15; i++)
+            if (addr[i]) { zero = 0; break; }
+        if (zero && addr[15] <= 1) return 1;              /* :: and ::1 */
+        if (memcmp(addr, mapped, 12) == 0) return v4_local(addr + 12);
+        if ((addr[0] & 0xFE) == 0xFC) return 1;           /* fc00::/7 ULA */
+        if (addr[0] == 0xFE && (addr[1] & 0xC0) == 0x80) return 1;   /* fe80::/10 link-local */
+        if (addr[0] == 0xFE && (addr[1] & 0xC0) == 0xC0) return 1;   /* fec0::/10 site-local (Windows'
+                                                                        fec0:0:0:ffff::1-3 defaults) */
+        return 0;
+    }
     return 1;
 }
