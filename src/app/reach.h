@@ -25,11 +25,20 @@
  *     NXDOMAIN / NODATA - a time-out or SERVFAIL is not - and it resolved the
  *     control name in the same round), NONE (inconclusive: nothing changes);
  *   - honest limits: app.c runs the test only beside the block-page learning
- *     (the one moment the engine is stopped anyway, about once a day per
- *     network), so two agreeing verdicts take a day or more and the 1 h / 6 h
- *     re-checks below are lower bounds, not a schedule; a block that injects
- *     RST on a SYN with the engine off can read as IP although a method would
- *     open the site - any probe round that opens it brings it back at once;
+ *     (the one moment the engine is stopped anyway) and only when a target's
+ *     test is due. The learning runs when its result is older than 24 h (an
+ *     empty result: 1 h) and only at a scan's start, so "about once a day per
+ *     network" means at the first scan after that age - a day or more on a
+ *     network where nothing blocks DNS, and never while no scan runs. Two
+ *     agreeing verdicts therefore take at least two such scans, and the 1 h /
+ *     6 h re-checks below are lower bounds, not a schedule. The test has a
+ *     budget of 3.5 s from its own start (TCP connections 2.5 s): when a
+ *     target is due it can add up to about 3.5 s to that scan's start (the
+ *     engine is already off for the learning); a target whose test did not
+ *     finish in the budget is left as it was. A block that injects RST on a
+ *     SYN with the engine off can read as IP although a method would open the
+ *     site - any probe round that opens it brings it back at once; the 60 s
+ *     rule sees only our own probes;
  *   - the same unreachable verdict must come out twice, at least
  *     REACH_PAIR_MIN_S (10 min) apart (and at most REACH_PAIR_MAX_S, else the
  *     pair starts over) before the target is OUT; a different verdict in
@@ -71,7 +80,7 @@
  * next: Unix seconds (0 = none); rechecks: re-checks done while OUT.
  * A version that does not know the key ignores it; an entry this version
  * cannot read is dropped (the target counts: the safe default); fields after
- * the ninth are ignored.
+ * the eighth number are ignored.
  */
 #ifndef TURKISHDPI_REACH_H
 #define TURKISHDPI_REACH_H
@@ -127,6 +136,8 @@ typedef struct reach_facts {
     int tcp_ok;      /* of which accepted it                                              */
     int ctl_clean;   /* the clean resolver resolved the control name in this round        */
     int ctl_tcp;     /* a TCP connection to the control name's address worked this round  */
+    int finished;    /* the test of this target ran to its end (not stopped at the budget):
+                      * an unfinished one is not applied at all - the target stays as it was */
 } reach_facts_t;
 
 /* The default state: counts, not suspect, nothing seen. */

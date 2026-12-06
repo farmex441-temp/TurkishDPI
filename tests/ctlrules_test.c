@@ -924,8 +924,16 @@ static void test_diag_one(void) {
     CHECK(ctl_diag_one(&d) == 1, "tls timeout, two attempts 2 s apart, control ok");
     d = dg(DIAG_TLS_BLOCK, 0, DIAG_HTTPS_TIMEOUT, 3, 3500, 1);
     CHECK(ctl_diag_one(&d) == 1, "tls timeout, three attempts");
-    d = dg(DIAG_TLS_BLOCK, 0, DIAG_HTTPS_TIMEOUT, 2, 1999, 1);
-    CHECK(ctl_diag_one(&d) == 0, "tls timeout, attempts 1999 ms apart");
+    /* the boundary: the schedule's 2000 ms less the slack (a start measured
+     * a few ms early must not lose the verdict at random) */
+    d = dg(DIAG_TLS_BLOCK, 0, DIAG_HTTPS_TIMEOUT, 2, CTL_DIAG_GAP_MS - CTL_DIAG_GAP_SLACK_MS, 1);
+    CHECK(ctl_diag_one(&d) == 1, "tls timeout, attempts exactly gap - slack apart");
+    d = dg(DIAG_TLS_BLOCK, 0, DIAG_HTTPS_TIMEOUT, 2, 1984, 1);
+    CHECK(ctl_diag_one(&d) == 1, "tls timeout, 1984 ms (one tick early)");
+    d = dg(DIAG_TLS_BLOCK, 0, DIAG_HTTPS_TIMEOUT, 2, CTL_DIAG_GAP_MS - CTL_DIAG_GAP_SLACK_MS - 1, 1);
+    CHECK(ctl_diag_one(&d) == 0, "tls timeout, one ms under gap - slack");
+    d = dg(DIAG_TLS_BLOCK, 0, DIAG_HTTPS_TIMEOUT, 2, 0, 1);
+    CHECK(ctl_diag_one(&d) == 0, "tls timeout, two attempts at once");
     d = dg(DIAG_TLS_BLOCK, 0, DIAG_HTTPS_TIMEOUT, 2, 2000, 0);
     CHECK(ctl_diag_one(&d) == 0, "tls timeout, control did not complete TLS");
     /* the reviewer's case: a server with handshake timeouts recovers before

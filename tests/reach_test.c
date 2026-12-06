@@ -36,6 +36,7 @@ static reach_facts_t facts(int complete, int sys_n, int sys_real, int clean_n, i
     f.ctl_clean = ctl_clean;
     f.ctl_tcp = ctl_tcp;
     f.clean_nx = 0;   /* set by the cases that need a real "no such name" */
+    f.finished = 1;
     return f;
 }
 

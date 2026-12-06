@@ -173,14 +173,15 @@ int ctl_method_changed(int broke, int same_net, int prev, int other, unsigned fa
                        int diag);
 /* The diagnosis of one failed target, as app.c's method_diag gathers it
  * (one diagnosis, at most CTL_DIAG_DEADLINE_MS in total, prev's engine on). */
-#define CTL_DIAG_DEADLINE_MS 4000
-#define CTL_DIAG_GAP_MS      2000   /* two timed-out attempts at least this far apart */
+#define CTL_DIAG_DEADLINE_MS  4500
+#define CTL_DIAG_GAP_MS       2000  /* two timed-out attempts this far apart (as really started) */
+#define CTL_DIAG_GAP_SLACK_MS 100   /* ...less this much: thread start-up and timer granularity */
 typedef struct {
     int verdict;      /* diag_t of diag_classify, -1 = not available (timed out, cancelled) */
     int forged;       /* the network's resolver gave a bogus / block-page address (sys_bogus > 0) */
     int https_fail;   /* diag_https_t of the first HTTPS attempt */
     int timeouts;     /* HTTPS attempts of the target that ended in DIAG_HTTPS_TIMEOUT (0..2) */
-    int gap_ms;       /* between the starts of the two attempts */
+    int gap_ms;       /* between the real starts of the two attempts (QueryPerformanceCounter) */
     int ctl_tls;      /* the control site completed TLS (an HTTPS answer) in the same diagnosis */
 } ctl_diag_t;
 /* Is ONE target's failure a name-based block? 1 yes, 0 no, -1 unknown:
@@ -191,8 +192,9 @@ typedef struct {
  *   DIAG_TLS_BLOCK + DIAG_HTTPS_TIMEOUT -> 1 only when the control site
  *                                        completed TLS in the same diagnosis and
  *                                        the target timed out in two attempts at
- *                                        least CTL_DIAG_GAP_MS apart (one slow
- *                                        or recovering server is not a block)
+ *                                        least CTL_DIAG_GAP_MS - CTL_DIAG_GAP_SLACK_MS
+ *                                        apart (one slow or recovering server is
+ *                                        not a block)
  *   anything else (OTHER, CONNECT, NAME, CERT, IP_BLOCK, NO_DNS, OK) -> 0 */
 int ctl_diag_one(const ctl_diag_t *d);
 /* All n failed targets: 0 when any is 0, else -1 when any is -1 (or n <= 0),

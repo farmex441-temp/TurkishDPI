@@ -116,14 +116,16 @@ int  probe_collect_facts(const wchar_t *host, const char *clean_v4, unsigned sho
  * either gave (block_ips and bogus addresses left out, at most 16, all at
  * once, 3 s; no TLS, no data); the control name: the clean resolver, then
  * TCP to up to 4 of its addresses (ctl_clean / ctl_tcp of every target).
- * About 6 s at most. Returns 0, or PROBE_CANCELLED (out zeroed: nothing to
- * classify). Names that are not ASCII are not asked (complete = 0). */
+ * Bounded by budget_ms from its own start: then it sets stop (the caller's
+ * manual-reset event, watched like the cancel signal by every wait of the
+ * test) and joins its jobs; stop NULL: no budget (every job runs to its own
+ * deadlines, about 5.5 s). Returns 0 - out[i].finished tells which targets'
+ * tests ran to their end (the others are zeroed and must not be used) - or
+ * PROBE_CANCELLED (a command or exit: out zeroed). Names that are not ASCII
+ * are not asked (complete = 0). */
 int  probe_reach_many(const wchar_t *const *hosts, int n, const char *clean_v4, unsigned short clean_port,
                       const char (*block_ips)[16], int nblock, const wchar_t *control, HANDLE stop,
-                      struct reach_facts *out);
-/* (3.0.0) stop: the caller's own stop event (manual-reset, NULL none), watched
- * like the cancel signal by every wait of probe_reach_many, so the caller can
- * end it at once without cancelling every other probe. */
+                      DWORD budget_ms, struct reach_facts *out);
 /* probe_dns_ms, plus nx: 1 when the server's own answer said the name does not
  * exist (NXDOMAIN) or has no A record (NODATA); 0 for an answer with
  * addresses, a time-out, a lost packet or another error code (SERVFAIL,

@@ -1262,8 +1262,10 @@ static DWORD WINAPI sysdns_worker(LPVOID p) {
 }
 
 /* The query started on its own thread (*th; NULL when it already ran here,
- * or for the job NULL: no memory - the caller then asks directly). */
-static sysdns_job_t *sysdns_begin(const char *name, DWORD flags, HANDLE *th) {
+ * or for the job NULL: no memory - the caller then asks directly).
+ * inline_ok 0: no thread means no job (NULL) - the query is never run on the
+ * caller's thread, where nothing could interrupt it. */
+static sysdns_job_t *sysdns_begin_x(const char *name, DWORD flags, HANDLE *th, int inline_ok) {
     sysdns_job_t *j;
     *th = NULL;
     if (strlen(name) >= sizeof(((sysdns_job_t *)0)->name)) return NULL;
@@ -1273,8 +1275,18 @@ static sysdns_job_t *sysdns_begin(const char *name, DWORD flags, HANDLE *th) {
     j->flags = flags;
     j->refs = 2;
     *th = CreateThread(NULL, 64 * 1024, sysdns_worker, j, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
-    if (!*th) sysdns_worker(j);              /* no thread: ask here (it drops the worker's reference) */
+    if (!*th) {
+        if (!inline_ok) {                    /* both references: the job is gone */
+            HeapFree(GetProcessHeap(), 0, j);
+            return NULL;
+        }
+        sysdns_worker(j);                    /* no thread: ask here (it drops the worker's reference) */
+    }
     return j;
+}
+
+static sysdns_job_t *sysdns_begin(const char *name, DWORD flags, HANDLE *th) {
+    return sysdns_begin_x(name, flags, th, 1);
 }
 
 #define SYSDNS_TIMED_OUT (-3)
@@ -1424,7 +1436,7 @@ int probe_collect_facts(const wchar_t *host, const char *clean_v4, unsigned shor
 #define REACH_ADDRS     16      /* addresses tried per name (both resolvers together) */
 #define REACH_SYSDNS_MS 3000u   /* the network's resolver, waited for while the clean one is asked */
 #define REACH_CLEAN_MS  1500u   /* per attempt (probe_dns_ms tries twice) */
-#define REACH_TCP_MS    3000u   /* every connection of one name together */
+#define REACH_TCP_MS    2500u   /* every connection of one name together */
 
 /*
  * TCP connections to `port` of every address at once under one deadline.
@@ -1507,7 +1519,7 @@ typedef struct {
     int nblock;
     int control;                        /* 1: the control name's job          */
     HANDLE stop;                        /* the caller's stop event (NULL none) */
-    int cancelled;
+    int cancelled;                      /* cut short (cancel, stop, no thread): unfinished */
     reach_facts_t f;                    /* a target's facts                   */
     int ctl_clean, ctl_tcp, ctl_done;   /* the control name's                 */
 } reach_job_t;
@@ -1544,15 +1556,14 @@ static DWORD WINAPI reach_worker(LPVOID p) {
     /* both resolvers at once: the network's on its own thread (the engine is
      * stopped, so its real answers are seen), the clean one here */
     sys_deadline = qpc_now() + (LONGLONG)REACH_SYSDNS_MS * qpc_freq() / 1000;
-    sj = sysdns_begin(j->name, 0, &th);
+    sj = sysdns_begin_x(j->name, 0, &th, 0);
+    if (!sj) {                                   /* no memory or no thread: never asked inline */
+        j->cancelled = 1;                        /* (that would ignore the stop event): unfinished */
+        return 0;
+    }
     r = dns_ms_core(j->clean_v4, j->clean_port, j->name, REACH_CLEAN_MS, clean_ip, &nclean, &clean_nx, j->stop);
     if (r == PROBE_CANCELLED) j->cancelled = 1;
-    if (sj) {
-        nsys = sysdns_end_x(sj, th, j->cancelled ? 0 : ms_until(sys_deadline), sys_ip, 16, j->stop);
-    } else {
-        nsys = -1;
-        sys_done = 0;                            /* no memory for the job: not asked */
-    }
+    nsys = sysdns_end_x(sj, th, j->cancelled ? 0 : ms_until(sys_deadline), sys_ip, 16, j->stop);
     if (nsys == PROBE_CANCELLED) j->cancelled = 1;
     if (nsys == SYSDNS_TIMED_OUT) sys_done = 0;
     if (j->cancelled) return 0;
@@ -1583,15 +1594,16 @@ static DWORD WINAPI reach_worker(LPVOID p) {
     /* complete: both resolvers answered or failed in time and every address
      * was really tried (or one connection was accepted) */
     j->f.complete = sys_done && (j->f.tcp_ok || tried == nt);
+    j->f.finished = 1;
     return 0;
 }
 
 int probe_reach_many(const wchar_t *const *hosts, int n, const char *clean_v4, unsigned short clean_port,
                      const char (*block_ips)[16], int nblock, const wchar_t *control, HANDLE stop,
-                     reach_facts_t *out) {
+                     DWORD budget_ms, reach_facts_t *out) {
     reach_job_t job[PROBE_MAX_HOSTS + 1];
-    HANDLE th[PROBE_MAX_HOSTS + 1];
-    int cancelled = 0, ctl_clean = 0, ctl_tcp = 0;
+    HANDLE th[PROBE_MAX_HOSTS + 1], live[PROBE_MAX_HOSTS + 1];
+    int ctl_clean = 0, ctl_tcp = 0, nlive = 0;
 
     if (n < 0) n = 0;
     if (n > PROBE_MAX_HOSTS) n = PROBE_MAX_HOSTS;
@@ -1614,26 +1626,32 @@ int probe_reach_many(const wchar_t *const *hosts, int n, const char *clean_v4, u
         for (size_t k = 0; k < sizeof(job[i].name) && job[i].name[k]; k++)
             if ((unsigned char)job[i].name[k] >= 0x80 || job[i].name[k] == '?') { job[i].name[0] = 0; break; }
         th[i] = CreateThread(NULL, 64 * 1024, reach_worker, &job[i], STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
-        if (!th[i]) reach_worker(&job[i]);       /* no thread: run it here */
+        if (th[i]) live[nlive++] = th[i];
+        else job[i].cancelled = 1;               /* no thread: never run here (unbounded): unfinished */
     }
-    /* every job ends by its own deadlines (about 6 s) or the cancel signal:
-     * the jobs live in this frame, so each is waited for to its end */
-    for (int i = 0; i <= n; i++)
-        if (th[i]) {
-            WaitForSingleObject(th[i], INFINITE);
-            CloseHandle(th[i]);
-        }
-    for (int i = 0; i <= n; i++)
-        if (job[i].cancelled) cancelled = 1;
-    if (cancelled || probe_cancelled() || stopped(stop)) {
+    /* the budget, from this test's own start: then the stop event ends every
+     * job still running (each wait in a job watches it), and the jobs - they
+     * live in this frame - are joined; a cancel signal ends them too */
+    if (nlive > 0) {
+        DWORD w = WaitForMultipleObjects((DWORD)nlive, live, TRUE, stop ? budget_ms : INFINITE);
+        if (w != WAIT_OBJECT_0 && stop) SetEvent(stop);   /* past the budget (or the wait failed) */
+        for (int i = 0; i < nlive; i++) WaitForSingleObject(live[i], INFINITE);
+        for (int i = 0; i < nlive; i++) CloseHandle(live[i]);
+    }
+    /* a command or exit: nothing at all; the budget: what finished counts */
+    if (probe_cancelled()) {
         for (int i = 0; i < n; i++) memset(&out[i], 0, sizeof(out[i]));
         return PROBE_CANCELLED;
     }
-    if (job[n].ctl_done) {
+    if (job[n].ctl_done && !job[n].cancelled) {
         ctl_clean = job[n].ctl_clean;
         ctl_tcp = job[n].ctl_tcp;
     }
     for (int i = 0; i < n; i++) {
+        if (job[i].cancelled || !job[i].f.finished) {
+            memset(&out[i], 0, sizeof(out[i]));  /* unfinished: finished = 0, never classified */
+            continue;
+        }
         out[i] = job[i].f;
         out[i].ctl_clean = ctl_clean;
         out[i].ctl_tcp = ctl_tcp;

@@ -126,7 +126,7 @@ int ctl_diag_one(const ctl_diag_t *d) {
     if (d->verdict != DIAG_TLS_BLOCK) return 0;
     if (d->https_fail == DIAG_HTTPS_RESET) return 1;
     if (d->https_fail == DIAG_HTTPS_TIMEOUT)
-        return d->ctl_tls && d->timeouts >= 2 && d->gap_ms >= CTL_DIAG_GAP_MS;
+        return d->ctl_tls && d->timeouts >= 2 && d->gap_ms >= CTL_DIAG_GAP_MS - CTL_DIAG_GAP_SLACK_MS;
     return 0;
 }
 
