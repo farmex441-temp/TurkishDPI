@@ -81,12 +81,27 @@ static volatile LONG g_engine_gen;
 static volatile LONG g_watch_confirmed;
 static int g_engine_outside;          /* the running engine is not in g_job (controller thread) */
 
-/* The engine's last "Reset distance" note, value + 1 (0 = none seen). */
+/* The running engine's last "Reset distance" note, value + 1 (0 = none seen
+ * or not a number); reset at each engine start. */
 static volatile LONG g_reset_blocker, g_reset_server;
 
 void engine_reset_distance(int *blocker_hops, int *server_hops) {
     *blocker_hops = (int)g_reset_blocker - 1;
     *server_hops = (int)g_reset_server - 1;
+}
+
+/* One hop count of a "Reset distance" line: 1..3 digits ending at a space or
+ * the line's end, 0..255 -> value + 1; anything else ("?", too long) -> 0
+ * (unknown). No sscanf: nothing can overflow. */
+static LONG hops_plus1(const char *s) {
+    int v = 0, n = 0;
+    while (s[n] >= '0' && s[n] <= '9') {
+        if (n == 3) return 0;
+        v = v * 10 + (s[n] - '0');
+        n++;
+    }
+    if (n == 0 || (s[n] && s[n] != ' ') || v > 255) return 0;
+    return v + 1;
 }
 
 typedef struct {
@@ -141,10 +156,9 @@ static DWORD WINAPI engine_reader(LPVOID p) {
                 InterlockedExchange(&g_engine_err, atol(line + 22));
             } else if (current && strstr(line, "Reset distance: blocker_hops=")) {
                 /* the diagnostic report's two numbers (value + 1, 0 = unknown) */
-                const char *s = strstr(line, "blocker_hops=") + 13, *t = strstr(line, "server_hops=");
-                int b = -1, v = -1;
-                if (sscanf(s, "%d", &b) == 1 && b >= 0 && b < 256) InterlockedExchange(&g_reset_blocker, b + 1);
-                if (t && sscanf(t + 12, "%d", &v) == 1 && v >= 0 && v < 256) InterlockedExchange(&g_reset_server, v + 1);
+                const char *t = strstr(line, "server_hops=");
+                InterlockedExchange(&g_reset_blocker, hops_plus1(strstr(line, "blocker_hops=") + 13));
+                InterlockedExchange(&g_reset_server, t ? hops_plus1(t + 12) : 0);
             }
             ll = 0;
         }
@@ -579,6 +593,8 @@ int engine_start(int preset, int dns) {
 
     ResetEvent(g_engine_active);
     InterlockedExchange(&g_engine_err, 0);
+    InterlockedExchange(&g_reset_blocker, 0);   /* a new engine run: its own reset distance */
+    InterlockedExchange(&g_reset_server, 0);
     ctx_gen = ctx->gen = InterlockedIncrement(&g_engine_gen);   /* older readers stop acting from here */
     EnterCriticalSection(&g_lock);
     g_ui.st_packets = g_ui.st_https = g_ui.st_http = g_ui.st_excluded = g_ui.st_dns = 0;

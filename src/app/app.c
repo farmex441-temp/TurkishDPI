@@ -686,6 +686,14 @@ static void partial_left(void) {
 static const char *g_start_due;
 static int g_announce_refused;   /* refusals in a row (a loop guard) */
 
+/* Every start (scan_begin, manual_start, fast_start) answers a start that was
+ * due: whatever ran first replaces it, no second start follows. A start that
+ * is not the self-check's own begins a new count of refusals. */
+static void start_due_clear(void) {
+    g_start_due = NULL;
+    if (g_reason_why != WHY_SELF_CHECK) g_announce_refused = 0;
+}
+
 static void announce(int p, int score) {
     wchar_t d[160];
     /* The rule: an engine state ("active" / "partial") is never shown
@@ -830,6 +838,7 @@ void ui_hide_for_exit(void) {
     n.hWnd = w;
     n.uID = 1;
     Shell_NotifyIconW(NIM_DELETE, &n);
+    ui_hide_report();                 /* an owned popup: not hidden with its owner */
     if (w && IsWindowVisible(w)) {
         /* app_exit also runs on the controller thread (--selftest): never
          * wait on the UI thread from there */
@@ -1565,6 +1574,7 @@ static ULONGLONG g_netchange_tick;
 
 /* Start of a full scan (before its prelude): resets and the reason line. */
 static void scan_begin(void) {
+    start_due_clear();
     memmove(g_scan_ticks + 1, g_scan_ticks, sizeof(g_scan_ticks) - sizeof(g_scan_ticks[0]));
     g_scan_ticks[0] = GetTickCount64();
     g_fast_preset = -1;              /* a scan decides from here on ...       */
@@ -2022,6 +2032,7 @@ static int watchdog_check(void) {
 
 static void manual_start(int p) {
     int ms, score, es;
+    start_due_clear();
     g_fast_preset = -1;              /* the user's choice: no deferred DNS switch */
     g_deferred &= ~DEF_DNS;
     InterlockedExchange(&g_scan_aborted, 0);
@@ -2708,6 +2719,7 @@ static void fast_start(why_t trigger) {
     DWORD t0 = GetTickCount();
     verify_t v;
 
+    start_due_clear();
     g_carry.valid = 0;
     InterlockedExchange(&g_scan_aborted, 0);
     set_state(ST_SCANNING, L"Bağlantı kontrol ediliyor…", L"");

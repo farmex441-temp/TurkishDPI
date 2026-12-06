@@ -187,6 +187,9 @@ void ui_toggle(void);
 void ui_refresh(void);
 void ui_set_unattended(int on);   /* no message box if the window cannot be created (--selftest) */
 HWND ui_hwnd(void);
+/* Hides the "Tanı raporu" window if it is open (exit, uninstall, update
+ * hand-over: an owned popup is not hidden with its owner). Any thread. */
+void ui_hide_report(void);
 void ui_tray_menu(HWND owner);
 /* Any thread: our window is open, not minimized and in the foreground (the
  * user is in it). */

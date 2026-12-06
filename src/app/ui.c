@@ -1702,13 +1702,13 @@ static void paint_settings(HDC dc, const ui_state_t *st) {
     hline(dc, 24, 360, 352);
     /* the diagnostic report row: its button (ID_REPORT) is on the right */
     text(dc, f_label, P->text, rc(24, 362, 256, 32), L"Tanı raporu", DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-    hline(dc, 24, 398, 352);
-    text(dc, f_caption, P->text3, rc(24, 402, 352, 18),
+    hline(dc, 24, 397, 352);
+    text(dc, f_caption, P->text3, rc(24, 399, 352, 18),
          L"TurkishDPI " TURKISHDPI_VERSION_W L" · Apache-2.0 · Shroudly çekirdeğinden",
          DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-    text(dc, f_caption, P->text3, rc(24, 420, 352, 18), upd, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-    hline(dc, 24, 440, 352);
-    text(dc, f_caption, P->text2, rc(24, 442, 352, 32),
+    text(dc, f_caption, P->text3, rc(24, 417, 352, 18), upd, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    hline(dc, 24, 436, 352);
+    text(dc, f_caption, P->text2, rc(24, 438, 352, 32),
          L"Kaldırma: TurkishDPI durdurulur; başlangıç görevi, ayarlar, öğrenilen bilgiler, günlük ve "
          L"sürücü bu bilgisayardan silinir.", DT_LEFT | DT_WORDBREAK | DT_EDITCONTROL | DT_END_ELLIPSIS);
 }
@@ -3448,6 +3448,14 @@ void ui_refresh(void) {
 
 HWND ui_hwnd(void) {
     return g_wnd;
+}
+
+void ui_hide_report(void) {
+    HWND r = g_rpt_wnd;
+    if (!r || !IsWindowVisible(r)) return;
+    /* never wait on the UI thread from another one (app_exit on the controller thread) */
+    if (GetWindowThreadProcessId(r, NULL) == GetCurrentThreadId()) ShowWindow(r, SW_HIDE);
+    else ShowWindowAsync(r, SW_HIDE);
 }
 
 int ui_window_in_use(void) {
