@@ -454,7 +454,8 @@ static COLORREF state_color(state_kind_t k) {
     case ST_STARTING: return P->busy;
     case ST_STANDBY:
     case ST_PAUSED:
-    case ST_OFFLINE:  return P->idle;
+    case ST_OFFLINE:
+    case ST_MANAGED:  return P->idle;   /* a decision, not an error */
     default:          return P->error;
     }
 }
@@ -467,7 +468,8 @@ static int tray_icon_index(state_kind_t k) {
     case ST_STARTING: return 2;
     case ST_STANDBY:
     case ST_PAUSED:
-    case ST_OFFLINE:  return 3;
+    case ST_OFFLINE:
+    case ST_MANAGED:  return 3;   /* idle, never the error icon */
     case ST_PARTIAL:  return 5;
     default:          return 4;
     }
@@ -487,7 +489,11 @@ static const wchar_t *kind_headline(const ui_state_t *st) {
     case ST_SCANNING: return L"Hazırlanıyor…";
     case ST_STANDBY:  return L"Engel yok";
     case ST_PAUSED:   return L"Duraklatıldı";
-    case ST_OFFLINE:  return L"İnternet yok";
+    case ST_OFFLINE:
+        if (st->net_note == NOTE_CAPTIVE) return L"Ağa giriş gerekiyor";
+        if (st->net_note == NOTE_CLOCK) return L"Saat yanlış olabilir";
+        return L"İnternet yok";
+    case ST_MANAGED:  return L"Bu ağda kapalı";
     default:
         if (st->driver_err == 193 || st->driver_err == 1006) return L"Dosyalar uygun değil";
         if (st->app_err) return L"Motor başlatılamadı";
@@ -509,7 +515,14 @@ static const wchar_t *kind_sub(const ui_state_t *st) {
                              : L"En uygun yöntem aranıyor.";
     case ST_STANDBY:  return L"Gerekirse kendiliğinden devreye girer.";
     case ST_PAUSED:   return L"Koruma kapalı.";
-    case ST_OFFLINE:  return L"Bağlantı gelince kendiliğinden başlar.";
+    case ST_OFFLINE:
+        if (st->net_note == NOTE_CAPTIVE)
+            return L"Ağın giriş sayfasını tarayıcıda açın. Ardından kendiliğinden başlar.";
+        if (st->net_note == NOTE_CLOCK)
+            return L"Bilgisayarın saatini ve tarihini düzeltin. Ardından kendiliğinden başlar.";
+        return L"Bağlantı gelince kendiliğinden başlar.";
+    case ST_MANAGED:
+        return L"Okul ya da kurum ağı bağlantıları denetliyor olabilir. TurkishDPI bu ağda kapalı kalır.";
     default: {        /* errors: the controller's actionable text */
         static wchar_t msg[300];   /* UI thread only */
         /* the headline names it; the detail explains it (never twice) */
@@ -528,7 +541,7 @@ static const wchar_t *speed_word(int ms) {
     return ms < 250 ? L"iyi" : ms < 600 ? L"orta" : L"yavaş";
 }
 
-enum { A_NONE, A_SITE, A_RETRY, A_FIX, A_RESUME, A_DOWNLOAD };
+enum { A_NONE, A_SITE, A_RETRY, A_FIX, A_RESUME, A_DOWNLOAD, A_NETGATE };
 
 static int action_for(const ui_state_t *st) {
     switch (st->kind) {
@@ -536,6 +549,7 @@ static int action_for(const ui_state_t *st) {
     case ST_STANDBY: return A_SITE;
     case ST_PARTIAL: return A_RETRY;
     case ST_PAUSED:  return A_RESUME;
+    case ST_MANAGED: return A_NETGATE;
     case ST_ERROR:
         /* missing / blocked files: antivirus help; wrong or altered files:
          * the download page; another WinDivert loaded: needs a reboot, a
@@ -559,6 +573,7 @@ static const wchar_t *action_label(int a) {
     case A_FIX:    return L"Nasıl düzeltilir?";
     case A_RESUME: return L"Korumayı aç";
     case A_DOWNLOAD: return L"İndirme sayfası";
+    case A_NETGATE: return L"Yine de çalıştır";
     default:       return L"";
     }
 }
@@ -690,9 +705,16 @@ static void banner_rest(const ui_state_t *st, wchar_t *buf, int n) {
     buf[n - 1] = 0;
 }
 
+/* "Açılan siteler x / n" counts the built-in targets only (the first nreq
+ * rows; they decide - the user's sites below them are shown, not counted). */
+static int req_count(const ui_state_t *st) {
+    int n = st->nreq > 0 && st->nreq < st->ntargets ? st->nreq : st->ntargets;
+    return n < PROBE_MAX_HOSTS ? n : PROBE_MAX_HOSTS;
+}
+
 static int ok_count(const ui_state_t *st) {
     int c = 0;
-    for (int i = 0; i < st->ntargets && i < PROBE_MAX_HOSTS; i++)
+    for (int i = 0; i < req_count(st); i++)
         if (st->target_ok[i] == 1) c++;
     return c;
 }
@@ -878,6 +900,7 @@ static int state_glyph(state_kind_t k) {
     case ST_PAUSED:  return GL_PAUSE;
     case ST_OFFLINE: return GL_NOWIFI;
     case ST_ERROR:   return GL_CROSS;
+    case ST_MANAGED: return GL_DASH;    /* off on purpose: neutral */
     default:         return -1;   /* scanning: spinner only */
     }
 }
@@ -1161,7 +1184,7 @@ static void a11y_update(const ui_state_t *st) {
             else
                 _snwprintf(b + n, 599 - n, L" İlerleme: hazırlanıyor.");
         } else if (st->kind == ST_PARTIAL) {
-            _snwprintf(b + n, 599 - n, L" Açılan siteler: %d / %d.", ok_count(st), st->ntargets);
+            _snwprintf(b + n, 599 - n, L" Açılan siteler: %d / %d.", ok_count(st), req_count(st));
         } else if (st->avg_ms > 0) {
             _snwprintf(b + n, 599 - n, L" Hız: %d ms, %ls.", st->avg_ms, speed_word(st->avg_ms));
         }
@@ -1570,7 +1593,7 @@ static void paint_status(HDC dc, const ui_state_t *st) {
         } else if (st->kind == ST_PARTIAL) {
             text(dc, f_label, P->text3, rc(40, 384, 110, 24), L"Açılan siteler",
                  DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-            _snwprintf(buf, 31, L"%d / %d", ok_count(st), st->ntargets);
+            _snwprintf(buf, 31, L"%d / %d", ok_count(st), req_count(st));
             buf[31] = 0;
             text(dc, f_body, P->text, rc(150, 384, 210, 24), buf, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
         } else {
@@ -2465,6 +2488,13 @@ static void do_click(int id) {
         case A_FIX:    command(IDM_AVHELP); break;
         case A_RESUME: post_pause_or_resume(1); break;
         case A_DOWNLOAD: command(IDM_DOWNLOAD_PAGE); break;
+        case A_NETGATE:
+            /* the user's choice for this network, remembered: say what it means */
+            if (MessageBoxW(g_wnd, L"Bu ağ bağlantıları denetliyor olabilir. TurkishDPI bu ağda yine de "
+                                   L"çalıştırılsın mı?\n\nBu seçim bu ağ için hatırlanır.",
+                            L"TurkishDPI", MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) == IDYES)
+                ui_post(CMD_NETGATE_RUN, 0);
+            break;
         }
         break;
     case ID_BANNER: {
@@ -3253,6 +3283,7 @@ static void pv_state(state_kind_t k, const wchar_t *status, const wchar_t *detai
 static void pv_targets(int n, const wchar_t *const *names, const int *ok, const int *ms) {
     int sum = 0, cnt = 0;
     g_ui.ntargets = n;
+    g_ui.nreq = n;
     for (int i = 0; i < n; i++) {
         _snwprintf(g_ui.target[i], 63, L"%ls", names[i]);
         g_ui.target[i][63] = 0;
@@ -3296,12 +3327,13 @@ static int preview_fill(const char *name) {
     } else if (!strcmp(name, "active-long")) {
         wcscpy(g_ui.network, L"Çok Uzun Bir Kablosuz Ağ Adı (5 GHz) – Misafir");
         pv_targets(8, t8, ok8, ms8);
+        g_ui.nreq = 6;   /* the last two rows are the user's sites */
         g_ui.st_packets = 4294967295UL; g_ui.st_https = 123456789UL;
         g_ui.st_dns = 98765432UL; g_ui.st_excluded = 1234567UL;
         pv_state(ST_ACTIVE, L"Koruma aktif", L"Agresif SNI (DNS, 2x sahte paket)");
         g_ui.preset = 5; g_preset = 5;
         _snwprintf(g_ui.site_result, 159, L"%ls",
-                   L"bir-cok-uzun-alt-alan-adi.ornek-site.com.tr açılıyor (1234 ms). Mevcut profil "
+                   L"bir-cok-uzun-alt-alan-adi.ornek-site.com.tr açılıyor (1234 ms). Mevcut yöntem "
                    L"bu siteyi de açıyor, değişiklik gerekmedi.");
         g_ui.site_result[159] = 0;
     } else if (!strcmp(name, "partial")) {
@@ -3314,7 +3346,7 @@ static int preview_fill(const char *name) {
         g_ui.scan_pos = 3;
         g_ui.st_packets = 0;
         if (name[0] == 'f') { g_ui.learned = 0; g_ui.dns_ms = 0; }
-        pv_state(ST_SCANNING, L"Profil 3/10 deneniyor…", L"Auto-TTL (-5, DNS)");
+        pv_state(ST_SCANNING, L"Yöntem 3/10 deneniyor…", L"Auto-TTL (-5, DNS)");
     } else if (!strcmp(name, "standby")) {
         g_ui.preset = -1;
         g_ui.st_packets = 0;
@@ -3330,6 +3362,28 @@ static int preview_fill(const char *name) {
         g_ui.network[0] = 0;
         g_ui.st_packets = 0;
         pv_state(ST_OFFLINE, L"İnternet bağlantısı yok", L"Bağlantı gelince otomatik başlayacak");
+    } else if (!strcmp(name, "captive") || !strcmp(name, "clock")) {
+        /* offline with the network-kind note (netgate.h) */
+        pv_targets(3, t3, unk, NULL);
+        g_ui.preset = -1;
+        g_ui.st_packets = 0;
+        wcscpy(g_ui.network, L"Kafe Wi-Fi");
+        if (name[1] == 'a') {
+            g_ui.net_note = NOTE_CAPTIVE;
+            pv_state(ST_OFFLINE, L"Ağa giriş gerekiyor", L"Ağın giriş sayfasını açın; ardından otomatik başlayacak");
+        } else {
+            g_ui.net_note = NOTE_CLOCK;
+            pv_state(ST_OFFLINE, L"Bilgisayarın saati yanlış olabilir",
+                     L"Saati düzeltin; bağlantı gelince otomatik başlayacak");
+        }
+    } else if (!strcmp(name, "managed")) {
+        /* a school / company network that inspects connections (netgate.h) */
+        pv_targets(3, t3, unk, NULL);
+        g_ui.preset = -1;
+        g_ui.st_packets = 0;
+        wcscpy(g_ui.network, L"Okul-Ogrenci");
+        pv_state(ST_MANAGED, L"Bu ağda kapalı",
+                 L"Okul ya da kurum ağı bağlantıları denetliyor olabilir. TurkishDPI bu ağda kapalı kalır.");
     } else if (!strcmp(name, "error-driver")) {
         pv_targets(3, t3, unk, NULL);
         g_ui.preset = -1; g_ui.driver_err = 2;
@@ -3355,7 +3409,7 @@ static int preview_fill(const char *name) {
         pv_targets(3, t3, none, NULL);
         g_ui.preset = -1;
         g_ui.st_packets = 0;
-        pv_state(ST_ERROR, L"Çalışan profil bulunamadı", L"Günlük dosyasına bakın");
+        pv_state(ST_ERROR, L"Çalışan yöntem bulunamadı", L"Engel bu ağda aşılamadı; biraz sonra Yeniden dene'ye basın.");
     } else if (!strcmp(name, "banner-update")) {
         wcscpy(g_ui.update_tag, L"v2.0.2");
     } else if (!strcmp(name, "banner-updating")) {
