@@ -2,7 +2,13 @@
  * TurkishDPI - the diagnostic report, pure part (see report.h).
  *
  * Everything printed here is a fixed word, a table name of ours, or a number
- * that was clamped first. No input byte ever reaches the output as text.
+ * that was clamped first. No input byte ever reaches the output as text: the
+ * anonymity guarantee comes from report_in_t having no free text at all, NOT
+ * from report_selfcheck, which is only defence in depth (a heuristic filter,
+ * not a parser: it cannot recognise every possible identifier).
+ * RULE for every change here: never add a char array or a pointer to
+ * report_in_t, and never print a value that did not go through a fixed table,
+ * a bucket or a clamp.
  * Standard C only: it is compiled by GCC, clang and MSVC on any platform.
  */
 #include <string.h>
@@ -14,11 +20,12 @@
 
 /* ---- fixed tables ------------------------------------------------------- */
 
-static const char *const T_ARCH[]   = { "x64", "x86" };
+/* index 0 of every table is "unknown / none": a zeroed field prints that */
+static const char *const T_ARCH[]   = { "bilinmiyor", "x64", "x86" };
 static const char *const T_STATE[]  = { "diger", "basliyor", "taraniyor", "aktif", "kismen aktif",
                                         "beklemede", "duraklatildi", "hata", "cevrimdisi",
                                         "bu agda calismiyor" };
-static const char *const T_MODE[]   = { "otomatik", "elle" };
+static const char *const T_MODE[]   = { "bilinmiyor", "otomatik", "elle" };
 static const char *const T_CAPTIVE[] = { "unknown", "open", "portal" };
 static const char *const T_CLOCK[]  = { "unknown", "ok", "off" };
 static const char *const T_ROOT[]   = { "none", "public", "local_filter", "foreign", "unknown" };
@@ -28,12 +35,11 @@ static const char *const T_PROV[REPORT_PROV_COUNT] = {
 static const char *const T_CLASS[]  = { "calisti", "yok", "basarisiz" };
 static const char *const T_RESULT[] = { "denenmedi", "ok", "basarisiz" };
 static const char *const T_OUTCOME[] = { "yok", "acildi", "asilamaz", "bulunamadi", "iptal" };
-/* Same order as DNS_SERVERS in presets.h (checked below). */
-static const char *const T_DNS[]    = { "yandex", "yandex2", "adguard", "adguard2", "opendns",
-                                        "opendns_443" };
-
-typedef char dns_table_matches_presets[
-    (sizeof(T_DNS) / sizeof(T_DNS[0]) == (size_t)DNS_SERVER_COUNT) ? 1 : -1];
+static const char *const T_TRI[]    = { "bilinmiyor", "hayir", "evet" };
+/* driver error codes that are printed as the number (windivert_error_text
+ * in engine_proc.c names these; 0 = none); everything else prints "diger" */
+static const long DRIVER_CODES[] = { 0, 2, 5, 50, 87, 126, 193, 577, 654, 1006, 1058, 1060,
+                                     1275, 1753, 1920 };
 
 #define NELEM(a) ((int)(sizeof(a) / sizeof((a)[0])))
 
@@ -47,6 +53,9 @@ static long clampl(long v, long lo, long hi) {
 }
 
 static const char *yn(long v) { return v ? "evet" : "hayir"; }
+
+/* REPORT_TRI_*: 0 unknown, 1 no, 2 yes */
+static const char *tri(long v) { return v >= 0 && v <= 2 ? T_TRI[v] : "?"; }
 
 /* ---- buckets ------------------------------------------------------------ */
 
@@ -67,12 +76,30 @@ static const char *speed_bucket(long ms) {
     return ">1000";
 }
 
-static const char *age_bucket(long s) {
-    if (s < 0) return "bilinmiyor";
+/* v = seconds + 1; 0 (a zeroed field) = unknown */
+static const char *age_bucket(long v) {
+    long s = v - 1;
+    if (v <= 0) return "bilinmiyor";
     if (s <= 3600) return "son 1 saat";
     if (s <= 86400) return "bugun";
     if (s <= 7L * 86400) return "1-7 gun";
     return "daha eski";
+}
+
+static const char *few_bucket(long n) {        /* 0, 1, 2+ */
+    if (n <= 0) return "0";
+    return n == 1 ? "1" : "2+";
+}
+
+static const char *rescan_bucket(long n) {
+    if (n <= 0) return "0";
+    if (n == 1) return "1";
+    return n <= 5 ? "2-5" : ">5";
+}
+
+static const char *watch_bucket(long m) {
+    if (m <= 10) return "<=10";
+    return m <= 60 ? "11-60" : ">60";
 }
 
 static const char *hops_bucket(long h) {
@@ -179,6 +206,10 @@ static void build_body(sb_t *b, const report_in_t *in) {
     sb_put(b, "\r\n");
     sb_put(b, "Bu raporda adres, site adı ya da kişisel bilgi yoktur.\r\n");
 
+    /* The version and "windows:" lines are the only places with three dotted
+     * number groups (selfcheck allows that by their prefixes). A fourth group
+     * (a UBR, a 4-part version) makes report_selfcheck fail, and every report
+     * would then become the fallback text: do not add one. */
     heading(b, "Sistem");
     sb_put(b, "program: ");
     put_version(b, in);
@@ -202,8 +233,12 @@ static void build_body(sb_t *b, const report_in_t *in) {
     sb_put(b, "\r\n");
     line(b, "mod", pick(T_MODE, NELEM(T_MODE), in->mode));
     line(b, "duraklatıldı", yn(in->paused));
+    line(b, "motor çalışıyor", tri(in->engine_running));
+    line(b, "filtre açıldı", tri(in->filter_open));
     line(b, "son tarama", age_bucket(in->age_last_scan_s));
     line(b, "son ağ değişikliği", age_bucket(in->age_last_netchange_s));
+    line(b, "son 1 saatte yeniden tarama", rescan_bucket(in->rescans_1h));
+    line(b, "yine de çalıştır seçildi", tri(in->managed_override));
 
     heading(b, "Ağ türü");
     line(b, "karar", in->netkind >= NET_UNKNOWN && in->netkind <= NET_MANAGED_PROXY
@@ -219,11 +254,15 @@ static void build_body(sb_t *b, const report_in_t *in) {
     line(b, "proxy bu bilgisayarda", yn(in->proxy_local));
     line(b, "proxy çözümlenemedi", yn(in->proxy_unknown));
     line(b, "ağ trafik taşıyor", yn(in->net_up));
-    if (in->av_vendor >= 0 && in->av_vendor < netkind_av_count()) {
-        const char *v = netkind_av_name(in->av_vendor);
+    line(b, "ağ tanı denemesi (aynı sonuç)", few_bucket(in->netkind_runs));
+    line(b, "IPv6 bağlantısı", tri(in->ipv6));
+    line(b, "bozuk proxy onarıldı", tri(in->proxy_repaired));
+    line(b, "başka DPI aracı", few_bucket(clampl(in->rivals, 0, 9)));
+    if (in->av_vendor > 0 && in->av_vendor <= netkind_av_count()) {
+        const char *v = netkind_av_name(in->av_vendor - 1);
         line(b, "güvenlik yazılımı", v ? v : "?");
     } else {
-        line(b, "güvenlik yazılımı", in->av_vendor == -1 ? "yok" : "?");
+        line(b, "güvenlik yazılımı", in->av_vendor == 0 ? "yok" : "?");
     }
     line(b, "sağlayıcı", pick(T_PROV, NELEM(T_PROV), in->provider));
 
@@ -233,6 +272,10 @@ static void build_body(sb_t *b, const report_in_t *in) {
     for (i = 0; i < n; i++) {
         const report_site_t *s = &in->site[i];
         key_n(b, "site", i + 1);
+        if (!s->seen) {
+            sb_put(b, "bilinmiyor\r\n");
+            continue;
+        }
         sb_put(b, "https=");
         sb_put(b, s->https >= DIAG_HTTPS_OK && s->https <= DIAG_HTTPS_OTHER
                       ? diag_https_code((diag_https_t)s->https) : "?");
@@ -255,19 +298,19 @@ static void build_body(sb_t *b, const report_in_t *in) {
 
     heading(b, "DNS");
     line(b, "hibrit DNS", yn(in->dns_hybrid));
-    line(b, "temiz çözücü", in->dns_resolver == -1 ? "yok"
-                                                  : pick(T_DNS, NELEM(T_DNS), in->dns_resolver));
-    line_n(b, "öğrenilen engel adresi sayısı", clampl(in->dns_block_count, 0, 99));
-    line(b, "sistem çözücüsü sahte yanıt verdi",
-         in->dns_forged == REPORT_TRI_UNKNOWN ? "bilinmiyor"
-         : in->dns_forged == REPORT_TRI_NO ? "hayir"
-         : in->dns_forged == REPORT_TRI_YES ? "evet" : "?");
+    sb_put(b, "temiz çözücü: ");
+    if (in->dns_resolver == 0) sb_put(b, "yok");
+    else if (in->dns_resolver >= 1 && in->dns_resolver <= DNS_SERVER_COUNT) sb_num(b, in->dns_resolver - 1);
+    else sb_put(b, "?");
+    sb_put(b, "\r\n");
+    line(b, "öğrenilen engel adresi sayısı", count_bucket(in->dns_block_count));
+    line(b, "sistem çözücüsü sahte yanıt verdi", tri(in->dns_forged));
 
     heading(b, "Yöntemler");
     sb_put(b, "çalışan yöntem: ");
-    if (in->active_method == -1) sb_put(b, "yok");
-    else if (in->active_method >= 0 && in->active_method < PRESET_COUNT &&
-             in->active_method < LEARN_MAX_PRESETS) sb_num(b, in->active_method);
+    if (in->active_method == 0) sb_put(b, "yok");
+    else if (in->active_method >= 1 && in->active_method <= PRESET_COUNT &&
+             in->active_method <= LEARN_MAX_PRESETS) sb_num(b, in->active_method - 1);
     else sb_put(b, "?");
     sb_put(b, "\r\n");
     line(b, "hızlı başlangıç", yn(in->fast_start));
@@ -308,18 +351,27 @@ static void build_body(sb_t *b, const report_in_t *in) {
     }
 
     heading(b, "Son site testi");
-    line(b, "tanı", in->last_diag == -1 ? "yok"
-                   : in->last_diag >= DIAG_OK && in->last_diag <= DIAG_CERT
-                         ? diag_code((diag_t)in->last_diag) : "?");
-    line(b, "https", in->last_https >= DIAG_HTTPS_OK && in->last_https <= DIAG_HTTPS_OTHER
-                         ? diag_https_code((diag_https_t)in->last_https) : "?");
-    line(b, "sonuç", pick(T_OUTCOME, NELEM(T_OUTCOME), in->last_outcome));
+    if (!in->has_last_test || in->last_diag == -1) {
+        line(b, "tanı", "yok");
+        line(b, "https", "yok");
+        line(b, "sonuç", "yok");
+    } else {
+        line(b, "tanı", in->last_diag >= DIAG_OK && in->last_diag <= DIAG_CERT
+                             ? diag_code((diag_t)in->last_diag) : "?");
+        line(b, "https", in->last_https >= DIAG_HTTPS_OK && in->last_https <= DIAG_HTTPS_OTHER
+                             ? diag_https_code((diag_https_t)in->last_https) : "?");
+        line(b, "sonuç", pick(T_OUTCOME, NELEM(T_OUTCOME), in->last_outcome));
+    }
 
     heading(b, "Motor");
     sb_put(b, "sürücü hata kodu: ");
-    if (in->driver_error < 0) sb_put(b, "?");
-    else if (in->driver_error > 9999) sb_put(b, "9999+");
-    else sb_num(b, in->driver_error);
+    {
+        int k, known = 0;
+        for (k = 0; k < NELEM(DRIVER_CODES); k++)
+            if (in->driver_error == DRIVER_CODES[k]) known = 1;
+        if (known) sb_num(b, in->driver_error);
+        else sb_put(b, "diger");
+    }
     sb_put(b, "\r\n");
     line(b, "engelleyici uzaklığı", hops_bucket(in->reset_hops));
     line(b, "sunucu biliniyor", yn(in->server_known));
@@ -330,7 +382,8 @@ static void build_body(sb_t *b, const report_in_t *in) {
     line(b, "ödeme koruması", yn(in->payment_protection));
     line(b, "Windows ile başlat", yn(in->autostart));
     line(b, "otomatik güncelleme", yn(in->auto_update));
-    line_n(b, "izleme aralığı (dk)", clampl(in->watchdog_min, 1, 240));
+    line(b, "izleme aralığı (dk)", in->watchdog_min <= 0 ? "bilinmiyor"
+                                   : watch_bucket(clampl(in->watchdog_min, 1, 240)));
 }
 
 /* ---- the anonymity check ------------------------------------------------ */
@@ -356,7 +409,7 @@ static int turkish_len(const unsigned char *s, size_t n) {
 static int byte_allowed(int c) {
     if (is_digit(c) || is_alpha(c)) return 1;
     switch (c) {
-    case ' ': case '.': case '_': case '+': case '/': case '<': case '>': case '(': case ')':
+    case ' ': case '.': case '_': case '+': case '<': case '>': case '(': case ')':
     case '=': case ',': case ':': case '%': case '?': case '-':
         return 1;
     }
@@ -369,8 +422,8 @@ static int has_url_sep(const char *s, size_t n) {
     return 0;
 }
 
-/* four numbers joined by dots */
-static int has_ipv4(const char *s, size_t n) {
+/* groups of digits joined by single dots, no spaces: 1 when there are at least k */
+static int has_dotted(const char *s, size_t n, int k) {
     for (size_t i = 0; i < n; i++) {
         size_t j = i;
         int groups = 0;
@@ -379,47 +432,119 @@ static int has_ipv4(const char *s, size_t n) {
             if (j >= n || !is_digit((unsigned char)s[j])) break;
             while (j < n && is_digit((unsigned char)s[j])) j++;
             groups++;
-            if (groups == 4) return 1;
+            if (groups >= k) return 1;
             if (j + 1 < n && s[j] == '.') j++; else break;
         }
     }
     return 0;
 }
 
-/* MAC (xx:xx:xx.. / xx-xx-xx) or IPv6 fragment (2+ colons in a hex run) */
-static int has_mac_or_v6(const char *s, size_t n) {
-    size_t i;
-    /* runs of hex digits and colons with two or more colons */
-    for (i = 0; i < n;) {
+/* four or more numbers joined by '.', ',' or '-', spaces allowed around the
+ * separator ("1 . 2 . 3 . 4", "1,2,3,4", "1-2-3-4"); two groups ("100-300") are fine */
+static int has_number_chain(const char *s, size_t n) {
+    for (size_t i = 0; i < n; i++) {
         size_t j = i;
-        int colons = 0, hexn = 0;
-        if (!is_hex((unsigned char)s[i]) && s[i] != ':') { i++; continue; }
-        while (j < n && (is_hex((unsigned char)s[j]) || s[j] == ':')) {
-            if (s[j] == ':') colons++; else hexn++;
-            j++;
+        int groups = 0;
+        if (!is_digit((unsigned char)s[i]) || (i > 0 && is_digit((unsigned char)s[i - 1]))) continue;
+        for (;;) {
+            size_t q;
+            while (j < n && is_digit((unsigned char)s[j])) j++;
+            groups++;
+            if (groups >= 4) return 1;
+            q = j;
+            while (q < n && s[q] == ' ') q++;
+            if (q >= n || (s[q] != '.' && s[q] != ',' && s[q] != '-')) break;
+            q++;
+            while (q < n && s[q] == ' ') q++;
+            if (q >= n || !is_digit((unsigned char)s[q])) break;
+            j = q;
         }
-        if (colons >= 2 && hexn >= 1) {
-            /* every group between colons at most 4 hex digits */
-            size_t k = i;
-            int ok = 1;
-            while (k < j) {
-                size_t g = 0;
-                while (k < j && s[k] != ':') { g++; k++; }
-                if (g > 4) ok = 0;
-                if (k < j) k++;
+    }
+    return 0;
+}
+
+/* letter-or-digit, '.', letter: a host name (example.com). A final dot
+ * ("yoktur.") and digit '.' digit (versions) pass. */
+static int has_domain(const char *s, size_t n) {
+    for (size_t i = 1; i + 1 < n; i++) {
+        unsigned char a = (unsigned char)s[i - 1], c = (unsigned char)s[i + 1];
+        if (s[i] != '.') continue;
+        if ((is_digit(a) || is_alpha(a) || a >= 0x80) && (is_alpha(c) || c >= 0x80)) return 1;
+    }
+    return 0;
+}
+
+/* MAC address or IPv6 fragment: a run of hex digits, ':' and '-' with two or
+ * more separators whose groups have at most 4 characters (aa:bb:cc, aa-bb-cc,
+ * aa:bb-cc:dd, fe80::1, ::1, 12:30:45) */
+static int has_mac_or_v6(const char *s, size_t n) {
+    size_t i = 0;
+    while (i < n) {
+        size_t j = i, k;
+        int seps = 0, hexn = 0, ok = 1;
+        size_t g = 0;
+        if (!is_hex((unsigned char)s[i]) && s[i] != ':' && s[i] != '-') { i++; continue; }
+        while (j < n && (is_hex((unsigned char)s[j]) || s[j] == ':' || s[j] == '-')) j++;
+        for (k = i; k < j; k++) {
+            if (s[k] == ':' || s[k] == '-') {
+                seps++;
+                g = 0;
+            } else {
+                hexn++;
+                if (++g > 4) ok = 0;
             }
-            if (ok) return 1;
         }
+        if (seps >= 2 && hexn >= 1 && ok) return 1;
         i = j;
     }
-    /* hex pair, '-', hex pair, '-', hex pair */
-    for (i = 0; i + 8 <= n; i++) {
-        const unsigned char *p = (const unsigned char *)s + i;
-        if (i > 0 && is_hex((unsigned char)s[i - 1])) continue;
-        if (is_hex(p[0]) && is_hex(p[1]) && p[2] == '-' && is_hex(p[3]) && is_hex(p[4]) &&
-            p[5] == '-' && is_hex(p[6]) && is_hex(p[7]) &&
-            !(i + 8 < n && is_hex((unsigned char)s[i + 8])))
-            return 1;
+    return 0;
+}
+
+static int is_upper(int c) { return c >= 'A' && c <= 'Z'; }
+
+/* long hex tokens (hardware ids, hashes) and computer-name-like tokens */
+static int has_odd_token(const char *s, size_t n) {
+    size_t i = 0;
+    while (i < n) {
+        size_t j = i, len;
+        int allhex = 1, letter = 0, digit = 0, hyphen = -1;
+        if (!is_digit((unsigned char)s[i]) && !is_alpha((unsigned char)s[i])) { i++; continue; }
+        /* token: letters, digits and hyphens */
+        while (j < n && (is_digit((unsigned char)s[j]) || is_alpha((unsigned char)s[j]) || s[j] == '-')) j++;
+        len = j - i;
+        {
+            /* the alnum run alone decides the hex rules */
+            size_t a = i, e;
+            for (e = i; e < j && s[e] != '-'; e++) ;
+            for (; a < j;) {
+                size_t r = a;
+                allhex = 1; letter = 0; digit = 0;
+                while (r < j && s[r] != '-') {
+                    unsigned char c = (unsigned char)s[r];
+                    if (!is_hex(c)) allhex = 0;
+                    if (is_alpha(c)) letter = 1;
+                    if (is_digit(c)) digit = 1;
+                    r++;
+                }
+                if (allhex && r - a >= 8 && letter) return 1;
+                if (allhex && r - a >= 12) return 1;
+                (void)digit;
+                a = r + 1;
+            }
+            (void)e;
+        }
+        /* UPPERCASE-LETTERS - alnum with a digit, 10+ characters (DESKTOP-AB12CD3) */
+        if (len >= 10) {
+            size_t k = i;
+            int dg = 0;
+            while (k < j && is_upper((unsigned char)s[k])) k++;
+            if (k - i >= 2 && k < j && s[k] == '-') {
+                hyphen = (int)(k - i);
+                for (k++; k < j; k++) if (is_digit((unsigned char)s[k])) dg = 1;
+                if (dg && hyphen > 0) return 1;
+            }
+        }
+        i = j;
     }
     return 0;
 }
@@ -464,13 +589,20 @@ int report_selfcheck(const char *text) {
         }
         if (end - start > REPORT_LINE_MAX) return 9;
         rc = 0;
-        if (has_url_sep(text + start, end - start)) rc = 4;
-        else if (has_ipv4(text + start, end - start)) rc = 5;
-        else if (has_mac_or_v6(text + start, end - start)) rc = 6;
-        else {
-            int lim = 4;
-            if (end - start >= 9 && memcmp(text + start, "windows: ", 9) == 0) lim = 5;
-            if (digit_run_max(text + start, end - start) > lim) rc = 7;
+        {
+            const char *ls = text + start;
+            size_t ln = end - start;
+            int numbers_ok = (ln >= 9 && memcmp(ls, "program: ", 9) == 0) ||
+                             (ln >= 9 && memcmp(ls, "windows: ", 9) == 0) ||
+                             (ln >= 11 && memcmp(ls, "TurkishDPI ", 11) == 0);
+            int lim = (ln >= 9 && memcmp(ls, "windows: ", 9) == 0) ? 5 : 4;
+            if (has_url_sep(ls, ln)) rc = 4;
+            else if (has_dotted(ls, ln, 4) || has_number_chain(ls, ln) ||
+                     (!numbers_ok && has_dotted(ls, ln, 3))) rc = 5;
+            else if (has_mac_or_v6(ls, ln)) rc = 6;
+            else if (digit_run_max(ls, ln) > lim) rc = 7;
+            else if (has_domain(ls, ln)) rc = 10;
+            else if (has_odd_token(ls, ln)) rc = 11;
         }
         if (rc) return rc;
         pos = end;
