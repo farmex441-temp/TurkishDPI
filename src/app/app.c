@@ -110,8 +110,23 @@ char g_block_ips[8][16];       /* block-page answers learned on this network */
 int g_n_block_ips = 0;
 static wchar_t g_rival_notified[48];
 
+/*
+ * The watchdog's state is cleared (ctl_watch_reset): grace, hold, grace
+ * score, streak - and rescans, unless the scan now running is a stale
+ * partial rescan (its count is partial mode's back-off, partial_entered).
+ * Called by scan_begin, manual_start and set_state for every state without
+ * a decision in force (standby, error, offline, paused, starting); the
+ * controller thread only.
+ */
+static void watch_reset(void) {
+    int rescans = g_watch.rescans;
+    ctl_watch_reset(&g_watch);
+    if (g_partial_rescan_pending) g_watch.rescans = rescans;
+}
+
 /* ---------- state updates (worker thread -> UI) ---------- */
 void set_state(state_kind_t k, const wchar_t *status, const wchar_t *detail) {
+    if (k == ST_STANDBY || k == ST_ERROR || k == ST_OFFLINE || k == ST_PAUSED || k == ST_STARTING) watch_reset();
     EnterCriticalSection(&g_lock);
     g_ui.kind = k;
     if (status) { wcsncpy(g_ui.status, status, 127); g_ui.status[127] = 0; }
@@ -576,6 +591,7 @@ static void notify_state(state_kind_t kind, const wchar_t *title, const wchar_t 
  * clock start over; a rescan for staleness that ends partial again makes
  * the next one wait longer (ctl_health). */
 static void partial_entered(void) {
+    ctl_watch_net(&g_watch, smart_network_id());   /* the state is this network's */
     g_watch.streak = 0;
     g_partial_since = GetTickCount64();
     g_watch.rescans = g_partial_rescan_pending ? g_watch.rescans + 1 : 0;
@@ -586,6 +602,7 @@ static void partial_entered(void) {
 /* a full decision: no partial bookkeeping, no grace (a recovery from
  * partial mode sets its grace after announcing) */
 static void partial_left(void) {
+    ctl_watch_net(&g_watch, smart_network_id());
     g_watch.streak = g_watch.rescans = g_watch.grace = g_watch.hold = 0;
     g_partial_rescan_pending = 0;
 }
@@ -1103,6 +1120,7 @@ static void scan_begin(void) {
     g_fast_preset = -1;              /* a scan decides from here on ...       */
     g_deferred &= ~DEF_DNS;          /* ... and measures the DNS itself       */
     InterlockedExchange(&g_scan_aborted, 0);
+    watch_reset();                   /* the scan's decision starts its own */
     log_line("scan: reason=%s", g_reason_code);
     /* A confirmed watchdog failure or the user's "rescan" must not end with
      * the same, possibly wedged engine process kept alive: restart it even
@@ -1346,7 +1364,9 @@ static void partial_again_quietly(const ctl_watch_t *w, int score) {
     log_line("decision: preset %d (%d/%d) reason=%s, quietly (no balloon, nothing recorded, no rescan; "
              "partial mode is left again after %d checks at the earliest)", p, score, g_ntargets, g_reason_code,
              w->hold);
-    g_notified_kind = ST_PARTIAL;   /* the change is not a balloon */
+    /* g_notified_kind stays as it is: the user was last told "active", so the
+     * next recovery is silent too, and a real partial result later (a stale
+     * rescan's announce) still gets its balloon */
     set_state(ST_PARTIAL, L"Kısmen aktif", d);
 }
 
@@ -1367,14 +1387,23 @@ static void partial_again_quietly(const ctl_watch_t *w, int score) {
 #define WD_FAIL    (-2)   /* the caller re-checks (a failure)             */
 #define WD_RECHECK (-3)   /* the caller re-checks (a full round in partial) */
 
-/* One probe round and its ctl_watch_step on a copy of the state (w). */
+#define WATCHDOG_NEWNET 3    /* partial mode of another network: a start follows */
+#define WD_NEWNET  (-4)
+
+/* One probe round and its ctl_watch_step on a copy of the state (w). A
+ * state stored for another network is reset first (ctl_watch_net); partial
+ * mode decided there is not judged here: WD_NEWNET. */
 static int watch_round(int phase, ctl_watch_t *w, int *score) {
+    int same;
     *score = targets_score(NULL);
     if (*score == CANCELLED) return CANCELLED;
     *w = g_watch;
+    same = ctl_watch_net(w, smart_network_id());
     w->partial = g_ui.kind == ST_PARTIAL && g_last_score >= 0;
     w->last_score = g_last_score;
-    return (int)ctl_watch_step(w, *score, g_ntargets, partial_age_s(), phase);
+    if (!same && w->partial) return WD_NEWNET;
+    return (int)ctl_watch_running(w, ctl_watch_step(w, *score, g_ntargets, partial_age_s(), phase),
+                                  g_running_preset >= 0);
 }
 
 /* Acts on a step's result; the state is taken over only here. */
@@ -1386,24 +1415,29 @@ static int watchdog_act(int act, const ctl_watch_t *w, int score, int phase) {
         log_line("watchdog: network change pending, this check's result is not used");
         return -1;
     }
+    if (act == WD_NEWNET) {
+        g_watch = *w;   /* reset, now this network's */
+        log_line("watchdog: partial mode was decided on another network (%ls now): start, nothing recorded",
+                 smart_network_id());
+        return WATCHDOG_NEWNET;
+    }
+    if (act == CTL_W_STALE)
+        log_line("watchdog: partial result %d/%d not better for %d check(s) in a row or for %lu min "
+                 "(after %d such rescan(s)): rescan", score, g_ntargets, g_watch.streak + 1,
+                 partial_age_s() / 60u, g_watch.rescans);
+    g_watch = *w;   /* the stepped state, whatever the action (RECOVER / REPARTIAL adjust it below) */
     switch (act) {
     case CTL_W_OK:
         if (phase == CTL_PHASE_FAIL_RECHECK) log_line("watchdog: transient failure, second check passed");
         if (w->partial && w->streak)
             log_line("watchdog: partial result %d/%d not better, %d check(s) in a row", score, g_ntargets, w->streak);
-        g_watch = *w;
         health_record(1);
         return 1;
     case CTL_W_RECHECK:
         return WD_RECHECK;
     case CTL_W_STALE:
-        log_line("watchdog: partial result %d/%d not better for %d check(s) in a row or for %lu min "
-                 "(after %d such rescan(s)): rescan", score, g_ntargets, g_watch.streak + 1,
-                 partial_age_s() / 60u, g_watch.rescans);
-        g_watch = *w;
         return WATCHDOG_STALE;
-    case CTL_W_RECOVER:
-        if (g_running_preset < 0) return 1;
+    case CTL_W_RECOVER:   /* a preset runs (ctl_watch_running) */
         set_reason(WHY_PARTIAL_RECOVERED);
         log_line("partial mode: every built-in target opened in two rounds %d s apart with preset %d (%d/%d): "
                  "active; for %d checks a drop to %d/%d re-enters partial mode quietly", WATCHDOG_RECHECK_MS / 1000,
@@ -1412,11 +1446,10 @@ static int watchdog_act(int act, const ctl_watch_t *w, int score, int phase) {
         g_watch.grace = w->grace;            /* ... the grace comes after it */
         g_watch.grace_score = w->grace_score;
         return 1;
-    case CTL_W_REPARTIAL:
-        if (g_running_preset >= 0) partial_again_quietly(w, score);
+    case CTL_W_REPARTIAL:   /* a preset runs (ctl_watch_running) */
+        partial_again_quietly(w, score);
         return 1;
     default:
-        g_watch = *w;
         return WD_FAIL;
     }
 }
@@ -1477,6 +1510,7 @@ static void manual_start(int p) {
     g_fast_preset = -1;              /* the user's choice: no deferred DNS switch */
     g_deferred &= ~DEF_DNS;
     InterlockedExchange(&g_scan_aborted, 0);
+    watch_reset();
     set_state(ST_SCANNING, L"Başlatılıyor…", PRESETS[p].name);
     /* network identity and the link first: a dead link is "offline" (polled
      * every 30 s), never a failure of the preset nor a partial state */
@@ -2405,8 +2439,18 @@ static int network_change(OVERLAPPED *ov, HANDLE *notify_h) {
         return 1;
     }
     /* still fine: stay quiet (no balloon for every address change); a known
-     * network gets its learned preset before a full scan */
-    h = health_ok(1);
+     * network gets its learned preset before a full scan. The watchdog's
+     * state is compared with the network it was stored for (not with
+     * network_identify's change flag: identify_if_changed may have seen the
+     * change earlier): another network's grace, hold and streak are dropped,
+     * and its partial mode (score, window text) is not judged here - a start
+     * follows and announces this network's state. */
+    if (!ctl_watch_net(&g_watch, smart_network_id()) && g_ui.kind == ST_PARTIAL) {
+        log_line("network change: partial mode was decided on another network, starting");
+        h = 0;
+    } else {
+        h = health_ok(1);
+    }
     if (h == CANCELLED) { log_line("network change: check interrupted by a command, still pending"); return 1; }
     g_net_pending = g_net_wake = 0;
     if (!h) { if (g_auto) auto_start(wake ? WHY_WAKE : WHY_NETWORK); else manual_start(g_preset); }
@@ -2706,6 +2750,11 @@ static DWORD WINAPI controller(LPVOID unused) {
             g_wd_failed = -1;
             h = watchdog_check();
             if (h < 0) continue;              /* a command, exit or network change came first */
+            if (h == WATCHDOG_NEWNET) {       /* partial mode of another network: start here */
+                set_reason(WHY_NETWORK);
+                if (g_auto) auto_start(WHY_NETWORK); else manual_start(g_preset);
+                continue;
+            }
             if (h != 1) {
                 if (h == WATCHDOG_STALE) log_line("watchdog: partial mode not better, rescanning");
                 else log_line("watchdog: health check failed twice");

@@ -4,6 +4,7 @@
  * Copyright 2026 TurkishDPI contributors. Apache License 2.0.
  */
 #include "ctlrules.h"
+#include <string.h>
 
 ctl_health_t ctl_health(int partial, int last_score, int score, int nreq, int streak, int rescans,
                         unsigned long since_s, int *streak_out) {
@@ -59,6 +60,26 @@ ctl_watch_act_t ctl_watch_step(ctl_watch_t *w, int score, int nreq, unsigned lon
         return CTL_W_REPARTIAL;
     }
     return CTL_W_FAIL;
+}
+
+void ctl_watch_reset(ctl_watch_t *w) {
+    memset(w, 0, sizeof(*w));
+}
+
+int ctl_watch_net(ctl_watch_t *w, const wchar_t *net) {
+    int same = !w->net[0] || wcscmp(w->net, net) == 0;
+    if (!same) ctl_watch_reset(w);
+    wcsncpy(w->net, net, CTL_NET_LEN - 1);
+    w->net[CTL_NET_LEN - 1] = 0;
+    return same;
+}
+
+ctl_watch_act_t ctl_watch_running(ctl_watch_t *w, ctl_watch_act_t a, int running) {
+    if (running || (a != CTL_W_REPARTIAL && a != CTL_W_RECOVER)) return a;
+    /* nothing runs (standby, error): no partial mode to leave or re-enter;
+     * the state is left over from before - a short round is a failure */
+    ctl_watch_reset(w);
+    return a == CTL_W_REPARTIAL ? CTL_W_FAIL : CTL_W_OK;
 }
 
 int ctl_record_confirmed_fail(int link_ok, int net_pending) {

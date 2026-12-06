@@ -72,9 +72,24 @@ ctl_health_t ctl_health(int partial, int last_score, int score, int nreq, int st
 #define CTL_PHASE_FIRST        0
 #define CTL_PHASE_FAIL_RECHECK 1
 #define CTL_PHASE_FULL_RECHECK 2
-typedef struct { int partial, last_score, streak, rescans, grace, grace_score, hold; } ctl_watch_t;
+/* Accepted for 2.2.0: the grace compares counts only, so a different
+ * built-in target failing during it (same number open) also re-enters
+ * partial quietly. */
+#define CTL_NET_LEN 40
+/* net: the network the state belongs to ("" none yet) */
+typedef struct { int partial, last_score, streak, rescans, grace, grace_score, hold; wchar_t net[CTL_NET_LEN]; } ctl_watch_t;
 typedef enum { CTL_W_OK, CTL_W_FAIL, CTL_W_STALE, CTL_W_RECHECK, CTL_W_RECOVER, CTL_W_REPARTIAL } ctl_watch_act_t;
 ctl_watch_act_t ctl_watch_step(ctl_watch_t *w, int score, int nreq, unsigned long since_s, int phase);
+/* Everything cleared (grace, hold, grace score, streak, rescans, network):
+ * a scan, a pause, a manual start, standby, error, offline. */
+void ctl_watch_reset(ctl_watch_t *w);
+/* The state's network: 1 the same (or none stored yet), 0 another one: the
+ * state is reset (it belonged to the other network). net is stored either way. */
+int ctl_watch_net(ctl_watch_t *w, const wchar_t *net);
+/* After a step, running: a preset runs. Without one there is no partial mode
+ * to leave or re-enter: REPARTIAL -> FAIL, RECOVER -> OK, both with the
+ * state reset (left over from before standby / an error). */
+ctl_watch_act_t ctl_watch_running(ctl_watch_t *w, ctl_watch_act_t a, int running);
 
 /* ---------- a confirmed watchdog failure ---------- */
 /* 1: record it against the running preset - only when the link works

@@ -88,11 +88,16 @@ static void test_health(void) {
  * RECOVER -> "active" with a balloon; REPARTIAL -> partial, quietly.
  * scores[] are the probe rounds in order (a re-check takes the next one).
  */
-typedef struct { int changes, recoveries, quiet, rescans, records, records_in_grace, last_recover, min_recover_gap; } sim_t;
+/* balloons: app.c's notify_state - the user was last told "partial" at the
+ * start (told_active 0); a recovery tells "active" unless that was the last
+ * thing told; a quiet re-entry tells nothing and leaves it unchanged */
+typedef struct { int changes, recoveries, quiet, rescans, records, records_in_grace, last_recover, min_recover_gap,
+                 balloons, told_active; } sim_t;
 
 static void sim_change(sim_t *r, int check, int recover) {
     r->changes++;
     if (!recover) { r->quiet++; return; }
+    if (!r->told_active) { r->balloons++; r->told_active = 1; }
     if (r->recoveries && check - r->last_recover < r->min_recover_gap) r->min_recover_gap = check - r->last_recover;
     r->recoveries++;
     r->last_recover = check;
@@ -121,6 +126,7 @@ static void sim_run(ctl_watch_t *w, const int *sc, int n, sim_t *r) {
                     w->partial = 1;
                     w->last_score = w->grace_score;
                     w->streak = w->grace = w->hold = 0;
+                    if (r->told_active) { r->balloons++; r->told_active = 0; }   /* announce: partial */
                 }
                 r->rescans++;
             }
@@ -158,6 +164,7 @@ static void test_watch(void) {
         CHECK(r.recoveries == 3 && r.quiet == 3, "flaky: recoveries %d quiet %d", r.recoveries, r.quiet);
         CHECK(r.min_recover_gap > CTL_RECOVER_HOLD, "flaky: recoveries %d checks apart", r.min_recover_gap);
         CHECK(w.partial == 1, "flaky: ends partial");
+        CHECK(r.balloons == 1, "flaky: %d balloons (one: the first recovery)", r.balloons);
     }
     {   /* pseudo-random flaky target (opens half the time): no record within
          * the grace after a recovery (only after CTL_RECOVER_GRACE full
@@ -175,6 +182,9 @@ static void test_watch(void) {
         CHECK(r.recoveries > 0 && r.min_recover_gap > CTL_RECOVER_HOLD, "random flaky: %d recoveries, gap %d",
               r.recoveries, r.min_recover_gap);
         CHECK(r.quiet <= r.recoveries, "random flaky: quiet %d > recoveries %d", r.quiet, r.recoveries);
+        /* balloons only for the first recovery and around a real (recorded)
+         * failure after a grace: partial, then active again */
+        CHECK(r.balloons <= 1 + 2 * r.records, "random flaky: %d balloons, %d records", r.balloons, r.records);
     }
     {   /* a real recovery stays; after the grace a drop is a normal failure */
         static const int sc[] = { 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 2, 2 };
@@ -220,6 +230,59 @@ static void test_watch(void) {
         CHECK(ctl_watch_step(&w, 0, 3, 0, CTL_PHASE_FIRST) == CTL_W_STALE && w.streak == 0, "stuck 3 rescans");
         w = partial_at(2);
         CHECK(ctl_watch_step(&w, 3, 3, CTL_PARTIAL_MAX_S, CTL_PHASE_FIRST) == CTL_W_STALE, "6 h bound");
+    }
+    {   /* re-check A: recovered (grace 6 at 2/3), then a rescan ends in
+         * standby / "Başlatılamadı": no preset runs. A leftover REPARTIAL is
+         * a failure and the state is cleared, so the next drop fails too
+         * (standby steps in, an error is retried) - never "healthy" forever */
+        static const int sc[] = { 3, 3 };
+        ctl_watch_act_t a;
+        w = partial_at(2);
+        sim_run(&w, sc, 2, &r);
+        CHECK(r.recoveries == 1 && w.grace == CTL_RECOVER_GRACE && w.grace_score == 2, "A: recovered");
+        a = ctl_watch_running(&w, ctl_watch_step(&w, 2, 3, 0, CTL_PHASE_FIRST), 0);
+        CHECK(a == CTL_W_FAIL && w.grace == 0 && w.hold == 0 && w.grace_score == 0 && !w.partial,
+              "A: REPARTIAL without a preset -> FAIL, cleared");
+        CHECK(ctl_watch_running(&w, ctl_watch_step(&w, 2, 3, 0, CTL_PHASE_FAIL_RECHECK), 0) == CTL_W_FAIL,
+              "A: confirmed");
+        for (int i = 0; i < 10; i++)
+            CHECK(ctl_watch_running(&w, ctl_watch_step(&w, 0, 3, 0, CTL_PHASE_FIRST), 0) == CTL_W_FAIL,
+                  "A: old score 0: never blind (%d)", i);
+        /* RECOVER without a preset: OK, cleared; with one: unchanged */
+        w = partial_at(2);
+        ctl_watch_step(&w, 3, 3, 0, CTL_PHASE_FIRST);
+        a = ctl_watch_running(&w, ctl_watch_step(&w, 3, 3, 0, CTL_PHASE_FULL_RECHECK), 0);
+        CHECK(a == CTL_W_OK && w.grace == 0, "A: RECOVER without a preset");
+        w = partial_at(2);
+        w.grace = 3;
+        CHECK(ctl_watch_running(&w, CTL_W_REPARTIAL, 1) == CTL_W_REPARTIAL && w.grace == 3, "A: preset runs");
+        CHECK(ctl_watch_running(&w, CTL_W_FAIL, 0) == CTL_W_FAIL && w.grace == 3, "A: other actions untouched");
+        /* the reset itself (scan, pause, standby, error, offline, manual start) */
+        w.grace = 4; w.hold = 5; w.grace_score = 2; w.streak = 2; w.rescans = 3;
+        wcscpy(w.net, L"aa");
+        ctl_watch_reset(&w);
+        CHECK(!w.grace && !w.hold && !w.grace_score && !w.streak && !w.rescans && !w.partial && !w.net[0],
+              "A: reset clears everything");
+    }
+    {   /* re-check B: a different network: the state is cleared and the step
+         * gives what a fresh state gives; the same network (a link bounce)
+         * keeps it */
+        ctl_watch_t f;
+        ctl_watch_act_t a, b;
+        memset(&w, 0, sizeof(w));
+        w.grace = 5; w.grace_score = 2; w.hold = 0; w.streak = 1;
+        wcscpy(w.net, L"net-a");
+        CHECK(ctl_watch_net(&w, L"net-a") == 1 && w.grace == 5, "B: same network keeps the state");
+        CHECK(ctl_watch_net(&w, L"net-b") == 0 && w.grace == 0 && w.streak == 0 && w.grace_score == 0 &&
+              wcscmp(w.net, L"net-b") == 0, "B: other network: cleared, its id stored");
+        memset(&f, 0, sizeof(f));
+        a = ctl_watch_step(&w, 2, 3, 0, CTL_PHASE_FIRST);   /* would be REPARTIAL with the old grace */
+        b = ctl_watch_step(&f, 2, 3, 0, CTL_PHASE_FIRST);
+        CHECK(a == b && a == CTL_W_FAIL && w.grace == f.grace && w.hold == f.hold, "B: as a fresh state");
+        w = partial_at(2);
+        w.hold = 4;
+        CHECK(ctl_watch_net(&w, L"first") == 1 && w.hold == 4 && wcscmp(w.net, L"first") == 0,
+              "B: no network stored yet: taken over, state kept");
     }
 }
 
