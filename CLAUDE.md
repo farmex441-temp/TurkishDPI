@@ -58,7 +58,9 @@ developer options - `--workarea`, `--hc`, `--churn`, `--pv-*`, `--sim-*` -
 are documented above the preview code in ui.c; they open windows, so do not run
 them while the owner is using the machine).
 
-App arguments (`handover_parse`): `--tray` (quiet start), `--start-paused`, and the
+App arguments (`handover_parse`): `--tray` (quiet start), `--start-paused`
+(3.0.0: plus `--start-paused-for N` during a timed pause; a malformed N is a
+plain pause; not in `--help`, like `--start-paused`), and the
 three the updater passes to the new exe (never typed by hand):
 `--updated-from X.Y.Z --ready-event 0x<h> --instance-mutex 0x<h>` (inherited
 handles only; see Updates). Unknown or malformed ones are ignored.
@@ -116,7 +118,8 @@ src/app/            the app (controller, UI, probes, learning)
                     deciding), split by ctl_split_targets; at most 6 required
                     (PROBE_MAX_HOSTS - 2: room for 2 control sites in the fast
                     round), 8 in all; a site test adds to Sites=
-                    (targets_add), targets_remove has no UI yet; config_save
+                    (targets_add), targets_remove serves CMD_SITE_REMOVE
+                    (3.0.0, post_site_remove; no UI yet); config_save
                     writes only changed keys, load rewrites nothing (a 2.1.0
                     ini stays as it was)
   ctlrules.c/.h     pure controller rules (tests/ctlrules_test.c): health
@@ -652,6 +655,43 @@ app.c: 1 = the user chose "Yine de çalıştır" on this network).
   `partial_again`, `partial_recheck`, `netgate_left`, `netgate_user`,
   `self_check` (a start that `g_start_due` asked for). User-visible strings say
   "yöntem", never "profil" (2.2.0), and no text tells the user to read the log.
+  3.0.0: `pause_timeout` (a timed pause ran out).
+- **Timed pause** (3.0.0 work in progress, not wired to the UI yet;
+  `CMD_PAUSE_FOR`, arg minutes 1..1440, else refused; rules `ctl_pause_*` in
+  ctlrules.c, glue `pause_command` / `pause_timer_check` in app.c): the normal
+  pause plus a deadline on `GetTickCount64` (counts sleep, ignores wall-clock
+  changes: never early, a sleep past the deadline resumes at wake, setting the
+  clock neither shortens nor extends it). Timed again while paused replaces
+  the deadline; a plain `CMD_PAUSE` makes it untimed; `CMD_RESUME` (or a
+  rescan / auto / profile / "Yine de çalıştır") ends it. At the deadline the
+  loop does exactly what "Devam et" does in that state (the start's prelude
+  finds offline / managed / driver errors; with the conflict question open
+  only the pause ends). Commands queued at the deadline go first; the loop
+  waits at most 60 s at a time while the timer runs. `g_ui.pause_until`:
+  FILETIME UTC of the end for display (0 = untimed), recomputed as now + time
+  left on every pass (0 while the shown state is not `ST_PAUSED`).
+  Not persisted: a restart is unpaused. An update hand-over during a timed
+  pause passes the minutes left (`--start-paused --start-paused-for N`, N
+  rounded up, 1..1440, `ctl_pause_left_minutes`); the new controller starts
+  the same timer (`ctl_pause_cmd`) and comes up in `ST_PAUSED` (a start after
+  an update never asks the conflicting-service question). A rollback leaves
+  the old process with its own timer; the "broken" recovery start passes only
+  `--tray` (not paused, as before). An automatic install still waits while a
+  timed pause runs (`app_controller_idle`/`app_update_blocked`).
+  `EV type=pause act=start|timeout`.
+- **Removing a user site** (3.0.0 work in progress, not wired to the UI yet;
+  `post_site_remove(host)` -> `CMD_SITE_REMOVE`, `targets_remove` in config.c,
+  rule `ctl_site_remove_kind`): only user sites (Sites= and the other names an
+  old Targets= carries; Targets= is rewritten too when it lists the name),
+  never a required built-in target; an exact, case-insensitive match on the
+  normalised name only (rows hold whole names: `g_ui.target` is
+  `UI_HOST_CAP` = `CTL_HOST_CAP` = 128 wide, every list entry is normalised
+  into 128 by `load_hosts`). Not there: a no-op, the ticket answered anyway. Only Sites= /
+  Targets= are written; the rows are refreshed (`targets_reload` ->
+  `targets_ui_keep`); no rescan (user sites never decide: `targets_score`,
+  `fast_round` and the watchdog count `g_ntargets` only). A test of that very
+  site waiting to be repeated is dropped (a repeat would add it back). Which
+  rows are user rows: `i >= g_ui.nreq`.
 - **Balloons** (`notify_state`): only when the kind of state last told to the
   user changes (error/partial/active/managed); restarts and re-checks are
   silent; the quiet partial re-entry leaves the last told kind unchanged (on a

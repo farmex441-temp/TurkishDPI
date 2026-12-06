@@ -480,19 +480,30 @@ static BOOL CALLBACK child_tray_proc(HWND w, LPARAM lp) {
  * locked again; *outcome UPDPLAN_HO_*), -1 the old files could not be put
  * back. The single-instance mutex is never released: the child inherits it
  * (--instance-mutex) and this process keeps its own handle until it exits,
- * so no other instance can start in between. */
+ * so no other instance can start in between.
+ * paused: the new process comes up paused; during a timed pause (controller
+ * thread: app_pause_minutes_left) with the minutes left ("--start-paused
+ * --start-paused-for N", 3.0.0), so it resumes when this one would have. A
+ * rollback leaves this process running with its own timer untouched. */
 static int hand_over(upd_txn_t *txn, const wchar_t *tag, int quiet, int paused, int *outcome) {
     handover_t h;
-    wchar_t args[40];
+    wchar_t args[64], timed[32];
     const char *why = "";
     int started, r = -1;
+    long left = paused ? app_pause_minutes_left() : 0;
     void *self = INVALID_HANDLE_VALUE;
     char tag_a[32];
     *outcome = UPDPLAN_HO_HARD;
     to_utf8(tag, tag_a, sizeof(tag_a));
-    _snwprintf(args, 39, L"%ls%ls%ls", quiet ? L"--tray" : L"", quiet && paused ? L" " : L"",
-               paused ? L"--start-paused" : L"");
-    args[39] = 0;
+    timed[0] = 0;
+    if (left >= 1 && left <= HANDOVER_PAUSE_MAX_MIN) {
+        _snwprintf(timed, 31, L" --start-paused-for %ld", left);
+        timed[31] = 0;
+    }
+    _snwprintf(args, 63, L"%ls%ls%ls%ls", quiet ? L"--tray" : L"", quiet && paused ? L" " : L"",
+               paused ? L"--start-paused" : L"", paused ? timed : L"");
+    args[63] = 0;
+    if (timed[0] && paused) log_line("update: the timed pause is handed over (%ld minute(s) left)", left);
     engine_spawn_lock();               /* no other inheritable handle meanwhile */
     started = handover_start(g_exe, args, TURKISHDPI_VERSION_A, (HANDLE)sys_update_txn_lock(txn), g_mutex, &h);
     engine_spawn_unlock();

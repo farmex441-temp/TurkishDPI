@@ -45,6 +45,10 @@
 /* network ids (learn.h) are copied into these without being cut */
 _Static_assert(CTL_NET_LEN >= LEARN_ID_CAP, "ctl_watch_t.net must hold a network id");
 _Static_assert(NETGATE_NET_LEN >= LEARN_ID_CAP, "netgate_t.net must hold a network id");
+/* a row of g_ui.target holds any watched host whole (site removal names a
+ * site by its row) */
+_Static_assert(UI_HOST_CAP == CTL_HOST_CAP, "g_ui.target rows must hold a whole list entry");
+_Static_assert(HANDOVER_PAUSE_MAX_MIN == CTL_PAUSE_MAX_MINUTES, "--start-paused-for takes any timed pause");
 
 /* ---------- shared state ---------- */
 CRITICAL_SECTION g_lock;
@@ -111,6 +115,24 @@ static ULONGLONG g_partial_since;
 static int g_wd_failed = -1;
 static long g_last_fatal = 0;         /* last driver error that was announced */
 static wchar_t g_site_req[256];
+/* post_site_remove's requests (3.0.0): one slot per queued CMD_SITE_REMOVE
+ * (its arg), so two quick removals never overwrite each other; under g_lock. */
+static wchar_t g_rm_req[CMD_QUEUE][256];
+static int g_rm_used[CMD_QUEUE];
+/* The timed pause (CMD_PAUSE_FOR, ctlrules.h): controller thread only.
+ * g_pause_timed mirrors "paused with a timer" for app_controller_idle on
+ * other threads (an automatic update waits until the pause has ended, so a
+ * restarted app does not stay paused without its timer). */
+static ctl_pause_t g_pause;
+static volatile LONG g_pause_timed;
+
+/* A resume ends the timer at once (the loop's next pass would too; this
+ * also drops the other threads' mirror before the start runs). */
+static void pause_forget(void) {
+    g_pause.timed = 0;
+    g_pause.deadline = 0;
+    InterlockedExchange(&g_pause_timed, 0);
+}
 int g_dns = 0, g_running_preset = -1, g_quiet_start = 0;
 int g_watchdog_min = 10;
 int g_dns_hybrid = 1;          /* DnsHybrid in the ini */
@@ -144,6 +166,7 @@ void set_state(state_kind_t k, const wchar_t *status, const wchar_t *detail) {
     EnterCriticalSection(&g_lock);
     g_ui.kind = k;
     g_ui.net_note = k == ST_OFFLINE ? g_offline_note : NOTE_NONE;
+    if (k != ST_PAUSED) g_ui.pause_until = 0;   /* the timed pause's end: only while paused */
     if (status) { wcsncpy(g_ui.status, status, 127); g_ui.status[127] = 0; }
     if (detail) { wcsncpy(g_ui.detail, detail, 159); g_ui.detail[159] = 0; }
     g_ui.preset = g_running_preset;
@@ -168,8 +191,8 @@ void set_targets_ui(const int *ok, const int *ms) {
     g_ui.ntargets = n;
     g_ui.nreq = g_ntargets < n ? g_ntargets : n;
     for (int i = 0; i < n; i++) {
-        wcsncpy(g_ui.target[i], names[i], 63);
-        g_ui.target[i][63] = 0;
+        wcsncpy(g_ui.target[i], names[i], UI_HOST_CAP - 1);   /* list names fit whole */
+        g_ui.target[i][UI_HOST_CAP - 1] = 0;
         g_ui.target_ok[i] = ok ? ok[i] : -1;
         g_ui.target_ms[i] = ms ? ms[i] : -1;
         /* the speed line: the built-in targets, as the learning measures it */
@@ -182,7 +205,7 @@ void set_targets_ui(const int *ok, const int *ms) {
 
 void targets_ui_keep(const wchar_t *mark) {
     const wchar_t *names[PROBE_MAX_HOSTS];
-    wchar_t old[PROBE_MAX_HOSTS][64];
+    wchar_t old[PROBE_MAX_HOSTS][UI_HOST_CAP];
     int ook[PROBE_MAX_HOSTS], oms[PROBE_MAX_HOSTS], ok[PROBE_MAX_HOSTS], ms[PROBE_MAX_HOSTS], nold;
     int n = watch_list(names);
     EnterCriticalSection(&g_lock);
@@ -191,7 +214,7 @@ void targets_ui_keep(const wchar_t *mark) {
     memcpy(ook, g_ui.target_ok, sizeof(ook));
     memcpy(oms, g_ui.target_ms, sizeof(oms));
     LeaveCriticalSection(&g_lock);
-    ctl_keep_rows((const wchar_t (*)[64])old, ook, oms, nold, names, n, mark, ok, ms);
+    ctl_keep_rows((const wchar_t (*)[CTL_HOST_CAP])old, ook, oms, nold, names, n, mark, ok, ms);
     set_targets_ui(ok, ms);
 }
 
@@ -220,7 +243,7 @@ typedef enum {
     WHY_STARTUP, WHY_USER_RESCAN, WHY_USER_AUTO, WHY_USER_PROFILE, WHY_RESUME_PAUSE,
     WHY_SETTINGS, WHY_NETWORK, WHY_WAKE, WHY_WATCHDOG, WHY_CRASH, WHY_ONLINE, WHY_SITE_TEST,
     WHY_KNOWN_NET, WHY_DNS_SWITCH, WHY_UPDATE, WHY_PARTIAL_RECOVERED, WHY_PARTIAL_AGAIN, WHY_PARTIAL_STALE,
-    WHY_NETGATE_LEFT, WHY_NETGATE_USER, WHY_SELF_CHECK
+    WHY_NETGATE_LEFT, WHY_NETGATE_USER, WHY_SELF_CHECK, WHY_PAUSE_TIMEOUT
 } why_t;
 
 static const struct { const char *code; const wchar_t *text; } WHY[] = {
@@ -245,7 +268,9 @@ static const struct { const char *code; const wchar_t *text; } WHY[] = {
     { "netgate_left",      L"ağ yeniden açık görününce seçildi" },          /* managed state left */
     { "netgate_user",      L"bu ağda isteğinizle çalıştırıldı" },          /* "Yine de çalıştır" */
     { "self_check",        L"denetimden sonra yeniden seçildi" },          /* g_start_due */
+    { "pause_timeout",     L"duraklatma süresi dolunca devam ettirildi" }, /* CMD_PAUSE_FOR ran out */
 };
+_Static_assert(sizeof(WHY) / sizeof(WHY[0]) == WHY_PAUSE_TIMEOUT + 1, "one WHY entry per why_t");
 static const char *g_reason_code = "startup";
 static const wchar_t *g_reason_text = L"açılışta seçildi";
 
@@ -948,7 +973,7 @@ static int engine_try(int p, int restore) {
 static const char *cmd_name(LONG c) {
     static const char *const names[] = { "none", "rescan", "select", "auto", "pause", "resume", "testsite",
                                          "autostart", "update", "payment", "conflict_done", "update_check",
-                                         "autoupdate", "netgate_run", "report" };
+                                         "autoupdate", "netgate_run", "report", "pause_for", "site_remove" };
     return c >= 0 && c < (LONG)(sizeof(names) / sizeof(names[0])) ? names[c] : "unknown";
 }
 
@@ -3104,6 +3129,7 @@ static int held_while_conflict(LONG cmd, LONG arg) {
     case CMD_RESUME:
         if (g_paused) {
             g_paused = 0;
+            pause_forget();
             log_line("resumed (start still held: conflicting service)");
             set_state(ST_STARTING, CONFLICT_STATUS, CONFLICT_DETAIL);
         }
@@ -3120,6 +3146,148 @@ static int held_while_conflict(LONG cmd, LONG arg) {
     default:
         return 0;
     }
+}
+
+/* ---------- timed pause (3.0.0, ctlrules.h) ---------- */
+static unsigned long long utc_now(void) {
+    FILETIME ft;
+    ULARGE_INTEGER u;
+    GetSystemTimeAsFileTime(&ft);
+    u.LowPart = ft.dwLowDateTime;
+    u.HighPart = ft.dwHighDateTime;
+    return u.QuadPart;
+}
+
+/* g_ui.pause_until (and the other threads' mirror) from the timer, on every
+ * pass of the loop and after each pause command: a changed wall clock is
+ * followed within CTL_PAUSE_POLL_MS. */
+static void pause_ui_sync(void) {
+    unsigned long long w = ctl_pause_wall(&g_pause, g_paused, GetTickCount64(), utc_now());
+    int changed;
+    InterlockedExchange(&g_pause_timed, w != 0);
+    EnterCriticalSection(&g_lock);
+    if (g_ui.kind != ST_PAUSED) w = 0;
+    w = ctl_pause_wall_keep(g_ui.pause_until, w);
+    changed = g_ui.pause_until != w;
+    g_ui.pause_until = w;
+    LeaveCriticalSection(&g_lock);
+    if (changed) ui_refresh();
+}
+
+/* EV type=pause (format: app.h). */
+static void ev_pause(const char *act, long minutes, unsigned long long late_ms, int held) {
+    ev_line_t e;
+    ev_begin(&e, "pause");
+    ev_str(&e, "act", act);
+    if (!strcmp(act, "start")) {
+        ev_int(&e, "min", minutes);
+    } else {
+        ev_int(&e, "late", (long)(late_ms / 1000u > 0x7FFFFFFFull ? 0x7FFFFFFF : late_ms / 1000u));
+        ev_int(&e, "held", held);
+    }
+    log_line("%s", ev_end(&e));
+}
+
+/* CMD_PAUSE (timed 0) and CMD_PAUSE_FOR (timed 1, minutes = arg). */
+static void pause_command(int timed, LONG minutes, int interrupted) {
+    switch (ctl_pause_cmd(&g_pause, g_paused, timed, (long)minutes, GetTickCount64())) {
+    case CTL_PCMD_REFUSE:
+        /* refused like any other refused command */
+        log_line("pause: %ld minute(s) out of range (%d-%d), ignored", (long)minutes, CTL_PAUSE_MIN_MINUTES,
+                 CTL_PAUSE_MAX_MINUTES);
+        if (interrupted) finish_interrupted_scan();
+        return;
+    case CTL_PCMD_IGNORE:
+        log_line("pause: already paused, ignored");
+        return;
+    case CTL_PCMD_UNTIME:
+        log_line("pause: timer cleared, paused until resumed");
+        pause_ui_sync();
+        return;
+    case CTL_PCMD_RETIME:
+        log_line("pause: timer set again, %ld minute(s) from now", (long)minutes);
+        ev_pause("start", minutes, 0, 0);
+        pause_ui_sync();
+        return;
+    case CTL_PCMD_PAUSE:
+        break;
+    }
+    g_paused = 1;
+    engine_stop();
+    probe_flush_dns_cache();
+    if (timed) log_line("paused for %ld minute(s)", (long)minutes);
+    else log_line("paused");
+    set_state(ST_PAUSED, L"Duraklatıldı", L"Açmak için düğmeye basın");
+    if (timed) ev_pause("start", minutes, 0, 0);
+    pause_ui_sync();
+}
+
+/*
+ * The controller loop's look at the timer when no command waits. The end of
+ * a timed pause is exactly a user's "Devam et" in the same state (CMD_RESUME,
+ * or held_while_conflict's CMD_RESUME while the conflict question is open).
+ * Returns 1 when the pause ended here; *wait_ms: the loop's longest wait
+ * while the timer runs (CTL_PAUSE_NO_WAIT otherwise).
+ */
+static int pause_timer_check(DWORD *wait_ms) {
+    unsigned long w;
+    unsigned long long late;
+    ctl_pdue_t d = ctl_pause_due(&g_pause, g_paused, g_conflict_wait != 0, g_quitting != 0, GetTickCount64(), &w,
+                                 &late);
+    *wait_ms = (DWORD)w;
+    if (d != CTL_PDUE_RESUME && d != CTL_PDUE_RESUME_HELD) {
+        pause_ui_sync();
+        return 0;
+    }
+    ev_pause("timeout", 0, late, d == CTL_PDUE_RESUME_HELD);
+    g_paused = 0;
+    if (d == CTL_PDUE_RESUME_HELD) {
+        log_line("pause timer ran out (start still held: conflicting service)");
+        set_state(ST_STARTING, CONFLICT_STATUS, CONFLICT_DETAIL);
+        pause_ui_sync();
+        return 1;
+    }
+    pause_ui_sync();
+    cancel_reset_if_idle();
+    control_forget();        /* as a click: a fresh look at the link */
+    set_activity("start");
+    log_line("pause timer ran out: resumed");
+    set_reason(WHY_PAUSE_TIMEOUT);
+    if (g_auto) auto_start(WHY_PAUSE_TIMEOUT); else manual_start(g_preset);
+    return 1;
+}
+
+/* ---------- removing a user site (3.0.0) ---------- */
+static void site_retry_drop(LONG cmd);
+
+/* CMD_SITE_REMOVE. site_waiting: a site test waits to be repeated after this
+ * command; returns it, 0 when that test was of the removed site (dropped: a
+ * repeat would add the site again when a preset opens it). */
+static int site_remove_command(LONG slot, int site_waiting) {
+    wchar_t raw[256], host[CTL_HOST_CAP], removed[CTL_HOST_CAP];
+    const wchar_t *name;
+    int r;
+    raw[0] = 0;
+    EnterCriticalSection(&g_lock);
+    if (slot >= 0 && slot < CMD_QUEUE && g_rm_used[slot]) {
+        wcscpy(raw, g_rm_req[slot]);
+        g_rm_used[slot] = 0;
+    }
+    LeaveCriticalSection(&g_lock);
+    /* the add path's form (the row holds it whole already); a text that
+     * does not normalise is compared as sent - it matches no watched name */
+    name = probe_normalize_host(raw, host, CTL_HOST_CAP) ? host : raw;
+    r = targets_remove(name, removed, CTL_HOST_CAP);
+    log_line("site remove: %s", r == TARGETS_RM_DONE ? "removed" : r == TARGETS_RM_BUILTIN ? "refused (built-in)"
+                                : r == TARGETS_RM_ABSENT ? "not watched, nothing changed" : "not saved");
+    if (r == TARGETS_RM_DONE && site_waiting) {
+        wchar_t th[CTL_HOST_CAP];
+        if (probe_normalize_host(g_site_retry, th, CTL_HOST_CAP) && ctl_host_eq(th, removed)) {
+            site_retry_drop(CMD_SITE_REMOVE);
+            return 0;
+        }
+    }
+    return site_waiting;
 }
 
 /* ---------- repeating an interrupted site test ---------- */
@@ -3163,9 +3331,12 @@ static void site_retry_hold(const wchar_t *h) {
  * run against and start their own search). Exit never repeats it. Repeated
  * after: payment and autostart toggles, update (when it fails), resume.
  */
-static int site_retry_dropped_by(LONG cmd) {
+/* A valid timed pause is a pause (a refused one changes nothing); a site
+ * removal drops the test only when it is of the removed site
+ * (site_remove_command). */
+static int site_retry_dropped_by(LONG cmd, LONG arg) {
     return cmd == CMD_PAUSE || cmd == CMD_TESTSITE || cmd == CMD_RESCAN || cmd == CMD_AUTO ||
-           cmd == CMD_SELECT;
+           cmd == CMD_SELECT || (cmd == CMD_PAUSE_FOR && ctl_pause_minutes_ok((long)arg));
 }
 
 static void site_retry_drop(LONG cmd) {
@@ -3208,9 +3379,10 @@ static const char *cmd_activity(LONG c) {
     case CMD_UPDATE:                          return "update";
     case CMD_UPDATE_CHECK:                    return "update check";
     case CMD_AUTOUPDATE:                      return "setting";
-    case CMD_PAUSE:                           return "pause";
+    case CMD_PAUSE: case CMD_PAUSE_FOR:       return "pause";
     case CMD_NETGATE_RUN:                     return "start";
     case CMD_REPORT:                          return "report";
+    case CMD_SITE_REMOVE:                     return "site removal";
     default:                                  return "command";
     }
 }
@@ -3527,6 +3699,16 @@ static DWORD WINAPI controller(LPVOID unused) {
         g_deferred |= DEF_AUTOSTART;
     }
     cancel_reset_if_idle();
+    /* the previous version was in a timed pause (--start-paused-for N): the
+     * same timer as CMD_PAUSE_FOR, N minutes from now (pause_until, the EV
+     * line, the resume at the end). A start after an update never asks the
+     * conflicting-service question (app_main skips the check), so this start
+     * is always the paused branch below. */
+    if (g_paused && g_hargs.start_paused_for > 0) {
+        ctl_pause_cmd(&g_pause, 0, 1, (long)g_hargs.start_paused_for, GetTickCount64());
+        log_line("start: timed pause handed over, %d minute(s) left", g_hargs.start_paused_for);
+        ev_pause("start", g_hargs.start_paused_for, 0, 0);
+    }
     if (g_conflict_wait) {
         /* quiet start, conflicting service: nothing starts (and nothing is
          * recorded) next to it until the question is answered */
@@ -3537,6 +3719,7 @@ static DWORD WINAPI controller(LPVOID unused) {
          * (--start-paused): paused it stays, as if nothing happened */
         log_line("start: paused (as before the update)");
         set_state(ST_PAUSED, L"Duraklatıldı", L"Açmak için düğmeye basın");
+        pause_ui_sync();
     } else {
         set_activity("startup");
         startup_start();
@@ -3545,7 +3728,7 @@ static DWORD WINAPI controller(LPVOID unused) {
 
     for (;;) {
         HANDLE w[4], eng;
-        DWORD nw = 0, r, timeout;
+        DWORD nw = 0, r, timeout, pause_wait;
         LONG cmd, arg = 0;
         int have_eng;
 
@@ -3580,6 +3763,10 @@ static DWORD WINAPI controller(LPVOID unused) {
                 g_start_due = "managed_mismatch";
             }
         }
+        /* a timed pause that ran out ends here, as "Devam et" would; a queued
+         * command comes first (it may pause again, resume or end the pause) */
+        pause_wait = (DWORD)CTL_PAUSE_NO_WAIT;
+        if (!cmd_pending() && pause_timer_check(&pause_wait)) continue;
         w[nw++] = g_cmd_event;
         w[nw++] = g_net_event;
         w[nw++] = g_resume_event;
@@ -3595,6 +3782,7 @@ static DWORD WINAPI controller(LPVOID unused) {
             timeout = (DWORD)netgate_recheck_ms(&g_gate);   /* the managed state's re-check */
         if (!g_paused && !g_conflict_wait && g_net_pending) timeout = 0;   /* a change is still due */
         if (!g_paused && !g_conflict_wait && g_start_due) timeout = 0;     /* a start is due */
+        if (pause_wait != (DWORD)CTL_PAUSE_NO_WAIT) timeout = pause_wait;  /* paused, timer running */
 
         r = WaitForMultipleObjects(nw, w, FALSE, timeout);
         if (eng) CloseHandle(eng);
@@ -3627,7 +3815,7 @@ static DWORD WINAPI controller(LPVOID unused) {
             cancel_reset_if_idle();
             control_forget();       /* a click starts from a fresh look at the link */
             set_activity(cmd_activity(cmd));
-            if (site_waiting && site_retry_dropped_by(cmd)) {
+            if (site_waiting && site_retry_dropped_by(cmd, arg)) {
                 site_retry_drop(cmd);
                 site_waiting = 0;
             }
@@ -3646,6 +3834,9 @@ static DWORD WINAPI controller(LPVOID unused) {
                               log_line("conflicting-service question answered");
                               if (!g_conflict_wait) break;
                               InterlockedExchange(&g_conflict_wait, 0);
+                              /* paused during the question: pause_command has
+                               * already shown ST_PAUSED (a start after an update
+                               * never asks the question) */
                               if (g_paused) log_line("paused meanwhile: protection starts on resume");
                               else startup_start();
                               break;
@@ -3665,10 +3856,8 @@ static DWORD WINAPI controller(LPVOID unused) {
                                   if (interrupted) finish_interrupted_scan();
                               }
                               break;
-            case CMD_PAUSE:   if (g_paused) { log_line("pause: already paused, ignored"); break; }
-                              g_paused = 1; engine_stop(); probe_flush_dns_cache();
-                              log_line("paused");
-                              set_state(ST_PAUSED, L"Duraklatıldı", L"Açmak için düğmeye basın"); break;
+            case CMD_PAUSE:   pause_command(0, 0, interrupted); break;
+            case CMD_PAUSE_FOR: pause_command(1, arg, interrupted); break;   /* timed (3.0.0) */
             case CMD_PAYMENT: /* the UI's toggle: the flag, the ini and the engine change here */
                               if ((arg != 0) != (g_payment_protect != 0)) {
                                   g_payment_protect = arg != 0;
@@ -3686,6 +3875,7 @@ static DWORD WINAPI controller(LPVOID unused) {
                                   break;
                               }
                               g_paused = 0;
+                              pause_forget();
                               log_line("resumed");
                               set_reason(WHY_RESUME_PAUSE);
                               if (g_auto) auto_start(WHY_RESUME_PAUSE); else manual_start(g_preset);
@@ -3756,6 +3946,11 @@ static DWORD WINAPI controller(LPVOID unused) {
                               if (g_auto) auto_start(WHY_NETGATE_USER); else manual_start(g_preset);
                               break;
             case CMD_REPORT:  report_make();
+                              if (interrupted) finish_interrupted_scan();
+                              break;
+            case CMD_SITE_REMOVE:   /* 3.0.0: Sitelerim "sil"; never a rescan (user
+                                     * sites do not decide which method runs) */
+                              site_waiting = site_remove_command(arg, site_waiting);
                               if (interrupted) finish_interrupted_scan();
                               break;
             default: break;
@@ -3939,11 +4134,17 @@ int app_controller_idle(void) {
     /* controller-thread state read without its lock: advisory only, the
      * controller checks again (app_update_blocked) when it pops the command */
     return idle && !g_quitting && !g_conflict_wait && !g_deferred && !g_net_pending && !g_scan_aborted &&
-           !g_site_retry_on;
+           !g_site_retry_on && !g_pause_timed;
 }
 
+/* A timed pause holds an automatic install back until it has run out: the
+ * new process would start paused WITHOUT the timer (it is not persisted). */
 int app_update_blocked(void) {   /* controller thread */
-    return g_deferred || network_change_pending() || g_site_retry_on;
+    return g_deferred || network_change_pending() || g_site_retry_on || g_pause_timed;
+}
+
+long app_pause_minutes_left(void) {   /* controller thread */
+    return ctl_pause_left_minutes(&g_pause, g_paused, GetTickCount64());
 }
 
 unsigned post_cmd_if_idle(LONG cmd, LONG arg) {
@@ -3969,6 +4170,35 @@ unsigned post_site_test(const wchar_t *host) {
     g_site_req[255] = 0;
     LeaveCriticalSection(&g_lock);
     return post_cmd(CMD_TESTSITE, 0);
+}
+
+/* app.h. The slot is filled before the command is queued (the controller
+ * reads it only for a popped entry); post_cmd runs outside g_lock because it
+ * may log. A dropped command gives its slot back. */
+unsigned post_site_remove(const wchar_t *host) {
+    unsigned t;
+    int slot = -1;
+    if (!host || g_quitting) return 0;
+    EnterCriticalSection(&g_lock);
+    for (int i = 0; i < CMD_QUEUE; i++)
+        if (!g_rm_used[i]) { slot = i; break; }
+    if (slot >= 0) {
+        wcsncpy(g_rm_req[slot], host, 255);
+        g_rm_req[slot][255] = 0;
+        g_rm_used[slot] = 1;
+    }
+    LeaveCriticalSection(&g_lock);
+    if (slot < 0) {
+        log_line("site remove: dropped, %d removals already waiting", CMD_QUEUE);
+        return 0;
+    }
+    t = post_cmd(CMD_SITE_REMOVE, slot);
+    if (!t) {
+        EnterCriticalSection(&g_lock);
+        g_rm_used[slot] = 0;
+        LeaveCriticalSection(&g_lock);
+    }
+    return t;
 }
 
 /* UI thread: shown at once, applied by the controller (CMD_PAYMENT saves
