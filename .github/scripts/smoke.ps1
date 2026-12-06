@@ -71,7 +71,7 @@ $presetsH = Get-Content -Raw (Join-Path $PSScriptRoot '..\..\src\app\presets.h')
 $pBlock = [regex]::Match($presetsH, 'PRESETS\[\]\s*=\s*\{(.*?)\n\};', 'Singleline').Groups[1].Value
 $presetArgs = @([regex]::Matches($pBlock, '"(--[^"]*)"') | ForEach-Object { $_.Groups[1].Value })
 $dBlock = [regex]::Match($presetsH, 'DNS_SERVERS\[\]\s*=\s*\{(.*?)\n\};', 'Singleline').Groups[1].Value
-$dnsServers = @([regex]::Matches($dBlock, '\{\s*"([0-9.]+)",\s*"([0-9a-fA-F:.]+)",\s*(\d+)\s*\}') |
+$dnsServers = @([regex]::Matches($dBlock, '\{\s*"([0-9.]+)",\s*"([0-9a-fA-F:.]+)",\s*(\d+)\s*(?:,\s*L"[^"]*"\s*)?\}') |
                 ForEach-Object { [pscustomobject]@{ V4 = $_.Groups[1].Value; V6 = $_.Groups[2].Value; Port = $_.Groups[3].Value } })
 if ($presetArgs.Count -lt 10 -or $dnsServers.Count -lt 1) {
     throw "could not read the presets from src/app/presets.h (got $($presetArgs.Count) presets, $($dnsServers.Count) DNS servers)"
@@ -160,7 +160,9 @@ foreach ($w in 'x64', 'x86') {
     $jobs.Add([pscustomobject]@{ Scenario = 'active'; Page = 'status'; Report = $false })            # 2.x name of home
     $jobs.Add([pscustomobject]@{ Scenario = 'active'; Page = 'details'; Report = $false })
     $jobs.Add([pscustomobject]@{ Scenario = 'notices-several'; Page = 'details'; Report = $false }) # the notice list
-    $jobs.Add([pscustomobject]@{ Scenario = 'notices-all'; Page = 'details'; Report = $false })     # six rows, sites cut
+    $jobs.Add([pscustomobject]@{ Scenario = 'notices-all'; Page = 'details'; Report = $false })     # six rows, the page scrolls
+    $jobs.Add([pscustomobject]@{ Scenario = 'details-notices-many'; Page = 'details'; Report = $false; Extra = ' --scroll end' })   # scrolled to the end
+    $jobs.Add([pscustomobject]@{ Scenario = 'details-long-net'; Page = 'details'; Report = $false })  # two-line names
     $jobs.Add([pscustomobject]@{ Scenario = 'notices-several'; Page = 'settings'; Report = $false })
     $jobs.Add([pscustomobject]@{ Scenario = 'active'; Page = 'site'; Report = $false })
     $jobs.Add([pscustomobject]@{ Scenario = 'active-long'; Page = 'site'; Report = $false })       # a long result
@@ -174,6 +176,7 @@ foreach ($w in 'x64', 'x86') {
         if (-not $s -or -not $page) { Fail "${w}: internal error, empty scenario/page in the job list"; continue }
         $name = if ($j.Report) { "$s-report" } elseif ($page -eq 'home') { $s } else { "$s-$page" }
         $rep = if ($j.Report) { ' --report' } else { '' }
+        if ($j.PSObject.Properties['Extra']) { $rep += $j.Extra; $name += '-scrolled' }
         $bmp = Join-Path $shotDir "$name.bmp"
         $code = Invoke-Timed $exe "--ui-preview $s --page $page$rep --shot `"$bmp`"" 60 $null
         if ($code -ne 0) { Fail "${w}: --ui-preview $s --page $page$rep exit code $code (-9999 = timeout)"; continue }
@@ -188,7 +191,8 @@ foreach ($w in 'x64', 'x86') {
     # pairs below hold no edit control (its cue text is the system's own drawing).
     foreach ($u in @(@('active', 'settings', ''), @('active', 'home', ''), @('autostart-unknown', 'settings', ''),
                      @('active', 'settings', 'black'), @('banner-update', 'home', 'white'),
-                     @('notices-several', 'home', ''), @('active', 'details', ''))) {
+                     @('notices-several', 'home', ''), @('active', 'details', ''),
+                     @('details-many', 'details', ''))) {
         $s = $u[0]; $page = $u[1]; $hc = $u[2]
         $name = "$s-$page-$(if ($hc) { $hc } else { 'dark' })"
         $t = Join-Path $shotDir "$name-themed.bmp"

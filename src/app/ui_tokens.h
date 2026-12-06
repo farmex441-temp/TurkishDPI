@@ -136,12 +136,13 @@
 #define TOK_SIZE_ROW_HEIGHT                              40         /* size.row.height */
 #define TOK_SIZE_ROW_HEIGHT_TWO                          56         /* size.row.height-two */
 #define TOK_SIZE_ROW_SITE                                32         /* size.row.site */
+#define TOK_SIZE_SCROLL_INDICATOR                        4          /* size.scroll.indicator */
+#define TOK_SIZE_SCROLL_INDICATOR_MIN                    24         /* size.scroll.indicator-min */
 #define TOK_SIZE_SWITCH_HEIGHT                           20         /* size.switch.height */
 #define TOK_SIZE_SWITCH_KNOB                             14         /* size.switch.knob */
 #define TOK_SIZE_SWITCH_WIDTH                            40         /* size.switch.width */
 #define TOK_SIZE_TEXT_BUTTON_HEIGHT                      32         /* size.text-button.height */
 #define TOK_SIZE_WINDOW_HEIGHT                           520        /* size.window.height */
-#define TOK_SIZE_WINDOW_HEIGHT_COMPACT                   460        /* size.window.height-compact */
 #define TOK_SIZE_WINDOW_WIDTH                            400        /* size.window.width */
 #define TOK_SPACE_12                                     12         /* space.12 */
 #define TOK_SPACE_16                                     16         /* space.16 */

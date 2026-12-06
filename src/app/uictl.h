@@ -27,9 +27,11 @@ enum { PG_HOME, PG_DETAILS, PG_SETTINGS, PG_SITE, PG_COUNT, PG_ALL = -1, PG_PUSH
  * text, 40 px band); K_NOTICE_ACT / K_CLOSE: the notice's action and close
  * buttons (drawn on the notice's tint) */
 enum { K_ICON, K_PRIMARY, K_SECONDARY, K_SMALL, K_LINK, K_TOGGLE, K_DANGER, K_TEXT, K_MORE, K_NOTICE_ACT,
-       K_CLOSE, K_ROW_ACT, K_NAV };
+       K_CLOSE, K_ROW_ACT, K_NAV, K_MENU };
 /* K_ROW_ACT: the action of a notice row on Ayrıntılar (drawn on the row's
- * tint); K_NAV: a list row that opens a page (label left, chevron right) */
+ * tint); K_NAV: a list row that opens a page (label left, chevron right);
+ * K_MENU: an accent text button with a chevron-down that opens a menu
+ * (Ayrıntılar' "Otomatik" / "Elle" method control) */
 
 /* The ids in creation (= Tab) order are the order of UICTL_LIST below; the
  * numbers only have to be unique. --press / --focus take an offset from
@@ -40,16 +42,22 @@ enum { ID_BACK = 200, ID_ACTION, ID_ACTION2, ID_N_ACT, ID_N_CLOSE, ID_MORE, ID_P
        ID_T_AUTO, ID_T_START, ID_T_PAY, ID_T_UPD, ID_L_LOG, ID_L_INI, ID_L_AV, ID_L_GH,
        ID_REPORT, ID_UNINSTALL, ID_EXIT, ID_TEST,
        /* appended (3.0.0 U3b round 1) so the offsets of the ids above stay */
-       ID_DN_ACT0, ID_DN_ACT1, ID_DN_ACT2, ID_DN_ACT3, ID_DN_ACT4, ID_DN_ACT5, ID_SITE_ROW, ID_CTL_END };
+       ID_DN_ACT0, ID_DN_ACT1, ID_DN_ACT2, ID_DN_ACT3, ID_DN_ACT4, ID_DN_ACT5, ID_SITE_ROW,
+       /* appended (3.0.0 U3c) */
+       ID_DT_LOG, ID_CTL_END };
 
 /* X(id, page, kind, x, y, w, h): logical px; hit areas >= 32 px tall.
  * Moved or sized by ui.c at run time (their entries are the nominal place):
  * ID_ACTION (352 wide with one button, 236 next to ID_ACTION2), the notice's
  * buttons (right-aligned in the notice), ID_MORE, ID_PAUSE and ID_DETAILS
  * (width from their text; ID_DETAILS keeps its right edge at 384), and on
- * Ayrıntılar everything below the notice rows: ID_DN_ACTn sits in notice
- * row n (y 52 + pitch * n), ID_CHANGE / ID_RESCAN move down by the rows'
- * height; ID_SITE_ROW stays at the bottom. */
+ * Ayrıntılar the controls of the scrolling content (uidetails.c lays it out,
+ * ui.c places them at 52 + content y - offset and clips them to the viewport
+ * 52..421): ID_DN_ACTn in notice row n, ID_CHANGE in the "Yöntem" row and
+ * ID_RESCAN beside the "Test siteleri" heading, both right-aligned to 384.
+ * Their entries here are only places that do not overlap. ID_SITE_ROW and
+ * ID_DT_LOG ("Günlüğü aç") are fixed at the bottom; ID_DT_LOG's width comes
+ * from its text. */
 #define UICTL_LIST(X) \
     X(ID_BACK,      PG_PUSHED,   K_ICON,         8,   4,  40, 40) \
     X(ID_ACTION,    PG_HOME,     K_SECONDARY,   24, 326, 236, 40) \
@@ -60,15 +68,16 @@ enum { ID_BACK = 200, ID_ACTION, ID_ACTION2, ID_N_ACT, ID_N_CLOSE, ID_MORE, ID_P
     X(ID_PAUSE,     PG_HOME,     K_TEXT,        16, 476, 120, 32) \
     X(ID_DETAILS,   PG_HOME,     K_TEXT,       284, 476, 100, 32) \
     X(ID_GEAR,      PG_HOME,     K_ICON,       344,   4,  40, 40) \
-    X(ID_DN_ACT0,   PG_DETAILS,  K_ROW_ACT,    296, 226,  80, 32) \
-    X(ID_DN_ACT1,   PG_DETAILS,  K_ROW_ACT,    296, 258,  80, 32) \
-    X(ID_DN_ACT2,   PG_DETAILS,  K_ROW_ACT,    296, 290,  80, 32) \
-    X(ID_DN_ACT3,   PG_DETAILS,  K_ROW_ACT,    296, 322,  80, 32) \
-    X(ID_DN_ACT4,   PG_DETAILS,  K_ROW_ACT,    296, 354,  80, 32) \
-    X(ID_DN_ACT5,   PG_DETAILS,  K_ROW_ACT,    296, 386,  80, 32) \
-    X(ID_CHANGE,    PG_DETAILS,  K_SMALL,      288,  58,  88, 32) \
-    X(ID_RESCAN,    PG_DETAILS,  K_SMALL,      256, 188, 120, 32) \
+    X(ID_DN_ACT0,   PG_DETAILS,  K_ROW_ACT,    296,  52,  80, 32) \
+    X(ID_DN_ACT1,   PG_DETAILS,  K_ROW_ACT,    296,  88,  80, 32) \
+    X(ID_DN_ACT2,   PG_DETAILS,  K_ROW_ACT,    296, 124,  80, 32) \
+    X(ID_DN_ACT3,   PG_DETAILS,  K_ROW_ACT,    296, 160,  80, 32) \
+    X(ID_DN_ACT4,   PG_DETAILS,  K_ROW_ACT,    296, 196,  80, 32) \
+    X(ID_DN_ACT5,   PG_DETAILS,  K_ROW_ACT,    296, 232,  80, 32) \
+    X(ID_CHANGE,    PG_DETAILS,  K_MENU,       292, 312,  92, 32) \
+    X(ID_RESCAN,    PG_DETAILS,  K_TEXT,       264, 380, 120, 32) \
     X(ID_SITE_ROW,  PG_DETAILS,  K_NAV,         12, 423, 376, 36) \
+    X(ID_DT_LOG,    PG_DETAILS,  K_TEXT,        16, 476, 120, 32) \
     X(ID_T_AUTO,    PG_SETTINGS, K_TOGGLE,      24,  52, 352, 56) \
     X(ID_T_START,   PG_SETTINGS, K_TOGGLE,      24, 108, 352, 56) \
     X(ID_T_PAY,     PG_SETTINGS, K_TOGGLE,      24, 164, 352, 56) \
