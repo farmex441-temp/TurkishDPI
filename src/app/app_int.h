@@ -21,7 +21,12 @@ extern char g_block_ips[8][16];
 extern int g_n_block_ips;
 /* app.c: state updates (worker thread -> UI), probing, exit */
 void set_state(state_kind_t k, const wchar_t *status, const wchar_t *detail);
+/* ok/ms: one entry per watched host, the built-in targets (g_targets) first,
+ * then the user's sites (g_sites); NULL: every row unknown. */
 void set_targets_ui(const int *ok, const int *ms);
+/* The rows after the lists changed: known results kept, mark (NULL: none)
+ * shown as opening (ctl_keep_rows). */
+void targets_ui_keep(const wchar_t *mark);
 int  notify(const wchar_t *title, const wchar_t *text);
 int  targets_score(int *avg_ms);
 int  stop_controller(DWORD wait_ms);
@@ -49,15 +54,20 @@ void log_write(const char *data, DWORD len);
 void log_line(const char *fmt, ...);
 void log_rotate(void);
 
-/* config.c */
-extern const wchar_t *g_targets[PROBE_MAX_HOSTS], *g_control[PROBE_MAX_HOSTS];
-extern int g_ntargets, g_ncontrol;
+/* config.c: g_targets are the built-in control targets (the defaults that
+ * ini Targets= names): only they decide whether a preset works; g_sites are
+ * the user's sites (ini Sites= plus any other Targets= name, "Sitelerim"):
+ * probed and shown, never deciding. g_ntargets >= 1,
+ * g_ntargets <= PROBE_MAX_HOSTS - 2, g_ntargets + g_nsites <= PROBE_MAX_HOSTS. */
+extern const wchar_t *g_targets[PROBE_MAX_HOSTS], *g_sites[PROBE_MAX_HOSTS], *g_control[PROBE_MAX_HOSTS];
+extern int g_ntargets, g_nsites, g_ncontrol;
 int  ini_int(const wchar_t *key, int def);
 void ini_str(const wchar_t *key, wchar_t *out, DWORD cap);   /* "" when missing */
 void ini_set_str(const wchar_t *key, const wchar_t *v);     /* v NULL: removed */
 void config_load(void);
 void config_save(void);
-int  targets_add(const wchar_t *host);
+int  targets_add(const wchar_t *host);      /* a user site; 1 added or already watched */
+int  targets_remove(const wchar_t *host);   /* a user site only; 1 removed (no UI yet) */
 
 /* engine_proc.c */
 extern PROCESS_INFORMATION g_engine;
