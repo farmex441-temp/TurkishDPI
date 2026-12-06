@@ -1,12 +1,14 @@
 /* MSVC: /Isrc/app tests/uictl_test.c */
 /*
  * The window's control list (src/app/uictl.h), checked without a window:
- *   - every id from ID_BACK to ID_CTL_END-1 is in the list exactly once and
- *     the dispatcher's test (uictl_known) accepts it; nothing else passes;
+ *   - every id from ID_BACK to ID_CTL_END-1 and from ID_U3D_FIRST to
+ *     ID_U3D_END-1 is in the list exactly once and the dispatcher's test
+ *     (uictl_known) accepts it; nothing else passes;
  *   - every control lies inside the 400x520 page; on one page (the back
  *     button counts on every pushed page, never on home) no two controls
  *     overlap, at their nominal places;
- *   - the four switches are switches on the settings page; the back button
+ *   - the three switches are switches on the settings page; the Sitelerim
+ *     trash buttons are icon buttons on Sitelerim, one per possible row; the back button
  *     is on every pushed page and not on home, the gear only on home.
  * Catches the "Otomatik güncelle" bug class: a control created and drawn
  * whose clicks the dispatcher never let through.
@@ -27,12 +29,15 @@ static int overlap(const desc_t *a, const desc_t *b) {
 }
 
 int main(void) {
-    static const int toggles[] = { ID_T_AUTO, ID_T_START, ID_T_PAY, ID_T_UPD };
-    CHECK(N == ID_CTL_END - ID_BACK, "list has %d controls, ids span %d", N, ID_CTL_END - ID_BACK);
-    for (int id = ID_BACK - 50; id < ID_CTL_END + 50; id++) {
+    static const int toggles[] = { ID_T_START, ID_T_PAY, ID_T_UPD };
+    CHECK(N == (ID_CTL_END - ID_BACK) + (ID_U3D_END - ID_U3D_FIRST), "list has %d controls, ids span %d", N,
+          (ID_CTL_END - ID_BACK) + (ID_U3D_END - ID_U3D_FIRST));
+    CHECK(ID_CTL_END <= ID_U3D_FIRST && ID_U3D_END <= 450, "the U3d block is not 400..449 above the first");
+    CHECK(ID_MS_DEL7 - ID_MS_DEL0 + 1 == UICTL_MS_ROWS, "one trash button per Sitelerim row");
+    for (int id = ID_BACK - 50; id < ID_U3D_END + 50; id++) {
         int n = 0;
         for (int i = 0; i < N; i++) n += D[i].id == id;
-        if (id >= ID_BACK && id < ID_CTL_END) {
+        if ((id >= ID_BACK && id < ID_CTL_END) || (id >= ID_U3D_FIRST && id < ID_U3D_END)) {
             CHECK(n == 1, "id %d appears %d times", id, n);
             CHECK(uictl_known(id), "id %d not dispatched", id);
         } else {
@@ -51,7 +56,7 @@ int main(void) {
             CHECK(!overlap(a, b), "%s overlaps %s", a->name, b->name);
         }
     }
-    for (int k = 0; k < 4; k++) {
+    for (int k = 0; k < 3; k++) {
         int found = 0;
         for (int i = 0; i < N; i++)
             if (D[i].id == toggles[k]) {
@@ -63,10 +68,14 @@ int main(void) {
     for (int i = 0; i < N; i++) {
         if (D[i].id == ID_BACK)
             CHECK(!uictl_on_page(D[i].page, PG_HOME) && uictl_on_page(D[i].page, PG_DETAILS) &&
-                  uictl_on_page(D[i].page, PG_SETTINGS) && uictl_on_page(D[i].page, PG_SITE),
+                  uictl_on_page(D[i].page, PG_SETTINGS) && uictl_on_page(D[i].page, PG_SITE) &&
+                  uictl_on_page(D[i].page, PG_MYSITES) && uictl_on_page(D[i].page, PG_UNINSTALL),
                   "the back button is not on exactly the pushed pages");
         if (D[i].id == ID_GEAR)
             CHECK(D[i].page == PG_HOME && D[i].kind == K_ICON, "the gear is not a home icon button");
+        if (D[i].id >= ID_MS_DEL0 && D[i].id <= ID_MS_DEL7)
+            CHECK(D[i].page == PG_MYSITES && D[i].kind == K_ICON && D[i].y == 112 + 41 * (D[i].id - ID_MS_DEL0),
+                  "%s is not the trash button of Sitelerim row %d", D[i].name, D[i].id - ID_MS_DEL0);
         if (D[i].kind == K_ICON)
             CHECK(D[i].w == 40 && D[i].h == 40, "%s: icon buttons have a 40 px hit area", D[i].name);
     }
