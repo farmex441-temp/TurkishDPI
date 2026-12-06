@@ -199,6 +199,9 @@ typedef struct {
     int first_run;              /* the scan in progress began with nothing learned on this network:
                                  * latched when its search begins, kept until that scan ends */
     int autostart_offered;      /* ini AutostartOffered: the first-run offer was answered once */
+    int st_known;               /* 3.0.0: the running engine's first STATS line has arrived (st_* are real) */
+    int update_current;         /* 3.0.0: the last completed update check said "up to date"; cleared when a
+                                 * check starts or a newer release is known (update.c) */
     /* 3.0.0 L2 (reach.h; not painted yet): per built-in row (i < nreq)
      * REACH_UI_*: 0 counts, 1 unreachable - no TCP connection to any address
      * (IP-level block or server down), 2 unreachable - the name does not
@@ -305,8 +308,8 @@ long smart_score(int preset);                 /* learn_score_q today, millionths
  * today (learn.h LEARN_CLASS_*), trials, ok, ms; returns 0 out of range */
 int  smart_rec(int preset, int *cls, int *trials, int *ok, int *ms);
 
-/* app.c, 3.0.0 work in progress (not wired to the UI yet): remove one of
- * the user's sites ("Sitelerim": sil). Any thread. host: the row's name as
+/* app.c: remove one of the user's sites (the trash buttons on Sitelerim,
+ * ui.c ms_remove). Any thread. host: the row's name as
  * g_ui.target[i] holds it (a user row: i >= g_ui.nreq). Returns the ticket
  * like post_cmd (0: dropped - queue full, exiting, or more than CMD_QUEUE
  * removals waiting). The controller removes it from Sites= (and Targets=)
