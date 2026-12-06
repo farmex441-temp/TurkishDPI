@@ -117,6 +117,23 @@ void learn_update(learn_rec_t *r, int ok, int avg_ms, int today);
  * valid day). The day is kept in fast_day (the record's seventh field). */
 int learn_update_fast(learn_rec_t *r, int avg_ms, int today);
 
+/* "The provider changed its method" (3.0.0, plan 2.5 item 4; the decision is
+ * ctl_method_changed): the record of the method that stopped working is cut
+ * to about LEARN_REDUCE_T100 / 100 = 4 effective results, so the next few
+ * results decide its place instead of its long history. In the module's own
+ * terms: the record is first aged to today (learn_age: the calendar half-
+ * life), then, when it weighs more than cap100 hundredths, both counts are
+ * scaled by cap100 / t100 - successes rounded DOWN and failures to nearest,
+ * as every ageing step does - so the success RATE is kept (up to rounding)
+ * and only the weight shrinks; trials/ok follow (the "tried" / "worked"
+ * flags stay); ms, day and fs are not changed (day only by the ageing). A
+ * record already within cap100 (or never tried) is left exactly as it was.
+ * The 0.95 forgetting of later results then works on the smaller weight:
+ * t100 grows back towards 2000 by itself (x 0.95 + 100 per result).
+ * Returns 1 when the record was reduced. cap100 is clamped to 1..2000. */
+#define LEARN_REDUCE_T100 400
+int learn_reduce(learn_rec_t *r, int cap100, int today);
+
 /* Reliability: the Wilson lower bound (z = 1) of the success rate of the
  * counts aged to today, in millionths. With O, F, T = successes, failures,
  * results in 1/100: (O + 50 - sqrt(100 O F / T + 2500)) / (T + 100).

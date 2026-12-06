@@ -281,6 +281,30 @@ int learn_update_fast(learn_rec_t *r, int avg_ms, int today) {
     return 1;
 }
 
+int learn_reduce(learn_rec_t *rin, int cap100, int today) {
+    learn_rec_t r = *rin;
+    int o, f, t;
+    if (cap100 < 1) cap100 = 1;
+    if (cap100 > CAP100) cap100 = CAP100;
+    norm(&r);
+    if (r.trials == 0) return 0;
+    learn_age(&r, today);
+    if (r.t100 <= cap100) return 0;            /* already light: left exactly as it was */
+    t = r.t100;
+    /* the same rounding as an ageing step (scale): successes down, failures
+     * to nearest; cap100 * 2000 fits an int easily */
+    o = (int)((long long)r.o100 * cap100 / t);
+    f = (int)(((long long)(t - r.o100) * cap100 + t / 2) / t);
+    if (o == 0 && r.o100 > 0 && r.o100 >= t - r.o100) o = 1;   /* as scale(): no "worked" lost by rounding */
+    if (o + f == 0) f = 1;
+    if (o + f > cap100) f = cap100 - o;        /* rounding never adds weight */
+    r.o100 = o;
+    r.t100 = o + f;
+    whole(&r, r.ok > 0);
+    *rin = r;
+    return 1;
+}
+
 /* ---- reliability: Wilson lower bound (z = 1) --------------------------------- */
 
 static unsigned long long isqrt64(unsigned long long x) {

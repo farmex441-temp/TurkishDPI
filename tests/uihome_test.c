@@ -73,6 +73,25 @@ static void test_rows(void) {
     row("active-new-method", &in, UH_GL_OK, UH_TONE_OK, L"Koruma açık",
         L"Sağlayıcı engelleme yöntemini değiştirdi; yeni yöntem bulundu.", 1, UH_A_SITECHECK, UH_BTN_SECONDARY,
         L"Bir site açılmıyor mu?", UH_FOOT_PAUSE);
+    /* L2: every built-in target unreachable - running, but nothing verifies it;
+     * the flag wins over the other active sub-lines */
+    in.unverified = 1;
+    in.learned_net = 1;
+    row("active-unverified", &in, UH_GL_WARN, UH_TONE_WARN, L"Doğrulanamıyor",
+        L"Test siteleri bu ağda açılmıyor; yöntemin çalıştığı denetlenemiyor.", 1, UH_A_SITECHECK, UH_BTN_SECONDARY,
+        L"Bir site açılmıyor mu?", UH_FOOT_PAUSE);
+    in.unverified = 0;
+    in.learned_net = 0;
+    in.state = UH_ST_PARTIAL;   /* only the active state reads the flag */
+    {
+        uh_out_t a, b;
+        uh_map(&in, &a);
+        in.unverified = 1;
+        uh_map(&in, &b);
+        CHECK(a.glyph == b.glyph && !wcscmp(a.head, b.head) && !wcscmp(a.sub, b.sub), "unverified: partial unchanged");
+    }
+    in.state = UH_ST_ACTIVE;
+    in.unverified = 0;
     in.new_method = 0;
     in.learned_net = 1;
     row("active learned", &in, UH_GL_OK, UH_TONE_OK, L"Koruma açık", L"Bu ağ için öğrenilen yöntem kullanıldı.", 1,
@@ -515,6 +534,7 @@ static void test_limits(void) {
             in.no_method = v & 8 ? 1 : 0;
             in.conflict = v & 16 ? 1 : 0;
             in.conflict_name = L"zapret";
+            in.unverified = v % 5 == 3;
             uh_map(&in, &o);
             CHECK(wl(o.head) <= 22, "headline over 22: %s", esc(o.head));
             CHECK(wl(o.sub) <= 90, "sub-line over 90 (%d): %s", wl(o.sub), esc(o.sub));
@@ -868,7 +888,29 @@ static void test_notice_fit(void) {
     CHECK(uh_notice_fit(L"aaa", 100, m_fixed, &w7, out, 0, &brk) == 1 && brk == 0, "n = 0");
 }
 
+/* L2: the first-run offer waits for a state that verified something */
+static void test_firstrun_offer(void) {
+    CHECK(uh_firstrun_offer(1, 0, 0, UH_ST_ACTIVE, 0, 0) == 1, "offer: first scan, active, verified, autostart off");
+    CHECK(uh_firstrun_offer(1, 0, 0, UH_ST_ACTIVE, 1, 0) == 0, "offer: not while unverified");
+    CHECK(uh_firstrun_offer(0, 0, 0, UH_ST_ACTIVE, 0, 0) == 0, "offer: no first scan this session");
+    CHECK(uh_firstrun_offer(1, 1, 0, UH_ST_ACTIVE, 0, 0) == 0, "offer: dismissed");
+    CHECK(uh_firstrun_offer(1, 0, 1, UH_ST_ACTIVE, 0, 0) == 0, "offer: answered once (ini)");
+    CHECK(uh_firstrun_offer(1, 0, 0, UH_ST_ACTIVE, 0, 1) == 0, "offer: autostart on");
+    CHECK(uh_firstrun_offer(1, 0, 0, UH_ST_ACTIVE, 0, -1) == 0, "offer: autostart unknown");
+    {
+        static const int other[] = { UH_ST_STARTING, UH_ST_SCANNING, UH_ST_PARTIAL, UH_ST_STANDBY, UH_ST_PAUSED,
+                                     UH_ST_OFFLINE, UH_ST_ERROR, UH_ST_MANAGED };
+        for (size_t k = 0; k < sizeof(other) / sizeof(other[0]); k++)
+            CHECK(uh_firstrun_offer(1, 0, 0, other[k], 0, 0) == 0, "offer: state %d", other[k]);
+    }
+    /* the sequence: a first scan ends unverified (no offer), a later check
+     * verifies (the offer appears) */
+    CHECK(!uh_firstrun_offer(1, 0, 0, UH_ST_ACTIVE, 1, 0) && uh_firstrun_offer(1, 0, 0, UH_ST_ACTIVE, 0, 0),
+          "offer: after unverified, once verified");
+}
+
 int main(void) {
+    test_firstrun_offer();
     test_rows();
     test_gaps();
     test_limits();

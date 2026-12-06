@@ -240,6 +240,19 @@ static int tray_menu_items(int foot, const wchar_t *resume_at, tray_item_t *it, 
 }
 
 /*
+ * The icon (ui.c's g_tray_icons; make_icons.py draws them): base is the
+ * state kind's icon. 3.0.0 L2: the method runs but every built-in test site
+ * is unreachable, so nothing verifies it - home says "Doğrulanamıyor" with
+ * the warn glyph, and the tray must not show the ok shield for it: the ok
+ * icon becomes the warn one ("!"). Any other icon stays.
+ */
+enum { TRAY_ICON_APP = 0, TRAY_ICON_OK, TRAY_ICON_BUSY, TRAY_ICON_IDLE, TRAY_ICON_ERROR, TRAY_ICON_WARN };
+
+static int tray_icon_pick(int base, int unverified) {
+    return base == TRAY_ICON_OK && unverified ? TRAY_ICON_WARN : base;
+}
+
+/*
  * The icon's tooltip (section 10 "tray.tooltip"): "TurkishDPI · {durum} ·
  * {ağ}" with home's headline as {durum}; without a network name (none known,
  * or offline) "TurkishDPI · {durum}"; in a timed pause "TurkishDPI ·

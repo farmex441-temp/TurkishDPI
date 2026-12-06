@@ -37,6 +37,8 @@ typedef struct {
     int still_trying;           /* the indeterminate wait has lasted motion.duration.still-trying */
     int new_method;             /* active: a rescan ended on another method (g_ui.new_method) */
     int learned_net;            /* active: the method came from this network's record (WHY_KNOWN_NET) */
+    int unverified;             /* active: every built-in target is unreachable, nothing verifies the
+                                 * method (g_ui.reach_empty, 3.0.0 L2) */
     const wchar_t *pause_at;    /* paused: "ss:dd" when a timed pause ends (local), NULL / "" untimed */
     long driver_err;            /* WinDivert error, 0 none */
     int app_err;                /* engine start error: 0 none, 1 a retry can help, 2 it cannot */
@@ -105,6 +107,14 @@ typedef struct {
 
 /* The mapping (one row of V3-SPEC 2.2 per state). */
 void uh_map(const uh_in_t *in, uh_out_t *out);
+
+/* The first-run "Windows ile başlasın mı?" offer (uh_in_t.firstrun_offer):
+ * after a first scan this session (scan_seen), never once it was answered or
+ * closed (dismissed) or the ini says it was answered once (answered), only
+ * while autostart is off (autostart 0: off, 1 on, -1 unknown) and only in the
+ * active state with something verified - an active state in which nothing
+ * verifies the method (unverified, 3.0.0 L2) waits for a check that does. */
+int uh_firstrun_offer(int scan_seen, int dismissed, int answered, int state, int unverified, int autostart);
 
 /* The driver-error row a WinDivert error gets (V3-SPEC 16.21). */
 enum { UH_DRV_NONE, UH_DRV_DOWNLOAD /* 2, 126, 193, 1006: files missing / wrong */,

@@ -79,6 +79,7 @@ uihome_test|tests/uihome_test.c src/app/uihome.c|-Isrc/app|-
 uidetails_test|tests/uidetails_test.c src/app/uidetails.c src/app/uihome.c|-Isrc/app|-
 uisite_test|tests/uisite_test.c src/app/uisite.c src/app/uihome.c src/app/dnswire.c|-Isrc/app|-
 uisettings_test|tests/uisettings_test.c src/app/uisettings.c src/app/uidetails.c src/app/uihome.c|-Isrc/app|-
+reach_test|tests/reach_test.c src/app/reach.c|-Isrc/app|-
 "
 
 mkdir -p "$OUT"
