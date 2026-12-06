@@ -21,6 +21,7 @@
 #include <ole2.h>
 #include <shellapi.h>
 #include <commctrl.h>
+#include <psapi.h>      /* PROCESS_MEMORY_COUNTERS_EX only (--realize-report); psapi is not linked */
 #include <math.h>
 #include <stddef.h>
 #include <stdio.h>
@@ -410,6 +411,7 @@ static int g_lazy;                    /* ui_init leaves the content to ui_realiz
 static int g_realized;                /* the content exists */
 static int g_gdip_state;              /* GDI+: 0 not tried, 1 started, -1 failed */
 static int g_page_deferred;           /* a page switch came before the content: ui_realize replays it */
+static int ui_show_as(int say);
 
 static int gdip_start(void) {
     GpStartupInput gi = { 1, NULL, FALSE, TRUE };
@@ -5893,7 +5895,7 @@ static void command(int id) {
     case IDM_SHOW:      ui_show(); break;
     case IDM_PAUSE:     post_pause_or_resume(g_menu_resume); break;
     case IDM_PAUSE_1H:  ui_post(CMD_PAUSE_FOR, 60); break;   /* tray "1 saat duraklat" */
-    case IDM_SITECHECK: ui_show(); nav_push(PG_SITE); break; /* tray "Bir siteyi kontrol et…" */
+    case IDM_SITECHECK: if (ui_show_as(1)) nav_push(PG_SITE); break; /* tray "Bir siteyi kontrol et…" */
     case IDM_RESCAN:    ui_post(CMD_RESCAN, 0); break;
     }
 }
@@ -6265,27 +6267,43 @@ static void content_create(HWND h) {
     update_controls();
     if (g_page_deferred) {             /* a page asked for meanwhile: switched to as it would have been */
         g_page_deferred = 0;
+        /* shown from now on: what counts from a page's first show ("Kaldır"
+         * armed one double-click time later, un_ok_armed) counts from here,
+         * not from the hidden switch, however long the build-up took */
+        g_page_at = GetTickCount64();
         page_switch(g_page, NULL, 0);
     }
 }
 
+/* --ui-preview --lazy --realize-delay N: ui_realize takes N ms longer (a slow
+ * first show, for the smoke job); 0 everywhere else */
+static DWORD g_pv_realize_delay;
+
 /* The content on first show; 0 = it cannot be built (gdiplus.dll missing or
- * broken): said once in a box, the app keeps running in the tray. */
+ * broken), the app keeps running in the tray. say: an explicit request to
+ * show the window (tray click, "Aç", "Bir siteyi kontrol et…", a second
+ * start) - each one says so in a box, one box at a time (a click while it is
+ * open does not open another); anything else is silent. */
 #define UI_FAIL_GDIPLUS L"TurkishDPI penceresi açılamadı: çizim kitaplığı (gdiplus.dll) yüklenemedi.\n\n" \
                         L"Windows'u güncelleyip bilgisayarı yeniden başlatın, sonra tekrar deneyin."
-static int ui_realize(void) {
-    static int said;
+static int ui_realize(int say) {
+    static int box_open, building;
     if (g_realized) return 1;
-    if (!g_wnd) return 0;
+    if (!g_wnd || building) return 0;  /* (building: never re-entered from what it creates) */
     if (!gdip_start()) {
-        if (!said && !g_ui_preview && !g_unattended)
+        if (say && !box_open && !g_ui_preview && !g_unattended) {
+            box_open = 1;
             MessageBoxW(NULL, UI_FAIL_GDIPLUS L"\n\nKoruma arka planda çalışmaya devam ediyor.", L"TurkishDPI",
                         MB_OK | MB_ICONERROR | MB_SETFOREGROUND);
-        said = 1;
+            box_open = 0;
+        }
         return 0;
     }
+    building = 1;
+    if (g_pv_realize_delay) Sleep(g_pv_realize_delay);
     content_create(g_wnd);
     caption_theme(g_wnd);
+    building = 0;
     return 1;
 }
 
@@ -6341,6 +6359,9 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         break;
     case WM_SHOWWINDOW:
         if (!wp) { motion_stop_all(); note_pause(); }   /* hidden: every animation at its end, no timer */
+        /* H5: shown by any other way than ui_show (which builds first): built
+         * now, before the first paint; if it cannot be, hidden again at once */
+        else if (!g_realized && !ui_realize(0)) ShowWindowAsync(h, SW_HIDE);
         break;
     case WM_ERASEBKGND:
         return 1;
@@ -6637,8 +6658,7 @@ int ui_init(HINSTANCE inst) {
 
     g_inst = inst;
     if (!g_lazy && !gdip_start())      /* lazy: ui_realize starts it (and says so if it cannot) */
-        return ui_fail(L"TurkishDPI açılamadı: çizim kitaplığı (gdiplus.dll) yüklenemedi.\n\n"
-                       L"Windows'u güncelleyip bilgisayarı yeniden başlatın, sonra tekrar deneyin.");
+        return ui_fail(UI_FAIL_GDIPLUS);
     palette_refresh();
     menu_theme();
     reduced_refresh();
@@ -6697,8 +6717,13 @@ int ui_init(HINSTANCE inst) {
  * before, it starts on the selected tab (see WM_ACTIVATE): ui_show can be
  * caused by a forged WM_TRAY. */
 void ui_show(void) {
-    if (!ui_realize()) return;           /* H5: built on the first show; cannot be: said once */
-    theme_changed();                     /* a theme broadcast UIPI dropped (nothing if unchanged) */
+    ui_show_as(1);
+}
+
+/* say: an explicit request (ui_realize); 1 shown, 0 the window cannot be */
+static int ui_show_as(int say) {
+    if (!ui_realize(say)) return 0;      /* H5: built on the first show */
+    theme_changed();                    /* a theme broadcast UIPI dropped (nothing if unchanged) */
     apply_view(1);                       /* texts first: no empty buttons in the first frame */
     g_last_focus = NULL;
     if (!IsIconic(g_wnd)) refit_window(0, 0, 0);
@@ -6711,6 +6736,7 @@ void ui_show(void) {
     SetForegroundWindow(g_wnd);
     if (GetForegroundWindow() == g_wnd) SetFocus(page_safe(g_page));   /* already active: no WM_ACTIVATE */
     PostMessageW(g_wnd, WM_STATUS, 0, 0);
+    return 1;
 }
 
 void ui_toggle(void) {
@@ -6746,7 +6772,7 @@ void ui_restore_after_update(int show) {
     g_tray_tries = 0;
     tray_add();
     tray_update();
-    if (show) ui_show();      /* the user had the window open for the click */
+    if (show) ui_show_as(0);  /* the user had the window open for the click */
 }
 
 /* ---------- --ui-preview ---------- */
@@ -6835,7 +6861,11 @@ void ui_restore_after_update(int show) {
  *                          byte-identical to the one without --lazy; with
  *                          --sim-tray the menu and tooltip are read before the
  *                          content exists (exit 5 if that built it)
- *     --tree out.txt       with --shot: the children in reading order (class,
+ *     --realize-delay MS   with --lazy: the build-up takes MS (1..10000) ms
+ *                          longer, as on a slow first show; the shot must not
+ *                          change (what counts from a page's first show counts
+ *                          from the end of the build-up)
+ *     --tree out.txt      with --shot: the children in reading order (class,
  *                          id, text, visible, enabled, rectangle, region, focus)
  *     --realize-report     print what exists and what it costs (modules, GDI /
  *                          USER objects, private bytes, working set, time) after
@@ -8805,15 +8835,9 @@ static int parse_from(const char *arg, char *scen, int n, int *page, int *theme,
  * is not linked: kernel32's K32* entry points, resolved at run time. */
 static LARGE_INTEGER g_pv_t0;          /* ui_preview_main's start */
 
-typedef struct {                       /* PROCESS_MEMORY_COUNTERS_EX */
-    DWORD cb, PageFaultCount;
-    SIZE_T PeakWorkingSetSize, WorkingSetSize, QuotaPeakPagedPoolUsage, QuotaPagedPoolUsage;
-    SIZE_T QuotaPeakNonPagedPoolUsage, QuotaNonPagedPoolUsage, PagefileUsage, PeakPagefileUsage, PrivateUsage;
-} pv_mem_t;
-
 static void realize_report(const char *stage) {
     typedef BOOL (WINAPI *enum_fn)(HANDLE, HMODULE *, DWORD, LPDWORD);
-    typedef BOOL (WINAPI *mem_fn)(HANDLE, pv_mem_t *, DWORD);
+    typedef BOOL (WINAPI *mem_fn)(HANDLE, PROCESS_MEMORY_COUNTERS_EX *, DWORD);
     typedef void (WINAPI *ft_fn)(LPFILETIME);
     HMODULE k = GetModuleHandleW(L"kernel32.dll");
     enum_fn em = k ? (enum_fn)(void *)GetProcAddress(k, "K32EnumProcessModules") : NULL;
@@ -8821,7 +8845,7 @@ static void realize_report(const char *stage) {
     ft_fn precise = k ? (ft_fn)(void *)GetProcAddress(k, "GetSystemTimePreciseAsFileTime") : NULL;
     HMODULE one;
     DWORD need = 0;
-    pv_mem_t pm;
+    PROCESS_MEMORY_COUNTERS_EX pm;
     LARGE_INTEGER f, now;
     FILETIME cr, ex, kt, ut, nf;
     double t_main, t_proc = -1.0;
@@ -9008,6 +9032,12 @@ int ui_preview_main(int argc, char **argv) {
             lazy = 1;                   /* H5: built on first show, after the mock state was fed */
         } else if (!strcmp(argv[i], "--realize-report")) {
             realize_rep = 1;
+        } else if (!strcmp(argv[i], "--realize-delay") && i + 1 < argc) {
+            const char *v = argv[++i];
+            char *e = NULL;
+            long ms = strtol(v, &e, 10);
+            if (!e || *e || e == v || ms < 1 || ms > 10000) return 2;
+            g_pv_realize_delay = (DWORD)ms;
         } else if (!strcmp(argv[i], "--tree") && i + 1 < argc) {
             tree = argv[++i];
         } else if (!strcmp(argv[i], "--scroll") && i + 1 < argc) {
@@ -9036,6 +9066,7 @@ int ui_preview_main(int argc, char **argv) {
     }
     if ((from[0] || race) && !shot) return 2;   /* --from / --race only make sense for a shot */
     if (lazy && from[0]) return 2;              /* --from has its own order of events */
+    if (g_pv_realize_delay && !lazy) return 2;  /* only the first show of a lazy window is slowed */
     if (realize_rep && (shot || layout_report)) return 2;
     if (tree && (!shot || race || report)) return 2;   /* the plain shot path only */
     g_ui_preview = 1;
@@ -9108,7 +9139,7 @@ int ui_preview_main(int argc, char **argv) {
             int r = preview_sim_tray(sim_tray);
             return r ? r : g_realized ? 5 : 0;
         }
-        if (!ui_realize()) return 3;
+        if (!ui_realize(1)) return 3;
     } else {
         show_page(page);
     }
