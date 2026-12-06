@@ -12,16 +12,24 @@
  * hidden:
  *
  *   - the test (probe_reach_many) runs with the engine STOPPED and only when
- *     no connection to the site was made in the last REACH_QUIET_MS (a
+ *     none of OUR probes connected to the site in the last REACH_QUIET_MS (a
  *     blocker's residual block after a filtered handshake must not read as an
- *     IP block); it resolves the name with BOTH resolvers (the network's and
- *     the clean one) and tries a TCP connection to port 443 of EVERY real
- *     address either gave; a control name proves the clean resolver and the
- *     link in the same round;
+ *     IP block; the user's own browser connections cannot be seen); it
+ *     resolves the name with BOTH resolvers (the network's and the clean one)
+ *     and tries a TCP connection to port 443 of EVERY real address either gave
+ *     (bogus addresses and learned block pages left out for both); a control
+ *     name proves the clean resolver and the link in the same round;
  *   - a verdict (reach_classify): OPEN (a connection was accepted), IP (every
  *     address refused or timed out while the control name connected), NAME
- *     (neither resolver knows the name while the clean resolver resolved the
+ *     (no resolver gave an address, the clean resolver's own answer was a real
+ *     NXDOMAIN / NODATA - a time-out or SERVFAIL is not - and it resolved the
  *     control name in the same round), NONE (inconclusive: nothing changes);
+ *   - honest limits: app.c runs the test only beside the block-page learning
+ *     (the one moment the engine is stopped anyway, about once a day per
+ *     network), so two agreeing verdicts take a day or more and the 1 h / 6 h
+ *     re-checks below are lower bounds, not a schedule; a block that injects
+ *     RST on a SYN with the engine off can read as IP although a method would
+ *     open the site - any probe round that opens it brings it back at once;
  *   - the same unreachable verdict must come out twice, at least
  *     REACH_PAIR_MIN_S (10 min) apart (and at most REACH_PAIR_MAX_S, else the
  *     pair starts over) before the target is OUT; a different verdict in
@@ -50,13 +58,17 @@
  *
  * Stored per network in [net_<id>] of the ini, key ur (reach_format_list):
  *
- *     ur = host,state,kind,suspect,first,since,next,rechecks,hw[;host,...]
+ *     ur = host,state,kind,suspect,first,since,next,rechecks[;host,...]
  *
+ * hw is not stored (it would change the text on every probe round); on
+ * reading it is rebuilt from the stored times (the latest of first, since and
+ * the last re-check, next - reach_delay(rechecks)). A ninth number (written
+ * by the first 3.0.0 builds) is read as hw.
  * only for built-in targets not in the default state (counting, not
  * suspect); the key is removed when every target is in it. host: the
  * built-in target's normalised name (never a user site's name); state 0 OK,
  * 1 PENDING, 2 OUT; kind 0 none, 1 IP, 2 NAME; suspect 0/1; first, since,
- * next, hw: Unix seconds (0 = none); rechecks: re-checks done while OUT.
+ * next: Unix seconds (0 = none); rechecks: re-checks done while OUT.
  * A version that does not know the key ignores it; an entry this version
  * cannot read is dropped (the target counts: the safe default); fields after
  * the ninth are ignored.
@@ -74,7 +86,7 @@
 #define REACH_BEHIND_MAX_S 86400LL           /* clock behind the state by more: state forgotten */
 #define REACH_RECHECK_CAP  1000              /* re-checks counted at most */
 #define REACH_TIME_MAX     253402300799LL    /* 9999-12-31 23:59:59 UTC */
-#define REACH_TEXT_CAP     (REACH_MAX * (REACH_HOST_CAP + 8 * 13) + 1)   /* the ur= value */
+#define REACH_TEXT_CAP     (REACH_MAX * (REACH_HOST_CAP + 8 * 13) + 1)   /* the ur= value (also a 9-field one) */
 
 enum { REACH_OK = 0, REACH_PENDING = 1, REACH_OUT = 2 };              /* reach_t.state */
 enum { REACH_K_NONE = 0, REACH_K_IP = 1, REACH_K_NAME = 2 };          /* reach_t.kind */
@@ -110,6 +122,7 @@ typedef struct reach_facts {
     int sys_n;       /* A records from the network's resolver (0 none or the query failed) */
     int sys_real;    /* of which neither a learned block page nor a bogus address        */
     int clean_n;     /* A records from the clean resolver                                 */
+    int clean_nx;    /* the clean resolver's own answer: NXDOMAIN or NODATA (not a time-out) */
     int naddr;       /* distinct real addresses a TCP connection to 443 was tried on      */
     int tcp_ok;      /* of which accepted it                                              */
     int ctl_clean;   /* the clean resolver resolved the control name in this round        */
@@ -122,7 +135,8 @@ void reach_init(reach_t *r);
 /* The verdict of one test (rules above; first match wins):
  *   not complete                                   -> NONE
  *   a connection was accepted                      -> OPEN
- *   no A record from either resolver               -> NAME if ctl_clean, else NONE
+ *   no A record from either resolver               -> NAME if clean_nx and ctl_clean,
+ *                                                     else NONE
  *   real addresses tried, none accepted            -> IP if ctl_tcp, else NONE
  *   otherwise (only forged / no usable address)    -> NONE */
 int reach_classify(const reach_facts_t *f);

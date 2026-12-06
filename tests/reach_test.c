@@ -35,6 +35,7 @@ static reach_facts_t facts(int complete, int sys_n, int sys_real, int clean_n, i
     f.tcp_ok = tcp_ok;
     f.ctl_clean = ctl_clean;
     f.ctl_tcp = ctl_tcp;
+    f.clean_nx = 0;   /* set by the cases that need a real "no such name" */
     return f;
 }
 
@@ -61,15 +62,27 @@ static void test_classify(void) {
     /* only forged addresses, nothing real to try */
     f = facts(1, 1, 0, 0, 0, 0, 1, 1);
     CHECK(reach_classify(&f) == REACH_V_NONE, "only a block page -> none (a DNS block, not unreachable)");
-    /* no such name: only when the clean resolver resolved the control name */
+    /* no such name: only a real NXDOMAIN / NODATA answer from the clean
+     * resolver, and only when it resolved the control name */
     f = facts(1, 0, 0, 0, 0, 0, 1, 1);
-    CHECK(reach_classify(&f) == REACH_V_NAME, "no name, control resolved -> name");
+    f.clean_nx = 1;
+    CHECK(reach_classify(&f) == REACH_V_NAME, "nxdomain, control resolved -> name");
     f = facts(1, 0, 0, 0, 0, 0, 1, 0);
-    CHECK(reach_classify(&f) == REACH_V_NAME, "no name, control resolved (tcp not needed) -> name");
+    f.clean_nx = 1;
+    CHECK(reach_classify(&f) == REACH_V_NAME, "nxdomain, control resolved (tcp not needed) -> name");
     f = facts(1, 0, 0, 0, 0, 0, 0, 1);
-    CHECK(reach_classify(&f) == REACH_V_NONE, "no name, control not resolved -> none");
+    f.clean_nx = 1;
+    CHECK(reach_classify(&f) == REACH_V_NONE, "nxdomain, control not resolved -> none");
+    /* a timeout, a lost packet or SERVFAIL from the clean resolver is unknown,
+     * not "no such name" (clean_nx 0) */
+    f = facts(1, 0, 0, 0, 0, 0, 1, 1);
+    CHECK(reach_classify(&f) == REACH_V_NONE, "clean resolver silent / servfail, control resolved -> none");
     f = facts(1, 0, 0, 0, 0, 0, 0, 0);
     CHECK(reach_classify(&f) == REACH_V_NONE, "nothing at all -> none");
+    /* clean_nx never matters when addresses came back */
+    f = facts(1, 2, 2, 2, 4, 0, 1, 1);
+    f.clean_nx = 1;
+    CHECK(reach_classify(&f) == REACH_V_IP, "addresses + a stale nx flag -> ip");
 }
 
 /* drives one target to OUT with verdict v at t0 and t0 + 600 */
@@ -292,9 +305,16 @@ static void test_score(void) {
     }
 }
 
+/* every stored field (hw is not stored: checked on its own) */
 static int same(const reach_t *a, const reach_t *b) {
     return a->state == b->state && a->kind == b->kind && a->suspect == b->suspect && a->first == b->first &&
-           a->since == b->since && a->next == b->next && a->rechecks == b->rechecks && a->hw == b->hw;
+           a->since == b->since && a->next == b->next && a->rechecks == b->rechecks;
+}
+
+static int commas(const wchar_t *s) {
+    int n = 0;
+    for (; *s && *s != L';'; s++) n += *s == L',';
+    return n;
 }
 
 static void test_store(void) {
@@ -318,18 +338,40 @@ static void test_store(void) {
     CHECK(reach_parse_list(text, hosts, 3, back) == 3, "three entries read");
     for (int i = 0; i < 3; i++)
         CHECK(same(&back[i], &r[i]), "entry %d round-trips", i);
+    CHECK(commas(text) == 7, "seven numbers per entry, hw not stored: %ls", text);
+    /* hw is rebuilt from the stored times: exact for the out and pending
+     * entries, never ahead of the real one for the suspect OK entry */
+    CHECK(back[0].hw == r[0].hw, "out entry: hw rebuilt (%lld, %lld)", back[0].hw, r[0].hw);
+    CHECK(back[2].hw == r[2].hw, "pending entry: hw rebuilt");
+    CHECK(back[1].hw <= r[1].hw, "suspect entry: hw not ahead");
+    /* a probe round that only moves the clock changes no stored text (ur= is
+     * not rewritten on every round) */
+    {
+        wchar_t again[REACH_TEXT_CAP];
+        reach_seen(&r[1], 0, T0 + 5000);   /* still suspect */
+        reach_seen(&r[0], 0, T0 + 5000);   /* out, before its re-check */
+        reach_seen(&r[2], 0, T0 + 5000);   /* pending, no new verdict */
+        CHECK(r[1].hw == T0 + 5000, "hw moved in memory");
+        CHECK(reach_format_list(hosts, r, 3, again, REACH_TEXT_CAP) == len && !wcscmp(again, text),
+              "clock-only change: same text: %ls", again);
+    }
     /* case-insensitive names, order free, unknown names ignored, first entry wins */
     CHECK(reach_parse_list(L"other.example,2,1,0,0,5,6,0,6;WWW.Roblox.COM,0,0,1,0,0,0,0,7;www.roblox.com,1,1,0,9,0,0,0,9",
                            hosts, 3, back) == 1, "one matching entry");
     CHECK(back[1].state == REACH_OK && back[1].suspect == 1 && back[1].hw == 7, "the first entry for a name wins");
     CHECK(back[0].state == REACH_OK && !back[0].suspect && back[2].state == REACH_OK, "others default");
-    /* later fields ignored (a newer version's) */
+    /* an eighth number is hw (texts of the first 3.0.0 builds), later fields
+     * are ignored (a newer version's) */
     CHECK(reach_parse_list(L"discord.com,1,2,0,100,0,0,0,100,42,abc", hosts, 3, back) == 1 && back[0].state == REACH_PENDING &&
-          back[0].kind == REACH_K_NAME && back[0].first == 100, "extra fields ignored");
+          back[0].kind == REACH_K_NAME && back[0].first == 100 && back[0].hw == 100, "extra fields ignored");
+    CHECK(reach_parse_list(L"discord.com,2,1,0,0,5,6000,1,9000", hosts, 3, back) == 1 && back[0].state == REACH_OUT &&
+          back[0].hw == 9000 && back[0].rechecks == 1, "an old text with hw: hw read");
+    CHECK(reach_parse_list(L"discord.com,2,1,0,0,5,6000,1", hosts, 3, back) == 1 && back[0].state == REACH_OUT &&
+          back[0].hw == 5, "a new text without hw: rebuilt from since");
     /* hostile entries are dropped: the target counts */
     {
         static const wchar_t *bad[] = {
-            L"discord.com,2,1,0,0,0,0,0",                     /* one field short */
+            L"discord.com,2,1,0,0,5,6",                       /* one field short */
             L"discord.com,3,1,0,0,5,6,0,6",                   /* unknown state */
             L"discord.com,2,3,0,0,5,6,0,6",                   /* unknown kind */
             L"discord.com,2,1,2,0,5,6,0,6",                   /* suspect not 0/1 */

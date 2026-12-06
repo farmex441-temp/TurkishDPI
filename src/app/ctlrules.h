@@ -171,11 +171,33 @@ int ctl_first_run(int latched, int same_net, int learned);
  */
 int ctl_method_changed(int broke, int same_net, int prev, int other, unsigned failed, unsigned other_open,
                        int diag);
-/* The diagnosis of n failed targets (diag_t values, -1 = not available):
- * 0 when any is a definite verdict other than DIAG_DNS_POISON / DIAG_TLS_BLOCK
- * (DIAG_OK - it opened meanwhile -, NO_DNS, IP_BLOCK, CERT), else -1 when any
- * is unknown (or n <= 0), else 1. */
-int ctl_diag_name_based(const int *v, int n);
+/* The diagnosis of one failed target, as app.c's method_diag gathers it
+ * (one diagnosis, at most CTL_DIAG_DEADLINE_MS in total, prev's engine on). */
+#define CTL_DIAG_DEADLINE_MS 4000
+#define CTL_DIAG_GAP_MS      2000   /* two timed-out attempts at least this far apart */
+typedef struct {
+    int verdict;      /* diag_t of diag_classify, -1 = not available (timed out, cancelled) */
+    int forged;       /* the network's resolver gave a bogus / block-page address (sys_bogus > 0) */
+    int https_fail;   /* diag_https_t of the first HTTPS attempt */
+    int timeouts;     /* HTTPS attempts of the target that ended in DIAG_HTTPS_TIMEOUT (0..2) */
+    int gap_ms;       /* between the starts of the two attempts */
+    int ctl_tls;      /* the control site completed TLS (an HTTPS answer) in the same diagnosis */
+} ctl_diag_t;
+/* Is ONE target's failure a name-based block? 1 yes, 0 no, -1 unknown:
+ *   verdict < 0                       -> -1
+ *   DIAG_DNS_POISON                   -> 1 only with a forged answer (a resolver
+ *                                        that merely failed is not poisoning)
+ *   DIAG_TLS_BLOCK + DIAG_HTTPS_RESET -> 1 (an injected reset)
+ *   DIAG_TLS_BLOCK + DIAG_HTTPS_TIMEOUT -> 1 only when the control site
+ *                                        completed TLS in the same diagnosis and
+ *                                        the target timed out in two attempts at
+ *                                        least CTL_DIAG_GAP_MS apart (one slow
+ *                                        or recovering server is not a block)
+ *   anything else (OTHER, CONNECT, NAME, CERT, IP_BLOCK, NO_DNS, OK) -> 0 */
+int ctl_diag_one(const ctl_diag_t *d);
+/* All n failed targets: 0 when any is 0, else -1 when any is -1 (or n <= 0),
+ * else 1. */
+int ctl_diag_name_based(const ctl_diag_t *v, int n);
 /* Bit i set for each of the first n (<= 32) targets with counted[i] != 0
  * and opened[i] == 0. */
 unsigned ctl_fail_mask(const int *opened, const int *counted, int n);

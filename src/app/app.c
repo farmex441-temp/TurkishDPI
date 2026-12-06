@@ -485,6 +485,7 @@ static int control_ok(void) {
  * text changes; only built-in target names are ever stored.
  */
 static unsigned long long now_seconds(void);
+static int network_change_pending(void);
 static reach_t g_reach[REACH_MAX];
 static wchar_t g_reach_name[REACH_MAX][REACH_HOST_CAP];
 static ULONGLONG g_reach_tick[REACH_MAX];
@@ -600,10 +601,14 @@ static void reach_after(const char *src) {
 }
 
 /* A probe round's results for the first n built-in targets (any method or
- * none): stamps for the 60 s rule; an opened target counts again at once. */
+ * none): stamps for the 60 s rule; an opened target counts again at once.
+ * Nothing changes while a network change is pending (plan 2.5 item 3: the
+ * round may belong to the next network) or the network's kind allows no
+ * learning; only the in-memory stamps (about the site, not the network). */
 static void reach_round(const int *opened, int n) {
     long long now = reach_now();
     ULONGLONG tick = GetTickCount64();
+    if (network_change_pending()) return;
     reach_sync();
     if (n > g_reach_n) n = g_reach_n;
     for (int i = 0; i < n; i++) g_reach_tick[i] = tick;
@@ -637,13 +642,18 @@ static int reach_round_score(const int *opened, int n) {
 }
 
 /*
- * The reachability test (reach.h, probe_reach_many): only with the engine
- * STOPPED (never stopped for it: callers run it where the engine is off
- * anyway) and only for targets whose test is due and that no probe of ours
- * touched in the last 60 s. Split in three so it can run beside the block-
- * page learning: reach_plan (controller), reach_probe (any thread, touches
- * only the plan), reach_apply (controller).
+ * The reachability test (reach.h, probe_reach_many): only beside the block-
+ * page learning, the one moment the engine is stopped anyway (about once a
+ * day per network: two agreeing verdicts take a day or more, and the 1 h /
+ * 6 h re-checks are lower bounds), and only for targets whose test is due and
+ * that no probe of ours touched in the last 60 s (the user's browser is not
+ * seen). It never stops the engine, never delays a start and never extends
+ * the learning by more than REACH_EXTRA_MS: then it is stopped (plan.stop)
+ * and its result discarded. Split in three: reach_plan (controller),
+ * reach_probe (helper thread, touches only the plan), reach_apply
+ * (controller).
  */
+#define REACH_EXTRA_MS 1000u
 typedef struct {
     int n, idx[REACH_MAX], r;
     const wchar_t *hosts[REACH_MAX];   /* g_reach_name rows: unchanged until reach_apply */
@@ -652,6 +662,7 @@ typedef struct {
     unsigned short port;
     char block[8][16];
     int nblock;
+    HANDLE stop;                       /* manual-reset: ends the test at once */
     reach_facts_t f[REACH_MAX];
 } reach_plan_t;
 static reach_plan_t g_rplan;
@@ -684,7 +695,7 @@ static int reach_plan(reach_plan_t *p) {
 static DWORD WINAPI reach_probe(LPVOID arg) {
     reach_plan_t *p = (reach_plan_t *)arg;
     p->r = probe_reach_many(p->hosts, p->n, p->clean, p->port, (const char (*)[16])p->block, p->nblock,
-                            p->control, p->f);
+                            p->control, p->stop, p->f);
     return 0;
 }
 
@@ -707,13 +718,6 @@ static int reach_apply(const reach_plan_t *p, const char *src) {
     }
     reach_after(src);
     return 0;
-}
-
-/* The test at once, if due (the engine must be off already). 0 / CANCELLED. */
-static int reach_test(const char *src) {
-    if (!reach_plan(&g_rplan)) return 0;
-    reach_probe(&g_rplan);
-    return reach_apply(&g_rplan, src);
 }
 
 /* Probes the built-in targets and the user's sites together, updates the UI
@@ -739,7 +743,23 @@ int targets_score(int *avg_ms) {
     round_keep(ok, ms, g_ntargets);
     reach_round(opened, g_ntargets);
     set_targets_ui(ok, ms);
+    if (g_reach_n > 0 && reach_req_count() == 0) {
+        /* nothing to verify: the link still has to work (the control sites,
+         * fresh), so a dead line is a failure here as everywhere */
+        int c = control_check(1);
+        if (c == CANCELLED) return CANCELLED;
+        return c ? g_ntargets : 0;
+    }
     return reach_round_score(opened, g_ntargets);
+}
+
+/* The last probe round of the built-in targets as measured (never adjusted):
+ * how many opened, and how many count (reach.h). For logs and the selftest. */
+void targets_last_raw(int *opened, int *counting) {
+    int o = 0;
+    for (int i = 0; i < g_rnd_n; i++) o += g_rnd_ok[i] != 0;
+    *opened = o;
+    *counting = reach_required();
 }
 
 typedef struct { int idx, ms; } dns_job_t;
@@ -857,13 +877,27 @@ static int learn_block_ips_if_stale(void) {
     if (!block_ips_stale()) { load_block_ips(); return 0; }
     engine_stop();   /* the network's real answers must be seen */
     /* 3.0.0: the reachability test (reach.h) needs the engine off too: it
-     * runs beside the learning (no stop and no wait of its own) */
+     * runs beside the learning, never alone, and may not extend it by more
+     * than REACH_EXTRA_MS (then it is stopped and its result discarded) */
     test = reach_plan(&g_rplan);
-    if (test) th = CreateThread(NULL, 64 * 1024, reach_probe, &g_rplan, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
+    if (test) {
+        g_rplan.stop = CreateEventW(NULL, TRUE, FALSE, NULL);
+        if (g_rplan.stop)
+            th = CreateThread(NULL, 64 * 1024, reach_probe, &g_rplan, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
+    }
     n = learn_block_ips();
-    if (th) { WaitForSingleObject(th, INFINITE); CloseHandle(th); }   /* every wait in it is bounded */
-    else if (test && n != CANCELLED) reach_probe(&g_rplan);          /* no thread: after the learning */
-    if (test) reach_apply(&g_rplan, "learn");
+    if (th) {
+        int late = WaitForSingleObject(th, REACH_EXTRA_MS) != WAIT_OBJECT_0;
+        if (late) {
+            SetEvent(g_rplan.stop);              /* every wait in the test watches it: a short join */
+            WaitForSingleObject(th, INFINITE);
+            log_line("reach: test not finished %u ms after the learning: stopped, nothing changed", REACH_EXTRA_MS);
+        } else {
+            reach_apply(&g_rplan, "learn");      /* a cancelled one changes nothing */
+        }
+        CloseHandle(th);
+    }
+    if (g_rplan.stop) { CloseHandle(g_rplan.stop); g_rplan.stop = NULL; }
     if (n == CANCELLED) {
         log_line("block-page learning interrupted, nothing stored");
         return CANCELLED;
@@ -1119,9 +1153,19 @@ static void announce(int p, int score) {
         g_ui.new_method = changed;
         LeaveCriticalSection(&g_lock);
     }
-    log_line("decision: preset %d (%d/%d) reason=%s%s", p, score, g_ntargets, g_reason_code,
-             score >= g_ntargets ? "" : g_watch.rescans ? ", partial again after a rescan" : "");
-    if (score >= g_ntargets) {
+    {
+        int ro, rc;
+        targets_last_raw(&ro, &rc);   /* as measured: opened / counting targets of the last round */
+        log_line("decision: preset %d (%d/%d) reason=%s%s", p, ro, rc, g_reason_code,
+                 score >= g_ntargets ? "" : g_watch.rescans ? ", partial again after a rescan" : "");
+    }
+    if (score >= g_ntargets && reach_required() == 0) {
+        /* 3.0.0: every built-in target is unreachable - the method runs, but
+         * nothing can verify it. Its own condition (g_ui.reach_empty is the one
+         * source; home: "Doğrulanamıyor"), never told as "active" by a balloon. */
+        log_line("decision: preset %d runs unverified (nothing to verify)", p);
+        set_state(ST_ACTIVE, L"Doğrulanamıyor", d);
+    } else if (score >= g_ntargets) {
         set_state(ST_ACTIVE, L"Koruma aktif", d);
         notify_state(ST_ACTIVE, L"TurkishDPI aktif", PRESETS[p].name);
     } else {
@@ -1949,10 +1993,13 @@ static void ev_round(ev_line_t *e) {
 /* EV type=trial (format: app.h). */
 static void ev_trial(int p, int score, int ms, int link, int rec) {
     ev_line_t e;
+    int ro, rc;
+    targets_last_raw(&ro, &rc);   /* sc: as measured, opened / counting - never the adjusted score */
+    (void)score;
     ev_begin(&e, "trial");
     ev_str(&e, "why", g_reason_code);
     ev_int(&e, "m", p);
-    ev_frac(&e, "sc", score, g_ntargets);
+    ev_frac(&e, "sc", ro, rc);
     ev_round(&e);
     ev_int(&e, "avg", ms);
     ev_int(&e, "ctl", link);
@@ -1971,51 +2018,147 @@ static void ev_trial(int p, int score, int ms, int link, int rec) {
 typedef struct {
     unsigned failed, open;
     int other, diag, done, nd, d[REACH_MAX], fi[REACH_MAX];
+    ctl_diag_t dd[REACH_MAX];
 } method_ev_t;
 
+/*
+ * The diagnosis of the failed targets (ctl_diag_t): ONE deadline for all of
+ * it (CTL_DIAG_DEADLINE_MS). Per target, at once: the facts (probe_collect_facts
+ * with MDIAG_TRY_MS, its HTTPS attempt starting at once) and a second HTTPS
+ * attempt that starts CTL_DIAG_GAP_MS later; plus one HTTPS request to the
+ * control site. The jobs are on the heap and reference counted (like
+ * sysdns_job_t): a job still running at the deadline is abandoned and frees
+ * itself; its result is never read (unknown = no reduction).
+ */
+#define MDIAG_TRY_MS 1800u
+enum { MDIAG_FACTS, MDIAG_RETRY, MDIAG_CONTROL };
+
 typedef struct {
-    const wchar_t *host;
+    volatile LONG refs;
+    int kind;                            /* MDIAG_* */
+    wchar_t host[REACH_HOST_CAP];
     char clean[16];
     unsigned short port;
-    diag_facts_t f;
-    int r;
+    char block[8][16];
+    int nblock;
+    ULONGLONG t0, start;                 /* the diagnosis' start, this attempt's start (GetTickCount64) */
+    diag_facts_t f;                      /* MDIAG_FACTS */
+    int r, fail;                         /* result; diag_https_t of an HTTPS-only job */
 } mdiag_job_t;
+
+static void mdiag_release(mdiag_job_t *j) {
+    if (InterlockedDecrement(&j->refs) == 0) HeapFree(GetProcessHeap(), 0, j);
+}
 
 static DWORD WINAPI mdiag_thread(LPVOID arg) {
     mdiag_job_t *j = (mdiag_job_t *)arg;
-    /* g_block_ips: the controller waits for this thread and changes nothing meanwhile */
-    j->r = probe_collect_facts(j->host, j->clean, j->port, (const char (*)[16])g_block_ips, g_n_block_ips, 4000,
-                               &j->f);
+    switch (j->kind) {
+    case MDIAG_FACTS:
+        j->start = GetTickCount64();
+        j->r = probe_collect_facts(j->host, j->clean, j->port, (const char (*)[16])j->block, j->nblock,
+                                   MDIAG_TRY_MS, &j->f);
+        break;
+    case MDIAG_RETRY: {
+        ULONGLONG now = GetTickCount64(), at = j->t0 + CTL_DIAG_GAP_MS;
+        HANDLE c = probe_cancel_event();
+        if (now < at) {
+            if (c) {
+                if (WaitForSingleObject(c, (DWORD)(at - now)) == WAIT_OBJECT_0) { j->r = CANCELLED; break; }
+            } else {
+                Sleep((DWORD)(at - now));
+            }
+        }
+        j->start = GetTickCount64();
+        j->r = probe_https_class(j->host, MDIAG_TRY_MS, &j->fail);
+        break;
+    }
+    default:
+        j->start = GetTickCount64();
+        j->r = probe_https_class(j->host, CTL_DIAG_DEADLINE_MS - 500, &j->fail);
+        break;
+    }
+    mdiag_release(j);
     return 0;
 }
 
-/* Diagnoses the failed targets (all at once). ctl_diag_name_based's value, or
- * CANCELLED (nothing to conclude). */
+static mdiag_job_t *mdiag_new(int kind, const wchar_t *host, ULONGLONG t0) {
+    mdiag_job_t *j = (mdiag_job_t *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(mdiag_job_t));
+    if (!j) return NULL;
+    j->refs = 2;                         /* the thread's and the controller's */
+    j->kind = kind;
+    j->r = -1;
+    wcsncpy(j->host, host, REACH_HOST_CAP - 1);
+    snprintf(j->clean, sizeof(j->clean), "%s", DNS_SERVERS[g_dns].v4);
+    j->port = DNS_SERVERS[g_dns].port;
+    j->nblock = g_n_block_ips < 0 ? 0 : g_n_block_ips > 8 ? 8 : g_n_block_ips;
+    memcpy(j->block, g_block_ips, sizeof(j->block));
+    j->t0 = t0;
+    return j;
+}
+
+/* Diagnoses the failed targets. ctl_diag_name_based's value (-1 also for the
+ * deadline and a pending network change), or CANCELLED (a command or exit). */
 static int method_diag(method_ev_t *m) {
-    mdiag_job_t job[REACH_MAX];
-    HANDLE th[REACH_MAX];
-    int n = 0, cancelled = 0;
+    mdiag_job_t *job[2 * REACH_MAX + 1];
+    HANDLE th[2 * REACH_MAX + 1];
+    int nj = 0, nt = 0, n = 0, done = 0, cancelled = 0, netchg = 0;
+    ULONGLONG t0 = GetTickCount64(), deadline = t0 + CTL_DIAG_DEADLINE_MS;
     for (int i = 0; i < g_ntargets && i < REACH_MAX; i++) {
         if (!(m->failed & (1u << i))) continue;
-        memset(&job[n], 0, sizeof(job[n]));
-        job[n].host = g_targets[i];
-        snprintf(job[n].clean, sizeof(job[n].clean), "%s", DNS_SERVERS[g_dns].v4);
-        job[n].port = DNS_SERVERS[g_dns].port;
-        m->fi[n] = i;
-        th[n] = CreateThread(NULL, 64 * 1024, mdiag_thread, &job[n], STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
-        if (!th[n]) mdiag_thread(&job[n]);
-        n++;
+        m->fi[n++] = i;
+        job[nj++] = mdiag_new(MDIAG_FACTS, g_targets[i], t0);
+        job[nj++] = mdiag_new(MDIAG_RETRY, g_targets[i], t0);
     }
-    for (int k = 0; k < n; k++)
-        if (th[k]) { WaitForSingleObject(th[k], INFINITE); CloseHandle(th[k]); }   /* bounded by its deadline */
+    job[nj++] = g_ncontrol > 0 ? mdiag_new(MDIAG_CONTROL, g_control[0], t0) : NULL;
+    for (int k = 0; k < nj; k++) {
+        HANDLE h = NULL;
+        if (job[k]) {
+            h = CreateThread(NULL, 64 * 1024, mdiag_thread, job[k], STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
+            if (!h) mdiag_release(job[k]);  /* the thread's reference: its result stays unknown (r = -1) */
+        }
+        if (h) th[nt++] = h;
+    }
+    /* every thread, under the one deadline; a command, exit or network change
+     * ends the wait at once */
+    for (;;) {
+        ULONGLONG now = GetTickCount64();
+        DWORD left = now >= deadline ? 0 : (DWORD)(deadline - now) < 100 ? (DWORD)(deadline - now) : 100;
+        if (nt == 0 || WaitForMultipleObjects((DWORD)nt, th, TRUE, left) < WAIT_OBJECT_0 + (DWORD)nt) {
+            done = 1;
+            break;
+        }
+        if (probe_cancelled()) { cancelled = 1; break; }
+        if (network_change_pending()) { netchg = 1; break; }
+        if (GetTickCount64() >= deadline) break;
+    }
+    for (int k = 0; k < nt; k++) CloseHandle(th[k]);
     m->nd = n;
     for (int k = 0; k < n; k++) {
+        mdiag_job_t *f = job[2 * k], *r = job[2 * k + 1], *c = job[nj - 1];
+        ctl_diag_t *d = &m->dd[k];
+        memset(d, 0, sizeof(*d));
+        d->verdict = -1;
         reach_touch(g_targets[m->fi[k]]);
-        if (job[k].r == CANCELLED) cancelled = 1;
-        m->d[k] = job[k].r == CANCELLED ? -1 : (int)diag_classify(&job[k].f);
+        if (done && f && f->r == 0) {
+            d->verdict = (int)diag_classify(&f->f);
+            d->forged = f->f.sys_bogus > 0;
+            d->https_fail = f->f.https_ok ? DIAG_HTTPS_OK : f->f.https_fail;
+            d->timeouts = !f->f.https_ok && f->f.https_fail == DIAG_HTTPS_TIMEOUT;
+            if (r && r->r == 0 && r->fail == DIAG_HTTPS_TIMEOUT) {
+                d->timeouts++;
+                d->gap_ms = r->start > f->start ? (int)(r->start - f->start) : 0;
+            }
+            d->ctl_tls = c && c->r == 1;
+        }
+        m->d[k] = d->verdict;
     }
+    for (int k = 0; k < nj; k++)
+        if (job[k]) mdiag_release(job[k]);
     if (cancelled || probe_cancelled()) return CANCELLED;
-    return ctl_diag_name_based(m->d, n);
+    if (netchg) log_line("scan: diagnosis given up, a network change is pending (nothing reduced)");
+    else if (!done) log_line("scan: diagnosis not finished in %d ms (nothing reduced)", CTL_DIAG_DEADLINE_MS);
+    if (!done) return -1;
+    return ctl_diag_name_based(m->dd, n);
 }
 
 /* After trial p of a scan (its round in g_rnd_*): gathers the evidence and,
@@ -2170,12 +2313,6 @@ static void scan_walk(int carry_valid) {
         scan_interrupted("block-page learning", -1);
         return;
     }
-    /* 3.0.0: the reachability test where the engine is off anyway (never
-     * stopped for it; reach_plan checks the rest) */
-    if (reach_test("scan") == CANCELLED) {
-        scan_interrupted("reachability test", -1);
-        return;
-    }
     smart_order(order, PRESET_COUNT);
     for (int i = 0; i < PRESET_COUNT; i++) known_before[i] = smart_known(i);
     learned_before = smart_learned_count();
@@ -2227,7 +2364,9 @@ static void scan_walk(int carry_valid) {
         }
         {
             int rec = trial_record(p, score >= g_ntargets, ms);
-            log_line("preset %d score %d/%d avg %d ms", p, score, g_ntargets, ms);
+            int ro, rc;
+            targets_last_raw(&ro, &rc);   /* as measured: opened / counting targets */
+            log_line("preset %d score %d/%d avg %d ms", p, ro, rc, ms);
             ev_trial(p, score, ms, link, rec);
         }
         if (method_check(&mc, p, score) == CANCELLED) {   /* 3.0.0 item 4 */
@@ -2471,10 +2610,12 @@ static void ev_watch(int phase, int act, int score, int partial) {
     const char *a = act == WD_NEWNET ? "newnet" : act == CTL_W_OK ? "ok" : act == CTL_W_RECHECK ? "recheck"
                   : act == CTL_W_STALE ? "stale" : act == CTL_W_RECOVER ? "recover"
                   : act == CTL_W_REPARTIAL ? "repartial" : "fail";
+    int ro = score, rc = g_ntargets;
+    if (score >= 0) targets_last_raw(&ro, &rc);   /* sc: as measured, as in type=trial */
     ev_begin(&e, "watch");
     ev_int(&e, "phase", phase);
     ev_str(&e, "act", a);
-    ev_frac(&e, "sc", score, g_ntargets);
+    ev_frac(&e, "sc", ro, rc);
     ev_int(&e, "m", g_running_preset);
     ev_int(&e, "partial", partial);
     log_line("%s", ev_end(&e));
@@ -3214,6 +3355,8 @@ static int fast_round(int *avg_ms, int *ctl_ok, int *ctl_n) {
         rms[i] = j >= 0 ? ms[j] : -1;
     }
     set_targets_ui(rok, rms);
+    if (g_reach_n > 0 && reach_req_count() == 0)
+        return *ctl_ok > 0 ? nr : 0;   /* nothing to verify: the control sites (same round) decide */
     return reach_round_score(opened, nr);
 }
 
@@ -3260,12 +3403,15 @@ static DWORD WINAPI h1_ctl_thread(LPVOID arg) {
 /* EV type=fast (format: app.h). */
 static void ev_fast(why_t trigger, int p, int h1, verify_t v, int score, int ms, int cok, int cn, DWORD t0, int rec) {
     ev_line_t e;
+    int ro, rc;
+    targets_last_raw(&ro, &rc);   /* as measured, as in type=trial */
+    (void)score;
     ev_begin(&e, "fast");
     ev_str(&e, "why", WHY[trigger].code);
     ev_int(&e, "m", p);
     ev_int(&e, "h1", h1);
     ev_str(&e, "v", v == VERIFY_OK ? "ok" : v == VERIFY_LINK_SUSPECT ? "link" : "preset");
-    ev_frac(&e, "sc", score, g_ntargets);
+    ev_frac(&e, "sc", ro, rc);
     ev_round(&e);
     ev_int(&e, "avg", ms);
     ev_frac(&e, "ctl", cok, cn);
@@ -3451,8 +3597,12 @@ static void fast_start_run(why_t trigger) {
         return;
     }
     v = startplan_verdict(score, g_ntargets, cok, cn);
-    log_line("fast start: preset %d %d/%d avg %d ms, control %d/%d, %lu ms", plan.preset, score,
-             g_ntargets, ms, cok, cn, GetTickCount() - t0);
+    {
+        int ro, rc;
+        targets_last_raw(&ro, &rc);   /* as measured: opened / counting targets */
+        log_line("fast start: preset %d %d/%d avg %d ms, control %d/%d, %lu ms", plan.preset, ro, rc, ms, cok, cn,
+                 GetTickCount() - t0);
+    }
     if (v == VERIFY_OK) {
         start_mark("verified");
         g_h1_fail_net[0] = 0;

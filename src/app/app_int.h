@@ -29,6 +29,9 @@ void set_targets_ui(const int *ok, const int *ms);
 void targets_ui_keep(const wchar_t *mark);
 int  notify(const wchar_t *title, const wchar_t *text);
 int  targets_score(int *avg_ms);
+/* 3.0.0: the last probe round of the built-in targets as measured: how many
+ * opened, and how many count (reach.h; unreachable ones do not). */
+void targets_last_raw(int *opened, int *counting);
 int  stop_controller(DWORD wait_ms);
 void apply_pending_payment(int controller_stopped);
 void ui_hide_for_exit(void);

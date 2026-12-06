@@ -13,10 +13,14 @@ int g_selftest = 0;        /* --selftest: scan, verify, log, exit */
 /* --selftest: verifies the running preset, payment pass-through and logs a verdict. */
 void selftest_finish(void) {
     static const wchar_t *pay[] = { L"www.paypal.com", L"www.garantibbva.com.tr", L"www.iyzico.com" };
-    int pok[3], score, ms = -1;
+    int pok[3], score, ms = -1, raw = 0, counting = 0;
     unsigned long ex0, ex1;
     Sleep(1500);
     score = g_ntargets ? targets_score(&ms) : 0;
+    /* 3.0.0: the round as measured - how many built-in targets opened and how
+     * many count (an unreachable one does not, reach.h); targets_score's own
+     * value treats unreachable ones as neutral and must not make a PASS */
+    if (g_ntargets && score != PROBE_CANCELLED) targets_last_raw(&raw, &counting);
     EnterCriticalSection(&g_lock);
     ex0 = g_ui.st_excluded;
     LeaveCriticalSection(&g_lock);
@@ -26,8 +30,8 @@ void selftest_finish(void) {
     EnterCriticalSection(&g_lock);
     ex1 = g_ui.st_excluded;
     LeaveCriticalSection(&g_lock);
-    log_line("SELFTEST state=%d preset=%d targets=%d/%d avg_ms=%d engine_alive=%d",
-             (int)g_ui.kind, g_running_preset, score, g_ntargets, ms, engine_alive());
+    log_line("SELFTEST state=%d preset=%d targets=%d/%d (of %d built-in) avg_ms=%d engine_alive=%d",
+             (int)g_ui.kind, g_running_preset, raw, counting, g_ntargets, ms, engine_alive());
     log_line("SELFTEST payment paypal=%d garanti=%d iyzico=%d excluded_before=%lu excluded_after=%lu",
              pok[0], pok[1], pok[2], ex0, ex1);
     log_line("SELFTEST stats packets=%lu https=%lu http=%lu dns=%lu",
@@ -50,7 +54,9 @@ void selftest_finish(void) {
         log_line("SELFTEST latency (control sites, TCP+TLS): with engine %d ms, without %d ms, "
                  "difference %d ms", on, off, (on >= 0 && off >= 0) ? on - off : 0);
     }
-    log_line("SELFTEST %s", (g_ui.kind == ST_ACTIVE || g_ui.kind == ST_STANDBY) &&
-                            pok[0] + pok[1] + pok[2] == 3 && ex1 > ex0 ? "PASS" : "CHECK");
+    /* PASS needs something verified: at least one counting target, and every
+     * counting one opened */
+    log_line("SELFTEST %s", (g_ui.kind == ST_ACTIVE || g_ui.kind == ST_STANDBY) && counting > 0 &&
+                            raw >= counting && pok[0] + pok[1] + pok[2] == 3 && ex1 > ex0 ? "PASS" : "CHECK");
     app_exit();
 }

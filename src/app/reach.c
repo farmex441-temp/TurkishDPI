@@ -7,6 +7,8 @@
 #include "reach.h"
 #include <string.h>
 
+#define FIELDS 7   /* numbers after the host that are written (an eighth, hw, is read) */
+
 static long long clamp_t(long long t) {
     return t < 0 ? 0 : t > REACH_TIME_MAX ? REACH_TIME_MAX : t;
 }
@@ -50,9 +52,12 @@ static void sane(reach_t *r) {
     default:
         goto reset;
     }
-    /* the latest time the state has seen is at least every time it holds */
+    /* the latest time the state has seen is at least every time it holds
+     * (hw is not stored: this rebuilds it on reading) */
     if (r->first > r->hw) r->hw = r->first;
     if (r->since > r->hw) r->hw = r->since;
+    if (r->state == REACH_OUT && r->next - reach_delay(r->rechecks) > r->hw)
+        r->hw = r->next - reach_delay(r->rechecks);
     return;
 reset:
     hw = r->hw;
@@ -93,7 +98,7 @@ static int back_to_ok(reach_t *r, int ev) {
 int reach_classify(const reach_facts_t *f) {
     if (!f->complete) return REACH_V_NONE;
     if (f->tcp_ok > 0) return REACH_V_OPEN;
-    if (f->sys_n <= 0 && f->clean_n <= 0) return f->ctl_clean ? REACH_V_NAME : REACH_V_NONE;
+    if (f->sys_n <= 0 && f->clean_n <= 0) return f->clean_nx && f->ctl_clean ? REACH_V_NAME : REACH_V_NONE;
     if (f->naddr > 0) return f->ctl_tcp ? REACH_V_IP : REACH_V_NONE;
     return REACH_V_NONE;
 }
@@ -254,15 +259,15 @@ size_t reach_format_list(const wchar_t *const *hosts, const reach_t *rin, int n,
     if (n > REACH_MAX) n = REACH_MAX;
     for (int i = 0; i < n; i++) {
         reach_t r = rin[i];
-        long long f[8];
+        long long f[FIELDS];
         sane(&r);
         if (is_default(&r) || !host_ok(hosts[i])) continue;
         if (any && !put_ch(out, cap, &p, L';')) goto full;
         for (size_t k = 0; k < REACH_HOST_CAP && hosts[i][k]; k++)
             if (!put_ch(out, cap, &p, hosts[i][k])) goto full;
         f[0] = r.state; f[1] = r.kind; f[2] = r.suspect; f[3] = r.first;
-        f[4] = r.since; f[5] = r.next; f[6] = r.rechecks; f[7] = r.hw;
-        for (int k = 0; k < 8; k++)
+        f[4] = r.since; f[5] = r.next; f[6] = r.rechecks;
+        for (int k = 0; k < FIELDS; k++)
             if (!put_ch(out, cap, &p, L',') || !put_num(out, cap, &p, f[k])) goto full;
         any = 1;
     }
@@ -273,12 +278,10 @@ full:
     return 0;
 }
 
-#define FIELDS 8   /* numbers after the host */
-
-/* One entry s[a..b): host,f0,...,f7[,later fields]. Returns 1 and fills
+/* One entry s[a..b): host,f0,...,f6[,hw][,later fields]. Returns 1 and fills
  * h0 and h1 (the host's range) and r when it is a valid entry. */
 static int parse_entry(const wchar_t *s, size_t a, size_t b, size_t *h0, size_t *h1, reach_t *r) {
-    long long f[FIELDS];
+    long long f[FIELDS + 1];
     size_t i = a;
     int nf = 0;
     while (i < b && s[i] != L',') {
@@ -288,7 +291,7 @@ static int parse_entry(const wchar_t *s, size_t a, size_t b, size_t *h0, size_t 
     if (i == a || i - a >= REACH_HOST_CAP || i >= b) return 0;
     *h0 = a;
     *h1 = i;
-    while (i < b && nf < FIELDS) {
+    while (i < b && nf < FIELDS + 1) {
         long long v = 0;
         size_t d = 0;
         i++;                                        /* the ',' */
@@ -303,7 +306,8 @@ static int parse_entry(const wchar_t *s, size_t a, size_t b, size_t *h0, size_t 
         f[nf++] = v;
     }
     if (nf < FIELDS) return 0;
-    /* fields after the eighth number belong to a later version: ignored */
+    /* an eighth number is hw (first 3.0.0 builds); later ones belong to a
+     * later version: ignored */
     if (f[0] > REACH_OUT || f[1] > REACH_K_NAME || f[2] > 1) return 0;
     reach_init(r);
     r->state = (int)f[0];
@@ -313,7 +317,7 @@ static int parse_entry(const wchar_t *s, size_t a, size_t b, size_t *h0, size_t 
     r->since = f[4];
     r->next = f[5];
     r->rechecks = f[6] > REACH_RECHECK_CAP ? REACH_RECHECK_CAP : (int)f[6];
-    r->hw = f[7];
+    r->hw = nf > FIELDS ? f[FIELDS] : 0;
     {
         reach_t c = *r;
         sane(&c);

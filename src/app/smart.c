@@ -549,7 +549,11 @@ int smart_reduce(int preset, int *t_before, int *t_after) {
     if (t_after) *t_after = 0;
     if (preset < 0 || preset >= PRESET_COUNT) return 0;
     init_keys();
-    if (t_before) *t_before = g_stats[preset].t100;
+    if (t_before) {   /* aged to today first, as learn_reduce does: the pair shows only the cut */
+        learn_rec_t aged = g_stats[preset];
+        learn_age(&aged, day);
+        *t_before = aged.t100;
+    }
     if (!learn_reduce(&g_stats[preset], LEARN_REDUCE_T100, day)) return 0;
     if (t_after) *t_after = g_stats[preset].t100;
     store_record(preset, day);

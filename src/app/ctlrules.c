@@ -120,12 +120,23 @@ int ctl_method_changed(int broke, int same_net, int prev, int other, unsigned fa
     return diag == 1;                                /* only a name-based block, and only when known */
 }
 
-int ctl_diag_name_based(const int *v, int n) {
+int ctl_diag_one(const ctl_diag_t *d) {
+    if (d->verdict < 0) return -1;
+    if (d->verdict == DIAG_DNS_POISON) return d->forged > 0;
+    if (d->verdict != DIAG_TLS_BLOCK) return 0;
+    if (d->https_fail == DIAG_HTTPS_RESET) return 1;
+    if (d->https_fail == DIAG_HTTPS_TIMEOUT)
+        return d->ctl_tls && d->timeouts >= 2 && d->gap_ms >= CTL_DIAG_GAP_MS;
+    return 0;
+}
+
+int ctl_diag_name_based(const ctl_diag_t *v, int n) {
     int unknown = 0;
     if (n <= 0) return -1;
     for (int i = 0; i < n; i++) {
-        if (v[i] < 0) unknown = 1;
-        else if (v[i] != DIAG_DNS_POISON && v[i] != DIAG_TLS_BLOCK) return 0;
+        int r = ctl_diag_one(&v[i]);
+        if (r == 0) return 0;
+        if (r < 0) unknown = 1;
     }
     return unknown ? -1 : 1;
 }

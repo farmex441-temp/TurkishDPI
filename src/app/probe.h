@@ -119,7 +119,20 @@ int  probe_collect_facts(const wchar_t *host, const char *clean_v4, unsigned sho
  * About 6 s at most. Returns 0, or PROBE_CANCELLED (out zeroed: nothing to
  * classify). Names that are not ASCII are not asked (complete = 0). */
 int  probe_reach_many(const wchar_t *const *hosts, int n, const char *clean_v4, unsigned short clean_port,
-                      const char (*block_ips)[16], int nblock, const wchar_t *control, struct reach_facts *out);
+                      const char (*block_ips)[16], int nblock, const wchar_t *control, HANDLE stop,
+                      struct reach_facts *out);
+/* (3.0.0) stop: the caller's own stop event (manual-reset, NULL none), watched
+ * like the cancel signal by every wait of probe_reach_many, so the caller can
+ * end it at once without cancelling every other probe. */
+/* probe_dns_ms, plus nx: 1 when the server's own answer said the name does not
+ * exist (NXDOMAIN) or has no A record (NODATA); 0 for an answer with
+ * addresses, a time-out, a lost packet or another error code (SERVFAIL,
+ * REFUSED, ...). */
+int  probe_dns_ms_nx(const char *server_v4, unsigned short port, const char *name, DWORD timeout_ms,
+                     unsigned long *addrs, int *naddrs, int *nx);
+/* One HTTPS request (probe_https's retry rule) that keeps how it failed:
+ * 1 opened, 0 failed (*fail: diag_https_t), PROBE_CANCELLED. */
+int  probe_https_class(const wchar_t *host, DWORD timeout_ms, int *fail);
 
 /*
  * ---- What kind of network is this? (netkind.h classifies the facts) ----

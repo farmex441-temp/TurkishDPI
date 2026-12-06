@@ -898,25 +898,78 @@ static void test_method_changed(void) {
     }
 }
 
-static void test_diag_name_based(void) {
-    int v[4];
-    v[0] = DIAG_DNS_POISON; v[1] = DIAG_TLS_BLOCK;
-    CHECK(ctl_diag_name_based(v, 2) == 1, "poison + tls: name-based");
-    v[0] = DIAG_TLS_BLOCK;
-    CHECK(ctl_diag_name_based(v, 1) == 1, "tls alone");
-    /* an IP block, a dead server, a missing name, a certificate problem, or a
-     * target that opened meanwhile: never */
+static ctl_diag_t dg(int verdict, int forged, int fail, int timeouts, int gap_ms, int ctl_tls) {
+    ctl_diag_t d;
+    d.verdict = verdict;
+    d.forged = forged;
+    d.https_fail = fail;
+    d.timeouts = timeouts;
+    d.gap_ms = gap_ms;
+    d.ctl_tls = ctl_tls;
+    return d;
+}
+
+static void test_diag_one(void) {
+    ctl_diag_t d;
+    /* DNS poisoning counts only with a forged answer */
+    d = dg(DIAG_DNS_POISON, 1, DIAG_HTTPS_OK, 0, 0, 0);
+    CHECK(ctl_diag_one(&d) == 1, "poison with a forged answer");
+    d = dg(DIAG_DNS_POISON, 0, DIAG_HTTPS_OK, 0, 0, 1);
+    CHECK(ctl_diag_one(&d) == 0, "poison without a forged answer");
+    /* a reset counts */
+    d = dg(DIAG_TLS_BLOCK, 0, DIAG_HTTPS_RESET, 1, 0, 0);
+    CHECK(ctl_diag_one(&d) == 1, "tls block, reset");
+    /* a timeout: control completed TLS, two timeouts at least 2 s apart */
+    d = dg(DIAG_TLS_BLOCK, 0, DIAG_HTTPS_TIMEOUT, 2, 2000, 1);
+    CHECK(ctl_diag_one(&d) == 1, "tls timeout, two attempts 2 s apart, control ok");
+    d = dg(DIAG_TLS_BLOCK, 0, DIAG_HTTPS_TIMEOUT, 3, 3500, 1);
+    CHECK(ctl_diag_one(&d) == 1, "tls timeout, three attempts");
+    d = dg(DIAG_TLS_BLOCK, 0, DIAG_HTTPS_TIMEOUT, 2, 1999, 1);
+    CHECK(ctl_diag_one(&d) == 0, "tls timeout, attempts 1999 ms apart");
+    d = dg(DIAG_TLS_BLOCK, 0, DIAG_HTTPS_TIMEOUT, 2, 2000, 0);
+    CHECK(ctl_diag_one(&d) == 0, "tls timeout, control did not complete TLS");
+    /* the reviewer's case: a server with handshake timeouts recovers before
+     * the next preset - the retry opened, one timeout only: no reduction */
+    d = dg(DIAG_TLS_BLOCK, 0, DIAG_HTTPS_TIMEOUT, 1, 2000, 1);
+    CHECK(ctl_diag_one(&d) == 0, "one timeout only (server recovered)");
+    d = dg(DIAG_TLS_BLOCK, 0, DIAG_HTTPS_TIMEOUT, 0, 0, 1);
+    CHECK(ctl_diag_one(&d) == 0, "timeout without counted attempts");
+    /* other failure kinds under a TLS verdict never count */
     {
-        static const int no[] = { DIAG_IP_BLOCK, DIAG_NO_DNS, DIAG_CERT, DIAG_OK };
+        static const int no[] = { DIAG_HTTPS_OK, DIAG_HTTPS_CERT, DIAG_HTTPS_CONNECT, DIAG_HTTPS_NAME,
+                                  DIAG_HTTPS_OTHER };
         for (size_t k = 0; k < sizeof(no) / sizeof(no[0]); k++) {
-            v[0] = DIAG_DNS_POISON; v[1] = no[k];
-            CHECK(ctl_diag_name_based(v, 2) == 0, "verdict %d among name-based ones: 0", no[k]);
-            v[0] = no[k]; v[1] = -1;
-            CHECK(ctl_diag_name_based(v, 2) == 0, "verdict %d with an unknown one: still 0", no[k]);
+            d = dg(DIAG_TLS_BLOCK, 1, no[k], 2, 4000, 1);
+            CHECK(ctl_diag_one(&d) == 0, "tls block with https_fail %d", no[k]);
         }
     }
-    /* unknown (not run, cancelled) */
-    v[0] = DIAG_DNS_POISON; v[1] = -1;
+    /* other verdicts never count, whatever the other facts say */
+    {
+        static const int no[] = { DIAG_OK, DIAG_NO_DNS, DIAG_IP_BLOCK, DIAG_CERT };
+        for (size_t k = 0; k < sizeof(no) / sizeof(no[0]); k++) {
+            d = dg(no[k], 1, DIAG_HTTPS_RESET, 2, 4000, 1);
+            CHECK(ctl_diag_one(&d) == 0, "verdict %d", no[k]);
+        }
+    }
+    d = dg(-1, 1, DIAG_HTTPS_RESET, 2, 4000, 1);
+    CHECK(ctl_diag_one(&d) == -1, "unknown verdict");
+}
+
+static void test_diag_name_based(void) {
+    ctl_diag_t v[4];
+    v[0] = dg(DIAG_DNS_POISON, 1, DIAG_HTTPS_OK, 0, 0, 0);
+    v[1] = dg(DIAG_TLS_BLOCK, 0, DIAG_HTTPS_RESET, 1, 0, 0);
+    CHECK(ctl_diag_name_based(v, 2) == 1, "poison + reset: name-based");
+    CHECK(ctl_diag_name_based(&v[1], 1) == 1, "reset alone");
+    /* one target that does not count decides, even beside an unknown one */
+    v[1] = dg(DIAG_TLS_BLOCK, 0, DIAG_HTTPS_TIMEOUT, 1, 0, 1);
+    CHECK(ctl_diag_name_based(v, 2) == 0, "one single-timeout target: 0");
+    v[0] = dg(-1, 0, 0, 0, 0, 0);
+    CHECK(ctl_diag_name_based(v, 2) == 0, "single timeout beside an unknown one: still 0");
+    v[1] = dg(DIAG_IP_BLOCK, 0, DIAG_HTTPS_CONNECT, 0, 0, 1);
+    CHECK(ctl_diag_name_based(v, 2) == 0, "ip block beside an unknown one: 0");
+    /* unknown (not run, cancelled, past the deadline) */
+    v[1] = dg(DIAG_TLS_BLOCK, 0, DIAG_HTTPS_RESET, 1, 0, 0);
     CHECK(ctl_diag_name_based(v, 2) == -1, "one unknown: unknown");
     CHECK(ctl_diag_name_based(v, 0) == -1, "nothing diagnosed: unknown");
     CHECK(ctl_diag_name_based(v, -3) == -1, "negative count: unknown");
@@ -939,6 +992,7 @@ static void test_method_masks(void) {
 
 int main(void) {
     test_method_changed();
+    test_diag_one();
     test_diag_name_based();
     test_method_masks();
     test_pause_cmd();
