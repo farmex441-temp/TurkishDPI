@@ -32,10 +32,10 @@ void ev_str(ev_line_t *e, const char *key, const char *val) {
     if (!key) key = "";
     if (!val) val = "";
     pair[n++] = ' ';
-    for (; key[k] && k < EV_KEY_MAX; k++) pair[n++] = key_ok(key[k]) ? key[k] : '_';
+    for (; k < EV_KEY_MAX && key[k]; k++) pair[n++] = key_ok(key[k]) ? key[k] : '_';
     if (!k) pair[n++] = '_';
     pair[n++] = '=';
-    for (; val[v] && v < EV_VAL_MAX; v++) pair[n++] = val_ok(val[v]) ? val[v] : '_';
+    for (; v < EV_VAL_MAX && val[v]; v++) pair[n++] = val_ok(val[v]) ? val[v] : '_';
     if (!v) pair[n++] = '-';
     /* room is always kept for the cut marker */
     if (e->cut || e->len + n + EV_CUT_LEN > EV_MAX) {
