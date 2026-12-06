@@ -1,0 +1,186 @@
+/* MSVC: /Isrc/app tests/netgate_test.c src/app/netgate.c src/app/netkind.c */
+/*
+ * Tests the managed-network gate (src/app/netgate.c) with named scenarios:
+ * a school network that intercepts (two agreeing runs), a home line with a
+ * one-off odd verdict, disagreeing pairs, the proxy state's faster re-check
+ * and early exit, leaving the interception state only on OPEN with two
+ * control sites, captive / clock notes, the user's override, a network
+ * change, and the proxy scrub for an over-the-shoulder elevation.
+ */
+#include <stdio.h>
+#include <string.h>
+#include "netgate.h"
+
+static int fails, checks;
+#define CHECK(cond, ...) do { checks++; if (!(cond)) { fails++; if (fails < 40) { printf("FAIL %s:%d: ", __FILE__, __LINE__); printf(__VA_ARGS__); printf("\n"); } } } while (0)
+
+static netgate_t fresh(const wchar_t *net) {
+    netgate_t g;
+    netgate_reset(&g);
+    netgate_net(&g, net, 0);
+    return g;
+}
+
+static void school_intercept(void) {
+    netgate_t g = fresh(L"aabbccddeeff");
+    CHECK(netgate_allowed(&g) == NK_ALLOW_ALL, "idle allows all");
+    /* run 1: nothing visible, confirmation due */
+    CHECK(netgate_result(&g, NET_MANAGED_INTERCEPT, 0, 0) == NG_ACT_CONFIRM, "first run confirms");
+    CHECK(!netgate_managed(&g) && netgate_allowed(&g) == NK_ALLOW_ALL, "pending changes nothing");
+    /* run 2 agrees */
+    CHECK(netgate_result(&g, NET_MANAGED_INTERCEPT, 0, 1) == NG_ACT_ENTER, "second agreeing run enters");
+    CHECK(netgate_managed(&g) && netgate_allowed(&g) == 0, "managed: nothing allowed");
+    CHECK(netgate_recheck_ms(&g) == NETGATE_RECHECK_INTERCEPT_MS, "30 min re-check");
+    CHECK(NETGATE_RECHECK_INTERCEPT_MS == 1800000ul, "30 min");
+    /* re-checks: unknown / captive / one control site open: stays */
+    CHECK(netgate_result(&g, NET_UNKNOWN, 0, 0) == NG_ACT_STAY, "unknown stays");
+    CHECK(netgate_result(&g, NET_CAPTIVE, 0, 0) == NG_ACT_STAY, "captive stays (intercept)");
+    CHECK(netgate_result(&g, NET_OPEN, 1, 0) == NG_ACT_STAY, "open with one site stays");
+    CHECK(netgate_result(&g, NET_INTERCEPT_LOCAL_AV, 2, 0) == NG_ACT_STAY, "local filter stays");
+    CHECK(netgate_result(&g, NET_MANAGED_INTERCEPT, 0, 0) == NG_ACT_STAY, "managed again stays");
+    CHECK(netgate_managed(&g), "still managed");
+    /* left only with OPEN and two control sites */
+    CHECK(netgate_result(&g, NET_OPEN, 2, 0) == NG_ACT_LEAVE, "open with two sites leaves");
+    CHECK(!netgate_managed(&g) && netgate_allowed(&g) == NK_ALLOW_ALL && netgate_recheck_ms(&g) == 0, "left");
+    CHECK(g.run == 8, "run counter %d", g.run);
+}
+
+static void home_odd_once(void) {
+    netgate_t g = fresh(L"home");
+    /* a home line: one odd interception verdict, then OPEN */
+    CHECK(netgate_result(&g, NET_MANAGED_INTERCEPT, 0, 0) == NG_ACT_CONFIRM, "odd first");
+    CHECK(netgate_result(&g, NET_OPEN, 3, 1) == NG_ACT_NONE, "confirmation open: nothing");
+    CHECK(!netgate_managed(&g) && g.phase == NG_IDLE, "idle again");
+    /* confirmation UNKNOWN: nothing, the attempt ends */
+    CHECK(netgate_result(&g, NET_MANAGED_PROXY, 0, 0) == NG_ACT_CONFIRM, "proxy first");
+    CHECK(netgate_result(&g, NET_UNKNOWN, 0, 1) == NG_ACT_NONE && g.phase == NG_IDLE, "confirmation unknown ends");
+    /* disagreeing managed kinds: no state, no endless confirmations */
+    CHECK(netgate_result(&g, NET_MANAGED_PROXY, 0, 0) == NG_ACT_CONFIRM, "proxy first again");
+    CHECK(netgate_result(&g, NET_MANAGED_INTERCEPT, 0, 1) == NG_ACT_NONE && g.phase == NG_IDLE, "disagreeing pair");
+    /* a confirmation without a pending verdict is not a first run */
+    CHECK(netgate_result(&g, NET_MANAGED_PROXY, 0, 1) == NG_ACT_NONE && g.phase == NG_IDLE, "stray confirmation");
+    /* unknown never changes anything */
+    CHECK(netgate_result(&g, NET_UNKNOWN, 0, 0) == NG_ACT_NONE && netgate_allowed(&g) == NK_ALLOW_ALL, "unknown");
+}
+
+static void proxy_state(void) {
+    netgate_t g = fresh(L"office");
+    CHECK(netgate_result(&g, NET_MANAGED_PROXY, 0, 0) == NG_ACT_CONFIRM, "proxy 1");
+    CHECK(netgate_result(&g, NET_MANAGED_PROXY, 0, 1) == NG_ACT_ENTER, "proxy 2 enters");
+    CHECK(netgate_recheck_ms(&g) == NETGATE_RECHECK_PROXY_MS && NETGATE_RECHECK_PROXY_MS == 120000ul, "2 min");
+    CHECK(netgate_result(&g, NET_MANAGED_PROXY, 0, 0) == NG_ACT_STAY, "proxy stays");
+    /* left on the first run that is not MANAGED_PROXY */
+    CHECK(netgate_result(&g, NET_UNKNOWN, 0, 0) == NG_ACT_LEAVE_OFFLINE && !netgate_managed(&g), "unknown -> offline");
+    g = fresh(L"office");
+    netgate_result(&g, NET_MANAGED_PROXY, 0, 0);
+    netgate_result(&g, NET_MANAGED_PROXY, 0, 1);
+    CHECK(netgate_result(&g, NET_OPEN, 1, 0) == NG_ACT_LEAVE, "open (one site) leaves the proxy state");
+    g = fresh(L"office");
+    netgate_result(&g, NET_MANAGED_PROXY, 0, 0);
+    netgate_result(&g, NET_MANAGED_PROXY, 0, 1);
+    CHECK(netgate_result(&g, NET_CAPTIVE, 0, 0) == NG_ACT_NOTE && g.note == NET_CAPTIVE, "captive note");
+    CHECK(!netgate_managed(&g), "left");
+    g = fresh(L"office");
+    netgate_result(&g, NET_MANAGED_PROXY, 0, 0);
+    netgate_result(&g, NET_MANAGED_PROXY, 0, 1);
+    CHECK(netgate_result(&g, NET_INTERCEPT_LOCAL_AV, 0, 0) == NG_ACT_LEAVE, "local filter leaves proxy state");
+    /* proxy state + an interception run: still managed, now interception */
+    g = fresh(L"office");
+    netgate_result(&g, NET_MANAGED_PROXY, 0, 0);
+    netgate_result(&g, NET_MANAGED_PROXY, 0, 1);
+    CHECK(netgate_result(&g, NET_MANAGED_INTERCEPT, 0, 0) == NG_ACT_STAY && g.kind == NET_MANAGED_INTERCEPT,
+          "kind taken over");
+    CHECK(netgate_recheck_ms(&g) == NETGATE_RECHECK_INTERCEPT_MS, "interval follows the kind");
+}
+
+static void notes(void) {
+    netgate_t g = fresh(L"cafe");
+    CHECK(netgate_result(&g, NET_CAPTIVE, 0, 0) == NG_ACT_NOTE && g.note == NET_CAPTIVE, "captive");
+    CHECK(netgate_allowed(&g) == (NK_ALLOW_ENGINE | NK_ALLOW_PROXY_REPAIR), "captive bits");
+    CHECK(!netgate_managed(&g) && netgate_recheck_ms(&g) == 0, "captive is not managed");
+    CHECK(netgate_result(&g, NET_UNKNOWN, 0, 0) == NG_ACT_NONE && g.note == NET_CAPTIVE, "unknown keeps the note");
+    netgate_link_ok(&g);
+    CHECK(g.note == NET_UNKNOWN && netgate_allowed(&g) == NK_ALLOW_ALL, "link ok clears");
+    CHECK(netgate_result(&g, NET_CLOCK, 0, 0) == NG_ACT_NOTE && g.note == NET_CLOCK, "clock");
+    CHECK(netgate_result(&g, NET_OPEN, 2, 0) == NG_ACT_NONE && g.note == NET_UNKNOWN, "open clears");
+    /* a pending confirmation that finds a portal */
+    CHECK(netgate_result(&g, NET_MANAGED_INTERCEPT, 0, 0) == NG_ACT_CONFIRM, "pending");
+    CHECK(netgate_result(&g, NET_CAPTIVE, 0, 1) == NG_ACT_NOTE && g.phase == NG_IDLE, "pending -> captive note");
+}
+
+static void override_and_netchange(void) {
+    netgate_t g = fresh(L"school");
+    netgate_result(&g, NET_MANAGED_INTERCEPT, 0, 0);
+    netgate_result(&g, NET_MANAGED_INTERCEPT, 0, 1);
+    CHECK(netgate_managed(&g), "managed");
+    netgate_override(&g);
+    CHECK(!netgate_managed(&g) && netgate_allowed(&g) == NK_ALLOW_ALL, "override ends it");
+    CHECK(netgate_result(&g, NET_MANAGED_INTERCEPT, 0, 0) == NG_ACT_OVERRIDDEN, "overridden, no confirmation");
+    CHECK(!netgate_managed(&g) && g.phase == NG_IDLE, "no state");
+    /* the same network again (identified again): override kept */
+    CHECK(netgate_net(&g, L"school", 1) == 1 && g.override_on, "same net");
+    /* a stored override read for a managed network ends the state */
+    g = fresh(L"school");
+    netgate_result(&g, NET_MANAGED_INTERCEPT, 0, 0);
+    netgate_result(&g, NET_MANAGED_INTERCEPT, 0, 1);
+    CHECK(netgate_net(&g, L"school", 1) == 1 && !netgate_managed(&g), "stored override");
+    /* another network: everything reset */
+    g = fresh(L"school");
+    netgate_result(&g, NET_MANAGED_INTERCEPT, 0, 0);
+    netgate_result(&g, NET_MANAGED_INTERCEPT, 0, 1);
+    CHECK(netgate_net(&g, L"home", 0) == 0 && !netgate_managed(&g) && g.run == 0 && g.phase == NG_IDLE, "reset");
+    /* a pending verdict does not survive a network change either */
+    netgate_result(&g, NET_MANAGED_PROXY, 0, 0);
+    CHECK(netgate_net(&g, L"other", 0) == 0 && g.phase == NG_IDLE, "pending reset");
+    /* a long id is cut, not overflowed */
+    {
+        wchar_t longid[100];
+        for (int i = 0; i < 99; i++) longid[i] = L'a';
+        longid[99] = 0;
+        netgate_net(&g, longid, 0);
+        CHECK(wcslen(g.net) == NETGATE_NET_LEN - 1, "cut id");
+    }
+}
+
+static void scrub(void) {
+    netkind_facts_t f;
+    memset(&f, 0, sizeof(f));
+    f.proxy_manual = f.proxy_pac = f.proxy_autodetect = f.proxy_local = f.proxy_unknown = 1;
+    f.net_up = 1;
+    f.nctl = 3;
+    for (int i = 0; i < 3; i++) { f.ctl[i].https = DIAG_HTTPS_TIMEOUT; f.ctl[i].av = -1; f.ctl[i].op = i; }
+    {
+        netkind_facts_t a = f;
+        a.proxy_local = a.proxy_unknown = 0;
+        netgate_scrub_proxy(&a, 1);
+        CHECK(netkind_classify(&a) == NET_MANAGED_PROXY, "same user: proxy facts count");
+    }
+    netgate_scrub_proxy(&f, 0);
+    CHECK(!f.proxy_manual && !f.proxy_pac && !f.proxy_autodetect && !f.proxy_local && !f.proxy_unknown, "scrubbed");
+    CHECK(netkind_classify(&f) != NET_MANAGED_PROXY, "other user: no managed proxy");
+    f.proxy_manual = 1;
+    netgate_scrub_proxy(&f, -1);
+    CHECK(!f.proxy_manual, "unknown user scrubbed too");
+    f.ctl[0].https = DIAG_HTTPS_OK;
+    f.ctl[2].https = DIAG_HTTPS_OK;
+    CHECK(netgate_ok_count(&f) == 2, "ok count");
+    f.nctl = 99;
+    CHECK(netgate_ok_count(&f) <= NETKIND_MAX_CTL, "ok count bounded");
+}
+
+static void codes(void) {
+    for (int a = NG_ACT_NONE; a <= NG_ACT_OVERRIDDEN; a++)
+        CHECK(strcmp(netgate_act_code((netgate_act_t)a), "?") != 0, "code %d", a);
+}
+
+int main(void) {
+    school_intercept();
+    home_odd_once();
+    proxy_state();
+    notes();
+    override_and_netchange();
+    scrub();
+    codes();
+    printf("netgate_test: %d checks, %d failures\n", checks, fails);
+    return fails ? 1 : 0;
+}

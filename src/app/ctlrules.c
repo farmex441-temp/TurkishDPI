@@ -96,6 +96,11 @@ int ctl_trial_record(int ok, int preset, int wd_failed) {
     return ok || preset < 0 || preset != wd_failed;
 }
 
+int ctl_scan_stop_known(int known_before, int learned_before, int extra, long score_q, long one) {
+    if (!known_before || learned_before <= 1 || extra != 0) return 0;
+    return score_q * 2 >= one;   /* a weak method keeps exploring */
+}
+
 ctl_crash_t ctl_crash_action(int auto_mode, int fails, int running, int preset, int preset_count, int *p_out) {
     int user = preset >= 0 && preset < preset_count ? preset : 0;
     *p_out = -1;
