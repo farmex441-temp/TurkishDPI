@@ -34,7 +34,7 @@ param(
                              "error-driver-5", "error-driver-577", "error-driver-1753", "error-driver-4242",
                              "notices-several", "notices-all", "conflict-named", "conflict-nobox",
                              "banner-update", "banner-updating", "banner-update-failed", "banner-update-staged",
-                             "banner-update-rolledback", "banner-update-checking", "banner-proxy",
+                             "banner-update-rolledback", "banner-update-package", "banner-update-checking", "banner-proxy",
                              "banner-rival", "banner-multi", "manual", "payment-off", "conflict",
                              "autostart-unknown", "updated", "autoupdate-off"),
     [string[]]$Pages = @("home"),

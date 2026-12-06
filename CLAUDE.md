@@ -701,10 +701,15 @@ app.c: 1 = the user chose "Yine de çalıştır" on this network).
 - **Home codes** (3.0.0 U3b): the window decides from codes in `g_ui`, never
   from `status` / `detail` / `reason` text (those stay for the log, the tray
   and verbatim display). Appended to `ui_state_t`, set by the controller under
-  `g_lock`: `why` (why_t of the last `set_reason`; why_t moved to app.h),
-  `new_method` (announce: a rescan - `scan_begin` records the preset running
-  before it, `engine_alive() ? g_running_preset : -1`, and the network id -
-  ended on another preset on the same network; cleared by every other
+  `g_lock`: `why` (why_t of the decision in force: published together with
+  `reason` by `announce` / `partial_again_quietly` - `set_reason` only sets the
+  pending reason; why_t moved to app.h),
+  `new_method` (`ctl_new_method`: a scan sequence - a full scan plus what
+  finishes it after an interruption, `g_scan_cont`/`g_abort_seq` - started
+  because the running method stopped working (`why_broke`: `WHY_WATCHDOG`,
+  `WHY_PARTIAL_STALE`) ended, in its own announce (`g_scan_announce`: scan_walk
+  or `restart_redo` of its winner), on another preset than the one running
+  when it began, on the same network; cleared by every other
   decision, `set_state` to anything but active/partial, `partial_again_quietly`),
   `phase` (`PH_CHECK/SCAN/RESTART/SITE/START` with `ST_SCANNING/ST_STARTING`,
   else `PH_NONE`; given through `set_state_x(kind, phase, flags, status,
@@ -715,12 +720,18 @@ app.c: 1 = the user chose "Yine de çalıştır" on this network).
   `retry_due` (ST_ERROR without `SF_NO_RETRY`: 0 only for "Motor sürekli
   kapanıyor" and "Başlatılamadı" after three refused announces - the pause
   toggle is hidden then; note the watchdog still rescans in those states),
-  `first_run` (latched in `scan_walk` when the search begins with
-  `smart_learned_count() == 0`, kept until `set_state` leaves the scan),
+  `first_run` (`ctl_first_run`: decided once per scan sequence in `scan_walk`
+  - `smart_learned_count() == 0` - and kept by the scan that finishes an
+  interrupted one on the same network; shown until `set_state` leaves the
+  scan), a state put back after a site test is restored with all of these
+  (`ui_snap_take`/`ui_snap_put`: phase, flags, new_method, first_run, net
+  note, pause end, why - the only place that saves and re-applies a state),
   `autostart_offered` (ini `AutostartOffered`, see below). The conflict box is
   recorded by a thread-local `WH_CBT` hook (`HCBT_CREATEWND`, top-level
   `#32770`) installed only while that `MessageBoxW` runs; `app_conflict_box()`
-  returns it (NULL when gone); the UI's "Soruyu göster" calls
+  returns it only while it is a window of this process created by the asking
+  thread (`GetWindowThreadProcessId`, else NULL); notice buttons act on the
+  notice id they were laid out for (`g_laid_notice`), not on a list index; the UI's "Soruyu göster" calls
   `SetForegroundWindow` on it - never a window found by title. The first-run
   offer ("Windows ile başlasın mı?") is made once per installation:
   answered or closed -> `CMD_AUTOSTART_OFFERED` -> `config_autostart_offered`

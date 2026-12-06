@@ -526,6 +526,10 @@ int uh_fit_words(const wchar_t *s, int maxw, uh_measure_fn m, void *ctx, int max
     }
     {   /* not even the first word fits: the first word with "…" (it overflows) */
         int e = 0;
+        if (n < 2) {                 /* no room for "…" itself */
+            out[0] = 0;
+            return 1;
+        }
         while (e < len && s[e] != L' ' && e + 2 < n) e++;
         memcpy(out, s, (size_t)e * sizeof(wchar_t));
         out[e] = L'\x2026';

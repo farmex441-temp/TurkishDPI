@@ -129,7 +129,7 @@ Rules:
   toggle (decision 16.4): the most important recovery path gets the big target.
 - `{ağ}` longer than 24 characters: ellipsis in the middle ("Kafe Misafir…Kat 2").
 - Notice priority (decision 16.18): the update notice first (running, ready
-  "Şimdi kur", failed "Yeniden dene", rolled back "{tag} kurulamadı" - a running update is always the one shown, as in 2.x), then the proxy
+  "Şimdi kur", failed "Yeniden dene", rolled back "{tag} kurulamadı", package incomplete "{tag} dosyası eksik" - a running update is always the one shown, as in 2.x), then the proxy
   repair ("Onar"), then the other bypass tool, then the one-time notes (first-run
   question, updated), and "Banka siteleri korunmuyor." last. Exactly one notice is
   drawn; the rest are counted in the link; every notice text is one line, ended
@@ -466,6 +466,7 @@ cannot be met on one line; the limit here is tighter on purpose.
 | notice.upd.staged | {tag} kurulmaya hazır. | 17+{tag} | 34 | 1 | notice (info) + action "Şimdi kur" (9) |
 | notice.upd.failed | {why} (controller text, e.g. "Güncelleme yapılamadı.", 22) | - | 34 | 1 | notice (warn) + action "Yeniden dene" (12) |
 | notice.upd.rolledback | {tag} kurulamadı | 11+{tag} | 34 | 1 | notice (warn) + action "Yeniden dene"; fits beside the 12-character action at every scale with a tag as long as "v12.10.11" (20); the log keeps the full story (the new version did not start, the old one stayed) - no other page shows the update failure |
+| notice.upd.package | {tag} dosyası eksik | 14+{tag} | 34 | 1 | notice (warn) + action "Yeniden dene"; the downloaded package lacked a file (update.c ui_blocked); "dosyası", not "paketi" (paket is a banned word); fits beside the action with "v12.10.11" (23, preview scenario banner-update-package); the log keeps the details |
 | notice.proxy | Proxy ayarı bozuk. | 18 | 34 | 1 | notice (warn) + action "Onar" (4) |
 | notice.rival | {ad} çalışıyor; birini kapatın. | 27+{ad} | 40 | 1 | notice (warn), no action |
 | details.notice.row | (the notice's own text) | - | 1 line, end "…" | 1 | Ayrıntılar notice rows |
@@ -721,7 +722,7 @@ defaults.
 
 18. **Notice priority and the list on Ayrıntılar (U3b review, round 1).** Home
     shows one notice, chosen in this order: the update (running, ready "Şimdi
-    kur", failed "Yeniden dene", rolled back "{tag} kurulamadı";
+    kur", failed "Yeniden dene", rolled back "{tag} kurulamadı", package incomplete "{tag} dosyası eksik";
     a running update is always the one shown, the 2.x rule), the proxy repair
     ("Onar"), the other bypass tool, the one-time notes, and "Banka siteleri
     korunmuyor." last - a lasting choice the user made must not hide something

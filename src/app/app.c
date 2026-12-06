@@ -199,6 +199,55 @@ static void set_state_x(state_kind_t k, int phase, int flags, const wchar_t *sta
     set_state(k, status, detail);
 }
 
+/* 3.0.0 home: the state the window shows with every code set_state and
+ * announce publish with it (ui_snap_take / ui_snap_put), so a state put back
+ * after a site test is the same row - not the generic one of its kind
+ * ("Çalışan yöntem bulunamadı" stays that, a "Motor sürekli kapanıyor"
+ * error keeps no automatic retry, a learned network stays learned). */
+typedef struct {
+    state_kind_t kind;
+    int phase, flags, new_method, first_run, net_note, scan_pos, scan_total, why;
+    unsigned long long pause_until;
+    wchar_t status[128], detail[160];
+} ui_snap_t;
+
+static void ui_snap_take(ui_snap_t *s) {
+    EnterCriticalSection(&g_lock);
+    s->kind = g_ui.kind;
+    s->phase = g_ui.phase;
+    s->flags = (g_ui.no_method ? SF_NO_METHOD : 0) | (g_ui.conflict ? SF_CONFLICT : 0) |
+               (g_ui.kind == ST_ERROR && !g_ui.retry_due ? SF_NO_RETRY : 0);
+    s->new_method = g_ui.new_method;
+    s->first_run = g_ui.first_run;
+    s->net_note = g_ui.net_note;
+    s->scan_pos = g_ui.scan_pos;
+    s->scan_total = g_ui.scan_total;
+    s->why = g_ui.why;
+    s->pause_until = g_ui.pause_until;
+    memcpy(s->status, g_ui.status, sizeof(s->status));
+    memcpy(s->detail, g_ui.detail, sizeof(s->detail));
+    LeaveCriticalSection(&g_lock);
+}
+
+static void set_reason(why_t w);
+
+/* Publishes s again through set_state_x (its derivations and watch_reset
+ * run as for any state), then the values set_state cannot derive. The
+ * reason in force (g_ui.why / reason, published by announce) is the one the
+ * state was decided with; the pending one is set back to it. */
+static void ui_snap_put(const ui_snap_t *s) {
+    if (s->why >= 0 && s->why <= WHY_PAUSE_TIMEOUT) set_reason((why_t)s->why);
+    set_state_x(s->kind, s->phase, s->flags, s->status, s->detail);
+    EnterCriticalSection(&g_lock);
+    if (s->kind == ST_ACTIVE || s->kind == ST_PARTIAL) g_ui.new_method = s->new_method;
+    if (s->kind == ST_PAUSED) g_ui.pause_until = s->pause_until;
+    if (s->kind == ST_OFFLINE) g_ui.net_note = s->net_note;
+    if (g_ui.phase == PH_SCAN) { g_ui.scan_pos = s->scan_pos; g_ui.scan_total = s->scan_total; }
+    if (s->kind == ST_SCANNING && (g_ui.phase == PH_SCAN || g_ui.phase == PH_CHECK)) g_ui.first_run = s->first_run;
+    LeaveCriticalSection(&g_lock);
+    ui_refresh();
+}
+
 /* Every watched host: the built-in targets first, then the user's sites
  * (config.c keeps the total within PROBE_MAX_HOSTS). Returns the count. */
 static int watch_list(const wchar_t **out) {
@@ -294,13 +343,13 @@ static const wchar_t *g_reason_text = L"açılışta seçildi";
 
 static why_t g_reason_why = WHY_STARTUP;
 
+/* The reason of the NEXT decision: private until announce (or
+ * partial_again_quietly) publishes it as g_ui.why with g_ui.reason, so the
+ * window's code and text always describe the decision in force. */
 static void set_reason(why_t w) {
     g_reason_why = w;
     g_reason_code = WHY[w].code;
     g_reason_text = WHY[w].text;
-    EnterCriticalSection(&g_lock);
-    g_ui.why = (int)w;
-    LeaveCriticalSection(&g_lock);
 }
 
 /* ---------- start timing ("start: <phase> t=<ms>") ---------- */
@@ -731,11 +780,26 @@ static void partial_left(void) {
  * and by the managed-state invariant): 0 none, else the code to log. */
 static const char *g_start_due;
 static int g_announce_refused;   /* refusals in a row (a loop guard) */
-/* 3.0.0 home (g_ui.new_method): the preset whose engine ran when the current
- * full scan began (-1 none) and that network's id; set by scan_begin. The
- * scan's own announce sets g_scan_announce just before announcing. */
-static int g_scan_prev = -1, g_scan_announce;
-static wchar_t g_scan_prev_net[64];
+/* 3.0.0 home (g_ui.new_method, g_ui.first_run; ctlrules.h): one scan
+ * sequence = a full scan plus what finishes it after an interruption.
+ * scan_begin of a NEW sequence records the preset whose engine ran (-1 none)
+ * and that network's id, whether the sequence was started because the
+ * running method stopped working (g_scan_broke, why_broke) and leaves the
+ * first-run latch undecided (-1); a continued sequence (g_scan_cont, set by
+ * finish_interrupted_scan from g_abort_seq) keeps all of it. The sequence's
+ * own announce (scan_walk, or restart_redo of its winner) sets
+ * g_scan_announce just before announcing. g_in_scan: a scan of a sequence
+ * runs now (auto_scan, fast_start's scan), so an interruption belongs to it. */
+static int g_scan_prev = -1, g_scan_announce, g_scan_broke, g_scan_fr = -1, g_scan_cont, g_in_scan, g_abort_seq;
+static wchar_t g_scan_prev_net[64], g_scan_fr_net[64];
+
+/* The reasons that mean "the running method stopped working": the
+ * watchdog's confirmed failure and the rescan of a partial state that did
+ * not get better. Not a crash (the process, not the blocking), the user's
+ * rescan, a network change / wake / reconnect, a settings change. */
+static int why_broke(why_t w) {
+    return w == WHY_WATCHDOG || w == WHY_PARTIAL_STALE;
+}
 
 /* Every start (scan_begin, manual_start, fast_start) answers a start that was
  * due: whatever ran first replaces it, no second start follows. A start that
@@ -762,6 +826,7 @@ static void announce(int p, int score) {
         }
         set_state_x(ST_SCANNING, PH_RESTART, 0, L"Yeniden başlatılıyor…", L"");
         g_start_due = "announce_no_engine";
+        g_scan_announce = g_scan_cont = 0;   /* the start that follows is a decision of its own */
         return;
     }
     g_announce_refused = 0;
@@ -779,11 +844,12 @@ static void announce(int p, int score) {
     _snwprintf(d, 159, L"%ls · %ls", PRESETS[p].name, g_reason_text);
     d[159] = 0;
     {
-        /* home's "Sağlayıcı engelleme yöntemini değiştirdi": a rescan ended on
-         * another preset than the one that ran before it, on the same network */
-        int changed = g_scan_announce && g_scan_prev >= 0 && p != g_scan_prev &&
-                      !wcscmp(g_scan_prev_net, smart_network_id());
-        g_scan_announce = 0;
+        /* home's "Sağlayıcı engelleme yöntemini değiştirdi": the rescan of a
+         * method that stopped working ended on another preset than the one
+         * that ran before it, on the same network (ctl_new_method) */
+        int changed = ctl_new_method(g_scan_announce, g_scan_broke, g_scan_prev, p,
+                                     !wcscmp(g_scan_prev_net, smart_network_id()));
+        g_scan_announce = g_scan_cont = 0;   /* a decision: the sequence is over */
         EnterCriticalSection(&g_lock);
         wcsncpy(g_ui.reason, g_reason_text, 63);
         g_ui.reason[63] = 0;
@@ -1539,6 +1605,7 @@ static int start_prelude(void) {
  */
 static void scan_interrupted(const char *where, int fast_trigger) {
     log_line("scan: interrupted by a command (%s)", where);
+    g_abort_seq = g_in_scan || g_scan_cont;   /* home: finishing it continues the sequence */
     g_abort_why = fast_trigger;
     InterlockedExchange(&g_scan_aborted, fast_trigger >= 0 ? SCAN_ABORT_FAST : SCAN_ABORT_FULL);
 }
@@ -1549,6 +1616,7 @@ static void scan_interrupted(const char *where, int fast_trigger) {
  * and checking it (restart_redo), not a whole new scan. */
 static void scan_interrupted_restart(const char *where, int p) {
     log_line("scan: interrupted by a command (%s, preset %d)", where, p);
+    g_abort_seq = g_in_scan || g_scan_cont;   /* a scan's winner: its restart is the scan's decision */
     g_abort_preset = p;
     InterlockedExchange(&g_scan_aborted, SCAN_ABORT_RESTART);
 }
@@ -1641,10 +1709,16 @@ static void scan_begin(void) {
     g_deferred &= ~DEF_DNS;          /* ... and measures the DNS itself       */
     InterlockedExchange(&g_scan_aborted, 0);
     watch_reset();                   /* the scan's decision starts its own */
-    g_scan_prev = engine_alive() ? g_running_preset : -1;   /* home: "new method" compares with it */
-    wcsncpy(g_scan_prev_net, smart_network_id(), 63);
-    g_scan_prev_net[63] = 0;
+    if (!g_scan_cont) {              /* a new sequence (home: "new method", first run) */
+        g_scan_prev = engine_alive() ? g_running_preset : -1;
+        wcsncpy(g_scan_prev_net, smart_network_id(), 63);
+        g_scan_prev_net[63] = 0;
+        g_scan_broke = why_broke(g_reason_why);
+        g_scan_fr = -1;
+    }
+    g_scan_cont = 0;
     g_scan_announce = 0;
+    g_in_scan = 1;                   /* until auto_scan / fast_start returns */
     log_line("scan: reason=%s", g_reason_code);
     /* A confirmed watchdog failure or the user's "rescan" must not end with
      * the same, possibly wedged engine process kept alive: restart it even
@@ -1653,7 +1727,17 @@ static void scan_begin(void) {
         g_running_args[0] = 0;
 }
 
+static void auto_scan_run(void);
+
+/* g_in_scan holds while the scan runs (an interruption then belongs to its
+ * sequence) and is put back when it returns */
 static void auto_scan(void) {
+    int was = g_in_scan;
+    auto_scan_run();
+    g_in_scan = was;
+}
+
+static void auto_scan_run(void) {
     g_carry.valid = 0;
     scan_begin();
     /* Manual mode: the user's fixed preset holds until they change it. A
@@ -1693,9 +1777,14 @@ static void scan_walk(int carry_valid) {
         else { engine_stop(); offline_show(); }
         return;
     }
-    {   /* home's first run: latched now (this network is identified), kept
-         * until this scan ends (set_state), whatever its trials record */
-        int fr = smart_learned_count() == 0;
+    {   /* home's first run: decided once per scan sequence, now that this
+         * network is identified (ctl_first_run), kept while the sequence's
+         * scans search or check, whatever their trials record - also by the
+         * scan that finishes an interrupted one */
+        int fr = ctl_first_run(g_scan_fr, !wcscmp(g_scan_fr_net, smart_network_id()), smart_learned_count());
+        g_scan_fr = fr;
+        wcsncpy(g_scan_fr_net, smart_network_id(), 63);
+        g_scan_fr_net[63] = 0;
         EnterCriticalSection(&g_lock);
         g_ui.first_run = fr;
         LeaveCriticalSection(&g_lock);
@@ -1943,6 +2032,7 @@ static void partial_again_quietly(const ctl_watch_t *w, int score) {
     EnterCriticalSection(&g_lock);
     wcsncpy(g_ui.reason, g_reason_text, 63);
     g_ui.reason[63] = 0;
+    g_ui.why = (int)g_reason_why;      /* published with its text (set_reason) */
     g_ui.new_method = 0;               /* a decision of its own: not a new method */
     LeaveCriticalSection(&g_lock);
     log_line("decision: preset %d (%d/%d) reason=%s, quietly (no balloon, nothing recorded, no rescan; "
@@ -2508,13 +2598,16 @@ static void finish_interrupted_scan_ex(int report_first) {
     switch (startplan_finish((int)kind, g_auto, g_abort_preset, PRESET_COUNT)) {
     case FINISH_FAST:
         log_line("scan: finishing the interrupted fast start");
+        g_scan_cont = 0;
         fast_start((why_t)g_abort_why);
         return;
     case FINISH_RESTART:
+        g_scan_cont = g_abort_seq;   /* a scan's winner: still that scan's decision */
         restart_redo(g_abort_preset);
         return;
     default:
         log_line("scan: finishing the interrupted scan");
+        g_scan_cont = g_abort_seq;   /* the same sequence goes on (home's codes) */
         auto_scan();
         return;
     }
@@ -2558,7 +2651,12 @@ static void restart_checked(int p, int crash) {
 
 static void restart_redo(int p) {
     log_line("scan: finishing the interrupted restart of preset %d", p);
+    /* the winner of a scan sequence: announced as that scan's decision; a
+     * full scan it falls back to continues the sequence (g_scan_cont) */
+    g_scan_announce = g_scan_cont;
     restart_checked(p, 0);
+    g_scan_announce = 0;
+    g_scan_cont = 0;
 }
 
 /* Runs a site test and leaves one consistent state for every way it ends:
@@ -2567,14 +2665,9 @@ static void restart_redo(int p) {
 static site_end_t site_test(const wchar_t *raw) {
     site_end_t end;
     int prev = g_running_preset, es = ENGINE_START_FAILED;
-    state_kind_t kind;
-    wchar_t status[128], detail[160];
+    ui_snap_t before;
 
-    EnterCriticalSection(&g_lock);   /* what the window showed before the test */
-    kind = g_ui.kind;
-    memcpy(status, g_ui.status, sizeof(status));
-    memcpy(detail, g_ui.detail, sizeof(detail));
-    LeaveCriticalSection(&g_lock);
+    ui_snap_take(&before);   /* what the window showed before the test, with its codes */
 
     switch ((end = site_test_run(raw, prev))) {
     case SITE_UNTOUCHED:
@@ -2612,7 +2705,7 @@ static site_end_t site_test(const wchar_t *raw) {
         } else {
             engine_stop();
         }
-        set_state(kind, status, detail);
+        ui_snap_put(&before);
         log_line("site test: previous state restored (preset %d)", prev);
         break;
     case SITE_RESTORE:
@@ -2786,7 +2879,16 @@ static void ev_fast(why_t trigger, int p, int h1, verify_t v, int score, int ms,
     log_line("%s", ev_end(&e));
 }
 
+static void fast_start_run(why_t trigger);
+
+/* g_in_scan as auto_scan: its full scan (scan_begin) is a sequence's */
 static void fast_start(why_t trigger) {
+    int was = g_in_scan;
+    fast_start_run(trigger);
+    g_in_scan = was;
+}
+
+static void fast_start_run(why_t trigger) {
     startplan_in_t in;
     startplan_t plan;
     int score, ms, cok, cn, es, h1 = 0, rec = 0;
@@ -4285,8 +4387,11 @@ static int conflict_running(void) {
 /* 3.0.0 home: the question's message box, recorded by a CBT hook on the
  * asking thread when the box is created (never looked up by its title, which
  * any process could copy), and the service it asks about (g_ui.conflict_name).
- * Both under g_lock; the hook exists only while MessageBoxW runs. */
+ * Both under g_lock; the hook exists only while MessageBoxW runs.
+ * g_conflict_tid: the asking thread (the main thread, or conflict_thread at
+ * a logon start - never the window's), the only thread whose box counts. */
 static HWND g_conflict_box;
+static DWORD g_conflict_tid;
 
 static LRESULT CALLBACK conflict_cbt(int code, WPARAM wp, LPARAM lp) {
     if (code == HCBT_CREATEWND) {
@@ -4307,10 +4412,16 @@ static LRESULT CALLBACK conflict_cbt(int code, WPARAM wp, LPARAM lp) {
 
 HWND app_conflict_box(void) {
     HWND w;
+    DWORD tid, pid = 0;
     EnterCriticalSection(&g_lock);
     w = g_conflict_box;
+    tid = g_conflict_tid;
     LeaveCriticalSection(&g_lock);
-    return w && IsWindow(w) ? w : NULL;
+    /* a recycled handle is never brought forward: still a window, of this
+     * process, created by the thread that asks */
+    if (!w || !IsWindow(w) || GetWindowThreadProcessId(w, &pid) != tid || pid != GetCurrentProcessId())
+        return NULL;
+    return w;
 }
 
 /* around one question: the name shown, the hook that records the box */
@@ -4319,6 +4430,7 @@ static HHOOK conflict_ask_begin(const wchar_t *name) {
     wcsncpy(g_ui.conflict_name, name, 47);
     g_ui.conflict_name[47] = 0;
     g_conflict_box = NULL;
+    g_conflict_tid = GetCurrentThreadId();
     LeaveCriticalSection(&g_lock);
     ui_refresh();
     return SetWindowsHookExW(WH_CBT, conflict_cbt, NULL, GetCurrentThreadId());

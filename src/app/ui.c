@@ -1726,6 +1726,12 @@ static int spin_moving(motion_ms_t now) {
 /* What home shows: the target of every home animation. */
 static uh_out_t g_hout;
 static int g_hout_valid;
+/* The notice (UH_N_* id, -1 none) each notice button was laid out for
+ * (apply_view): a click acts on that notice, wherever the list has moved
+ * it since - never on whatever now holds the button's index. */
+enum { NS_HOME_ACT, NS_HOME_CLOSE, NS_DN_ACT0, NS_COUNT = NS_DN_ACT0 + UH_MAX_NOTICES };
+static int g_laid_notice[NS_COUNT] = { -1, -1, -1, -1, -1, -1, -1, -1 };
+_Static_assert(NS_COUNT == 8, "g_laid_notice's initialiser has one -1 per slot");
 
 /* -- status glyph -- */
 enum { GA_NONE, GA_SIGNATURE, GA_STATUS, GA_SETTLE, GA_PROGRESS };
@@ -2451,6 +2457,7 @@ static void apply_view(int hidden_ok) {
         case ID_N_ACT: {
             const uh_notice_t *n = uo.nnotice ? &uo.notice[0] : NULL;
             show = show && n && n->action_label && n->action_label[0];
+            g_laid_notice[NS_HOME_ACT] = show ? (int)n->id : -1;
             if (show) {
                 int ax, aw, tr;
                 size_t len;
@@ -2467,6 +2474,7 @@ static void apply_view(int hidden_ok) {
         }
         case ID_N_CLOSE:
             show = show && uo.nnotice && uo.notice[0].closable;
+            g_laid_notice[NS_HOME_CLOSE] = show ? (int)uo.notice[0].id : -1;
             wcscpy(buf, L"Kapat");
             break;
         case ID_MORE:
@@ -2494,6 +2502,7 @@ static void apply_view(int hidden_ok) {
             int k = c->id - ID_DN_ACT0;
             const uh_notice_t *n = k < uo.nnotice ? &uo.notice[k] : NULL;
             show = show && n && n->action_label && n->action_label[0];
+            g_laid_notice[NS_DN_ACT0 + k] = show ? (int)n->id : -1;
             if (show) {
                 int ax, aw;
                 size_t len;
@@ -4129,12 +4138,21 @@ static void home_action(int k, const ui_state_t *st) {
     }
 }
 
-/* notice k's action button: home's top notice (k 0) and every row of
- * Ayrıntılar' list run the same command */
-static void notice_action(int k) {
-    const uh_notice_t *n = g_hout_valid && k >= 0 && k < g_hout.nnotice ? &g_hout.notice[k] : NULL;
+/* The notice with id in the current list (NULL: gone since it was laid out) */
+static const uh_notice_t *notice_by_id(int id) {
+    if (!g_hout_valid || id < 0) return NULL;
+    for (int i = 0; i < g_hout.nnotice && i < UH_MAX_NOTICES; i++)
+        if ((int)g_hout.notice[i].id == id) return &g_hout.notice[i];
+    return NULL;
+}
+
+/* A notice button's action (slot NS_*): home's top notice and every row of
+ * Ayrıntılar' list run the same command, for the notice the button was laid
+ * out for (g_laid_notice) */
+static void notice_action(int slot) {
+    const uh_notice_t *n = slot >= 0 && slot < NS_COUNT ? notice_by_id(g_laid_notice[slot]) : NULL;
     ui_state_t st;
-    if (!n) return;
+    if (!n || !n->action_label) return;
     switch (n->action) {
     case UH_NA_AUTOSTART: {
         /* "Windows ile başlasın mı?" - Evet: the same as the switch, then the
@@ -4177,7 +4195,7 @@ static void do_click(int id) {
     case ID_MORE:    nav_push(PG_DETAILS); return;
     case ID_CHANGE:  profile_menu(); return;
     case ID_N_CLOSE: {
-        const uh_notice_t *n = g_hout_valid && g_hout.nnotice ? &g_hout.notice[0] : NULL;
+        const uh_notice_t *n = notice_by_id(g_laid_notice[NS_HOME_CLOSE]);
         if (n && n->id == UH_N_FIRSTRUN) firstrun_answered();
         if (n && n->id == UH_N_UPDATED) g_updated_dismissed = 1;
         update_controls();
@@ -4190,10 +4208,10 @@ static void do_click(int id) {
         home_action(id - ID_ACTION, &st);
         return;
     }
-    case ID_N_ACT:   notice_action(0); return;
+    case ID_N_ACT:   notice_action(NS_HOME_ACT); return;
     case ID_DN_ACT0: case ID_DN_ACT1: case ID_DN_ACT2:
     case ID_DN_ACT3: case ID_DN_ACT4: case ID_DN_ACT5:
-        notice_action(id - ID_DN_ACT0);
+        notice_action(NS_DN_ACT0 + id - ID_DN_ACT0);
         return;
     case ID_SITE_ROW: nav_push(PG_SITE); return;
     }
@@ -5420,6 +5438,11 @@ static int preview_fill(const char *name) {
         wcscpy(g_ui.update_tag, L"v12.10.11");
         g_ui.update_state = UPD_UI_FAILED;
         wcscpy(g_ui.update_why, L"v12.10.11 kurulamadı");
+    } else if (!strcmp(name, "banner-update-package")) {
+        /* update.c ui_blocked for a package that lacked a file, same tag */
+        wcscpy(g_ui.update_tag, L"v12.10.11");
+        g_ui.update_state = UPD_UI_FAILED;
+        wcscpy(g_ui.update_why, L"v12.10.11 dosyası eksik");
     } else if (!strcmp(name, "banner-update-staged")) {
         wcscpy(g_ui.update_tag, L"v2.1.1");
         g_ui.update_state = UPD_UI_STAGED;

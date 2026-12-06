@@ -417,8 +417,20 @@ static void set_notice(uh_in_t *in, int id) {
     }
 }
 
+/* V3-SPEC's notice order, written out (not the enum's order): update,
+ * proxy repair, rival tool, first run, "updated", payment off */
+static const int NOTICE_ORDER[UH_N_COUNT] = { UH_N_UPD, UH_N_PROXY, UH_N_RIVAL, UH_N_FIRSTRUN, UH_N_UPDATED,
+                                              UH_N_PAYOFF };
+
+static int notice_rank(int id) {
+    for (int i = 0; i < UH_N_COUNT; i++)
+        if (NOTICE_ORDER[i] == id) return i;
+    return -1;
+}
+
 static void test_priority(void) {
     static const int upd[] = { UH_UPD_OFFER, UH_UPD_BUSY, UH_UPD_CHECKING, UH_UPD_FAILED, UH_UPD_STAGED };
+    for (int i = 0; i < UH_N_COUNT; i++) CHECK(notice_rank(i) >= 0, "notice %d has a place in the order", i);
     for (int a = 0; a < UH_N_COUNT; a++)
         for (int b = 0; b < UH_N_COUNT; b++) {
             uh_in_t in;
@@ -429,8 +441,11 @@ static void test_priority(void) {
             set_notice(&in, b);
             uh_map(&in, &o);
             CHECK(o.nnotice == 2, "pair %d/%d: %d notices", a, b, o.nnotice);
-            CHECK(o.notice[0].id == (a < b ? a : b) && o.notice[1].id == (a < b ? b : a),
-                  "pair %d/%d: home shows %d", a, b, o.notice[0].id);
+            {
+                int first = notice_rank(a) < notice_rank(b) ? a : b, second = first == a ? b : a;
+                CHECK(o.notice[0].id == first && o.notice[1].id == second, "pair %d/%d: home shows %d", a, b,
+                      o.notice[0].id);
+            }
             CHECK_W(o.more, L"1 bildirim daha ›", "pair link");
         }
     for (int b = 0; b < UH_N_COUNT; b++) {   /* payment-off is never the one shown next to another */
@@ -453,7 +468,8 @@ static void test_priority(void) {
         in.upd_why = L"v3.0.1 kurulamadı";
         uh_map(&in, &o);
         CHECK(o.nnotice == UH_N_COUNT && o.notice[0].id == UH_N_UPD, "update step %d first", upd[u]);
-        for (int i = 0; i < o.nnotice; i++) CHECK(o.notice[i].id == i, "all six: place %d holds %d", i, o.notice[i].id);
+        for (int i = 0; i < o.nnotice; i++)
+            CHECK(o.notice[i].id == NOTICE_ORDER[i], "all six: place %d holds %d", i, o.notice[i].id);
         CHECK_W(o.more, L"5 bildirim daha ›", "all six link");
         if (upd[u] == UH_UPD_FAILED) CHECK_W(o.notice[0].text, L"v3.0.1 kurulamadı", "rolled back text");
     }
@@ -523,6 +539,22 @@ static void test_limits(void) {
             CHECK(!banned(o.notice[i].text), "banned word in a notice: %s", esc(o.notice[i].text));
         }
         CHECK(wl(o.more) <= 24, "link over 24");
+    }
+    {   /* update.c ui_blocked's two lines with the longest tag (V3-SPEC 10) */
+        static const wchar_t *const why[] = { L"v12.10.11 kurulamadı", L"v12.10.11 dosyası eksik" };
+        for (int i = 0; i < 2; i++) {
+            uh_in_t in;
+            uh_out_t o;
+            base(&in, UH_ST_ACTIVE);
+            in.upd = UH_UPD_FAILED;
+            in.upd_tag = L"v12.10.11";
+            in.upd_why = why[i];
+            uh_map(&in, &o);
+            CHECK(o.nnotice >= 1 && o.notice[0].id == UH_N_UPD, "update failure shown");
+            CHECK_W(o.notice[0].text, why[i], "update failure text");
+            CHECK(wl(o.notice[0].text) <= 34 && !banned(o.notice[0].text), "update failure line: %s",
+                  esc(o.notice[0].text));
+        }
     }
 }
 
@@ -729,6 +761,34 @@ static void test_fit(void) {
     CHECK(uh_fit_words(L"aaa bbb ccc ddd", 100 * 7, m_fixed, &w7, 2, out, 9) == 1, "small buffer");
     CHECK_W(out, L"aaa bbb\x2026", "small buffer: whole words");
     CHECK(uh_fit_words(NULL, 100, m_fixed, &w7, 2, out, 200) == 0 && out[0] == 0, "NULL");
+    /* tiny buffers: nothing is written past out[n - 1] (sentinels) */
+    {
+        wchar_t tiny[4];
+        for (int n = 0; n <= 2; n++) {
+            const wchar_t *texts[] = { L"aaa bbb ccc", L"bircokuzunkelime", L"a" };
+            for (int k = 0; k < 3; k++) {
+                int r;
+                tiny[0] = tiny[1] = tiny[2] = tiny[3] = L'#';
+                r = uh_fit_words(texts[k], 100 * 7, m_fixed, &w7, 2, tiny, n);
+                CHECK(tiny[n] == L'#' && tiny[3] == L'#', "n=%d text %d: nothing past the buffer", n, k);
+                if (n == 0) CHECK(r == 0 && tiny[0] == L'#', "n=0 text %d: untouched", k);
+                if (n >= 1) {
+                    int z = 0;
+                    for (int i = 0; i < n; i++) if (!tiny[i]) z = 1;
+                    CHECK(z, "n=%d text %d: terminated inside the buffer", n, k);
+                }
+            }
+        }
+        tiny[0] = tiny[1] = tiny[2] = tiny[3] = L'#';
+        CHECK(uh_fit_words(L"aaa bbb", 100 * 7, m_fixed, &w7, 2, tiny, 1) == 1 && tiny[0] == 0 && tiny[1] == L'#',
+              "n=1: empty, out[1] untouched");
+        tiny[0] = tiny[1] = tiny[2] = tiny[3] = L'#';
+        CHECK(uh_fit_words(L"aaa bbb", 100 * 7, m_fixed, &w7, 2, tiny, 2) == 1 && tiny[0] == 0x2026 &&
+              tiny[1] == 0 && tiny[2] == L'#', "n=2: the ellipsis alone");
+        tiny[0] = tiny[1] = tiny[2] = tiny[3] = L'#';
+        CHECK(uh_fit_words(L"a", 100 * 7, m_fixed, &w7, 2, tiny, 2) == 0 && tiny[0] == L'a' && tiny[1] == 0,
+              "n=2: one character fits");
+    }
 }
 
 int main(void) {
