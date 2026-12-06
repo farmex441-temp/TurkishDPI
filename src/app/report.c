@@ -52,7 +52,7 @@ static long clampl(long v, long lo, long hi) {
     return v < lo ? lo : v > hi ? hi : v;
 }
 
-static const char *yn(long v) { return v ? "evet" : "hayir"; }
+static const char *yes_no(long v) { return v ? "evet" : "hayir"; }
 
 /* REPORT_TRI_*: 0 unknown, 1 no, 2 yes */
 static const char *tri(long v) { return v >= 0 && v <= 2 ? T_TRI[v] : "?"; }
@@ -224,7 +224,7 @@ static void build_body(sb_t *b, const report_in_t *in) {
     sb_num(b, clampl(in->win_build, 0, 99999));
     sb_put(b, "\r\n");
     /* report.h: elevated as the shell user itself (not over-the-shoulder) */
-    line(b, "oturum kullanıcısıyla aynı hesap", yn(in->elevated));
+    line(b, "oturum kullanıcısıyla aynı hesap", yes_no(in->elevated));
 
     heading(b, "Durum");
     line(b, "durum", pick(T_STATE, NELEM(T_STATE), in->state));
@@ -233,7 +233,7 @@ static void build_body(sb_t *b, const report_in_t *in) {
     else sb_put(b, "?");
     sb_put(b, "\r\n");
     line(b, "mod", pick(T_MODE, NELEM(T_MODE), in->mode));
-    line(b, "duraklatıldı", yn(in->paused));
+    line(b, "duraklatıldı", yes_no(in->paused));
     line(b, "motor çalışıyor", tri(in->engine_running));
     line(b, "filtre açıldı", tri(in->filter_open));
     line(b, "son tarama", age_bucket(in->age_last_scan_s));
@@ -249,12 +249,12 @@ static void build_body(sb_t *b, const report_in_t *in) {
     sb_put(b, "\r\n");
     line(b, "giriş sayfası denetimi", pick(T_CAPTIVE, NELEM(T_CAPTIVE), in->captive));
     line(b, "saat denetimi", pick(T_CLOCK, NELEM(T_CLOCK), in->clock));
-    line(b, "proxy otomatik algılama", yn(in->proxy_autodetect));
-    line(b, "proxy betik adresi (pac)", yn(in->proxy_pac));
-    line(b, "proxy elle ayarlı", yn(in->proxy_manual));
-    line(b, "proxy bu bilgisayarda", yn(in->proxy_local));
-    line(b, "proxy çözümlenemedi", yn(in->proxy_unknown));
-    line(b, "ağ trafik taşıyor", yn(in->net_up));
+    line(b, "proxy otomatik algılama", yes_no(in->proxy_autodetect));
+    line(b, "proxy betik adresi (pac)", yes_no(in->proxy_pac));
+    line(b, "proxy elle ayarlı", yes_no(in->proxy_manual));
+    line(b, "proxy bu bilgisayarda", yes_no(in->proxy_local));
+    line(b, "proxy çözümlenemedi", yes_no(in->proxy_unknown));
+    line(b, "ağ trafik taşıyor", yes_no(in->net_up));
     line(b, "ağ tanı denemesi (aynı sonuç)", few_bucket(in->netkind_runs));
     line(b, "IPv6 bağlantısı", tri(in->ipv6));
     line(b, "bozuk proxy onarıldı", tri(in->proxy_repaired));
@@ -283,7 +283,7 @@ static void build_body(sb_t *b, const report_in_t *in) {
         sb_put(b, " root=");
         sb_put(b, pick(T_ROOT, NELEM(T_ROOT), s->root));
         sb_put(b, " dns=");
-        sb_put(b, yn(s->dns_poison));
+        sb_put(b, yes_no(s->dns_poison));
         sb_put(b, " grup=");
         if (s->issuer_group == 0) sb_put(b, "-");
         else if (s->issuer_group > 0 && s->issuer_group <= REPORT_MAX_CTL) sb_num(b, s->issuer_group);
@@ -298,7 +298,7 @@ static void build_body(sb_t *b, const report_in_t *in) {
     }
 
     heading(b, "DNS");
-    line(b, "hibrit DNS", yn(in->dns_hybrid));
+    line(b, "hibrit DNS", yes_no(in->dns_hybrid));
     sb_put(b, "temiz çözücü: ");
     if (in->dns_resolver == 0) sb_put(b, "yok");
     else if (in->dns_resolver >= 1 && in->dns_resolver <= DNS_SERVER_COUNT) sb_num(b, in->dns_resolver - 1);
@@ -314,7 +314,7 @@ static void build_body(sb_t *b, const report_in_t *in) {
              in->active_method <= LEARN_MAX_PRESETS) sb_num(b, in->active_method - 1);
     else sb_put(b, "?");
     sb_put(b, "\r\n");
-    line(b, "hızlı başlangıç", yn(in->fast_start));
+    line(b, "hızlı başlangıç", yes_no(in->fast_start));
     n = (int)clampl(in->nmethods, 0, REPORT_MAX_METHODS);
     for (i = 0; i < n; i++) {
         const report_method_t *m = &in->method[i];
@@ -375,14 +375,14 @@ static void build_body(sb_t *b, const report_in_t *in) {
     }
     sb_put(b, "\r\n");
     line(b, "engelleyici uzaklığı", hops_bucket(in->reset_hops));
-    line(b, "sunucu biliniyor", yn(in->server_known));
+    line(b, "sunucu biliniyor", yes_no(in->server_known));
     line(b, "gecikme (motorlu)", speed_bucket(in->lat_with_ms));
     line(b, "gecikme (motorsuz)", speed_bucket(in->lat_without_ms));
 
     heading(b, "Ayarlar");
-    line(b, "ödeme koruması", yn(in->payment_protection));
-    line(b, "Windows ile başlat", yn(in->autostart));
-    line(b, "otomatik güncelleme", yn(in->auto_update));
+    line(b, "ödeme koruması", yes_no(in->payment_protection));
+    line(b, "Windows ile başlat", yes_no(in->autostart));
+    line(b, "otomatik güncelleme", yes_no(in->auto_update));
     line(b, "izleme aralığı (dk)", in->watchdog_min <= 0 ? "bilinmiyor"
                                    : watch_bucket(clampl(in->watchdog_min, 1, 240)));
 }
