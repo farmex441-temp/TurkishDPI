@@ -15,7 +15,7 @@ enum { H_NONE, H_ACTIVE, H_PARTIAL, H_SCAN, H_WAIT, H_WAIT_LONG, H_FIRSTRUN, H_S
        H_CAPTIVE, H_CLOCK, H_MANAGED, H_DRIVER, H_AV, H_ENGINE, H_NOMETHOD, H_CONFLICT };
 enum { S_NONE, S_ACTIVE, S_ACTIVE_LEARNED, S_ACTIVE_NEW, S_PARTIAL, S_SCAN, S_WAIT, S_WAIT_LONG, S_FIRSTRUN,
        S_STANDBY, S_PAUSED, S_OFFLINE, S_CAPTIVE, S_CLOCK, S_MANAGED, S_DRIVER, S_AV, S_ENGINE, S_NOMETHOD,
-       S_CONFLICT, S_DETAIL };
+       S_CONFLICT, S_DETAIL, S_PAUSED_TIMED };
 
 /* ---------- bounded wide string building (no C library printf) ---------- */
 typedef struct { wchar_t *b; int n, len; } sb_t;
@@ -70,6 +70,10 @@ void uh_middle_ellipsis(const wchar_t *in, int max, wchar_t *out, int n) {
     }
     head = max / 2;             /* max - 1 characters kept, the head gets the odd one */
     tail = max - 1 - head;
+    /* never half of a surrogate pair: the head ends before a high surrogate
+     * whose low half would be cut off, the tail starts after a lone low one */
+    if (head > 0 && in[head - 1] >= 0xD800 && in[head - 1] <= 0xDBFF) head--;
+    if (tail > 0 && in[len - tail] >= 0xDC00 && in[len - tail] <= 0xDFFF) tail--;
     for (int i = 0; i < head && k < n - 1; i++) out[k++] = in[i];
     if (k < n - 1) out[k++] = L'\x2026';
     for (int i = len - tail; i < len && k < n - 1; i++) out[k++] = in[i];
@@ -78,8 +82,18 @@ void uh_middle_ellipsis(const wchar_t *in, int max, wchar_t *out, int n) {
 
 /* {ağ}: at most 24 characters (middle ellipsis) */
 #define UH_NET_MAX 24
-/* {ad}: longer than this, the stop button says "Diğer programı durdur" */
-#define UH_NAME_MAX 9
+
+int uh_driver_row(long err) {
+    switch (err) {
+    case 0:    return UH_DRV_NONE;
+    case 2: case 126: case 193: case 1006:
+        return UH_DRV_DOWNLOAD;      /* a file missing, the wrong architecture, not the pinned files */
+    case 1275: case 1920:
+        return UH_DRV_AV;            /* blocked by a security program / the files locked or quarantined */
+    default:
+        return UH_DRV_TEXT;          /* 5, 577, 654, 1753, 50, unknown: a download would not help */
+    }
+}
 
 static void set_act(uh_out_t *o, int a, int kind, const wchar_t *label) {
     sb_t s;
@@ -97,25 +111,25 @@ static const wchar_t *const T_RESUME = L"Devam et";
 
 /* the error rows (state UH_ST_ERROR) */
 static void map_error(const uh_in_t *in, uh_out_t *o, sb_t *sub) {
+    int drv = uh_driver_row(in->driver_err);
     o->glyph = UH_GL_ERROR;
     o->tone = UH_TONE_ERROR;
     o->footer = UH_FOOT_NONE;
-    if (in->driver_err == 1275 || in->driver_err == 1920) {
-        /* blocked by a security program / the driver file locked or quarantined */
+    if (drv == UH_DRV_AV) {
         o->head = L"Antivirüs engelledi";
         o->head_id = H_AV;
         o->sub_id = S_AV;
         sb_add(sub, L"Antivirüs programı TurkishDPI'ın sürücüsünü durdurdu.");
         set_act(o, UH_A_AV_HELP, UH_BTN_PRIMARY, L"Nasıl izin verilir?");
-    } else if (in->driver_err == 654 || in->driver_err == 50) {
-        /* another WinDivert driver loaded (restart Windows) / ARM64: a new
-         * download does not help, so the spec's sentence would be wrong here:
-         * the controller's own explanation, no button (not in the spec) */
+    } else if (drv == UH_DRV_TEXT) {
+        /* no rights, signature, another WinDivert loaded, BFE off, ARM64,
+         * unknown: a new download does not help, so the spec's sentence
+         * would be wrong - the controller's own text for that code, no button */
         o->head = L"Sürücü yüklenemedi";
         o->head_id = H_DRIVER;
         o->sub_id = S_DETAIL;
         sb_add(sub, has(in->detail) ? in->detail : L"TurkishDPI'ın ağ sürücüsü başlatılamadı.");
-    } else if (in->driver_err != 0) {
+    } else if (drv == UH_DRV_DOWNLOAD) {
         o->head = L"Sürücü yüklenemedi";
         o->head_id = H_DRIVER;
         o->sub_id = S_DRIVER;
@@ -147,7 +161,8 @@ static void map_error(const uh_in_t *in, uh_out_t *o, sb_t *sub) {
         o->sub_id = S_ENGINE;
         sb_add(sub, L"Koruma beklenmedik biçimde kapandı.");
         set_act(o, UH_A_RETRY, UH_BTN_PRIMARY, T_RETRY);
-        o->footer = UH_FOOT_PAUSE;   /* a retry is pending: there is something to pause */
+        /* the pause toggle only while a retry is scheduled (V3-SPEC 2.2) */
+        o->footer = in->retry_due ? UH_FOOT_PAUSE : UH_FOOT_NONE;
     }
 }
 
@@ -180,22 +195,9 @@ static void add_notice(uh_out_t *o, int id, int tone, int action, int closable, 
     n->action_label = label ? label : L"";
 }
 
-/* every notice in order: errors, then warnings, then information (V3-SPEC
- * 2.2: "error > warn (payment-off) > info (first-run question, updated)");
- * the 2.x notices (proxy, rival tool, update) keep their place in it */
+/* every notice, in the order home picks them (uihome.h UH_N_*): the update
+ * first, then the proxy, the rival tool, the one-time ones, payment-off last */
 static void map_notices(const uh_in_t *in, uh_out_t *o) {
-    if (in->payment_off)
-        add_notice(o, UH_N_PAYOFF, UH_NT_WARN, UH_NA_PAYMENT, 0, L"Banka siteleri korunmuyor.", NULL, NULL, L"Aç");
-    if (in->proxy_broken) {
-        /* not in the spec: the 2.x proxy notice; never repaired on a managed network */
-        if (in->state == UH_ST_MANAGED)
-            add_notice(o, UH_N_PROXY, UH_NT_WARN, UH_NA_NONE, 0, L"Bu ağda proxy ayarına dokunulmuyor.", NULL, NULL,
-                       NULL);
-        else
-            add_notice(o, UH_N_PROXY, UH_NT_WARN, UH_NA_PROXY, 0, L"Proxy ayarı bozuk.", NULL, NULL, L"Onar");
-    }
-    if (has(in->rival))   /* not in the spec: the 2.x rival-tool notice */
-        add_notice(o, UH_N_RIVAL, UH_NT_WARN, UH_NA_NONE, 0, in->rival, L" çalışıyor; birini kapatın.", NULL, NULL);
     switch (in->upd) {   /* not in the spec: the 2.x update notice */
     case UH_UPD_FAILED:
         add_notice(o, UH_N_UPD, UH_NT_WARN, UH_NA_UPD_RETRY, 0, has(in->upd_why) ? in->upd_why
@@ -218,10 +220,22 @@ static void map_notices(const uh_in_t *in, uh_out_t *o) {
     default:
         break;
     }
+    if (in->proxy_broken) {
+        /* not in the spec: the 2.x proxy notice; never repaired on a managed network */
+        if (in->state == UH_ST_MANAGED)
+            add_notice(o, UH_N_PROXY, UH_NT_WARN, UH_NA_NONE, 0, L"Bu ağda proxy ayarına dokunulmuyor.", NULL, NULL,
+                       NULL);
+        else
+            add_notice(o, UH_N_PROXY, UH_NT_WARN, UH_NA_PROXY, 0, L"Proxy ayarı bozuk.", NULL, NULL, L"Onar");
+    }
+    if (has(in->rival))   /* not in the spec: the 2.x rival-tool notice */
+        add_notice(o, UH_N_RIVAL, UH_NT_WARN, UH_NA_NONE, 0, in->rival, L" çalışıyor; birini kapatın.", NULL, NULL);
     if (in->firstrun_offer)
         add_notice(o, UH_N_FIRSTRUN, UH_NT_INFO, UH_NA_AUTOSTART, 1, L"Windows ile başlasın mı?", NULL, NULL, L"Evet");
     if (has(in->updated_ver))
         add_notice(o, UH_N_UPDATED, UH_NT_INFO, UH_NA_NONE, 1, L"Sürüm ", in->updated_ver, L" yüklendi", NULL);
+    if (in->payment_off)
+        add_notice(o, UH_N_PAYOFF, UH_NT_WARN, UH_NA_PAYMENT, 0, L"Banka siteleri korunmuyor.", NULL, NULL, L"Aç");
     if (o->nnotice > 1) {
         sb_t s;
         sb_init(&s, o->more, 48);
@@ -245,10 +259,10 @@ void uh_map(const uh_in_t *in, uh_out_t *o) {
         o->tone = UH_TONE_OK;
         o->head = L"Koruma açık";
         o->head_id = H_ACTIVE;
-        if (in->why == UH_WHY_NEWMETHOD) {
+        if (in->new_method) {
             o->sub_id = S_ACTIVE_NEW;
             sb_add(&sub, L"Sağlayıcı engelleme yöntemini değiştirdi; yeni yöntem bulundu.");
-        } else if (in->why == UH_WHY_LEARNED) {
+        } else if (in->learned_net) {
             o->sub_id = S_ACTIVE_LEARNED;
             sb_add(&sub, L"Bu ağ için öğrenilen yöntem kullanıldı.");
         } else {
@@ -270,42 +284,33 @@ void uh_map(const uh_in_t *in, uh_out_t *o) {
     case UH_ST_SCANNING:
     case UH_ST_STARTING:
         if (in->state == UH_ST_STARTING && in->conflict) {
-            /* waits for the user: no spinner (V3-SPEC 2.2 rules) */
-            int named = has(in->conflict_name);
+            /* waits for the user: no spinner (V3-SPEC 2.2 rules). The question
+             * stays the controller's message box (decision 16.19): one button
+             * brings it to the front, shown only while the box is open */
             o->glyph = UH_GL_QUESTION;
             o->tone = UH_TONE_WARN;
             o->head = L"Çakışan program var";
             o->head_id = H_CONFLICT;
             o->sub_id = S_CONFLICT;
-            if (named) {
+            if (has(in->conflict_name)) {
                 sb_add(&sub, in->conflict_name);
                 sb_add(&sub, L" de aynı işi yapıyor; ikisi birlikte çalışamaz.");
             } else {
                 /* the controller does not name the program (not in the spec) */
                 sb_add(&sub, L"Başka bir program da aynı işi yapıyor; ikisi birlikte çalışamaz.");
             }
-            if (named && wlen(in->conflict_name) <= UH_NAME_MAX) {
-                wchar_t b[48];
-                sb_t s;
-                sb_init(&s, b, 48);
-                sb_add(&s, in->conflict_name);
-                sb_add(&s, L" programını durdur");
-                set_act(o, UH_A_CONFLICT, UH_BTN_PRIMARY, b);
-            } else {
-                set_act(o, UH_A_CONFLICT, UH_BTN_PRIMARY, L"Diğer programı durdur");
-            }
-            set_act(o, UH_A_EXIT, UH_BTN_SECONDARY, L"Çıkış");
+            if (in->conflict_box) set_act(o, UH_A_CONFLICT, UH_BTN_SECONDARY, L"Soruyu göster");
             o->footer = UH_FOOT_NONE;
             break;
         }
         o->tone = UH_TONE_BUSY;
-        if (in->state == UH_ST_SCANNING && in->learned == 0) {
-            o->glyph = in->scan_total > 0 && in->scan_pos > 0 ? UH_GL_BUSY : UH_GL_BUSY_IND;
+        if (in->state == UH_ST_SCANNING && in->first_run) {
+            o->glyph = in->phase == UH_PH_SCAN && in->scan_total > 0 && in->scan_pos > 0 ? UH_GL_BUSY : UH_GL_BUSY_IND;
             o->head = L"İlk kurulum";
             o->head_id = H_FIRSTRUN;
             o->sub_id = S_FIRSTRUN;
             sb_add(&sub, L"Bu ağ için en iyi yöntem aranıyor. Bir dakika sürebilir.");
-        } else if (in->state == UH_ST_SCANNING && in->scan_total > 0 && in->scan_pos > 0) {
+        } else if (in->state == UH_ST_SCANNING && in->phase == UH_PH_SCAN && in->scan_total > 0 && in->scan_pos > 0) {
             int pos = in->scan_pos > in->scan_total ? in->scan_total : in->scan_pos;
             o->glyph = UH_GL_BUSY;
             o->head = L"Yöntem aranıyor";
@@ -356,8 +361,15 @@ void uh_map(const uh_in_t *in, uh_out_t *o) {
         o->tone = UH_TONE_IDLE;
         o->head = L"Duraklatıldı";
         o->head_id = H_PAUSED;
-        o->sub_id = S_PAUSED;
-        sb_add(&sub, L"Engelli siteler şu an açılmıyor.");
+        if (has(in->pause_at)) {   /* a timed pause (decision 16.4) */
+            o->sub_id = S_PAUSED_TIMED;
+            sb_add(&sub, L"Saat ");
+            sb_add(&sub, in->pause_at);
+            sb_add(&sub, L" olunca kendiliğinden devam eder.");
+        } else {
+            o->sub_id = S_PAUSED;
+            sb_add(&sub, L"Engelli siteler şu an açılmıyor.");
+        }
         set_act(o, UH_A_RESUME, UH_BTN_PRIMARY, T_RESUME);
         o->footer = UH_FOOT_RESUME;
         break;
@@ -478,4 +490,46 @@ int uh_wrap(const wchar_t *s, int maxw, uh_measure_fn m, void *ctx, int *brk, in
         brk[0] = sp[bk];
         return 2;
     }
+}
+
+/* every line of s, as uh_wrap breaks it, fits maxw */
+static int wrap_fits(const wchar_t *s, int maxw, uh_measure_fn m, void *ctx, int maxbrk) {
+    int brk[2], lines, start = 0, len = wlen(s);
+    if (maxbrk > 2) maxbrk = 2;
+    lines = uh_wrap(s, maxw, m, ctx, brk, maxbrk);
+    for (int i = 0; i < lines; i++) {
+        int end = i < lines - 1 ? brk[i] : len;
+        if (seg_w(s, start, end, m, ctx) > maxw) return 0;
+        start = end + 1;
+    }
+    return 1;
+}
+
+int uh_fit_words(const wchar_t *s, int maxw, uh_measure_fn m, void *ctx, int maxbrk, wchar_t *out, int n) {
+    int len = wlen(s);
+    sb_t b;
+    if (n <= 0) return 0;
+    sb_init(&b, out, n);
+    if (!s) return 0;
+    sb_add(&b, s);
+    if (b.len == len && wrap_fits(out, maxw, m, ctx, maxbrk)) return 0;
+    /* the longest prefix that ends before a space, plus "…", that fits */
+    for (int i = len - 1; i > 0; i--) {
+        int e = i;
+        if (s[i] != L' ') continue;
+        while (e > 0 && (s[e - 1] == L' ' || s[e - 1] == L',' || s[e - 1] == L';' || s[e - 1] == L':')) e--;
+        if (e <= 0 || e + 2 > n) continue;
+        memcpy(out, s, (size_t)e * sizeof(wchar_t));
+        out[e] = L'\x2026';
+        out[e + 1] = 0;
+        if (wrap_fits(out, maxw, m, ctx, maxbrk)) return 1;
+    }
+    {   /* not even the first word fits: the first word with "…" (it overflows) */
+        int e = 0;
+        while (e < len && s[e] != L' ' && e + 2 < n) e++;
+        memcpy(out, s, (size_t)e * sizeof(wchar_t));
+        out[e] = L'\x2026';
+        out[e + 1] = 0;
+    }
+    return 1;
 }

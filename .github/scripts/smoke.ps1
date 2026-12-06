@@ -159,6 +159,9 @@ foreach ($w in 'x64', 'x86') {
     foreach ($s in $scenarios) { $jobs.Add([pscustomobject]@{ Scenario = $s; Page = 'home'; Report = $false }) }
     $jobs.Add([pscustomobject]@{ Scenario = 'active'; Page = 'status'; Report = $false })            # 2.x name of home
     $jobs.Add([pscustomobject]@{ Scenario = 'active'; Page = 'details'; Report = $false })
+    $jobs.Add([pscustomobject]@{ Scenario = 'notices-several'; Page = 'details'; Report = $false }) # the notice list
+    $jobs.Add([pscustomobject]@{ Scenario = 'notices-all'; Page = 'details'; Report = $false })     # six rows, sites cut
+    $jobs.Add([pscustomobject]@{ Scenario = 'notices-several'; Page = 'settings'; Report = $false })
     $jobs.Add([pscustomobject]@{ Scenario = 'active'; Page = 'site'; Report = $false })
     $jobs.Add([pscustomobject]@{ Scenario = 'active-long'; Page = 'site'; Report = $false })       # a long result
     $jobs.Add([pscustomobject]@{ Scenario = 'active'; Page = 'settings'; Report = $false })

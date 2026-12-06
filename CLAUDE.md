@@ -53,7 +53,17 @@ added the scenarios `active-new-method`, `active-learned`, `starting`,
 `conflict-named` (+ the spec's names `clock-wrong`, `managed-network`,
 `error-antivirus`, `error-no-method` as aliases), `--sim-keys` keys `BACK`
 (Alt+Left), `CTRLK`, `CTRLCOMMA`, `F5`, `P0`-`P3`, and `--sim-motion` lines for
-every home transition and the page crossfade; more
+every home transition and the page crossfade; its review round 1 added
+`restarting` and `site-search` (busy phases with a stale 3 / 10 that must not
+show), `first-run-later` (the latch after the first recorded trial),
+`first-run-offered`, `paused-1h` (a timed pause ending 14:30 local),
+`error-engine-loop`, `error-retrying`, `error-driver-<code>` (any code, the
+controller's own `windivert_error_text`), `notices-all` (six notices),
+`conflict-nobox` (the question box is gone: no button), and `--sim-motion`
+lines 19b/19c (note hold while hidden / minimised) and 22b/22c (a size or scale
+change ends the crossfade); the preview scenarios set the controller's codes
+(`phase`, `first_run`, `new_method`, `why`, ...), not texts the window would
+parse; more
 developer options - `--workarea`, `--hc`, `--churn`, `--pv-*`, `--sim-*` -
 are documented above the preview code in ui.c; they open windows, so do not run
 them while the owner is using the machine).
@@ -195,7 +205,12 @@ src/app/            the app (controller, UI, probes, learning)
                     (app bar with back; Esc / Alt+Left back, Ctrl+K, Ctrl+,,
                     F5; focus returns to the opener; 200 ms crossfade of the
                     two page pictures in an overlay child, own DIB blend);
-                    Ayrıntılar / Ayarlar keep their 2.x content; the live
+                    Ayrıntılar / Ayarlar keep their 2.x content (Ayrıntılar
+                    adds every current notice as a row at its top - text,
+                    own action `ID_DN_ACT0..5`, mirrors `A_DN0..5` - and the
+                    "Site kontrolü" ListRow `ID_SITE_ROW` at the bottom; the
+                    rows below the notices move down, the test-site list
+                    ends with "… ve k site daha"); the live
                     layer (glyph, texts, notice, outside focus rings) is drawn
                     over the cached static layer on every paint; home's
                     animations (signature ring -> check, status, settle,
@@ -219,9 +234,13 @@ src/app/            the app (controller, UI, probes, learning)
                     tools/gen_ui_tokens.py (`--check` exits 1 when stale); never
                     edit by hand
   uihome.c/.h       pure: controller state -> home (glyph, tone, headline,
-                    sub-line, action slot, footer, notices by severity, "n
-                    bildirim daha"), V3-SPEC 2.2 one row per state; balanced
-                    line break (uh_wrap), middle ellipsis; unit tested
+                    sub-line, action slot, footer, notices in priority order
+                    - update, proxy, rival, first-run, updated, payment-off
+                    last - "n bildirim daha"), V3-SPEC 2.2 one row per state,
+                    driver-error row by code (`uh_driver_row`), from codes only
+                    (uh_in_t); balanced line break (uh_wrap), word-boundary
+                    "…" (uh_fit_words), surrogate-safe middle ellipsis; unit
+                    tested
   motion.c/.h       pure: easing (cubic bezier), motion_t progress/value,
                     colour lerp, spinner cycle and frame cap; unit tested
   sysdll.c/.h       winhttp.dll + iphlpapi.dll resolved at run time from
@@ -679,6 +698,35 @@ app.c: 1 = the user chose "Yine de çalıştır" on this network).
   `--tray` (not paused, as before). An automatic install still waits while a
   timed pause runs (`app_controller_idle`/`app_update_blocked`).
   `EV type=pause act=start|timeout`.
+- **Home codes** (3.0.0 U3b): the window decides from codes in `g_ui`, never
+  from `status` / `detail` / `reason` text (those stay for the log, the tray
+  and verbatim display). Appended to `ui_state_t`, set by the controller under
+  `g_lock`: `why` (why_t of the last `set_reason`; why_t moved to app.h),
+  `new_method` (announce: a rescan - `scan_begin` records the preset running
+  before it, `engine_alive() ? g_running_preset : -1`, and the network id -
+  ended on another preset on the same network; cleared by every other
+  decision, `set_state` to anything but active/partial, `partial_again_quietly`),
+  `phase` (`PH_CHECK/SCAN/RESTART/SITE/START` with `ST_SCANNING/ST_STARTING`,
+  else `PH_NONE`; given through `set_state_x(kind, phase, flags, status,
+  detail)`, plain `set_state` = `PH_CHECK` when busy; `scan_pos/scan_total`
+  are cleared unless busy in `PH_SCAN`), `no_method` (`SF_NO_METHOD`),
+  `conflict` + `conflict_name` (`SF_CONFLICT`; the name the open question asks
+  about, set around the `MessageBoxW` by `conflict_ask_begin/_end`),
+  `retry_due` (ST_ERROR without `SF_NO_RETRY`: 0 only for "Motor sürekli
+  kapanıyor" and "Başlatılamadı" after three refused announces - the pause
+  toggle is hidden then; note the watchdog still rescans in those states),
+  `first_run` (latched in `scan_walk` when the search begins with
+  `smart_learned_count() == 0`, kept until `set_state` leaves the scan),
+  `autostart_offered` (ini `AutostartOffered`, see below). The conflict box is
+  recorded by a thread-local `WH_CBT` hook (`HCBT_CREATEWND`, top-level
+  `#32770`) installed only while that `MessageBoxW` runs; `app_conflict_box()`
+  returns it (NULL when gone); the UI's "Soruyu göster" calls
+  `SetForegroundWindow` on it - never a window found by title. The first-run
+  offer ("Windows ile başlasın mı?") is made once per installation:
+  answered or closed -> `CMD_AUTOSTART_OFFERED` -> `config_autostart_offered`
+  writes `AutostartOffered=1`; an ini without the key counts as offered when it
+  has any `[net_*]` section (an existing installation), and `config_save`
+  writes the computed value the first time (SAVE_KEYS).
 - **Removing a user site** (3.0.0 work in progress, not wired to the UI yet;
   `post_site_remove(host)` -> `CMD_SITE_REMOVE`, `targets_remove` in config.c,
   rule `ctl_site_remove_kind`): only user sites (Sites= and the other names an

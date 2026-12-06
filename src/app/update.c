@@ -154,7 +154,7 @@ static int failed_strike(const wchar_t *tag, int outcome, int package) {
 
 /* The banner line for a blocked tag. */
 static void ui_blocked(const wchar_t *tag, int package) {
-    ui_failed(tag, package ? L"%ls kurulamadı (paket eksik)" : L"%ls açılmadı; eski sürüme dönüldü");
+    ui_failed(tag, package ? L"%ls kurulamadı (paket eksik)" : L"%ls açılmadı; eski sürüm kaldı");
 }
 
 /* ---------- the moment (update thread) ---------- */

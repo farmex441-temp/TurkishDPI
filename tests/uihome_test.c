@@ -40,7 +40,7 @@ static void base(uh_in_t *in, int state) {
     memset(in, 0, sizeof(*in));
     in->state = state;
     in->network = L"Ev Wi-Fi";
-    in->learned = 3;
+    in->retry_due = 1;
 }
 
 /* one row of the table */
@@ -69,11 +69,12 @@ static void test_rows(void) {
     base(&in, UH_ST_ACTIVE);
     row("active", &in, UH_GL_OK, UH_TONE_OK, L"Koruma açık", L"Ev Wi-Fi ağında engelli siteler açılıyor.", 1,
         UH_A_SITECHECK, UH_BTN_SECONDARY, L"Bir site açılmıyor mu?", UH_FOOT_PAUSE);
-    in.why = UH_WHY_NEWMETHOD;
+    in.new_method = 1;
     row("active-new-method", &in, UH_GL_OK, UH_TONE_OK, L"Koruma açık",
         L"Sağlayıcı engelleme yöntemini değiştirdi; yeni yöntem bulundu.", 1, UH_A_SITECHECK, UH_BTN_SECONDARY,
         L"Bir site açılmıyor mu?", UH_FOOT_PAUSE);
-    in.why = UH_WHY_LEARNED;
+    in.new_method = 0;
+    in.learned_net = 1;
     row("active learned", &in, UH_GL_OK, UH_TONE_OK, L"Koruma açık", L"Bu ağ için öğrenilen yöntem kullanıldı.", 1,
         UH_A_SITECHECK, UH_BTN_SECONDARY, L"Bir site açılmıyor mu?", UH_FOOT_PAUSE);
 
@@ -83,6 +84,7 @@ static void test_rows(void) {
         UH_FOOT_PAUSE);
 
     base(&in, UH_ST_SCANNING);
+    in.phase = UH_PH_SCAN;
     in.scan_pos = 3;
     in.scan_total = 10;
     row("scanning", &in, UH_GL_BUSY, UH_TONE_BUSY, L"Yöntem aranıyor",
@@ -93,6 +95,25 @@ static void test_rows(void) {
     uh_map(&in, &o);
     CHECK_W(o.sub, L"Ev Wi-Fi ağı için uygun yöntem deneniyor: 10 / 10.", "scanning past the end");
     CHECK(o.progress_num == 10, "scanning past the end: progress %d", o.progress_num);
+    /* "k / n" only during a trial: a step left over in another busy phase
+     * (a restart, a site search, a check after the scan) is never shown */
+    {
+        static const int ph[] = { UH_PH_NONE, UH_PH_CHECK, UH_PH_RESTART, UH_PH_SITE, UH_PH_START };
+        for (size_t i = 0; i < sizeof(ph) / sizeof(ph[0]); i++) {
+            in.phase = ph[i];
+            in.scan_pos = 3;
+            in.still_trying = 0;
+            row("busy phase with a stale step", &in, UH_GL_BUSY_IND, UH_TONE_BUSY, L"Bağlantı denetleniyor",
+                L"Birkaç saniye sürer.", 0, 0, 0, NULL, UH_FOOT_PAUSE);
+            in.still_trying = 1;   /* "Hâlâ deneniyor…" works in every non-trial phase */
+            row("busy phase, long wait", &in, UH_GL_BUSY_IND, UH_TONE_BUSY, L"Hâlâ deneniyor…",
+                L"Bu ağ yavaş yanıt veriyor; biraz daha sürebilir.", 0, 0, 0, NULL, UH_FOOT_PAUSE);
+        }
+        in.phase = UH_PH_SCAN;
+        in.still_trying = 1;   /* a real step wins over the long wait */
+        row("scanning while still trying", &in, UH_GL_BUSY, UH_TONE_BUSY, L"Yöntem aranıyor",
+            L"Ev Wi-Fi ağı için uygun yöntem deneniyor: 3 / 10.", 0, 0, 0, NULL, UH_FOOT_PAUSE);
+    }
 
     base(&in, UH_ST_SCANNING);
     row("scanning-indeterminate", &in, UH_GL_BUSY_IND, UH_TONE_BUSY, L"Bağlantı denetleniyor", L"Birkaç saniye sürer.",
@@ -105,15 +126,26 @@ static void test_rows(void) {
         L"Bu ağ yavaş yanıt veriyor; biraz daha sürebilir.", 0, 0, 0, NULL, UH_FOOT_PAUSE);
 
     base(&in, UH_ST_SCANNING);
-    in.learned = 0;
+    in.first_run = 1;
+    in.phase = UH_PH_SCAN;
     in.scan_pos = 2;
     in.scan_total = 10;
     row("first-run", &in, UH_GL_BUSY, UH_TONE_BUSY, L"İlk kurulum",
         L"Bu ağ için en iyi yöntem aranıyor. Bir dakika sürebilir.", 0, 0, 0, NULL, UH_FOOT_PAUSE);
     in.scan_pos = 0;
+    in.phase = UH_PH_CHECK;
     in.still_trying = 1;   /* the first run's own sentence stays */
     row("first-run, no step yet", &in, UH_GL_BUSY_IND, UH_TONE_BUSY, L"İlk kurulum",
         L"Bu ağ için en iyi yöntem aranıyor. Bir dakika sürebilir.", 0, 0, 0, NULL, UH_FOOT_PAUSE);
+    /* the latch alone decides (g_ui.first_run): nothing about learned counts */
+    in.first_run = 0;
+    in.still_trying = 0;
+    row("not a first run", &in, UH_GL_BUSY_IND, UH_TONE_BUSY, L"Bağlantı denetleniyor", L"Birkaç saniye sürer.",
+        0, 0, 0, NULL, UH_FOOT_PAUSE);
+    in.state = UH_ST_STARTING;   /* a start is never the first run's search */
+    in.first_run = 1;
+    row("starting with the latch", &in, UH_GL_BUSY_IND, UH_TONE_BUSY, L"Bağlantı denetleniyor",
+        L"Birkaç saniye sürer.", 0, 0, 0, NULL, UH_FOOT_PAUSE);
 
     base(&in, UH_ST_ACTIVE);
     in.firstrun_offer = 1;
@@ -133,6 +165,16 @@ static void test_rows(void) {
     base(&in, UH_ST_PAUSED);
     row("paused", &in, UH_GL_PAUSED, UH_TONE_IDLE, L"Duraklatıldı", L"Engelli siteler şu an açılmıyor.", 1,
         UH_A_RESUME, UH_BTN_PRIMARY, L"Devam et", UH_FOOT_RESUME);
+    in.pause_at = L"14:30";
+    row("paused-1h", &in, UH_GL_PAUSED, UH_TONE_IDLE, L"Duraklatıldı",
+        L"Saat 14:30 olunca kendiliğinden devam eder.", 1, UH_A_RESUME, UH_BTN_PRIMARY, L"Devam et", UH_FOOT_RESUME);
+    uh_map(&in, &o);
+    {
+        uh_out_t o2;
+        in.pause_at = L"";   /* untimed again: another sub-line (a text swap) */
+        uh_map(&in, &o2);
+        CHECK(o.sub_id != o2.sub_id && o.head_id == o2.head_id, "paused-1h: own sub-line id");
+    }
 
     base(&in, UH_ST_OFFLINE);
     row("offline", &in, UH_GL_OFFLINE, UH_TONE_IDLE, L"İnternet yok",
@@ -172,10 +214,49 @@ static void test_rows(void) {
     row("error-driver 654 (no row: the controller's text, no button)", &in, UH_GL_ERROR, UH_TONE_ERROR,
         L"Sürücü yüklenemedi", L"Başka bir WinDivert sürücüsü yüklü. Windows'u yeniden başlatın.", 0, 0, 0, NULL,
         UH_FOOT_NONE);
+    {   /* every code class (decision 16.21) */
+        static const long dl[] = { 2, 126, 193, 1006 }, av[] = { 1275, 1920 };
+        static const long tx[] = { 5, 577, 654, 1753, 50, 87, 31, 1058, 123456 };
+        char nm[64];
+        for (size_t i = 0; i < sizeof(dl) / sizeof(dl[0]); i++) {
+            in.driver_err = dl[i];
+            snprintf(nm, sizeof(nm), "driver %ld: download row", dl[i]);
+            CHECK(uh_driver_row(dl[i]) == UH_DRV_DOWNLOAD, "%s: class", nm);
+            row(nm, &in, UH_GL_ERROR, UH_TONE_ERROR, L"Sürücü yüklenemedi",
+                L"TurkishDPI'ın ağ sürücüsü eksik ya da bozuk. Programı yeniden indirmek sorunu çözer.", 1,
+                UH_A_DRIVER_HELP, UH_BTN_PRIMARY, L"Nasıl düzeltilir?", UH_FOOT_NONE);
+        }
+        for (size_t i = 0; i < sizeof(av) / sizeof(av[0]); i++) {
+            in.driver_err = av[i];
+            snprintf(nm, sizeof(nm), "driver %ld: antivirus row", av[i]);
+            CHECK(uh_driver_row(av[i]) == UH_DRV_AV, "%s: class", nm);
+            row(nm, &in, UH_GL_ERROR, UH_TONE_ERROR, L"Antivirüs engelledi",
+                L"Antivirüs programı TurkishDPI'ın sürücüsünü durdurdu.", 1, UH_A_AV_HELP, UH_BTN_PRIMARY,
+                L"Nasıl izin verilir?", UH_FOOT_NONE);
+        }
+        in.detail = L"Yönetici izni gerekiyor. Programı yönetici olarak çalıştırın. (hata 5)";
+        for (size_t i = 0; i < sizeof(tx) / sizeof(tx[0]); i++) {
+            in.driver_err = tx[i];
+            snprintf(nm, sizeof(nm), "driver %ld: the controller's text, no download offer", tx[i]);
+            CHECK(uh_driver_row(tx[i]) == UH_DRV_TEXT, "%s: class", nm);
+            row(nm, &in, UH_GL_ERROR, UH_TONE_ERROR, L"Sürücü yüklenemedi",
+                L"Yönetici izni gerekiyor. Programı yönetici olarak çalıştırın. (hata 5)", 0, 0, 0, NULL,
+                UH_FOOT_NONE);
+        }
+        CHECK(uh_driver_row(0) == UH_DRV_NONE, "no driver error");
+        in.detail = NULL;
+        in.driver_err = 577;
+        row("driver 577 without a text", &in, UH_GL_ERROR, UH_TONE_ERROR, L"Sürücü yüklenemedi",
+            L"TurkishDPI'ın ağ sürücüsü başlatılamadı.", 0, 0, 0, NULL, UH_FOOT_NONE);
+    }
 
     base(&in, UH_ST_ERROR);
     row("error-engine", &in, UH_GL_ERROR, UH_TONE_ERROR, L"Koruma durdu", L"Koruma beklenmedik biçimde kapandı.", 1,
         UH_A_RETRY, UH_BTN_PRIMARY, L"Yeniden dene", UH_FOOT_PAUSE);
+    in.retry_due = 0;   /* "Motor sürekli kapanıyor", "Başlatılamadı" after three refusals */
+    row("error-engine, nothing scheduled: no pause toggle", &in, UH_GL_ERROR, UH_TONE_ERROR, L"Koruma durdu",
+        L"Koruma beklenmedik biçimde kapandı.", 1, UH_A_RETRY, UH_BTN_PRIMARY, L"Yeniden dene", UH_FOOT_NONE);
+    in.retry_due = 1;
     in.app_err = 1;
     row("error-engine (start failed, retry helps)", &in, UH_GL_ERROR, UH_TONE_ERROR, L"Koruma durdu",
         L"Koruma beklenmedik biçimde kapandı.", 1, UH_A_RETRY, UH_BTN_PRIMARY, L"Yeniden dene", UH_FOOT_PAUSE);
@@ -193,23 +274,28 @@ static void test_rows(void) {
     base(&in, UH_ST_STARTING);
     in.conflict = 1;
     in.conflict_name = L"zapret";
+    in.conflict_box = 1;
     row("conflict", &in, UH_GL_QUESTION, UH_TONE_WARN, L"Çakışan program var",
-        L"zapret de aynı işi yapıyor; ikisi birlikte çalışamaz.", 2, UH_A_CONFLICT, UH_BTN_PRIMARY,
-        L"zapret programını durdur", UH_FOOT_NONE);
-    uh_map(&in, &o);
-    CHECK(o.act[1] == UH_A_EXIT && o.act_kind[1] == UH_BTN_SECONDARY, "conflict: second button");
-    CHECK_W(o.act_label[1], L"Çıkış", "conflict: exit");
-    in.conflict_name = L"WinDivertSvc";   /* 12 > 9 characters */
-    uh_map(&in, &o);
-    CHECK_W(o.act_label[0], L"Diğer programı durdur", "conflict, long name");
-    CHECK_W(o.sub, L"WinDivertSvc de aynı işi yapıyor; ikisi birlikte çalışamaz.", "conflict, long name sub");
-    in.conflict_name = L"123456789";      /* exactly 9 */
-    uh_map(&in, &o);
-    CHECK_W(o.act_label[0], L"123456789 programını durdur", "conflict, 9 characters");
+        L"zapret de aynı işi yapıyor; ikisi birlikte çalışamaz.", 1, UH_A_CONFLICT, UH_BTN_SECONDARY,
+        L"Soruyu göster", UH_FOOT_NONE);
+    in.conflict_name = L"WinDivertSvc";   /* a long name: the button does not change */
+    row("conflict, long name", &in, UH_GL_QUESTION, UH_TONE_WARN, L"Çakışan program var",
+        L"WinDivertSvc de aynı işi yapıyor; ikisi birlikte çalışamaz.", 1, UH_A_CONFLICT, UH_BTN_SECONDARY,
+        L"Soruyu göster", UH_FOOT_NONE);
     in.conflict_name = NULL;              /* the controller does not name it */
     row("conflict, unnamed", &in, UH_GL_QUESTION, UH_TONE_WARN, L"Çakışan program var",
-        L"Başka bir program da aynı işi yapıyor; ikisi birlikte çalışamaz.", 2, UH_A_CONFLICT, UH_BTN_PRIMARY,
-        L"Diğer programı durdur", UH_FOOT_NONE);
+        L"Başka bir program da aynı işi yapıyor; ikisi birlikte çalışamaz.", 1, UH_A_CONFLICT, UH_BTN_SECONDARY,
+        L"Soruyu göster", UH_FOOT_NONE);
+    in.conflict_box = 0;                  /* no box open: no button */
+    row("conflict, no box", &in, UH_GL_QUESTION, UH_TONE_WARN, L"Çakışan program var",
+        L"Başka bir program da aynı işi yapıyor; ikisi birlikte çalışamaz.", 0, 0, 0, NULL, UH_FOOT_NONE);
+    in.conflict = 0;                      /* a start without the question: busy */
+    row("starting, no conflict", &in, UH_GL_BUSY_IND, UH_TONE_BUSY, L"Bağlantı denetleniyor",
+        L"Birkaç saniye sürer.", 0, 0, 0, NULL, UH_FOOT_PAUSE);
+    in.state = UH_ST_SCANNING;            /* the flag belongs to the start only */
+    in.conflict = 1;
+    row("scanning with a stale conflict flag", &in, UH_GL_BUSY_IND, UH_TONE_BUSY, L"Bağlantı denetleniyor",
+        L"Birkaç saniye sürer.", 0, 0, 0, NULL, UH_FOOT_PAUSE);
 
     /* updated (one-time) over the state's own row */
     base(&in, UH_ST_ACTIVE);
@@ -231,14 +317,14 @@ static void test_rows(void) {
     CHECK_W(o.notice[0].action_label, L"Aç", "payment-off action");
     CHECK(o.footer == UH_FOOT_RESUME, "payment-off: the state's footer");
 
-    /* notices-several: highest severity first, the rest counted */
+    /* notices-several: payment-off never hides another notice */
     base(&in, UH_ST_ACTIVE);
     in.payment_off = 1;
     in.firstrun_offer = 1;
     in.updated_ver = L"3.0.0";
     uh_map(&in, &o);
-    CHECK(o.nnotice == 3 && o.notice[0].id == UH_N_PAYOFF && o.notice[1].id == UH_N_FIRSTRUN &&
-          o.notice[2].id == UH_N_UPDATED, "notices-several: order");
+    CHECK(o.nnotice == 3 && o.notice[0].id == UH_N_FIRSTRUN && o.notice[1].id == UH_N_UPDATED &&
+          o.notice[2].id == UH_N_PAYOFF, "notices-several: order");
     CHECK_W(o.more, L"2 bildirim daha ›", "notices-several link");
     CHECK_W(o.more_name, L"2 bildirim daha", "notices-several link name");
 }
@@ -258,6 +344,7 @@ static void test_gaps(void) {
     uh_map(&in, &o);
     CHECK_W(o.sub, L"Siteler TurkishDPI olmadan da açılıyor.", "standby, no name");
     in.state = UH_ST_SCANNING;
+    in.phase = UH_PH_SCAN;
     in.scan_pos = 1;
     in.scan_total = 9;
     in.network = NULL;
@@ -281,19 +368,19 @@ static void test_gaps(void) {
     in.upd = UH_UPD_OFFER;
     in.upd_tag = L"v3.0.1";
     uh_map(&in, &o);
-    CHECK(o.nnotice == 3 && o.notice[0].id == UH_N_PROXY && o.notice[1].id == UH_N_RIVAL &&
-          o.notice[2].id == UH_N_UPD, "2.x notices: order (warnings before the update)");
-    CHECK_W(o.notice[0].text, L"Proxy ayarı bozuk.", "proxy");
-    CHECK(o.notice[0].action == UH_NA_PROXY, "proxy: repair");
-    CHECK_W(o.notice[1].text, L"GoodbyeDPI çalışıyor; birini kapatın.", "rival");
-    CHECK(o.notice[1].action == UH_NA_NONE, "rival: nothing to press");
-    CHECK_W(o.notice[2].text, L"Yeni sürüm hazır: v3.0.1", "update offer");
-    CHECK_W(o.notice[2].action_label, L"Güncelle", "update offer action");
+    CHECK(o.nnotice == 3 && o.notice[0].id == UH_N_UPD && o.notice[1].id == UH_N_PROXY &&
+          o.notice[2].id == UH_N_RIVAL, "2.x notices: order (the update first)");
+    CHECK_W(o.notice[1].text, L"Proxy ayarı bozuk.", "proxy");
+    CHECK(o.notice[1].action == UH_NA_PROXY, "proxy: repair");
+    CHECK_W(o.notice[2].text, L"GoodbyeDPI çalışıyor; birini kapatın.", "rival");
+    CHECK(o.notice[2].action == UH_NA_NONE, "rival: nothing to press");
+    CHECK_W(o.notice[0].text, L"Yeni sürüm hazır: v3.0.1", "update offer");
+    CHECK_W(o.notice[0].action_label, L"Güncelle", "update offer action");
     CHECK_W(o.more, L"2 bildirim daha ›", "2.x notices link");
     in.state = UH_ST_MANAGED;   /* never repaired on a managed network */
     uh_map(&in, &o);
-    CHECK(o.notice[0].action == UH_NA_NONE, "proxy on a managed network: no repair");
-    CHECK_W(o.notice[0].text, L"Bu ağda proxy ayarına dokunulmuyor.", "proxy, managed");
+    CHECK(o.notice[1].action == UH_NA_NONE, "proxy on a managed network: no repair");
+    CHECK_W(o.notice[1].text, L"Bu ağda proxy ayarına dokunulmuyor.", "proxy, managed");
 
     base(&in, UH_ST_ACTIVE);
     in.upd_tag = L"v3.0.1";
@@ -312,9 +399,64 @@ static void test_gaps(void) {
     in.upd_why = L"Güncelleme indirilemedi";
     in.payment_off = 1;
     uh_map(&in, &o);
-    CHECK(o.nnotice == 2 && o.notice[0].id == UH_N_PAYOFF && o.notice[1].id == UH_N_UPD &&
-          o.notice[1].tone == UH_NT_WARN && o.notice[1].action == UH_NA_UPD_RETRY, "update failed: warn, retry");
+    CHECK(o.nnotice == 2 && o.notice[0].id == UH_N_UPD && o.notice[1].id == UH_N_PAYOFF &&
+          o.notice[0].tone == UH_NT_WARN && o.notice[0].action == UH_NA_UPD_RETRY, "update failed: warn, retry");
     CHECK_W(o.more, L"1 bildirim daha ›", "one more");
+}
+
+/* Decision 16.18: one notice on home, by a fixed priority. Every pair of
+ * notices in both orders of setting, and payment-off with each other one. */
+static void set_notice(uh_in_t *in, int id) {
+    switch (id) {
+    case UH_N_UPD:      in->upd = UH_UPD_BUSY; in->upd_tag = L"v3.0.1"; break;
+    case UH_N_PROXY:    in->proxy_broken = 1; break;
+    case UH_N_RIVAL:    in->rival = L"zapret"; break;
+    case UH_N_FIRSTRUN: in->firstrun_offer = 1; break;
+    case UH_N_UPDATED:  in->updated_ver = L"3.0.0"; break;
+    case UH_N_PAYOFF:   in->payment_off = 1; break;
+    }
+}
+
+static void test_priority(void) {
+    static const int upd[] = { UH_UPD_OFFER, UH_UPD_BUSY, UH_UPD_CHECKING, UH_UPD_FAILED, UH_UPD_STAGED };
+    for (int a = 0; a < UH_N_COUNT; a++)
+        for (int b = 0; b < UH_N_COUNT; b++) {
+            uh_in_t in;
+            uh_out_t o;
+            if (a == b) continue;
+            base(&in, UH_ST_ACTIVE);
+            set_notice(&in, a);
+            set_notice(&in, b);
+            uh_map(&in, &o);
+            CHECK(o.nnotice == 2, "pair %d/%d: %d notices", a, b, o.nnotice);
+            CHECK(o.notice[0].id == (a < b ? a : b) && o.notice[1].id == (a < b ? b : a),
+                  "pair %d/%d: home shows %d", a, b, o.notice[0].id);
+            CHECK_W(o.more, L"1 bildirim daha ›", "pair link");
+        }
+    for (int b = 0; b < UH_N_COUNT; b++) {   /* payment-off is never the one shown next to another */
+        uh_in_t in;
+        uh_out_t o;
+        if (b == UH_N_PAYOFF) continue;
+        base(&in, UH_ST_PAUSED);
+        set_notice(&in, UH_N_PAYOFF);
+        set_notice(&in, b);
+        uh_map(&in, &o);
+        CHECK(o.notice[0].id == b && o.notice[o.nnotice - 1].id == UH_N_PAYOFF, "payment-off + %d: shown %d", b,
+              o.notice[0].id);
+    }
+    for (size_t u = 0; u < sizeof(upd) / sizeof(upd[0]); u++) {   /* every update step comes first */
+        uh_in_t in;
+        uh_out_t o;
+        base(&in, UH_ST_ACTIVE);
+        for (int b = 0; b < UH_N_COUNT; b++) set_notice(&in, b);
+        in.upd = upd[u];
+        in.upd_why = L"v3.0.1 açılmadı; eski sürüm kaldı";
+        uh_map(&in, &o);
+        CHECK(o.nnotice == UH_N_COUNT && o.notice[0].id == UH_N_UPD, "update step %d first", upd[u]);
+        for (int i = 0; i < o.nnotice; i++) CHECK(o.notice[i].id == i, "all six: place %d holds %d", i, o.notice[i].id);
+        CHECK_W(o.more, L"5 bildirim daha ›", "all six link");
+        if (upd[u] == UH_UPD_FAILED) CHECK_W(o.notice[0].text, L"v3.0.1 açılmadı; eski sürüm kaldı", "rolled back text");
+    }
 }
 
 /* every home text against the limits of V3-SPEC section 10 and the banned words */
@@ -343,10 +485,14 @@ static void test_limits(void) {
             uh_out_t o;
             base(&in, states[s]);
             in.network = L"123456789012345678901234";   /* the longest {ağ} (24) */
-            in.why = v % 3;
+            in.new_method = v % 3 == 1;
+            in.learned_net = v % 3 == 2;
             in.net_note = v % 3;
             in.still_trying = v & 1;
-            in.learned = v & 2 ? 0 : 3;
+            in.first_run = v & 2 ? 1 : 0;
+            in.phase = v & 4 ? UH_PH_SCAN : UH_PH_RESTART;
+            in.pause_at = v & 8 ? L"23:59" : NULL;
+            in.conflict_box = v & 1;
             in.scan_pos = v & 4 ? 10 : 0;
             in.scan_total = 10;
             in.driver_err = errs[v % 5];
@@ -366,6 +512,9 @@ static void test_limits(void) {
         in.payment_off = 1;
         in.firstrun_offer = 1;
         in.updated_ver = L"10.20.30";
+        in.proxy_broken = 1;
+        in.upd = UH_UPD_STAGED;
+        in.upd_tag = L"v10.20.30";
         uh_map(&in, &o);
         for (int i = 0; i < o.nnotice; i++) {
             int lim = o.notice[i].action_label[0] ? 34 : 40;
@@ -390,6 +539,32 @@ static void test_ellipsis(void) {
     CHECK(wcslen(b) == 3, "small buffer: %d", (int)wcslen(b));
     uh_middle_ellipsis(NULL, 24, b, 64);
     CHECK(b[0] == 0, "NULL in");
+    /* never half of a surrogate pair (G-clef U+1D11E = D834 DD1E) */
+    {
+        /* head of 12 would end on the high half at index 11: it ends before it */
+        const wchar_t s1[] = { 'a','b','c','d','e','f','g','h','i','j','k',0xD834,0xDD1E,'n','o','p','q','r','s',
+                               't','u','v','w','x','y','z', 0 };
+        /* the tail of 11 would start on the low half at len - 11: it starts after it */
+        const wchar_t s2[] = { 'a','b','c','d','e','f','g','h','i','j','k','l','m','n',0xD834,0xDD1E,'q','r','s',
+                               't','u','v','w','x','y','z', 0 };
+        uh_middle_ellipsis(s1, 24, b, 64);
+        for (int i = 0; b[i]; i++) {
+            int hi = b[i] >= 0xD800 && b[i] <= 0xDBFF, lo = b[i] >= 0xDC00 && b[i] <= 0xDFFF;
+            if (hi) CHECK(b[i + 1] >= 0xDC00 && b[i + 1] <= 0xDFFF, "head: lone high surrogate at %d", i);
+            if (lo) CHECK(i > 0 && b[i - 1] >= 0xD800 && b[i - 1] <= 0xDBFF, "head: lone low surrogate at %d", i);
+        }
+        CHECK(b[11] == 0x2026 && (int)wcslen(b) == 23, "head: one character shorter (%d)", (int)wcslen(b));
+        uh_middle_ellipsis(s2, 24, b, 64);
+        for (int i = 0; b[i]; i++) {
+            int hi = b[i] >= 0xD800 && b[i] <= 0xDBFF, lo = b[i] >= 0xDC00 && b[i] <= 0xDFFF;
+            if (hi) CHECK(b[i + 1] >= 0xDC00 && b[i + 1] <= 0xDFFF, "tail: lone high surrogate at %d", i);
+            if (lo) CHECK(i > 0 && b[i - 1] >= 0xD800 && b[i - 1] <= 0xDBFF, "tail: lone low surrogate at %d", i);
+        }
+        CHECK(b[12] == 0x2026 && (int)wcslen(b) == 23, "tail: one character shorter (%d)", (int)wcslen(b));
+        /* a whole pair in the middle stays whole on either side */
+        uh_middle_ellipsis(L"abØ34Ý1Ecd", 24, b, 64);
+        CHECK_W(b, L"abØ34Ý1Ecd", "short name with a pair unchanged");
+    }
 }
 
 /* ---------- line breaking ---------- */
@@ -525,12 +700,45 @@ static void test_wrap(void) {
     if (n >= 2) CHECK(t[brk[0]] == L' ' && t[brk[0] - 1] != L' ', "double spaces: break after a word");
 }
 
+/* G9: a controller text too long for the sub-line ends at a word with "…" */
+static void test_fit(void) {
+    int w7 = 7;
+    wchar_t out[200];
+    const wchar_t *t = L"Yönetici izni gerekiyor. Programı yönetici olarak çalıştırın.";
+    CHECK(uh_fit_words(t, 40 * 7, m_fixed, &w7, 2, out, 200) == 0, "fits: unchanged");
+    CHECK_W(out, t, "fits: same text");
+    /* 3 lines of 10 characters: cut at a word, never inside one */
+    CHECK(uh_fit_words(t, 10 * 7, m_fixed, &w7, 2, out, 200) == 1, "too long: shortened");
+    {
+        int len = (int)wcslen(out), brk[2], n;
+        CHECK(len > 1 && out[len - 1] == 0x2026, "ends with the ellipsis: %s", esc(out));
+        CHECK(len < 2 || out[len - 2] != L' ', "no space before the ellipsis");
+        /* the text before "…" is a whole-word prefix of t */
+        CHECK(!wcsncmp(out, t, (size_t)(len - 1)) && (t[len - 1] == L' ' || t[len - 1] == L'.' ||
+              t[len - 1] == L','), "cut at a word boundary: %s", esc(out));
+        n = uh_wrap(out, 10 * 7, m_fixed, &w7, brk, 2);
+        CHECK(n <= 3, "shortened text in three lines: %d", n);
+    }
+    /* trailing punctuation of the last kept word goes: "a, b" -> "a…" */
+    CHECK(uh_fit_words(L"aaaa, bbbbbbbbbbbbbbbbbbb", 6 * 7, m_fixed, &w7, 0, out, 200) == 1, "comma: shortened");
+    CHECK_W(out, L"aaaa\x2026", "comma dropped before the ellipsis");
+    /* one long word: its own ellipsis (it overflows, nothing better exists) */
+    CHECK(uh_fit_words(L"bircokuzunkelime ve", 5 * 7, m_fixed, &w7, 0, out, 200) == 1, "long word");
+    CHECK_W(out, L"bircokuzunkelime\x2026", "long word kept whole");
+    /* the output buffer is too small for the text: shortened at a word */
+    CHECK(uh_fit_words(L"aaa bbb ccc ddd", 100 * 7, m_fixed, &w7, 2, out, 9) == 1, "small buffer");
+    CHECK_W(out, L"aaa bbb\x2026", "small buffer: whole words");
+    CHECK(uh_fit_words(NULL, 100, m_fixed, &w7, 2, out, 200) == 0 && out[0] == 0, "NULL");
+}
+
 int main(void) {
     test_rows();
     test_gaps();
     test_limits();
     test_ellipsis();
     test_wrap();
+    test_priority();
+    test_fit();
     printf("uihome_test: %d checks, %d failures\n", checks, fails);
     return fails != 0;
 }

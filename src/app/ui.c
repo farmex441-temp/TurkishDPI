@@ -442,8 +442,10 @@ static RECT ctl_rect(const ctl_t *c) {
  */
 /* A_TITLE: the app bar's page title; A_HOME: "{headline}. {sub-line}" over
  * the status glyph and the texts; A_NOTICE: the notice's text (its buttons
- * follow it); A_SITE_LABEL: the site box's name ("Site adresi"). */
-enum { A_TITLE, A_HOME, A_NOTICE, A_DETAILS, A_TARGETS, A_SITE_LABEL, A_SITE_RESULT, A_SETTINGS, A_COUNT };
+ * follow it); A_SITE_LABEL: the site box's name ("Site adresi"); A_DN0..5:
+ * the text of Ayrıntılar's notice row n (its action button follows it). */
+enum { A_TITLE, A_HOME, A_NOTICE, A_DETAILS, A_TARGETS, A_SITE_LABEL, A_SITE_RESULT, A_SETTINGS,
+       A_DN0, A_DN1, A_DN2, A_DN3, A_DN4, A_DN5, A_COUNT };
 static HWND g_a11y[A_COUNT];
 static WNDPROC g_static_proc;
 
@@ -654,44 +656,43 @@ static int ui_auto(void) {
 
 /* ---------- home: the input of uihome.c ----------
  * uh_map() decides every text, glyph and button of home from the controller
- * state; the few facts only the window knows are kept here: whether this
- * session saw a first scan (the "Windows ile başlasın mı?" offer after it),
+ * state, which says everything as codes (g_ui.phase, first_run, new_method,
+ * why, no_method, retry_due, conflict, conflict_name, pause_until): nothing
+ * here reads the controller's texts. The few facts only the window knows are
+ * kept here: whether this session saw a first scan (the "Windows ile
+ * başlasın mı?" offer after it, unless the ini says it was answered once),
  * which one-time notices were closed, how long the indeterminate wait has
  * lasted ("Hâlâ deneniyor…" after still-trying). */
-static int g_fr_scan_seen;            /* a first scan (nothing learned yet) was seen this session */
+static int g_fr_scan_seen;            /* a first scan (g_ui.first_run) was seen this session */
 static int g_fr_dismissed;            /* the first-run offer was answered or closed */
 static int g_updated_dismissed;       /* the "Sürüm x yüklendi" note was closed or has faded */
 static int g_still_trying;            /* the indeterminate wait has lasted still-trying */
 static ULONGLONG g_wait_since;        /* GetTickCount64() when it began; 0 = no such wait */
-static const wchar_t *g_pv_conflict_name;   /* --ui-preview "conflict-named" only: app.c names no program */
+static int g_pv_conflict_box;         /* --ui-preview: the conflict question's box counts as open */
 #define TIMER_STILL 6                 /* the still-trying moment */
 #define TIMER_NOTE 7                  /* the one-time note's hold */
 
-/* why the method was chosen, from the controller's reason text (app.c
- * WHY_*: there is no code for it in g_ui) */
-static int ui_why(const ui_state_t *st) {
-    if (wcsstr(st->reason, L"bekçi")) return UH_WHY_NEWMETHOD;        /* "bekçi sorun bulunca seçildi" */
-    if (wcsstr(st->reason, L"bilinen ağ")) return UH_WHY_LEARNED;     /* "bilinen ağda hızlı seçildi" */
-    return UH_WHY_PLAIN;
+_Static_assert(UH_PH_NONE == PH_NONE && UH_PH_CHECK == PH_CHECK && UH_PH_SCAN == PH_SCAN &&
+               UH_PH_RESTART == PH_RESTART && UH_PH_SITE == PH_SITE && UH_PH_START == PH_START,
+               "uihome.h phase numbers differ from app.h");
+
+/* a scan trial with a known step: home shows "k / n" (uh_map) */
+static int scan_step_known(const ui_state_t *st) {
+    return st->kind == ST_SCANNING && st->phase == PH_SCAN && st->scan_total > 0 && st->scan_pos > 0;
 }
 
-/* the start is held by a conflicting service (app.c CONFLICT_STATUS /
- * CONFLICT_DETAIL: the only start that carries a detail) */
-static int ui_conflict(const ui_state_t *st) {
-    return st->kind == ST_STARTING && st->detail[0];
-}
-
-/* busy without a known step and not the first run: home's
- * "Bağlantı denetleniyor" (uh_map), which becomes "Hâlâ deneniyor…" */
+/* busy without a known step, not the first run and not the conflict question:
+ * home's "Bağlantı denetleniyor" (uh_map), which becomes "Hâlâ deneniyor…" -
+ * in every busy phase (check, restart, site search, start) */
 static int waiting_blind(const ui_state_t *st) {
-    if (st->kind == ST_STARTING) return !ui_conflict(st);
-    if (st->kind != ST_SCANNING || st->learned == 0) return 0;
-    return !(st->scan_total > 0 && st->scan_pos > 0);
+    if (st->kind == ST_STARTING) return !st->conflict;
+    if (st->kind != ST_SCANNING || st->first_run) return 0;
+    return !scan_step_known(st);
 }
 
 /* Every status refresh, visible or not: the first scan and the wait's clock. */
 static void home_track(const ui_state_t *st) {
-    if (st->kind == ST_SCANNING && st->learned == 0) g_fr_scan_seen = 1;
+    if (st->kind == ST_SCANNING && st->first_run) g_fr_scan_seen = 1;
     if (waiting_blind(st)) {
         if (!g_wait_since) {
             g_wait_since = GetTickCount64();
@@ -705,25 +706,56 @@ static void home_track(const ui_state_t *st) {
     }
 }
 
-static void home_input(const ui_state_t *st, uh_in_t *in) {
+/* g_ui.pause_until (FILETIME, UTC) as local "ss:dd"; "" when not timed */
+static void pause_at_text(unsigned long long until, wchar_t *out, int n) {
+    FILETIME ft;
+    SYSTEMTIME utc, loc;
+    out[0] = 0;
+    if (!until) return;
+    ft.dwLowDateTime = (DWORD)until;
+    ft.dwHighDateTime = (DWORD)(until >> 32);
+    if (!FileTimeToSystemTime(&ft, &utc) || !SystemTimeToTzSpecificLocalTime(NULL, &utc, &loc)) return;
+    _snwprintf(out, n - 1, L"%02u:%02u", (unsigned)loc.wHour, (unsigned)loc.wMinute);
+    out[n - 1] = 0;
+}
+
+/* the conflict question's box is open (its button can bring it forward) */
+static int conflict_box_open(void) {
+    return g_ui_preview ? g_pv_conflict_box : app_conflict_box() != NULL;
+}
+
+/* the first-run offer: after a first scan this session, never once the ini
+ * says it was answered (AutostartOffered), only while autostart is off */
+static int firstrun_offer(const ui_state_t *st) {
+    return g_fr_scan_seen && !g_fr_dismissed && !st->autostart_offered && st->kind == ST_ACTIVE &&
+           ui_autostart() == 0;
+}
+
+/* pause_at points into buf (kept by the caller while in is used) */
+static void home_input(const ui_state_t *st, uh_in_t *in, wchar_t *pause_buf, int pause_n) {
     memset(in, 0, sizeof(*in));
     in->state = (int)st->kind;
     in->net_note = st->net_note;
     in->network = st->network;
+    in->phase = st->phase;
     in->scan_pos = st->scan_pos;
     in->scan_total = st->scan_total;
-    in->learned = st->learned;
+    in->first_run = st->first_run;
     in->still_trying = g_still_trying;
-    in->why = ui_why(st);
+    in->new_method = st->new_method;
+    in->learned_net = st->why == WHY_KNOWN_NET;
+    pause_at_text(st->kind == ST_PAUSED ? st->pause_until : 0, pause_buf, pause_n);
+    in->pause_at = pause_buf;
     in->driver_err = st->driver_err;
     in->app_err = st->app_err;
-    /* app.c's status for "no method opened anything" (no code in g_ui) */
-    in->no_method = st->kind == ST_ERROR && !wcscmp(st->status, L"Çalışan yöntem bulunamadı");
+    in->no_method = st->no_method;
+    in->retry_due = st->retry_due;
     in->detail = st->detail;
-    in->conflict = ui_conflict(st);
-    in->conflict_name = g_ui_preview ? g_pv_conflict_name : NULL;
+    in->conflict = st->conflict;
+    in->conflict_name = st->conflict_name;
+    in->conflict_box = st->conflict && conflict_box_open();
     in->payment_off = !g_payment_shown;
-    in->firstrun_offer = g_fr_scan_seen && !g_fr_dismissed && st->kind == ST_ACTIVE && ui_autostart() == 0;
+    in->firstrun_offer = firstrun_offer(st);
     in->updated_ver = st->updated_from[0] && !g_updated_dismissed ? TURKISHDPI_VERSION_W : NULL;
     in->proxy_broken = st->proxy_broken;
     in->rival = st->rival;
@@ -741,7 +773,8 @@ static void home_input(const ui_state_t *st, uh_in_t *in) {
 
 static void home_map(const ui_state_t *st, uh_out_t *out) {
     uh_in_t in;
-    home_input(st, &in);
+    wchar_t at[16];
+    home_input(st, &in, at, 16);
     uh_map(&in, out);
 }
 
@@ -1213,19 +1246,60 @@ static void fonts_create(void) {
 }
 
 /* ---------- layout ---------- */
+/*
+ * Ayrıntılar (decision 16.18, 16.20): every current notice as a row at the
+ * top (y 52, one row per notice, 32 high, pitch 36 - 32 with six rows, which
+ * only happens when every notice is up at once), the 2.x rows moved down by
+ * the rows' height, the test sites in what is left above the "Site kontrolü"
+ * row (y 423, 36 high): a list that does not fit ends with "… ve k site daha"
+ * (with no room for a single row: the header says how many). g_dn_n is the
+ * number of rows laid out (apply_view sets it; a change re-runs layout()).
+ */
+static int g_dn_n;
+_Static_assert(A_DN5 - A_DN0 + 1 == UH_MAX_NOTICES && ID_DN_ACT5 - ID_DN_ACT0 + 1 == UH_MAX_NOTICES,
+               "one notice row (text + button) per possible notice");
+#define DN_TOP 52
+#define DN_H 32
+#define DET_LIMIT 421                  /* the test-site rows end above the "Site kontrolü" row */
+static int dn_pitch(int n) { return n <= 5 ? 36 : 32; }
+static int dn_dy(int n) { return n * dn_pitch(n); }
+static int dn_row_y(int i, int n) { return DN_TOP + dn_pitch(n) * i; }
+
+/* the test-site rows that fit: *shown names, then (*more > 0) "… ve k site
+ * daha" in one more row when there is room for it */
+static void details_targets_fit(int ntargets, int n, int *shown, int *more) {
+    int first = 220 + dn_dy(n), cap = (DET_LIMIT - first) / 20;
+    int nt = ntargets > PROBE_MAX_HOSTS ? PROBE_MAX_HOSTS : ntargets < 0 ? 0 : ntargets;
+    if (cap < 0) cap = 0;
+    if (nt <= cap) { *shown = nt; *more = 0; }
+    else if (cap >= 1) { *shown = cap - 1; *more = nt - (cap - 1); }
+    else { *shown = 0; *more = nt; }
+}
+
 /* Ayrıntılar: y below the last test-site row */
 static int details_rows_end(int ntargets) {
-    int n = ntargets < 1 ? 1 : ntargets > PROBE_MAX_HOSTS ? PROBE_MAX_HOSTS : ntargets;
-    return 220 + n * 20;
+    int shown, more, rows, first = 220 + dn_dy(g_dn_n);
+    details_targets_fit(ntargets, g_dn_n, &shown, &more);
+    rows = shown + (more > 0 && first + 20 * (shown + 1) <= DET_LIMIT);
+    if (rows < 1) rows = 1;
+    return first + 20 * rows > DET_LIMIT ? DET_LIMIT : first + 20 * rows;
 }
 
 static RECT a11y_rect(int i) {
+    if (i >= A_DN0 && i <= A_DN5) {
+        int k = i - A_DN0;
+        /* inside notice row k, left of its button (empty and hidden when there is no row) */
+        return rc(52, k < g_dn_n ? dn_row_y(k, g_dn_n) : DN_TOP, 236, DN_H);
+    }
     switch (i) {
     case A_TITLE:       return rc(52, 13, 300, 22);
     case A_HOME:        return rc(24, 92, 352, 222);   /* the glyph, the headline and the sub-line */
     case A_NOTICE:      return rc(24, 375, 240, 48);
-    case A_DETAILS:     return rc(24, 62, 256, 120);
-    case A_TARGETS:     return rc(24, 192, 224, details_rows_end(g_layout_n) - 192);
+    case A_DETAILS:     return rc(24, 62 + dn_dy(g_dn_n), 256, 120);
+    case A_TARGETS: {
+        int top = 192 + dn_dy(g_dn_n), end = details_rows_end(g_layout_n);
+        return rc(24, top, 224, end - top > 24 ? end - top : 24);
+    }
     case A_SITE_LABEL:  return rc(24, 64, 256, 32);
     case A_SITE_RESULT: return rc(24, 104, 352, 52);
     default:            return rc(24, 358, 352, 104);
@@ -1417,6 +1491,8 @@ static void a11y_update(const ui_state_t *st, const uh_out_t *uo) {
     home_sentence(uo, b, 600);
     a11y_set(A_HOME, b);
     a11y_set(A_NOTICE, uo->nnotice ? uo->notice[0].text : L"");
+    for (int k = 0; k < UH_MAX_NOTICES; k++)   /* Ayrıntılar: every notice, each before its button */
+        a11y_set(A_DN0 + k, k < uo->nnotice ? uo->notice[k].text : L"");
 
     /* details: rows */
     if (st->preset >= 0 && st->preset < PRESET_COUNT)
@@ -1546,7 +1622,7 @@ static void layout(void) {
 typedef struct {
     ui_state_t st;                 /* started_tick and the engine counters zeroed */
     int page, mode_auto, auto_shown, autostart_shown, pay_shown, upd_shown;
-    int home[4];                   /* what only the window knows (home_input) */
+    int home[5];                   /* what only the window knows (home_input) */
     unsigned long cnt[5];          /* engine counters, compared apart (last member) */
 } view_t;
 #define VIEW_CORE ((int)offsetof(view_t, cnt))
@@ -1571,6 +1647,7 @@ static void view_make(view_t *v) {
     v->home[1] = g_fr_scan_seen;
     v->home[2] = g_fr_dismissed;
     v->home[3] = g_updated_dismissed;
+    v->home[4] = conflict_box_open();   /* the question's box appeared / went: "Soruyu göster" */
 }
 
 /* A window nobody can see (tray only, minimized) is not painted or updated;
@@ -1904,6 +1981,15 @@ static void xf_free(void) {
     g_xf.on = 0;
 }
 
+/* The crossfade's pictures were taken in the old theme / scale / size: a
+ * theme, high-contrast, DPI or size change during it ends it at once (the
+ * overlay freed, the page underneath painted in the new look). */
+static void xf_end(void) {
+    if (!g_xf.on && !g_xf.ov) return;
+    xf_free();
+    if (g_wnd) InvalidateRect(g_wnd, NULL, FALSE);
+}
+
 static void motion_kick(void) {
     int need = g_spin_on && spin_moving(now_ms());
     for (int i = 0; i < NKNOB; i++) need = need || g_knob[i].running;
@@ -2215,14 +2301,39 @@ static void notice_geom(const uh_notice_t *n, int *act_x, int *act_w, int *text_
     }
 }
 
-/* the one-time "Sürüm x yüklendi" note: held note-hold, then it fades out
- * (or at the first click into the window) */
+/* a notice row's action button on Ayrıntılar (logical): x and width; 0 wide
+ * without an action. The row is 24..376; the button stays clear of its
+ * rounded corners (radius.control). */
+static void dn_geom(const uh_notice_t *n, int *act_x, int *act_w) {
+    *act_w = 0;
+    *act_x = 376 - TOK_RADIUS_CONTROL;
+    if (n->action_label && n->action_label[0]) {
+        *act_w = text_w(f_button, n->action_label) + 24;
+        if (*act_w < 56) *act_w = 56;
+        *act_x = 376 - TOK_RADIUS_CONTROL - *act_w;
+    }
+}
+
+/* the one-time "Sürüm x yüklendi" note: held note-hold while the window is
+ * on screen, then it fades out (or at the first click into the window).
+ * Hidden or minimised, the hold stops (note_pause) and starts again from the
+ * beginning when the window is shown: nobody saw the note meanwhile. */
 static int g_note_timer;
+
+static void note_pause(void) {
+    if (!g_note_timer) return;
+    KillTimer(g_wnd, TIMER_NOTE);
+    g_note_timer = 0;
+}
 
 static void note_hold(void) {
     int has = 0;
     for (int i = 0; g_hout_valid && i < g_hout.nnotice && i < UH_MAX_NOTICES; i++)
         if (g_hout.notice[i].id == UH_N_UPDATED) has = 1;
+    if (g_note_timer && !view_visible()) {
+        note_pause();
+        return;
+    }
     if (has && !g_note_timer && view_visible() && g_page == PG_HOME && !g_preview_shot) {
         if (SetTimer(g_wnd, TIMER_NOTE, TOK_MOTION_DURATION_NOTE_HOLD, NULL)) g_note_timer = 1;
     } else if (!has && g_note_timer) {
@@ -2299,10 +2410,13 @@ static void apply_view(int hidden_ok) {
     g_shown = cur;
     g_shown_valid = 1;
     focus = GetFocus();
-    if (st.ntargets != g_layout_n) { g_layout_n = st.ntargets; layout(); }
-
     /* home: what it shows now, and how it gets there from what it showed */
     home_map(&st, &uo);
+    if (st.ntargets != g_layout_n || uo.nnotice != g_dn_n) {
+        g_layout_n = st.ntargets;
+        g_dn_n = uo.nnotice;           /* Ayrıntılar' notice rows move what is below them */
+        layout();
+    }
     anim = vis && g_page == PG_HOME && g_hout_valid && motion_allowed();
     was = g_hout;
     glyph_set(uo.glyph, uo.tone,
@@ -2374,9 +2488,35 @@ static void apply_view(int hidden_ok) {
             ctl_geom(c, 384 - w, 476, w, 32);
             break;
         }
+        case ID_DN_ACT0: case ID_DN_ACT1: case ID_DN_ACT2:
+        case ID_DN_ACT3: case ID_DN_ACT4: case ID_DN_ACT5: {
+            /* Ayrıntılar' notice row k: its own action (the same command as home's) */
+            int k = c->id - ID_DN_ACT0;
+            const uh_notice_t *n = k < uo.nnotice ? &uo.notice[k] : NULL;
+            show = show && n && n->action_label && n->action_label[0];
+            if (show) {
+                int ax, aw;
+                size_t len;
+                dn_geom(n, &ax, &aw);
+                ctl_geom(c, ax, dn_row_y(k, uo.nnotice), aw, DN_H);
+                _snwprintf(buf, 199, L"%ls", n->text);   /* "{notice}: {action}", as on home */
+                buf[199] = 0;
+                len = wcslen(buf);
+                if (len && buf[len - 1] == L'.') buf[--len] = 0;
+                _snwprintf(buf + len, 199 - len, L": %ls", n->action_label);
+            }
+            break;
+        }
         /* names without the glyphs the buttons show (paint_label) */
-        case ID_CHANGE:    wcscpy(buf, L"Yöntemi değiştir"); break;
-        case ID_RESCAN:    wcscpy(buf, L"Yeniden tara"); break;
+        case ID_CHANGE:
+            wcscpy(buf, L"Yöntemi değiştir");
+            ctl_geom(c, 288, 58 + dn_dy(uo.nnotice), 88, 32);
+            break;
+        case ID_RESCAN:
+            wcscpy(buf, L"Yeniden tara");
+            ctl_geom(c, 256, 188 + dn_dy(uo.nnotice), 120, 32);
+            break;
+        case ID_SITE_ROW:  wcscpy(buf, L"Site kontrolü"); break;
         case ID_TEST:      wcscpy(buf, L"Kontrol et"); break;
         /* switches: the name is the setting, on/off is the check state */
         case ID_T_AUTO:
@@ -2707,21 +2847,39 @@ static void info_row(HDC dc, int y, const wchar_t *label, const wchar_t *value, 
     text(dc, f_body, vcol, rc(116, y, vw, 24), value, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 }
 
-/* Ayrıntılar: the 2.x rows (re-housed, no redesign) and the counters line
- * above the footer divider */
+/* Ayrıntılar' notice row k (decision 16.18): the notice's tint, its icon,
+ * its text on one line (ended with "…" when it does not fit; the screen-reader
+ * mirror has all of it) and room for its button (ID_DN_ACTk) */
+static void paint_dn_row(HDC dc, const uh_notice_t *n, int y) {
+    int ax, aw, kind = n->tone == UH_NT_ERROR ? GL_CIRCLE_CROSS : n->tone == UH_NT_WARN ? GL_CIRCLE_BANG : GL_INFO;
+    COLORREF fill = notice_tint(n->tone);
+    fill_round(dc, rc(24, y, 352, DN_H), TOK_RADIUS_CONTROL, fill, g_hc ? (long)P->border : -1, SF(1));
+    glyph(dc, kind, SF(40), SF(y + DN_H / 2.0f), SF(16), SF(1.5f), notice_color(n->tone));
+    dn_geom(n, &ax, &aw);
+    text(dc, f_body, P->text, rc(56, y, (aw ? ax - 8 : 368) - 56, DN_H), n->text,
+         DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+}
+
+/* Ayrıntılar: every current notice at the top, the 2.x rows (re-housed, no
+ * redesign) below them, the test sites in the room left above the "Site
+ * kontrolü" row, and the counters line above the footer divider */
 static void paint_details(HDC dc, const ui_state_t *st) {
     wchar_t buf[200];
+    int dy = dn_dy(g_dn_n), shown, more;
+
+    for (int k = 0; g_hout_valid && k < g_dn_n && k < g_hout.nnotice; k++)
+        paint_dn_row(dc, &g_hout.notice[k], dn_row_y(k, g_dn_n));
 
     if (st->preset >= 0 && st->preset < PRESET_COUNT)
-        info_row(dc, 62, L"Yöntem", PRESETS[st->preset].name, P->text, 164);
+        info_row(dc, 62 + dy, L"Yöntem", PRESETS[st->preset].name, P->text, 164);
     else
-        info_row(dc, 62, L"Yöntem", L"—", P->text2, 164);
+        info_row(dc, 62 + dy, L"Yöntem", L"—", P->text2, 164);
     if (st->preset >= 0 && st->reason[0]) {
         _snwprintf(buf, 199, L"%ls · %ls", g_auto ? L"Otomatik" : L"Elle", st->reason);
         buf[199] = 0;
-        info_row(dc, 86, L"Mod", buf, P->text, 260);
+        info_row(dc, 86 + dy, L"Mod", buf, P->text, 260);
     } else {
-        info_row(dc, 86, L"Mod", g_auto ? L"Otomatik" : L"Elle seçildi", P->text, 260);
+        info_row(dc, 86 + dy, L"Mod", g_auto ? L"Otomatik" : L"Elle seçildi", P->text, 260);
     }
     if (st->preset >= 0 && st->dns >= 0 && st->dns < DNS_SERVER_COUNT) {
         wchar_t ip[32];
@@ -2732,25 +2890,33 @@ static void paint_details(HDC dc, const ui_state_t *st) {
         else
             _snwprintf(buf, 199, L"%ls%ls", st->hybrid ? L"Hibrit · " : L"", ip);
         buf[199] = 0;
-        info_row(dc, 110, L"DNS", buf, P->text, 260);
+        info_row(dc, 110 + dy, L"DNS", buf, P->text, 260);
     } else {
-        info_row(dc, 110, L"DNS", L"—", P->text2, 260);
+        info_row(dc, 110 + dy, L"DNS", L"—", P->text2, 260);
     }
     if (st->avg_ms > 0) {
         _snwprintf(buf, 199, L"%d ms (TCP+TLS ortalaması)", st->avg_ms);
         buf[199] = 0;
-        info_row(dc, 134, L"Bağlantı", buf, P->text, 260);
+        info_row(dc, 134 + dy, L"Bağlantı", buf, P->text, 260);
     } else {
-        info_row(dc, 134, L"Bağlantı", L"—", P->text2, 260);
+        info_row(dc, 134 + dy, L"Bağlantı", L"—", P->text2, 260);
     }
     _snwprintf(buf, 199, L"%d / %d yöntem bu ağda denendi", st->learned, PRESET_COUNT);
     buf[199] = 0;
-    info_row(dc, 158, L"Öğrenilen", buf, P->text, 260);
+    info_row(dc, 158 + dy, L"Öğrenilen", buf, P->text, 260);
 
-    hline(dc, 24, 186, 352);
-    text(dc, f_label, P->text3, rc(24, 192, 200, 24), L"Test siteleri", DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-    for (int i = 0; i < st->ntargets && i < PROBE_MAX_HOSTS; i++) {
-        int y = 220 + i * 20;
+    hline(dc, 24, 186 + dy, 352);
+    details_targets_fit(st->ntargets, g_dn_n, &shown, &more);
+    if (more > 0 && shown == 0 && 220 + dy + 20 > DET_LIMIT) {
+        /* no room for a single row: the header says how many there are */
+        _snwprintf(buf, 199, L"Test siteleri (%d)", st->ntargets);
+        buf[199] = 0;
+    } else {
+        wcscpy(buf, L"Test siteleri");
+    }
+    text(dc, f_label, P->text3, rc(24, 192 + dy, 200, 24), buf, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    for (int i = 0; i < shown; i++) {
+        int y = 220 + dy + i * 20;
         int ok = st->target_ok[i];
         COLORREF gc = ok < 0 ? P->text3 : ok ? P->ok : P->error;
         glyph(dc, ok < 0 ? GL_DASH : ok ? GL_CHECK : GL_CROSS, SF(31), SF(y + 10.0f), SF(10), SF(1.5f), gc);
@@ -2762,8 +2928,14 @@ static void paint_details(HDC dc, const ui_state_t *st) {
         text(dc, f_body, ok == 0 ? P->error : P->text2, rc(288, y, 88, 20), buf,
              DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
     }
+    if (more > 0 && 220 + dy + 20 * (shown + 1) <= DET_LIMIT) {
+        _snwprintf(buf, 199, L"… ve %d site daha", more);
+        buf[199] = 0;
+        text(dc, f_body, P->text2, rc(44, 220 + dy + shown * 20, 332, 20), buf,
+             DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    }
     if (!st->ntargets)
-        text(dc, f_body, P->text2, rc(24, 220, 352, 20), L"Test sitesi yok", DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        text(dc, f_body, P->text2, rc(24, 220 + dy, 352, 20), L"Test sitesi yok", DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
     hline(dc, 0, 463, 400);
     if (st->st_packets) {
@@ -2823,11 +2995,16 @@ static int measure_dc(void *ctx, const wchar_t *s, int len) {
     return sz.cx;
 }
 
-/* home's sub-line: centred, broken by uh_wrap (balanced, at most three lines) */
-static void paint_sub(HDC dc, const wchar_t *s, COLORREF col) {
+/* home's sub-line: centred, broken by uh_wrap (balanced, at most three
+ * lines); a text that does not fit three lines (the controller's own detail
+ * can be long) ends at a word with "…" (uh_fit_words), never mid-word */
+static void paint_sub(HDC dc, const wchar_t *in, COLORREF col) {
     int brk[2], lines, start = 0;
-    size_t len = wcslen(s);
+    wchar_t s[UH_TEXT];
+    size_t len;
     HGDIOBJ o = SelectObject(dc, f_body);
+    uh_fit_words(in, S(352), measure_dc, dc, 2, s, UH_TEXT);
+    len = wcslen(s);
     lines = uh_wrap(s, S(352), measure_dc, dc, brk, 2);
     SelectObject(dc, o);
     for (int i = 0; i < lines && i < 3; i++) {
@@ -2851,18 +3028,10 @@ static void paint_notice(HDC dc, const uh_notice_t *n, double a) {
     fill_round(dc, r, TOK_RADIUS_CONTROL, fill, g_hc ? (long)P->border : -1, SF(1));
     glyph(dc, kind, SF(46), SF(399), SF(16), SF(1.5f), lerp_c(fill, notice_color(n->tone), a));
     notice_geom(n, &ax, &aw, &tr);
+    /* one line, ended with "…" when it does not fit (the mirror and
+     * Ayrıntılar' list have the whole text) */
     t = rc(66, 375, tr - 66, 48);
-    {
-        RECT m = { 0, 0, t.right - t.left, 0 };
-        HGDIOBJ o = SelectObject(dc, f_body);
-        DrawTextW(dc, n->text, -1, &m, DT_CALCRECT | DT_WORDBREAK | DT_EDITCONTROL | DT_NOPREFIX);
-        SelectObject(dc, o);
-        if (m.bottom < t.bottom - t.top) {
-            t.top += (t.bottom - t.top - m.bottom) / 2;
-            t.bottom = t.top + m.bottom;
-        }
-    }
-    text(dc, f_body, lerp_c(fill, P->text, a), t, n->text, DT_LEFT | DT_WORDBREAK | DT_EDITCONTROL | DT_END_ELLIPSIS);
+    text(dc, f_body, lerp_c(fill, P->text, a), t, n->text, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 }
 
 /* buttons whose focus ring lies outside them, drawn by the window (V3-SPEC
@@ -3016,6 +3185,9 @@ static void paint_label(int id, wchar_t *label, int n) {
     else if (id == ID_MORE && g_hout_valid) _snwprintf(label, n - 1, L"%ls", g_hout.more);
     else if (id == ID_N_ACT && g_hout_valid && g_hout.nnotice && g_hout.notice[0].action_label)
         _snwprintf(label, n - 1, L"%ls", g_hout.notice[0].action_label);
+    else if (id >= ID_DN_ACT0 && id <= ID_DN_ACT5 && g_hout_valid && id - ID_DN_ACT0 < g_hout.nnotice &&
+             g_hout.notice[id - ID_DN_ACT0].action_label)
+        _snwprintf(label, n - 1, L"%ls", g_hout.notice[id - ID_DN_ACT0].action_label);
     else return;
     label[n - 1] = 0;
 }
@@ -3056,6 +3228,8 @@ static void draw_item(const DRAWITEMSTRUCT *d) {
         under_col = notice_fill_now();
         (void)notice_look(now_ms(), &a, &na);
     }
+    if (c->kind == K_ROW_ACT && g_hout_valid && c->id - ID_DN_ACT0 < g_hout.nnotice)
+        under_col = notice_tint(g_hout.notice[c->id - ID_DN_ACT0].tone);   /* on its row's tint, no motion */
 
     mem = CreateCompatibleDC(d->hDC);
     bmp = CreateCompatibleBitmap(d->hDC, r.right, r.bottom);
@@ -3145,6 +3319,28 @@ static void draw_item(const DRAWITEMSTRUCT *d) {
                 text(mem, f_button, col, r, label, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
             if (focus) focus_ring_on(mem, r, TOK_RADIUS_CONTROL, hot);
         }
+        break;
+    }
+    case K_ROW_ACT: {
+        /* a notice row's action on Ayrıntılar: like home's notice action */
+        COLORREF col = dis ? P->disabled : on_fill(hot || pressed, P->text);
+        if (pressed || hot) fill_round(mem, r, TOK_RADIUS_CONTROL, btn_fill(pressed, hot, P->bg), -1, 0);
+        text(mem, f_button, col, r, label, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        if (focus) focus_ring_on(mem, r, TOK_RADIUS_CONTROL, hot);
+        break;
+    }
+    case K_NAV: {
+        /* a list row that opens a page (ListRow): label left, chevron right,
+         * the hover fill over the whole row */
+        COLORREF col = dis ? P->disabled : on_fill(hot || pressed, P->text);
+        RECT tr = r;
+        if (pressed || hot) fill_round(mem, r, TOK_RADIUS_CONTROL, btn_fill(pressed, hot, P->bg), -1, 0);
+        tr.left = S(12);
+        tr.right -= S(36);
+        text(mem, f_body, col, tr, label, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        glyph(mem, GL_CHEVRON_R, r.right - SF(20), r.bottom / 2.0f, SF(TOK_SIZE_ICON_SM), SF(1.5f),
+              on_fill(hot || pressed, P->text2));
+        if (focus) focus_ring_on(mem, r, TOK_RADIUS_CONTROL, hot);
         break;
     }
     case K_LINK: {
@@ -3879,15 +4075,12 @@ static void preview_report(void);   /* --ui-preview: the sample report */
 
 static int g_pv_paygate;             /* --sim-paygate: the preview asks before payment protection goes off */
 
-/* the conflict question app.c shows (a message box of this process) */
-static BOOL CALLBACK conflict_box_cb(HWND w, LPARAM lp) {
-    DWORD pid = 0;
-    wchar_t t[64];
-    GetWindowThreadProcessId(w, &pid);
-    if (pid != GetCurrentProcessId() || !IsWindowVisible(w)) return TRUE;
-    if (!GetWindowTextW(w, t, 64) || wcscmp(t, L"TurkishDPI – çakışma")) return TRUE;
-    *(HWND *)lp = w;
-    return FALSE;
+/* "Windows ile başlasın mı?" was answered (Evet) or closed: not offered
+ * again this session, and the controller writes AutostartOffered=1 to the
+ * ini so it is not offered again at all (decision 16.8) */
+static void firstrun_answered(void) {
+    g_fr_dismissed = 1;
+    ui_post(CMD_AUTOSTART_OFFERED, 0);
 }
 
 /* home's action slot: what button k (0, 1) does */
@@ -3895,7 +4088,6 @@ static void home_action(int k, const ui_state_t *st) {
     int a = g_hout_valid && k < g_hout.nact ? g_hout.act[k] : UH_A_NONE;
     switch (a) {
     case UH_A_SITECHECK: nav_push(PG_SITE); return;
-    case UH_A_EXIT:      command(IDM_EXIT); return;   /* the preview's gate is in command() */
     }
     if (g_ui_preview) {
         wchar_t n[200];
@@ -3927,18 +4119,20 @@ static void home_action(int k, const ui_state_t *st) {
         break;
     }
     case UH_A_CONFLICT: {
-        /* the question is open (app.c): bring it to the front */
-        HWND box = NULL;
-        EnumWindows(conflict_box_cb, (LPARAM)&box);
+        /* "Soruyu göster": the controller's question box to the front - the
+         * window handle app.c recorded when it created the box (a CBT hook on
+         * its thread), never a window found by its title */
+        HWND box = app_conflict_box();
         if (box) SetForegroundWindow(box);
         break;
     }
     }
 }
 
-/* the top notice's action button */
-static void notice_action(void) {
-    const uh_notice_t *n = g_hout_valid && g_hout.nnotice ? &g_hout.notice[0] : NULL;
+/* notice k's action button: home's top notice (k 0) and every row of
+ * Ayrıntılar' list run the same command */
+static void notice_action(int k) {
+    const uh_notice_t *n = g_hout_valid && k >= 0 && k < g_hout.nnotice ? &g_hout.notice[k] : NULL;
     ui_state_t st;
     if (!n) return;
     switch (n->action) {
@@ -3947,7 +4141,7 @@ static void notice_action(void) {
          * offer is answered */
         int was = autostart_real();
         unsigned t;
-        g_fr_dismissed = 1;
+        firstrun_answered();
         if (g_pend_start.on || was != 0) { update_controls(); return; }
         t = ui_post(CMD_AUTOSTART, 1);
         if (t) pend_start(&g_pend_start, 1, t);
@@ -3984,7 +4178,7 @@ static void do_click(int id) {
     case ID_CHANGE:  profile_menu(); return;
     case ID_N_CLOSE: {
         const uh_notice_t *n = g_hout_valid && g_hout.nnotice ? &g_hout.notice[0] : NULL;
-        if (n && n->id == UH_N_FIRSTRUN) g_fr_dismissed = 1;
+        if (n && n->id == UH_N_FIRSTRUN) firstrun_answered();
         if (n && n->id == UH_N_UPDATED) g_updated_dismissed = 1;
         update_controls();
         return;
@@ -3996,7 +4190,12 @@ static void do_click(int id) {
         home_action(id - ID_ACTION, &st);
         return;
     }
-    case ID_N_ACT:   notice_action(); return;
+    case ID_N_ACT:   notice_action(0); return;
+    case ID_DN_ACT0: case ID_DN_ACT1: case ID_DN_ACT2:
+    case ID_DN_ACT3: case ID_DN_ACT4: case ID_DN_ACT5:
+        notice_action(id - ID_DN_ACT0);
+        return;
+    case ID_SITE_ROW: nav_push(PG_SITE); return;
     }
     /* The clicks that are answered later behave the same in the real app
      * and in the preview (whose mock controller answers): the result is shown
@@ -4158,6 +4357,7 @@ static void load_logo(void) {
 
 /* g_scale decides every size, font and position: set it in one place */
 static void apply_scale(float sc) {
+    xf_end();            /* the crossfade's pictures have the old scale */
     g_scale = sc;
     g_shown_valid = 0;   /* the controls are re-laid out below: apply the view again */
     fonts_create();
@@ -4360,6 +4560,7 @@ static void caption_theme(HWND h) {
  * keeps the system colours) and the view applied again. */
 static void theme_changed(void) {
     if (!palette_refresh()) return;
+    xf_end();                            /* the crossfade's pictures have the old colours */
     if (g_sunken_brush) DeleteObject(g_sunken_brush);
     g_sunken_brush = CreateSolidBrush(P->sunken);
     menu_theme();
@@ -4417,7 +4618,11 @@ static void create_controls(HWND h) {
     SetWindowPos(g_a11y[A_TITLE], ctl(ID_BACK)->hwnd, 0, 0, 0, 0, zf);
     SetWindowPos(g_a11y[A_HOME], g_a11y[A_TITLE], 0, 0, 0, 0, zf);
     SetWindowPos(g_a11y[A_NOTICE], ctl(ID_ACTION2)->hwnd, 0, 0, 0, 0, zf);
-    SetWindowPos(g_a11y[A_DETAILS], ctl(ID_GEAR)->hwnd, 0, 0, 0, 0, zf);
+    /* Ayrıntılar: each notice row's text, then its button; then the rows */
+    SetWindowPos(g_a11y[A_DN0], ctl(ID_GEAR)->hwnd, 0, 0, 0, 0, zf);
+    for (int k = 1; k < UH_MAX_NOTICES; k++)
+        SetWindowPos(g_a11y[A_DN0 + k], ctl(ID_DN_ACT0 + k - 1)->hwnd, 0, 0, 0, 0, zf);
+    SetWindowPos(g_a11y[A_DETAILS], ctl(ID_DN_ACT5)->hwnd, 0, 0, 0, 0, zf);
     SetWindowPos(g_a11y[A_TARGETS], ctl(ID_RESCAN)->hwnd, 0, 0, 0, 0, zf);
     SetWindowPos(g_a11y[A_SETTINGS], ctl(ID_L_GH)->hwnd, 0, 0, 0, 0, zf);
     SetWindowPos(g_a11y[A_SITE_LABEL], ctl(ID_EXIT)->hwnd, 0, 0, 0, 0, zf);
@@ -4446,6 +4651,7 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_DPICHANGED: {
         RECT *r = (RECT *)lp;
         if (g_force_scale > 0) return 0;   /* preview pins the scale */
+        xf_end();
         SetWindowPos(h, NULL, r->left, r->top, r->right - r->left, r->bottom - r->top,
                      SWP_NOZORDER | SWP_NOACTIVATE);
         if (g_moving) {
@@ -4480,7 +4686,7 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         if (lp && !wcscmp((const wchar_t *)lp, L"ImmersiveColorSet")) theme_changed();
         break;
     case WM_SHOWWINDOW:
-        if (!wp) motion_stop_all();       /* hidden: every animation at its end, no timer */
+        if (!wp) { motion_stop_all(); note_pause(); }   /* hidden: every animation at its end, no timer */
         break;
     case WM_ERASEBKGND:
         return 1;
@@ -4604,9 +4810,11 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             g_was_min = 1;
             g_last_focus = NULL;
             motion_stop_all();   /* every animation at its end, no timer */
+            note_pause();        /* the one-time note's hold waits for the window */
             cache_free();        /* nothing to show: the static layer costs nothing while minimised */
             return 0;
         }
+        xf_end();                /* the crossfade's pictures have the old size */
         cache_drop();            /* a new size (or back from minimised) */
         if (g_was_min && !g_moving) {
             /* the DPI or the work area may have changed while minimized (refit
@@ -4616,6 +4824,7 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             refit_window(0, 0, 0);
         }
         update_controls();
+        note_hold();             /* restored: the one-time note's hold starts again */
         return 0;
     case WM_TIMER:
         if (wp == TIMER_TRAY) { tray_add(); tray_update(); return 0; }
@@ -4636,8 +4845,13 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             }
         }
         if (wp == TIMER_NOTE) {            /* the one-time note was held long enough: it fades */
-            g_note_timer = 1;
-            note_end();
+            if (!view_visible()) {         /* not on screen (hidden meanwhile): held again when shown */
+                g_note_timer = 1;
+                note_pause();
+            } else {
+                g_note_timer = 1;
+                note_end();
+            }
         }
         return 0;
     case WM_TRAY: {
@@ -4670,6 +4884,7 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         tray_update();
         update_controls();   /* nothing if hidden, minimized or unchanged */
         spinner_update();
+        note_hold();         /* shown again with the view unchanged: the note's hold starts */
         return 0;
     }
     case WM_UPDATE_DONE:   /* posted by our own controller thread only */
@@ -4690,6 +4905,7 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         g_last_focus = NULL;    /* shown again: starts on the selected tab */
         spinner_update();
         motion_stop_all();
+        note_pause();
         cache_free();           /* the hidden window keeps no page bitmap */
         SetProcessWorkingSetSize(GetCurrentProcess(), (SIZE_T)-1, (SIZE_T)-1);
         return 0;
@@ -4938,8 +5154,8 @@ static void pv_targets(int n, const wchar_t *const *names, const int *ok, const 
     g_ui.ntargets = n;
     g_ui.nreq = n;
     for (int i = 0; i < n; i++) {
-        _snwprintf(g_ui.target[i], 63, L"%ls", names[i]);
-        g_ui.target[i][63] = 0;
+        _snwprintf(g_ui.target[i], UI_HOST_CAP - 1, L"%ls", names[i]);
+        g_ui.target[i][UI_HOST_CAP - 1] = 0;
         g_ui.target_ok[i] = ok ? ok[i] : -1;
         g_ui.target_ms[i] = ms ? ms[i] : -1;
         if (ok && ok[i] == 1 && ms && ms[i] > 0) { sum += ms[i]; cnt++; }
@@ -4947,7 +5163,44 @@ static void pv_targets(int n, const wchar_t *const *names, const int *ok, const 
     g_ui.avg_ms = cnt ? sum / cnt : -1;
 }
 
-/* Returns 0 for an unknown scenario. All values are mock data. */
+/* the controller's window text for a driver error (engine_proc.c; app_int.h
+ * is not included here) - the preview shows exactly what the app would */
+const wchar_t *windivert_error_text(long e);
+
+/* g_ui.pause_until for a timed pause that ends at hh:mm local time today:
+ * a fixed clock time, so the shot reads the same on every machine */
+static unsigned long long pv_local_filetime(int hh, int mm) {
+    SYSTEMTIME loc, utc;
+    FILETIME ft;
+    GetLocalTime(&loc);
+    loc.wHour = (WORD)hh;
+    loc.wMinute = (WORD)mm;
+    loc.wSecond = loc.wMilliseconds = 0;
+    if (!TzSpecificLocalTimeToSystemTime(NULL, &loc, &utc) || !SystemTimeToFileTime(&utc, &ft)) return 1;
+    return ((unsigned long long)ft.dwHighDateTime << 32) | ft.dwLowDateTime;
+}
+
+/* the controller's driver-error state for code e (app.c engine_fatal) */
+static void pv_driver(long e) {
+    wchar_t st[64], code[24], det[160];
+    const wchar_t *msg = windivert_error_text(e);
+    g_ui.preset = -1;
+    g_ui.driver_err = e;
+    g_ui.st_packets = 0;
+    g_ui.retry_due = 1;
+    _snwprintf(st, 63, L"Sürücü başlatılamadı (%ld)", e);
+    st[63] = 0;
+    _snwprintf(code, 23, L"hata %ld", e);
+    code[23] = 0;
+    if (wcsstr(msg, code)) _snwprintf(det, 159, L"%ls", msg);
+    else _snwprintf(det, 159, L"%ls (%ls)", msg, code);
+    det[159] = 0;
+    pv_state(ST_ERROR, st, det);
+}
+
+/* Returns 0 for an unknown scenario. All values are mock data; the codes
+ * (phase, first_run, new_method, why, no_method, retry_due, conflict, ...)
+ * are what the controller sets with those states. */
 static int preview_fill(const char *name) {
     static const wchar_t *t3[] = { L"discord.com", L"www.roblox.com", L"www.wattpad.com" };
     static const wchar_t *t8[] = { L"discord.com", L"www.roblox.com", L"www.wattpad.com",
@@ -4973,7 +5226,8 @@ static int preview_fill(const char *name) {
     /* what only the window knows (home_input) */
     g_fr_scan_seen = g_fr_dismissed = g_updated_dismissed = g_still_trying = 0;
     g_wait_since = 0;
-    g_pv_conflict_name = NULL;
+    g_pv_conflict_box = 0;
+    g_auto_update = 1;
     pv_targets(3, t3, ok3, ms3);
     g_ui.st_packets = 18432; g_ui.st_https = 812; g_ui.st_http = 37;
     g_ui.st_dns = 655; g_ui.st_excluded = 6;
@@ -4982,22 +5236,52 @@ static int preview_fill(const char *name) {
     if (!strcmp(name, "active")) {
         /* defaults above */
     } else if (!strcmp(name, "active-new-method") || !strcmp(name, "active-learned")) {
-        /* the reason texts app.c gives (WHY_WATCHDOG / WHY_KNOWN) */
-        wcscpy(g_ui.reason, name[7] == 'n' ? L"bekçi sorun bulunca seçildi" : L"bilinen ağda hızlı seçildi");
-    } else if (!strcmp(name, "first-run-done")) {
-        /* the first scan of this session ended, the logon task is off */
+        /* a rescan (watchdog) ended on another preset / the network's record
+         * chose it; the reason texts are app.c's, the window reads the codes */
+        if (!strcmp(name, "active-new-method")) {
+            g_ui.why = WHY_WATCHDOG;
+            g_ui.new_method = 1;
+            wcscpy(g_ui.reason, L"bekçi sorun bulunca seçildi");
+        } else {
+            g_ui.why = WHY_KNOWN_NET;
+            wcscpy(g_ui.reason, L"bilinen ağda hızlı seçildi");
+        }
+    } else if (!strcmp(name, "first-run-done") || !strcmp(name, "first-run-offered")) {
+        /* the first scan of this session ended, the logon task is off and the
+         * offer was never answered (ini AutostartOffered=0); -offered: it was
+         * answered on an earlier day, so it is not made again */
         g_ui.learned = 1;
         g_ui.autostart = 0;
+        g_ui.autostart_offered = !strcmp(name, "first-run-offered");
         g_fr_scan_seen = 1;
     } else if (!strcmp(name, "starting") || !strcmp(name, "scanning-indeterminate") ||
-               !strcmp(name, "scanning-long")) {
-        /* busy without a known step; -long: after motion.duration.still-trying */
+               !strcmp(name, "scanning-long") || !strcmp(name, "restarting") ||
+               !strcmp(name, "site-search")) {
+        /* busy without a known step; -long: after motion.duration.still-trying;
+         * restarting / site-search: a busy phase after a scan, with the
+         * scan's step numbers (3 / 10) left over - they must not show */
         pv_targets(3, t3, unk, NULL);
         g_ui.preset = -1;
         g_ui.st_packets = 0;
         g_ui.scan_total = 0;
-        if (name[1] == 't') pv_state(ST_STARTING, L"Başlatılıyor…", L"");
-        else pv_state(ST_SCANNING, L"Hazırlanıyor…", L"");
+        if (!strcmp(name, "starting")) {
+            pv_state(ST_STARTING, L"Başlatılıyor…", L"");
+            g_ui.phase = PH_START;
+        } else if (!strcmp(name, "restarting")) {
+            pv_state(ST_SCANNING, L"Yeniden başlatılıyor…", L"");
+            g_ui.phase = PH_RESTART;
+            g_ui.scan_pos = 3;
+            g_ui.scan_total = 10;
+            g_ui.preset = 4;
+        } else if (!strcmp(name, "site-search")) {
+            pv_state(ST_SCANNING, L"Site için çözüm aranıyor…", L"");
+            g_ui.phase = PH_SITE;
+            g_ui.scan_pos = 3;
+            g_ui.scan_total = 10;
+        } else {
+            pv_state(ST_SCANNING, L"Hazırlanıyor…", L"");
+            g_ui.phase = PH_CHECK;
+        }
         if (!strcmp(name, "scanning-long")) {
             g_wait_since = GetTickCount64() - TOK_MOTION_DURATION_STILL_TRYING - 5000;
             g_still_trying = 1;
@@ -5018,12 +5302,19 @@ static int preview_fill(const char *name) {
         pv_targets(3, t3, okp, msp);
         pv_state(ST_PARTIAL, L"Kısmen aktif", L"Türkiye Standart (-5, TTL 5, DNS)");
         g_ui.preset = 0; g_preset = 0;
-    } else if (!strcmp(name, "scanning") || !strcmp(name, "first-run")) {
+    } else if (!strcmp(name, "scanning") || !strcmp(name, "first-run") || !strcmp(name, "first-run-later")) {
+        /* first-run-later: the first scan after its first trial was recorded
+         * (learned 1): still "İlk kurulum" - the latch holds to the scan's end */
         pv_targets(3, t3, unk, NULL);
         g_ui.preset = -1;
         g_ui.scan_pos = 3;
         g_ui.st_packets = 0;
-        if (name[0] == 'f') { g_ui.learned = 0; g_ui.dns_ms = 0; }
+        g_ui.phase = PH_SCAN;
+        if (strcmp(name, "scanning")) {
+            g_ui.learned = !strcmp(name, "first-run-later");
+            g_ui.dns_ms = 0;
+            g_ui.first_run = 1;
+        }
         pv_state(ST_SCANNING, L"Yöntem 3/10 deneniyor…", L"Auto-TTL (-5, DNS)");
     } else if (!strcmp(name, "standby")) {
         g_ui.preset = -1;
@@ -5033,6 +5324,13 @@ static int preview_fill(const char *name) {
         pv_targets(3, t3, unk, NULL);
         g_ui.preset = -1; g_paused = 1;
         g_ui.st_packets = 0;
+        pv_state(ST_PAUSED, L"Duraklatıldı", L"Açmak için düğmeye basın");
+    } else if (!strcmp(name, "paused-1h")) {
+        /* a timed pause (CMD_PAUSE_FOR, 1 hour) that ends at 14:30 local */
+        pv_targets(3, t3, unk, NULL);
+        g_ui.preset = -1; g_paused = 1;
+        g_ui.st_packets = 0;
+        g_ui.pause_until = pv_local_filetime(14, 30);
         pv_state(ST_PAUSED, L"Duraklatıldı", L"Açmak için düğmeye basın");
     } else if (!strcmp(name, "offline")) {
         pv_targets(3, t3, unk, NULL);
@@ -5064,27 +5362,39 @@ static int preview_fill(const char *name) {
                  L"Okul ya da kurum ağı bağlantıları denetliyor olabilir. TurkishDPI bu ağda kapalı kalır.");
     } else if (!strcmp(name, "error-driver")) {
         pv_targets(3, t3, unk, NULL);
-        g_ui.preset = -1; g_ui.driver_err = 2;
-        g_ui.st_packets = 0;
-        pv_state(ST_ERROR, L"Sürücü başlatılamadı (2)",
-                 L"WinDivert64.sys bulunamadı. Zip'teki tüm dosyaları TurkishDPI.exe ile aynı "
-                 L"klasöre çıkarın; dosya oradaysa antivirüs karantinasına bakın.");
+        pv_driver(2);
+    } else if (!strncmp(name, "error-driver-", 13) && name[13] >= '0' && name[13] <= '9') {
+        /* any code: 2 126 193 1006 (files: the download question), 1275 1920
+         * (antivirus), every other (5, 577, 1753, unknown): the controller's text */
+        pv_targets(3, t3, unk, NULL);
+        pv_driver(atol(name + 13));
     } else if (!strcmp(name, "error-av") || !strcmp(name, "error-antivirus")) {
         pv_targets(3, t3, unk, NULL);
-        g_ui.preset = -1; g_ui.driver_err = 1275;
-        g_ui.st_packets = 0;
-        pv_state(ST_ERROR, L"Sürücü başlatılamadı (1275)",
-                 L"Sürücü bir güvenlik yazılımı tarafından engellendi (ör. Kaspersky).");
+        pv_driver(1275);
     } else if (!strcmp(name, "error-engine")) {
-        /* the engine keeps exiting: a retry may help (V3-SPEC 2.2 error-engine) */
+        /* refused three times ("Başlatılamadı"): no retry by itself */
         pv_targets(3, t3, unk, NULL);
         g_ui.preset = -1; g_ui.app_err = 1;
         g_ui.st_packets = 0;
+        pv_state(ST_ERROR, L"Başlatılamadı", L"Motor üç kez başlatılamadı; Yeniden dene'ye basın.");
+    } else if (!strcmp(name, "error-engine-loop")) {
+        /* the engine keeps exiting: the controller does not retry by itself */
+        pv_targets(3, t3, unk, NULL);
+        g_ui.preset = -1;
+        g_ui.st_packets = 0;
         pv_state(ST_ERROR, L"Motor sürekli kapanıyor", L"Motor art arda kapandı; Yeniden dene'ye basın.");
+    } else if (!strcmp(name, "error-retrying")) {
+        /* an error the controller retries by itself (watchdog): pause offered */
+        pv_targets(3, t3, unk, NULL);
+        g_ui.preset = -1; g_ui.app_err = 1;
+        g_ui.retry_due = 1;
+        g_ui.st_packets = 0;
+        pv_state(ST_ERROR, L"Motor başlatılamadı", L"Motor başlatılamadı; biraz sonra yeniden denenecek.");
     } else if (!strcmp(name, "error-engine-fatal")) {
         /* an app-defined start error (ENGINE_ERR_IMAGE): no retry offered */
         pv_targets(3, t3, unk, NULL);
         g_ui.preset = -1; g_ui.app_err = 2;
+        g_ui.retry_due = 1;             /* app.c sets every error but the two named ones so (watchdog) */
         g_ui.st_packets = 0;
         pv_state(ST_ERROR, L"Motor başlatılamadı",
                  L"Motor başlatılmadı: başlatılan dosya çalışan TurkishDPI.exe değildi (güvenlik "
@@ -5093,6 +5403,8 @@ static int preview_fill(const char *name) {
         pv_targets(3, t3, none, NULL);
         g_ui.preset = -1;
         g_ui.st_packets = 0;
+        g_ui.no_method = 1;
+        g_ui.retry_due = 1;
         pv_state(ST_ERROR, L"Çalışan yöntem bulunamadı", L"Engel bu ağda aşılamadı; biraz sonra Yeniden dene'ye basın.");
     } else if (!strcmp(name, "banner-update")) {
         wcscpy(g_ui.update_tag, L"v2.0.2");
@@ -5106,7 +5418,7 @@ static int preview_fill(const char *name) {
     } else if (!strcmp(name, "banner-update-rolledback")) {
         wcscpy(g_ui.update_tag, L"v2.1.1");
         g_ui.update_state = UPD_UI_FAILED;
-        wcscpy(g_ui.update_why, L"v2.1.1 açılmadı; eski sürüme dönüldü");
+        wcscpy(g_ui.update_why, L"v2.1.1 açılmadı; eski sürüm kaldı");
     } else if (!strcmp(name, "banner-update-staged")) {
         wcscpy(g_ui.update_tag, L"v2.1.1");
         g_ui.update_state = UPD_UI_STAGED;
@@ -5134,16 +5446,32 @@ static int preview_fill(const char *name) {
         pv_state(ST_ACTIVE, L"Koruma aktif", L"Superonline (-9)");
     } else if (!strcmp(name, "payment-off")) {
         g_payment_shown = 0;
-    } else if (!strcmp(name, "notices-several")) {
-        /* every notice at once: the highest severity shows, "n bildirim daha" */
+    } else if (!strcmp(name, "notices-several") || !strcmp(name, "notices-all")) {
+        /* several notices at once: home shows the first by priority (decision
+         * 16.18: the update first, payment-off last) and "n bildirim daha",
+         * Ayrıntılar lists them all. The update is a ready one ("Şimdi kur",
+         * automatic updates on: Ayarlar says the same), the check time fixed.
+         * notices-all: every notice there can be (six rows) */
         g_payment_shown = 0;
         g_ui.proxy_broken = 1;
         wcscpy(g_ui.rival, L"GoodbyeDPI");
         wcscpy(g_ui.update_tag, L"v3.0.1");
-    } else if (!strcmp(name, "conflict") || !strcmp(name, "conflict-named")) {
-        if (name[8]) g_pv_conflict_name = L"zapret";   /* app.c names no program yet */
-        /* quiet start held by a conflicting service: the texts app.c sets
-         * (CONFLICT_STATUS / CONFLICT_DETAIL) while its question is open */
+        g_ui.update_state = UPD_UI_STAGED;
+        g_ui.update_checked = 1796220000;   /* 2026-12-02 (fixed: reproducible shots) */
+        if (!strcmp(name, "notices-all")) {
+            wcscpy(g_ui.updated_from, L"2.1.0");
+            g_ui.learned = 1;
+            g_ui.autostart = 0;
+            g_fr_scan_seen = 1;
+        }
+    } else if (!strcmp(name, "conflict") || !strcmp(name, "conflict-named") || !strcmp(name, "conflict-nobox")) {
+        /* quiet start held by a conflicting service while its question box is
+         * open (conflict-nobox: the box is not there - no button); the texts
+         * app.c sets (CONFLICT_STATUS / CONFLICT_DETAIL) are not read */
+        g_ui.conflict = 1;
+        g_ui.phase = PH_START;
+        g_pv_conflict_box = strcmp(name, "conflict-nobox") != 0;
+        if (!strcmp(name, "conflict-named")) wcscpy(g_ui.conflict_name, L"zapret");
         pv_targets(3, t3, unk, NULL);
         g_ui.preset = -1;
         g_ui.st_packets = 0;
@@ -5258,6 +5586,7 @@ static void pv_tick(void) {
         if (c.cmd == CMD_AUTOSTART) g_ui.autostart = c.arg != 0;
         else if (c.cmd == CMD_UPDATE || c.cmd == CMD_UPDATE_CHECK) g_ui.update_state = UPD_UI_BUSY;
         else if (c.cmd == CMD_AUTOUPDATE) g_auto_update = c.arg != 0;
+        else if (c.cmd == CMD_AUTOSTART_OFFERED) g_ui.autostart_offered = 1;
     } else if (c.cmd == CMD_UPDATE || c.cmd == CMD_UPDATE_CHECK) {
         g_ui.update_state = UPD_UI_FAILED;
         wcscpy(g_ui.update_why, L"Güncelleme indirilemedi");
@@ -5979,6 +6308,28 @@ static int preview_sim_motion(const char *out) {
     fprintf(f, "19 note-hold over: notice=%d out=%d ms, settled after %d ms (expected %d), dismissed=%d timer=%d\n",
             g_na.phase, g_na.out_ms, sm_settle(t0), TOK_MOTION_DURATION_NOTE_FADE, g_updated_dismissed,
             g_motion_timer);
+    /* the hold does not run while nobody can see the note: hidden, it stops
+     * (the note stays); shown again, it starts again */
+    sm_set("updated", 0);
+    update_controls();
+    sm_settle(now_ms());
+    {
+        int before = g_note_timer, hid, dis_hid, shown;
+        ShowWindow(g_wnd, SW_HIDE);
+        hid = g_note_timer;
+        SendMessageW(g_wnd, WM_TIMER, TIMER_NOTE, 0);   /* a hold timer that fired while hidden */
+        dis_hid = g_updated_dismissed;
+        ShowWindow(g_wnd, SW_SHOW);
+        SendMessageW(g_wnd, WM_STATUS, 0, 0);
+        shown = g_note_timer;
+        fprintf(f, "19b note hold while hidden: timer %d -> hidden %d (dismissed %d) -> shown %d, dismissed=%d\n",
+                before, hid, dis_hid, shown, g_updated_dismissed);
+        ShowWindow(g_wnd, SW_MINIMIZE);
+        hid = g_note_timer;
+        ShowWindow(g_wnd, SW_RESTORE);
+        fprintf(f, "19c note hold while minimised: timer=%d, restored timer=%d dismissed=%d\n", hid, g_note_timer,
+                g_updated_dismissed);
+    }
     /* "Hâlâ deneniyor…" after still-trying */
     sm_set("scanning-indeterminate", 0);
     update_controls();
@@ -6011,6 +6362,25 @@ static int preview_sim_motion(const char *out) {
         HWND fo = GetFocus();
         fprintf(f, "22 back: crossfade=%d settled after %d ms page=%d focus id=%d (opener %d) timer=%d\n", on, ms,
                 g_page, fo ? GetDlgCtrlID(fo) : 0, ID_DETAILS, g_motion_timer);
+    }
+    /* a size or scale change during the crossfade ends it at once (its
+     * pictures have the old size / scale); a theme change does the same
+     * (theme_changed -> xf_end, not simulated: the palette comes from the system) */
+    nav_push(PG_DETAILS);
+    {
+        int on = g_xf.on;
+        RECT cr;
+        GetClientRect(g_wnd, &cr);
+        SendMessageW(g_wnd, WM_SIZE, SIZE_RESTORED, MAKELPARAM(cr.right, cr.bottom));
+        fprintf(f, "22b size change mid-crossfade: crossfade %d -> %d overlay=%d page=%d\n", on, g_xf.on,
+                g_xf.ov != NULL, g_page);
+    }
+    nav_back();
+    {
+        int on = g_xf.on;
+        apply_scale(g_scale);
+        fprintf(f, "22c scale change mid-crossfade: crossfade %d -> %d overlay=%d page=%d\n", on, g_xf.on,
+                g_xf.ov != NULL, g_page);
     }
     /* reduced motion: every change at once */
     g_force_reduced = 1;

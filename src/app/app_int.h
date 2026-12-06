@@ -70,6 +70,12 @@ void ini_str(const wchar_t *key, wchar_t *out, DWORD cap);   /* "" when missing 
 void ini_set_str(const wchar_t *key, const wchar_t *v);     /* v NULL: removed */
 void config_load(void);
 void config_save(void);
+/* 3.0.0 home (controller thread, CMD_AUTOSTART_OFFERED): the first-run
+ * autostart offer was answered; ini AutostartOffered=1, g_ui.autostart_offered.
+ * An ini without the key reads as offered when it holds any learned network
+ * ([net_*] section: an installation from before 3.0.0), else as not offered;
+ * the first config_save writes what was read (like every other key). */
+void config_autostart_offered(void);
 int  targets_add(const wchar_t *host);      /* a user site; 1 added or already watched */
 /* a user site only (controller thread, CMD_SITE_REMOVE); removed: its full
  * name (may be NULL). See config.c. */

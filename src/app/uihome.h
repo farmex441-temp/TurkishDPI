@@ -22,8 +22,8 @@ enum { UH_ST_STARTING, UH_ST_SCANNING, UH_ST_ACTIVE, UH_ST_PARTIAL, UH_ST_STANDB
        UH_ST_OFFLINE, UH_ST_ERROR, UH_ST_MANAGED };
 /* g_ui.net_note (NOTE_* in app.h) */
 enum { UH_NOTE_NONE, UH_NOTE_CAPTIVE, UH_NOTE_CLOCK };
-/* why the running method was chosen, as far as home tells it */
-enum { UH_WHY_PLAIN, UH_WHY_LEARNED, UH_WHY_NEWMETHOD };
+/* what a busy state is doing (app.h PH_*, same numbers; ui.c checks them) */
+enum { UH_PH_NONE, UH_PH_CHECK, UH_PH_SCAN, UH_PH_RESTART, UH_PH_SITE, UH_PH_START };
 /* the update notice's step (g_ui.update_tag / update_state) */
 enum { UH_UPD_NONE, UH_UPD_OFFER, UH_UPD_BUSY, UH_UPD_CHECKING, UH_UPD_FAILED, UH_UPD_STAGED };
 
@@ -31,16 +31,21 @@ typedef struct {
     int state;                  /* UH_ST_* */
     int net_note;               /* UH_NOTE_* (with UH_ST_OFFLINE) */
     const wchar_t *network;     /* network name, NULL or "" unknown */
-    int scan_pos, scan_total;   /* the search's step i / n (0 = not known) */
-    int learned;                /* methods with history on this network (0 while scanning: first run) */
+    int phase;                  /* UH_PH_* (busy states) */
+    int scan_pos, scan_total;   /* the search's step i / n (0 = not known); shown only in UH_PH_SCAN */
+    int first_run;              /* the scan in progress began with nothing learned (g_ui.first_run) */
     int still_trying;           /* the indeterminate wait has lasted motion.duration.still-trying */
-    int why;                    /* UH_WHY_* (active) */
+    int new_method;             /* active: a rescan ended on another method (g_ui.new_method) */
+    int learned_net;            /* active: the method came from this network's record (WHY_KNOWN_NET) */
+    const wchar_t *pause_at;    /* paused: "ss:dd" when a timed pause ends (local), NULL / "" untimed */
     long driver_err;            /* WinDivert error, 0 none */
     int app_err;                /* engine start error: 0 none, 1 a retry can help, 2 it cannot */
-    int no_method;              /* the error is "no method opened anything" */
+    int no_method;              /* the error is "no method opened anything" (g_ui.no_method) */
+    int retry_due;              /* the error is retried by the controller itself (g_ui.retry_due) */
     const wchar_t *detail;      /* the controller's own explanation (errors without a row) */
-    int conflict;               /* the start is held by a conflicting program */
+    int conflict;               /* the start is held by a conflicting program (g_ui.conflict) */
     const wchar_t *conflict_name;   /* its name, NULL / "" not known */
+    int conflict_box;           /* the question's box is open (the button can bring it forward) */
     /* notices */
     int payment_off;            /* bank sites are not left alone */
     int firstrun_offer;         /* "Windows ile başlasın mı?" (first run done, not dismissed) */
@@ -58,12 +63,15 @@ enum { UH_GL_OK, UH_GL_WARN, UH_GL_ERROR, UH_GL_IDLE, UH_GL_MANAGED, UH_GL_PAUSE
 enum { UH_TONE_OK, UH_TONE_WARN, UH_TONE_ERROR, UH_TONE_IDLE, UH_TONE_BUSY };
 /* what an action button does */
 enum { UH_A_NONE, UH_A_SITECHECK, UH_A_RETRY, UH_A_RESUME, UH_A_CAPTIVE, UH_A_CLOCK, UH_A_NETGATE,
-       UH_A_DRIVER_HELP, UH_A_AV_HELP, UH_A_CONFLICT, UH_A_EXIT };
+       UH_A_DRIVER_HELP, UH_A_AV_HELP, UH_A_CONFLICT };
 enum { UH_BTN_PRIMARY, UH_BTN_SECONDARY };
 /* footer-left */
 enum { UH_FOOT_NONE, UH_FOOT_PAUSE, UH_FOOT_RESUME };
-/* notices */
-enum { UH_N_PAYOFF, UH_N_PROXY, UH_N_RIVAL, UH_N_UPD, UH_N_FIRSTRUN, UH_N_UPDATED, UH_N_COUNT };
+/* notices, in the order home picks them (decision 16.18): an update first
+ * (running, ready, failed, rolled back - a running update is always seen),
+ * then the proxy repair, the rival tool, the one-time ones, and payment-off
+ * LAST (a lasting choice never hides an actionable notice) */
+enum { UH_N_UPD, UH_N_PROXY, UH_N_RIVAL, UH_N_FIRSTRUN, UH_N_UPDATED, UH_N_PAYOFF, UH_N_COUNT };
 enum { UH_NT_INFO, UH_NT_WARN, UH_NT_ERROR };
 enum { UH_NA_NONE, UH_NA_AUTOSTART, UH_NA_PAYMENT, UH_NA_PROXY, UH_NA_UPD_INSTALL, UH_NA_UPD_RETRY };
 
@@ -89,7 +97,7 @@ typedef struct {
     int act[2], act_kind[2];    /* UH_A_*, UH_BTN_* */
     wchar_t act_label[2][48];
     int footer;                 /* UH_FOOT_* */
-    int nnotice;                /* every notice, highest severity first */
+    int nnotice;                /* every notice, in UH_N_* order (home draws the first) */
     uh_notice_t notice[UH_MAX_NOTICES];
     wchar_t more[48];           /* "{n} bildirim daha ›" ("" with at most one notice) */
     wchar_t more_name[48];      /* the same without the chevron (accessible name) */
@@ -98,8 +106,14 @@ typedef struct {
 /* The mapping (one row of V3-SPEC 2.2 per state). */
 void uh_map(const uh_in_t *in, uh_out_t *out);
 
+/* The driver-error row a WinDivert error gets (V3-SPEC 16.21). */
+enum { UH_DRV_NONE, UH_DRV_DOWNLOAD /* 2, 126, 193, 1006: files missing / wrong */,
+       UH_DRV_AV /* 1275, 1920 */, UH_DRV_TEXT /* any other: the controller's text, no button */ };
+int uh_driver_row(long err);
+
 /* {ağ} longer than max characters: the middle is replaced by "…" (head and
- * tail kept); out has n characters (with the terminator). */
+ * tail kept, never half of a UTF-16 surrogate pair); out has n characters
+ * (with the terminator). */
 void uh_middle_ellipsis(const wchar_t *in, int max, wchar_t *out, int n);
 
 /*
@@ -114,5 +128,11 @@ void uh_middle_ellipsis(const wchar_t *in, int max, wchar_t *out, int n);
  */
 typedef int (*uh_measure_fn)(void *ctx, const wchar_t *s, int len);
 int uh_wrap(const wchar_t *s, int maxw, uh_measure_fn measure, void *ctx, int *brk, int maxbrk);
+
+/* s in at most maxbrk + 1 lines of maxw (uh_wrap): out = s when it fits,
+ * else s ended at a word boundary with "…" (trailing spaces and , ; : cut),
+ * the longest such text that fits; never cut inside a word. Returns 1 when
+ * it was shortened. out has n characters (with the terminator). */
+int uh_fit_words(const wchar_t *s, int maxw, uh_measure_fn measure, void *ctx, int maxbrk, wchar_t *out, int n);
 
 #endif
