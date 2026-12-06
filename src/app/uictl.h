@@ -38,8 +38,8 @@ enum { K_ICON, K_PRIMARY, K_SECONDARY, K_SMALL, K_LINK, K_TOGGLE, K_DANGER, K_TE
 
 /* The ids in creation (= Tab) order are the order of UICTL_LIST below; the
  * numbers only have to be unique. --press / --focus take an offset from
- * ID_BACK. ui.c moves the back button behind "Kontrol et" on the site page
- * (section 7: field -> Kontrol et -> back there). */
+ * ID_BACK. ui.c moves the back button behind "İptal" on the site page
+ * (section 7: field -> Kontrol et -> İptal -> back there). */
 enum { ID_BACK = 200, ID_ACTION, ID_ACTION2, ID_N_ACT, ID_N_CLOSE, ID_MORE, ID_PAUSE, ID_DETAILS, ID_GEAR,
        ID_CHANGE, ID_RESCAN,
        /* U3d: four rows left Ayarlar; their numbers stay taken (retired, no
@@ -52,7 +52,9 @@ enum { ID_BACK = 200, ID_ACTION, ID_ACTION2, ID_N_ACT, ID_N_CLOSE, ID_MORE, ID_P
        /* appended (3.0.0 U3b round 1) so the offsets of the ids above stay */
        ID_DN_ACT0, ID_DN_ACT1, ID_DN_ACT2, ID_DN_ACT3, ID_DN_ACT4, ID_DN_ACT5, ID_SITE_ROW,
        /* appended (3.0.0 U3c) */
-       ID_DT_LOG, ID_CTL_END };
+       ID_DT_LOG,
+       /* appended (3.0.0 U3e): "İptal" on the site check's searching card */
+       ID_SITE_CANCEL, ID_CTL_END };
 
 /* U3d: a second contiguous block (400..449) for the Ayarlar rows, Sitelerim and
  * the uninstall confirmation. ID_MS_DEL0 + k is the trash button of user site
@@ -73,7 +75,9 @@ enum { ID_U3D_FIRST = 400, ID_MYSITES = ID_U3D_FIRST, ID_VER_CHECK,
  * ID_RESCAN beside the "Test siteleri" heading, both right-aligned to 384.
  * Their entries here are only places that do not overlap. ID_SITE_ROW and
  * ID_DT_LOG ("Günlüğü aç") are fixed at the bottom; ID_DT_LOG's width comes
- * from its text. */
+ * from its text. ID_SITE_CANCEL ("İptal") sits at the right edge of the site
+ * check's result card, top-aligned with its title: the card's height and
+ * place come from its texts, so only its entry's size is fixed (64 x 32). */
 #define UICTL_LIST(X) \
     X(ID_BACK,      PG_PUSHED,   K_ICON,         8,   4,  40, 40) \
     X(ID_ACTION,    PG_HOME,     K_SECONDARY,   24, 326, 236, 40) \
@@ -119,7 +123,8 @@ enum { ID_U3D_FIRST = 400, ID_MYSITES = ID_U3D_FIRST, ID_VER_CHECK,
     X(ID_MS_ADD,    PG_MYSITES,  K_SECONDARY,   24, 456, 352, 40) \
     X(ID_UN_CANCEL, PG_UNINSTALL, K_SECONDARY,  24, 456, 172, 40) \
     X(ID_UN_OK,     PG_UNINSTALL, K_DANGER,    204, 456, 172, 40) \
-    X(ID_TEST,      PG_SITE,     K_PRIMARY,    288,  64,  88, 32)
+    X(ID_TEST,      PG_SITE,     K_PRIMARY,     24, 160, 352, 40) \
+    X(ID_SITE_CANCEL, PG_SITE,   K_TEXT,       296, 232,  64, 32)
 
 #define UICTL_CASE_(id, page, kind, x, y, w, h) case id:
 /* 1 if id is one of the window's controls: the ONLY test the dispatcher

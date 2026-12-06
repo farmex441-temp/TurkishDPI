@@ -163,4 +163,120 @@ static int tray_shell_class(const wchar_t *cls) {
     return 0;
 }
 
+/*
+ * The tray menu's items (3.0.0, V3-SPEC section 10 "tray.*", decision 16.25):
+ *
+ *   Aç (default, bold)
+ *   ---
+ *   [Saat ss:dd olunca devam eder]   (grayed; only in a timed pause)
+ *   Duraklat | Devam et              (only when home's footer has the toggle)
+ *   1 saat duraklat                  (only with "Duraklat")
+ *   Bir siteyi kontrol et…
+ *   ---
+ *   Çıkış
+ *
+ * foot is home's footer-left (uihome.h UH_FOOT_*: none, pause, resume - ui.c
+ * checks the numbers): the tray offers pause / resume exactly when home does
+ * (decision 16.1, no "Duraklat" when nothing runs). resume_at: "ss:dd" when a
+ * timed pause ends, NULL / "" otherwise. The safety properties of the menu
+ * (no item preselected, letters inert, no re-entry) are ui.c's
+ * (tray_menu_at); the model only decides what is listed.
+ */
+enum { TRAY_FOOT_NONE, TRAY_FOOT_PAUSE, TRAY_FOOT_RESUME };
+enum { TRAY_IT_SEP, TRAY_IT_OPEN, TRAY_IT_INFO, TRAY_IT_PAUSE, TRAY_IT_RESUME, TRAY_IT_PAUSE_1H, TRAY_IT_SITE,
+       TRAY_IT_EXIT };
+#define TRAY_F_DEFAULT 1   /* the default item (bold; a double click on the icon does the same) */
+#define TRAY_F_GRAYED  2   /* information only: cannot be chosen */
+#define TRAY_MENU_MAX  8
+#define TRAY_LABEL     48
+
+typedef struct {
+    int what;                  /* TRAY_IT_* */
+    int flags;                 /* TRAY_F_* */
+    wchar_t label[TRAY_LABEL];
+} tray_item_t;
+
+/* bounded copy of up to three parts (no C library: the header stays pure) */
+static void tray_cat(wchar_t *out, int n, const wchar_t *a, const wchar_t *b, const wchar_t *c) {
+    const wchar_t *part[3];
+    int k = 0;
+    part[0] = a;
+    part[1] = b;
+    part[2] = c;
+    if (n <= 0) return;
+    for (int p = 0; p < 3; p++)
+        for (int i = 0; part[p] && part[p][i] && k < n - 1; i++) out[k++] = part[p][i];
+    out[k] = 0;
+}
+
+static int tray_item_add(tray_item_t *it, int n, int max, int what, int flags, const wchar_t *a, const wchar_t *b,
+                    const wchar_t *c) {
+    if (n >= max) return n;
+    it[n].what = what;
+    it[n].flags = flags;
+    tray_cat(it[n].label, TRAY_LABEL, a, b, c);
+    return n + 1;
+}
+
+/* Fills it[0..] (max >= TRAY_MENU_MAX); returns the number of items. */
+static int tray_menu_items(int foot, const wchar_t *resume_at, tray_item_t *it, int max) {
+    int n = 0;
+    n = tray_item_add(it, n, max, TRAY_IT_OPEN, TRAY_F_DEFAULT, L"Aç", 0, 0);
+    n = tray_item_add(it, n, max, TRAY_IT_SEP, 0, 0, 0, 0);
+    if (foot == TRAY_FOOT_RESUME && resume_at && resume_at[0])
+        n = tray_item_add(it, n, max, TRAY_IT_INFO, TRAY_F_GRAYED, L"Saat ", resume_at, L" olunca devam eder");
+    if (foot == TRAY_FOOT_PAUSE) {
+        n = tray_item_add(it, n, max, TRAY_IT_PAUSE, 0, L"Duraklat", 0, 0);
+        n = tray_item_add(it, n, max, TRAY_IT_PAUSE_1H, 0, L"1 saat duraklat", 0, 0);
+    } else if (foot == TRAY_FOOT_RESUME) {
+        n = tray_item_add(it, n, max, TRAY_IT_RESUME, 0, L"Devam et", 0, 0);
+    }
+    n = tray_item_add(it, n, max, TRAY_IT_SITE, 0, L"Bir siteyi kontrol et…", 0, 0);
+    n = tray_item_add(it, n, max, TRAY_IT_SEP, 0, 0, 0, 0);
+    n = tray_item_add(it, n, max, TRAY_IT_EXIT, 0, L"Çıkış", 0, 0);
+    return n;
+}
+
+/*
+ * The icon's tooltip (section 10 "tray.tooltip"): "TurkishDPI · {durum} ·
+ * {ağ}" with home's headline as {durum}; without a network name (none known,
+ * or offline) "TurkishDPI · {durum}"; in a timed pause "TurkishDPI ·
+ * Duraklatıldı · Saat ss:dd olunca devam eder" (the deadline instead of the
+ * network). n: characters of out with the terminator (the shell takes 128);
+ * a longer network name is cut with "…".
+ */
+static void tray_tooltip(const wchar_t *head, const wchar_t *net, const wchar_t *resume_at, wchar_t *out, int n) {
+    int k;
+    if (n <= 0) return;
+    if (resume_at && resume_at[0]) {
+        wchar_t t[64];
+        tray_cat(t, 64, L"Saat ", resume_at, L" olunca devam eder");
+        tray_cat(out, n, L"TurkishDPI · ", head, L" · ");
+        k = 0;
+        while (out[k]) k++;
+        tray_cat(out + k, n - k, t, 0, 0);
+    } else if (net && net[0]) {
+        tray_cat(out, n, L"TurkishDPI · ", head, L" · ");
+        k = 0;
+        while (out[k]) k++;
+        tray_cat(out + k, n - k, net, 0, 0);
+        /* cut: the last character says so */
+        {
+            int len = 0, full = k;
+            while (out[len]) len++;
+            while (net[full - k]) full++;
+            if (full > len && len > 0) {
+                /* never half a surrogate pair: "…" replaces the last whole
+                 * character (a pair whose high half would be left over goes) */
+                int at = len - 1;
+                if (at > 0 && out[at - 1] >= 0xD800 && out[at - 1] <= 0xDBFF) at--;
+                out[at] = L'…';
+                out[at + 1] = 0;
+            }
+        }
+    } else {
+        tray_cat(out, n, L"TurkishDPI · ", head, 0);
+    }
+}
+
 #endif

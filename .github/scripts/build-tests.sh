@@ -77,6 +77,7 @@ evline_test|tests/evline_test.c src/app/evline.c|-Isrc/app|-
 motion_test|tests/motion_test.c src/app/motion.c|-Isrc/app|-
 uihome_test|tests/uihome_test.c src/app/uihome.c|-Isrc/app|-
 uidetails_test|tests/uidetails_test.c src/app/uidetails.c src/app/uihome.c|-Isrc/app|-
+uisite_test|tests/uisite_test.c src/app/uisite.c src/app/uihome.c src/app/dnswire.c|-Isrc/app|-
 uisettings_test|tests/uisettings_test.c src/app/uisettings.c src/app/uidetails.c src/app/uihome.c|-Isrc/app|-
 "
 

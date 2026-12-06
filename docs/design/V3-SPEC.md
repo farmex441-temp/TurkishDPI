@@ -341,7 +341,7 @@ reports the painted look as `un_ok_look=disabled|armed`; the preview scenario
 | Prompt | 24, 64 | "Açılmayan sitenin adresini yazın." `type.body`, `text.secondary` |
 | Field (EDIT) | 24, 92, 352, 40 | focused on entry; cue banner "örnek: discord.com"; name "Site adresi" |
 | Field error line | 24, 136, 352, 16 (reserved, empty unless invalid) | `type.caption`, `status.error`: "Bir site adresi yazın, örnek: discord.com" |
-| "Kontrol et" | 24, 160, 352, 40 | primary (the page's required action); disabled while searching; Enter triggers it |
+| "Kontrol et" | 24, 160, 352, 40 | primary (the page's required action); looks disabled and does nothing while searching (stays focusable, section 7); Enter triggers it |
 | Hint (empty state) | 24, 216, 352, auto | `type.caption`, `text.tertiary`: "TurkishDPI siteyi dener; açılmıyorsa uygun yöntemi arar." |
 | Result card | 24, 216, 352, auto | ResultCard, one at a time |
 | Next hint (blocked only) | 24, card bottom + 12, 352, 20 | `type.body`, `text.secondary`: "Başka bir siteyi deneyebilirsiniz."; the field gets focus with its text selected |
@@ -358,10 +358,48 @@ remaining width (225).
 | ip_block | blocked | cross, status.error | Bu engel aşılamıyor | Sağlayıcı bu sitenin sunucusuna giden yolu kapatmış. TurkishDPI bu tür engeli aşamaz. | no action (no false hope); next hint under the card |
 | no_dns | no-address | bang, status.warn | Adres bulunamadı | Böyle bir site yok ya da adres yanlış yazılmış. | - |
 | nothing worked | not-found | bang, status.warn | Çözüm bulunamadı | Denenen yöntemlerin hiçbiri bu siteyi açamadı. | - |
-| interrupted (Esc / back while searching) | - | - | (card removed) | - | search cancelled, nothing recorded |
+| interrupted (İptal / Esc / back while searching) | - | - | (card removed) | - | search cancelled, nothing recorded |
 
-The technical verdict (dns_poison, tls_block, ip_block, no_dns) goes only into the
-card's accessible description and the log.
+Outcomes beyond the table (U3e, decision 16.25) take the nearest card kind; the
+controller reports each as an `SR_*` code (src/app/uisite.h), uisite.c maps it:
+
+| Outcome | Kind | Title | Sentence |
+|---|---|---|---|
+| checking (before the diagnosis) | searching (no bar) | {site} deneniyor | Site açılıyor mu, bakılıyor… |
+| held (another command runs first) | searching (no bar) | Kontrol bekliyor | Başka bir işlem bitince yeniden denenecek. |
+| fixed, already watched | fixed | {site} artık açılıyor | Yöntem değişti; site zaten listede. |
+| fixed, Sitelerim full | fixed | {site} artık açılıyor | Yöntem değişti. Sitelerim listesi dolu olduğu için site eklenmedi. |
+| fixed, ini not written | fixed | {site} artık açılıyor | Yöntem değişti; site listeye kaydedilemedi. |
+| certificate refused | blocked (next hint) | Güvenli bağlantı kurulamıyor | Ağ ya da sağlayıcı bu siteyle bağlantının arasına giriyor olabilir. |
+| driver error | blocked | Koruma başlatılamadı | Site denenemedi. Ne yapılacağı ana ekranda yazıyor. |
+| network kind allows no search | not-found | Bu ağda yöntem aranmıyor | Site açılmıyor; bu ağın türü yöntem denemeye uygun değil. |
+| manual mode | not-found | Seçili yöntem açamıyor | Uygun yöntemi otomatik seçim arar; Ayrıntılar sayfasından açabilirsiniz. |
+| no internet | not-found | İnternet bağlantısı yok | Site denenemedi; bağlantı gelince yeniden deneyin. |
+| link lost while searching | not-found | Bağlantı kesildi | Arama yarıda kaldı; bağlantı gelince yeniden deneyin. |
+| network inspects connections | not-found | Bu ağda kapalı | Bu ağ bağlantıları denetliyor olabilir; site denenemedi. |
+| paused, opens / does not | ok / not-found | {site} açılıyor / açılmadı | Koruma duraklatılmışken TurkishDPI olmadan denendi. / Koruma duraklatıldı. Devam ettirip yeniden deneyin. |
+| managed, opens / does not | ok / not-found | {site} açılıyor / açılmadı | TurkishDPI bu ağda kapalı; site onsuz denendi. / TurkishDPI bu ağda kapalı; site onsuz açılmıyor. |
+| conflict question open | not-found | Kontrol yapılamadı | Önce çakışan program sorusunu yanıtlayın. |
+| interrupted by another command | - | (card removed) | - |
+
+{site} is middle-ellipsised until the title fits the card's text column. The
+field is checked before anything is sent (`us_check_input`, then the controller's
+own `probe_normalize_host` and `us_check_normalized`): nothing typed → "Bir site
+adresi yazın, örnek: discord.com"; not a host name → "Bu bir site adresi değil,
+örnek: discord.com"; a name longer than the controller takes (127 characters,
+its `host[128]`; for a name with Turkish letters its punycode form counts) →
+"Adres çok uzun." So the controller's refusal never shows in practice; when it
+does, the field error line says "Bu bir site adresi değil, örnek: discord.com"
+until the name is edited.
+
+Cancel: "İptal", Esc and back while the card is busy post `CMD_SITE_CANCEL`; the
+card disappears at once (the UI does not wait for the controller). A test still
+queued (a cancel follows it in the queue with no newer test in between) is
+skipped: it writes an `EV type=site ... out=cancelled` line and does not move
+`site_seq`, so a newer "Kontrol et" keeps its checking card; it is not the
+diagnostic report's last site test. A running one is interrupted (probes
+cancelled) and ends as "cancelled": nothing is learned or recorded, an
+interrupted scan is finished.
 
 ## 6. Components
 
@@ -441,7 +479,7 @@ a scaled GDI bitmap blurs ClearType text).
 | Ayarlar | back -> Sitelerim -> Banka sitelerine dokunma -> Windows açılışında başlat -> Otomatik güncelle -> Tanı raporu -> Antivirüs yardımı -> Denetle -> Kaldır… -> Çıkış |
 | Sitelerim | back (focused on entry) -> remove buttons top to bottom (a disabled one, "kaldırılıyor…", is skipped) -> Site ekle… |
 | Kaldır confirmation | "Vazgeç" (focused on entry) -> "Kaldır" -> back. Neither Enter nor Space on entry can remove anything. |
-| Site kontrolü | field (focused on entry) -> Kontrol et -> card action ("İptal") -> back. After a "Bu engel aşılamıyor" result focus returns to the field with its text selected. |
+| Site kontrolü | field (focused on entry) -> Kontrol et (while a check runs: drawn disabled but still focusable and inert, as Ayarlar' busy version button, so a focused button never hands the focus to back) -> card action ("İptal", only while busy; when it goes, the focus it held moves to the field) -> back. Backspace inside the field edits the text and never goes back. After a "Bu engel aşılamıyor" or "Güvenli bağlantı kurulamıyor" result the field gets the focus with its text selected, once per result, only while the window is in the foreground on this page, and never when the field's text changed after the check was posted (the user is typing the next name). An invalid entry keeps the focus in the field; the error line is the field's accessible description. The card's mirror reads "title. sentence" (description: "Teknik ayrıntı: {verdict}") and a new card is announced once (keyed on outcome + title, so the "i / n" steps are not read out). |
 
 Shortcuts: **Esc** and **Alt+Left** = back on every pushed page (Esc while a search
 runs cancels it first, a second Esc goes back); **Ctrl+,** = Ayarlar; **Ctrl+K** =
@@ -508,7 +546,14 @@ button-up). The preview's wheel is 3 lines per notch, never the machine's settin
 `--wheel-lines N|page` picks another. It prints
 `scroll=offset/max` with in-view / PARTLY / OUT-OF-VIEW for the focused control on
 Ayrıntılar, and "click: ran id=N" or "click: BLOCKED id=N (out of view)" after a
-key that reached a control's action.
+key that reached a control's action. On Site kontrolü it also accepts `T=text`
+(sets the field), WAIT (one second of the mock controller), ENDB / ENDC (the
+mock's running test ends "Bu engel aşılamıyor" / "Güvenli bağlantı
+kurulamıyor") and prints the card
+title, busy / cancel state, whether "İptal" is shown and "Kontrol et" enabled, the
+field text and selection, the error line and both accessible descriptions.
+`--sim-tray out.txt` prints the tray menu (labels, ids, default / grayed) and the
+tooltip for a scenario.
 
 ## 8. Motion
 
@@ -696,8 +741,8 @@ cannot be met on one line; the limit here is tighter on purpose.
 | uninstall.items | Ayarlar, öğrenilen bilgiler ve günlük / Windows açılışında başlatma görevi / Program Files'taki kopya (varsa) / WinDivert sürücü hizmeti | <= 37 each | 44 | 1 | Kaldır confirmation, dot list |
 | uninstall.note | İndirdiğiniz TurkishDPI klasörü silinmez; onu sonra kendiniz silebilirsiniz. Başka bir WinDivert aracı kullanıyorsanız onu yeniden başlatmanız gerekebilir. | 155 | 4 caption lines | 4 | Kaldır confirmation |
 | uninstall.cancel / ok | Vazgeç / Kaldır | 6 / 6 | 16 | 1 | Kaldır confirmation (secondary / danger) |
-| tray.tooltip | TurkishDPI · {durum} · {ağ} | - | 127 | 1 | tray |
-| tray.open / pause / pause1h / check / exit | Aç / Duraklat (Devam et) / 1 saat duraklat / Bir siteyi kontrol et… / Çıkış | - | - | 1 | tray menu |
+| tray.tooltip | TurkishDPI · {durum} · {ağ} | - | 127 | 1 | tray; {durum} = home's headline; in a timed pause {ağ} is replaced by "Saat {ss:dd} olunca devam eder"; without a known network the last part is left out (decision 16.25) |
+| tray.open / pause / pause1h / check / exit | Aç / Duraklat (Devam et) / 1 saat duraklat / Bir siteyi kontrol et… / Çıkış | - | - | 1 | tray menu: Aç (default, bold) / separator / [grayed "Saat {ss:dd} olunca devam eder" in a timed pause] / Duraklat or Devam et / 1 saat duraklat (only with Duraklat) / Bir siteyi kontrol et… / separator / Çıkış. The pause items follow home's footer: hidden where home hides "Duraklat" (decision 16.1) |
 
 Checks done by hand on this table: every home/site-check/notice string is free of
 the banned words; every headline <= 22, every button <= 28, every result title <= 32
@@ -1026,6 +1071,34 @@ defaults.
       number with 5 or more digits). No payment pass-through counter: even as a
       bucket it would tell whoever receives the report that bank or payment
       sites were used.
+
+25. **Site kontrolü and the tray (U3e).** The page is built as section 5 says,
+    with these additions. Every controller outcome is an `SR_*` code in
+    `g_ui.site_code` (with the verdict, the search step i / n, a sequence number
+    and the host); `uisite.c` maps it to the card (pure, unit tested) and outcomes
+    the table does not name take the nearest card kind (section 5, second table).
+    The field is checked in the UI before anything is posted (empty / not a name /
+    too long), so nothing is sent that the controller would refuse. "İptal", Esc
+    and back cancel a busy search with a new command, `CMD_SITE_CANCEL`: the card
+    is removed at once and stays removed until the controller has finished (a
+    sequence number guards against a late "searching" line); a queued test is
+    skipped, a running one interrupted, nothing is recorded. The cue "örnek:
+    discord.com" is painted by the window in `text.tertiary` (EM_SETCUEBANNER
+    draws in the system's grey, which does not follow the theme's tokens); the
+    field's frame (border, hover, focus, error) is painted by the window around a
+    borderless EDIT, and a click on the frame focuses the field. The technical
+    verdict reaches screen readers as the card mirror's accessible description
+    (UI Automation's FullDescription through IAccPropServices, ole32 loaded from
+    System32 at run time). Card motion: in 200 ms; a changed card 100 ms out +
+    150 ms in; removal instant; the bar moves on the motion clock; reduced motion
+    swaps at once. The sentence wraps with home's balanced two-line rule.
+    Tray: the menu is built from a pure model (`traypolicy.h`
+    `tray_menu_items`, tested in tray_test.c) that follows home's footer; the
+    2.x header line, "Yeniden tara" and "Güncellemeleri denetle" are no longer in
+    the menu (they are on Ayrıntılar and Ayarlar). The safety rules are unchanged
+    (letters do nothing, WM_TRAY only on our icon, never re-entered while a menu is
+    open). The tooltip is "TurkishDPI · {home headline} · {network or pause
+    deadline}".
 
 Open questions 1-5 of section 15 are answered by decisions 4, 3, 12, 13 and 10/17.
 Not reviewed by the critic (Figma rate limit): tray icons and menus, the motion

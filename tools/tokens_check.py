@@ -84,6 +84,9 @@ for s in STATUS:
 # button, on the raised ring fill.
 for bg in ("bg.base", "bg.raised"):
     add("border.control", bg, BUSY_TRACK, "busy ring track (16.8)")
+# Site kontrolü's progress bar (V3-SPEC 6.2 "Progress"): the status.busy bar
+# against its border.subtle track (the bar on the card, bg.raised, is above).
+add("status.busy", "border.subtle", NONTEXT, "progress bar on its track (U3e)")
 # Display text (headline) is text.primary on base; already >= 4.5 above.
 add("text.primary", "bg.base", NONTEXT, "display text")
 # Brand mark: white cut-out on red (logo, tray), decorative but keep 3:1.

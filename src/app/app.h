@@ -10,6 +10,7 @@
 #define TURKISHDPI_APP_H
 #include <windows.h>
 #include "probe.h"
+#include "uisite.h"
 
 #define WM_TRAY    (WM_APP + 1)
 #define WM_STATUS  (WM_APP + 2)
@@ -57,7 +58,8 @@ enum { NOTE_NONE = 0, NOTE_CAPTIVE = 1, NOTE_CLOCK = 2 };
  * type=site     a site test: [plain=<paused|managed> for the check without
  *               the engine, no diagnosis] diag=<diag_code> https=<diag_https_code>
  *               cert=<DIAG_CERT_* bits, hex> tried=<presets tried>
- *               out=<opens|untouched|nonet|interrupted|notfound|settled|offline|gated>
+ *               out=<opens|untouched|nonet|interrupted|notfound|settled|offline|gated|restored|cancelled>
+ *               (cancelled: "İptal" before the test began; diag=- https=- tried=0)
  * type=netkind  a network-kind run: src=<prelude|h1|network|trial|site|recheck>
  *               run=<n on this network> v=<netkind_code> hint=<bits, hex>
  *               ok=<control sites answered>/<asked> act=<netgate_act_code>
@@ -86,7 +88,10 @@ enum { CMD_NONE, CMD_RESCAN, CMD_SELECT, CMD_AUTO, CMD_PAUSE, CMD_RESUME,
        CMD_SITE_REMOVE   /* internal: post_site_remove (arg: its request slot) */,
        CMD_AUTOSTART_OFFERED /* 3.0.0 home: the first-run "Windows ile başlasın mı?" was
                               * answered (Evet or closed): ini AutostartOffered=1, never
-                              * offered again on this installation */ };
+                              * offered again on this installation */,
+       CMD_SITE_CANCEL   /* 3.0.0 Site kontrolü: "İptal" / Esc / Geri while a site test
+                          * runs or waits for its repeat: the test ends, the state it
+                          * found is restored (site_test), the result is SR_CANCELLED */ };
 /* controller -> UI: the diagnostic report is ready (app_report_take); no
  * pointer travels in the message, any other sender finds nothing to take */
 #define WM_REPORT (WM_APP + 4)
@@ -186,6 +191,12 @@ typedef struct {
     int first_run;              /* the scan in progress began with nothing learned on this network:
                                  * latched when its search begins, kept until that scan ends */
     int autostart_offered;      /* ini AutostartOffered: the first-run offer was answered once */
+    /* 3.0.0 Site kontrolü (uisite.h): set with every site_result line */
+    int site_code;              /* SR_* of the last site test */
+    int site_verdict;           /* diag_t + 1 of its diagnosis, 0 none */
+    int site_pos, site_total;   /* SR_SEARCHING: method pos of total */
+    unsigned site_seq;          /* +1 when a site test begins (the UI's pending card ends) */
+    wchar_t site_host[UI_HOST_CAP];   /* the name being / last tested */
     int st_known;               /* 3.0.0: the running engine's first STATS line has arrived (st_* are real) */
     int update_current;         /* 3.0.0: the last completed update check said "up to date"; cleared when a
                                  * check starts or a newer release is known (update.c) */
