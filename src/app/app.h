@@ -24,10 +24,44 @@ enum { UPD_DONE_EXIT = 1,      /* the new version confirmed its start: exit     
  * integrity level or above can post it, unlike WM_TRAY. */
 #define TURKISHDPI_SHOW_MSG L"TurkishDPI.Show"
 
+/* ST_MANAGED (2.2.0, appended so the logged numbers of the others stay):
+ * a school / company network that inspects connections (netgate.h) - the
+ * engine is stopped, nothing is searched or recorded; "Yine de çalıştır". */
 typedef enum {
     ST_STARTING, ST_SCANNING, ST_ACTIVE, ST_PARTIAL, ST_STANDBY,
-    ST_PAUSED, ST_OFFLINE, ST_ERROR
+    ST_PAUSED, ST_OFFLINE, ST_ERROR, ST_MANAGED
 } state_kind_t;
+
+/* g_ui.net_note with ST_OFFLINE: why the internet does not work */
+enum { NOTE_NONE = 0, NOTE_CAPTIVE = 1, NOTE_CLOCK = 2 };
+
+/*
+ * "EV" log lines (2.2.0): one structured line per trial / check, for tuning
+ * from real traces later. Written with log_line, built by evline.c (always
+ * printable ASCII, at most EV_MAX = 200 characters, " cut=1" at the end if
+ * pairs had to be dropped). Never names, addresses, network ids or
+ * certificate data: targets are the built-in targets by index, in order.
+ *
+ *   EV type=<t> key=value ...
+ *
+ * type=trial    a scan trial: why=<reason code> m=<preset> sc=<open>/<built-in>
+ *               r=<per target 1/0> ms=<per target ms, -1 none> avg=<ms>
+ *               ctl=<1 link ok, 0 down, -1 not checked> rec=<1 recorded, 0 not>
+ * type=fast     a fast start: why=<trigger> m=<preset> h1=<1 control check
+ *               ran with the engine start> v=<ok|preset|link> sc= r= ms= avg=
+ *               ctl=<open>/<probed> t=<ms since the fast start began>
+ *               rec=<1 a success was counted (once a day), 0 not>
+ * type=watch    a watchdog round: phase=<0 first, 1 fail re-check, 2 full
+ *               re-check> act=<ok|fail|stale|recheck|recover|repartial|newnet>
+ *               sc= m=<running preset> partial=<0|1>
+ * type=site     a site test: diag=<diag_code> https=<diag_https_code>
+ *               cert=<DIAG_CERT_* bits, hex> tried=<presets tried>
+ *               out=<opens|untouched|nonet|interrupted|notfound|settled|offline|gated>
+ * type=netkind  a network-kind run: src=<prelude|h1|network|trial|site|recheck>
+ *               run=<n on this network> v=<netkind_code> hint=<bits, hex>
+ *               ok=<control sites answered>/<asked> act=<netgate_act_code>
+ *               same_user=<1 proxy facts used, 0/-1 scrubbed>
+ */
 
 /* CMD_PAUSE / CMD_RESUME are explicit, chosen by the UI from its state
  * snapshot, and ignored by the controller when already in that state: two
@@ -37,7 +71,8 @@ enum { CMD_NONE, CMD_RESCAN, CMD_SELECT, CMD_AUTO, CMD_PAUSE, CMD_RESUME,
        CMD_PAYMENT /* arg: 1 on, 0 off */,
        CMD_CONFLICT_DONE /* internal: quiet start's conflicting-service question answered */,
        CMD_UPDATE_CHECK  /* ask GitHub now; arg UPD_CHECK_* */,
-       CMD_AUTOUPDATE    /* arg: 1 on, 0 off ("Otomatik güncelle") */ };
+       CMD_AUTOUPDATE    /* arg: 1 on, 0 off ("Otomatik güncelle") */,
+       CMD_NETGATE_RUN   /* "Yine de çalıştır" in the managed state (per network) */ };
 /* CMD_UPDATE_CHECK's arg: the schedule / the tray's "Güncellemeleri denetle"
  * (only checks) / the banner's "Yeniden dene" after a failure (in one-click
  * mode downloads and installs again) */
@@ -61,6 +96,9 @@ typedef struct {
     int dns;
     int scan_pos, scan_total;
     int ntargets;
+    int nreq;                   /* the first nreq rows are the built-in targets
+                                 * (they decide); the rest are the user's sites */
+    int net_note;               /* NOTE_* with ST_OFFLINE */
     wchar_t target[PROBE_MAX_HOSTS][64];
     int target_ok[PROBE_MAX_HOSTS];    /* -1 unknown, 0 fail, 1 ok */
     int target_ms[PROBE_MAX_HOSTS];
@@ -164,5 +202,6 @@ int  smart_learned_count(void);
 int  smart_get_dns(int def);
 void smart_set_dns(int dns);
 int  smart_best(void);                        /* -1 if nothing learned          */
+long smart_score(int preset);                 /* learn_score_q today, millionths */
 
 #endif
