@@ -3701,8 +3701,9 @@ static DWORD WINAPI controller(LPVOID unused) {
     cancel_reset_if_idle();
     /* the previous version was in a timed pause (--start-paused-for N): the
      * same timer as CMD_PAUSE_FOR, N minutes from now (pause_until, the EV
-     * line, the resume at the end); with the conflict question open it runs
-     * too, and shows once the state is ST_PAUSED */
+     * line, the resume at the end). A start after an update never asks the
+     * conflicting-service question (app_main skips the check), so this start
+     * is always the paused branch below. */
     if (g_paused && g_hargs.start_paused_for > 0) {
         ctl_pause_cmd(&g_pause, 0, 1, (long)g_hargs.start_paused_for, GetTickCount64());
         log_line("start: timed pause handed over, %d minute(s) left", g_hargs.start_paused_for);
@@ -3833,15 +3834,11 @@ static DWORD WINAPI controller(LPVOID unused) {
                               log_line("conflicting-service question answered");
                               if (!g_conflict_wait) break;
                               InterlockedExchange(&g_conflict_wait, 0);
-                              if (g_paused) {
-                                  /* paused before the answer (a start after an
-                                   * update with --start-paused[-for]): the window
-                                   * said "Çakışan hizmet bulundu" until now */
-                                  log_line("paused meanwhile: protection starts on resume");
-                                  set_state(ST_PAUSED, L"Duraklatıldı", L"Açmak için düğmeye basın");
-                              } else {
-                                  startup_start();
-                              }
+                              /* paused during the question: pause_command has
+                               * already shown ST_PAUSED (a start after an update
+                               * never asks the question) */
+                              if (g_paused) log_line("paused meanwhile: protection starts on resume");
+                              else startup_start();
                               break;
             case CMD_RESCAN:  g_paused = 0; set_reason(WHY_USER_RESCAN); auto_scan(); break;
             case CMD_AUTO:    g_auto = 1; g_paused = 0; config_save();

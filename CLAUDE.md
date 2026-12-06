@@ -645,8 +645,8 @@ app.c: 1 = the user chose "Yine de çalıştır" on this network).
   Not persisted: a restart is unpaused. An update hand-over during a timed
   pause passes the minutes left (`--start-paused --start-paused-for N`, N
   rounded up, 1..1440, `ctl_pause_left_minutes`); the new controller starts
-  the same timer (`ctl_pause_cmd`), also behind the conflict question (shown
-  once the state is `ST_PAUSED`: the answer now sets it). A rollback leaves
+  the same timer (`ctl_pause_cmd`) and comes up in `ST_PAUSED` (a start after
+  an update never asks the conflicting-service question). A rollback leaves
   the old process with its own timer; the "broken" recovery start passes only
   `--tray` (not paused, as before). An automatic install still waits while a
   timed pause runs (`app_controller_idle`/`app_update_blocked`).
