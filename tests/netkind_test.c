@@ -97,6 +97,25 @@ static const row_t ROWS[] = {
     /* accepted: no method helps before the login; the wiring re-checks */
     { "undetected portal: one self-signed issuer on every site", NK_CAPTIVE_UNKNOWN, 0, 0, 0, 0, 0, 0, 1, 0, 3,
       { S_CERT(CA | CN, FOR, X), S_CERT(CA | CN, FOR, X), S_CERT(CA | CN, FOR, X) }, NET_MANAGED_INTERCEPT, 0 },
+    /* only trust errors (UNKNOWN_CA, INVALID) make a pair: no root list
+     * (Windows 7, root update off) behind a box that answers every 443
+     * connection with one valid public certificate for another name */
+    { "no root list, one public cert for another name on every site: NAME only", OP, CK, 0, 0, 0, 0, 0, 1, 0, 3,
+      { S_CERT(CN, UNK, X), S_CERT(CN, UNK, X), S_CERT(CN, UNK, X) }, NET_UNKNOWN, ODD },
+    { "NAME only, same issuer, a fourth site answers", OP, CK, 0, 0, 0, 0, 0, 1, 0, 4,
+      { S_CERT(CN, UNK, X), S_CERT(CN, UNK, X), S_CERT(CN, UNK, X), S_OKI(PUB, A) }, NET_OPEN, ODD },
+    { "UNKNOWN_CA | NAME, same issuer: still counts", OP, CK, 0, 0, 0, 0, 0, 1, 0, 3,
+      { S_CERT(CA | CN, UNK, X), S_CERT(CA | CN, UNK, X), S_CERT(CA | CN, UNK, X) }, NET_MANAGED_INTERCEPT, 0 },
+    { "INVALID, same issuer: counts", OP, CK, 0, 0, 0, 0, 0, 1, 0, 3,
+      { S_CERT(DIAG_CERT_INVALID, UNK, X), S_CERT(DIAG_CERT_INVALID, FOR, X), S_OKI(PUB, A) },
+      NET_MANAGED_INTERCEPT, 0 },
+    { "USAGE / REVOCATION / DATE only, same foreign issuer: never a pair", OP, CK, 0, 0, 0, 0, 0, 1, 0, 3,
+      { S_CERT(DIAG_CERT_USAGE, FOR, X), S_CERT(DIAG_CERT_REV_FAILED | DIAG_CERT_REVOKED, FOR, X),
+        S_CERT(DT, UNK, X) }, NET_UNKNOWN, ODD },
+    { "NAME only on one site + a trust error on another: no pair", OP, CK, 0, 0, 0, 0, 0, 1, 0, 3,
+      { S_CERT(CN, UNK, X), S_CERT(CA, UNK, X), S_OKI(PUB, A) }, NET_OPEN, ODD },
+    { "a NAME-only refusal over a FOREIGN root does not join an answered foreign site", OP, CK, 0, 0, 0, 0, 0, 1, 0, 3,
+      { S_CERT(CN, FOR, X), S_OKI(FOR, X), S_OKI(PUB, A) }, NET_OPEN, ODD },
     /* stability (B9) */
     { "agreeing pair + one site timed out", OP, CK, 0, 0, 0, 0, 0, 1, 0, 4,
       { S_CERT(CA, FOR, X), TMO, S_CERT(CA, FOR, X), S_CERT(CA, FOR, X) }, NET_MANAGED_INTERCEPT, 0 },
@@ -145,8 +164,10 @@ static const row_t ROWS[] = {
     { "clock off, nothing answers", 0, NK_CLOCK_OFF, 0, 0, 0, 0, 0, 0, 0, 2, { TMO, TMO }, NET_UNKNOWN, 0 },
     { "clock off + foreign interceptor: clock first", OP, NK_CLOCK_OFF, 0, 0, 0, 0, 0, 1, 0, 3,
       { S_CERT(DT | CA, FOR, X), S_CERT(DT | CA, FOR, X), S_CERT(DT | CA, FOR, X) }, NET_CLOCK, 0 },
-    { "clock known good, interceptor's certificates expired", OP, CK, 0, 0, 0, 0, 0, 1, 0, 3,
-      { S_CERT(DT, FOR, X), S_CERT(DT, FOR, X), S_CERT(DT, FOR, X) }, NET_MANAGED_INTERCEPT, 0 },
+    { "clock known good, interceptor (root not installed) with expired certificates", OP, CK, 0, 0, 0, 0, 0, 1, 0,
+      3, { S_CERT(DT | CA, FOR, X), S_CERT(DT | CA, FOR, X), S_CERT(DT | CA, FOR, X) }, NET_MANAGED_INTERCEPT, 0 },
+    { "clock known good, date errors only over one foreign issuer: not a trust error", OP, CK, 0, 0, 0, 0, 0, 1, 0,
+      3, { S_CERT(DT, FOR, X), S_CERT(DT, FOR, X), S_CERT(DT, FOR, X) }, NET_UNKNOWN, ODD },
 
     /* managed proxy */
     { "manual proxy, network up, direct 443 times out", NK_CAPTIVE_UNKNOWN, 0, 0, 0, 1, 0, 0, 1, 0, 2, { TMO, TMO },
@@ -310,6 +331,83 @@ static void test_operator(void) {
     CHECK(!netkind_same_operator(NULL, "google.com"));
     CHECK(!netkind_same_operator("com", "google.com"));
     CHECK(netkind_same_operator("localhost", "localhost"));
+}
+
+/* every combination of certificate flags on 4 sites of 4 operators with one
+ * issuer and a non-public root: managed only with a trust flag (UNKNOWN_CA or
+ * INVALID) on at least two of them, or answered over a FOREIGN root */
+static void test_trust_flags(void) {
+    int bad = 0, cases = 0;
+    for (unsigned fl = 1; fl <= DIAG_CERT_ANY; fl++)
+        for (int root = NK_ROOT_FOREIGN; root <= NK_ROOT_UNKNOWN; root++)
+            for (int ntrust = 0; ntrust <= 4; ntrust++) {
+                netkind_facts_t f;
+                int want;
+                memset(&f, 0, sizeof(f));
+                f.nctl = 4;
+                f.clock = NK_CLOCK_OK;
+                f.captive = NK_CAPTIVE_OPEN;
+                for (int k = 0; k < 4; k++) {
+                    f.ctl[k].https = DIAG_HTTPS_CERT;
+                    f.ctl[k].root = root;
+                    f.ctl[k].av = -1;
+                    f.ctl[k].op = k;
+                    f.ctl[k].issuer_id = 0x5555;
+                    /* the first ntrust sites keep fl, the rest lose the trust bits */
+                    f.ctl[k].cert_flags = k < ntrust ? fl : (fl & ~(DIAG_CERT_UNKNOWN_CA | DIAG_CERT_INVALID));
+                    if (f.ctl[k].cert_flags == 0) f.ctl[k].cert_flags = DIAG_CERT_NAME;
+                }
+                want = (fl & (DIAG_CERT_UNKNOWN_CA | DIAG_CERT_INVALID)) && ntrust >= 2;
+                cases++;
+                if ((netkind_classify(&f) == NET_MANAGED_INTERCEPT) != want) bad++;
+            }
+    printf("  trust flags: %d worlds, %d wrong\n", cases, bad);
+    CHECK(bad == 0);
+}
+
+static void test_resolver(void) {
+    static const struct { unsigned char a[4]; int local; } V4[] = {
+        { { 192, 168, 1, 1 }, 1 },   { { 192, 168, 255, 255 }, 1 }, { { 10, 0, 0, 1 }, 1 },
+        { { 10, 255, 255, 254 }, 1 }, { { 172, 16, 0, 1 }, 1 },     { { 172, 31, 255, 1 }, 1 },
+        { { 169, 254, 1, 1 }, 1 },   { { 127, 0, 0, 1 }, 1 },       { { 127, 53, 0, 9 }, 1 },
+        { { 0, 0, 0, 0 }, 1 },
+        { { 8, 8, 8, 8 }, 0 },       { { 1, 1, 1, 1 }, 0 },         { { 195, 175, 39, 39 }, 0 },
+        { { 172, 15, 255, 255 }, 0 }, { { 172, 32, 0, 1 }, 0 },     { { 192, 169, 1, 1 }, 0 },
+        { { 192, 167, 1, 1 }, 0 },   { { 169, 253, 1, 1 }, 0 },     { { 11, 0, 0, 1 }, 0 },
+        { { 100, 64, 0, 1 }, 0 },    { { 100, 127, 255, 1 }, 0 },   /* carrier CGNAT: beyond the line */
+        { { 126, 255, 255, 255 }, 0 }, { { 128, 0, 0, 1 }, 0 },
+    };
+    static const struct { unsigned char a[16]; int local; } V6[] = {
+        { { 0 }, 1 },                                                                  /* :: */
+        { { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 }, 1 },                    /* ::1 */
+        { { 0xfc, 0 }, 1 }, { { 0xfd, 0x12, 0x34 }, 1 },                              /* ULA */
+        { { 0xfe, 0x80 }, 1 }, { { 0xfe, 0xbf, 0xff }, 1 },                           /* link-local */
+        { { 0xfe, 0xc0, 0, 0, 0, 0, 0xff, 0xff, 0, 0, 0, 0, 0, 0, 0, 1 }, 1 },        /* fec0:0:0:ffff::1 */
+        { { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 192, 168, 0, 1 }, 1 },          /* ::ffff:192.168.0.1 */
+        { { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 8, 8, 4, 4 }, 0 },              /* ::ffff:8.8.4.4 */
+        { { 0x20, 0x01, 0x48, 0x60, 0x48, 0x60, 0, 0, 0, 0, 0, 0, 0, 0, 0x88, 0x88 }, 0 },  /* 2001:4860:4860::8888 */
+        { { 0xfb, 0xff }, 0 }, { { 0xfe, 0x7f }, 0 },                                 /* just outside */
+        { { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2 }, 0 },                    /* ::2 */
+        { { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0 }, 0 },                    /* ::100 */
+    };
+    for (size_t i = 0; i < sizeof(V4) / sizeof(V4[0]); i++) {
+        checks++;
+        if (netkind_resolver_local(4, V4[i].a) != V4[i].local) {
+            fails++;
+            printf("FAIL resolver %u.%u.%u.%u (want %d)\n", V4[i].a[0], V4[i].a[1], V4[i].a[2], V4[i].a[3],
+                   V4[i].local);
+        }
+    }
+    for (size_t i = 0; i < sizeof(V6) / sizeof(V6[0]); i++) {
+        checks++;
+        if (netkind_resolver_local(6, V6[i].a) != V6[i].local) {
+            fails++;
+            printf("FAIL resolver v6 row %u (want %d)\n", (unsigned)i, V6[i].local);
+        }
+    }
+    CHECK(netkind_resolver_local(4, NULL) == 1);
+    CHECK(netkind_resolver_local(5, V4[10].a) == 1);
+    CHECK(netkind_resolver_local(0, V4[10].a) == 1);
 }
 
 static void test_av(void) {
@@ -563,6 +661,8 @@ int main(void) {
     test_rows();
     test_allowed();
     test_operator();
+    test_resolver();
+    test_trust_flags();
     test_av();
     test_date();
     test_proxy();

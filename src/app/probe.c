@@ -1146,6 +1146,51 @@ int probe_tcp_connect_ms(unsigned long ip, unsigned short port, DWORD timeout_ms
     return tcp_connect(ip, port, timeout_ms, 0);
 }
 
+/*
+ * 1 if the DNS servers of every connected adapter are beyond the local
+ * network (netkind_resolver_local). DnsQuery does not say which server
+ * answered, so an answer only proves that the line carries traffic when no
+ * configured resolver could have answered from its cache (a home router
+ * while the WAN is down). 0 when any is local, none is configured, or the
+ * list cannot be read. iphlpapi.dll is the one sysdll_init loaded from
+ * System32 (never linked).
+ */
+static int dns_servers_beyond_lan(void) {
+    typedef ULONG (WINAPI *gaa_fn)(ULONG, ULONG, PVOID, PIP_ADAPTER_ADDRESSES, PULONG);
+    HMODULE h = GetModuleHandleW(L"iphlpapi.dll");
+    gaa_fn gaa = h ? (gaa_fn)(void *)GetProcAddress(h, "GetAdaptersAddresses") : NULL;
+    ULONG len = 16 * 1024, rc = ERROR_BUFFER_OVERFLOW;
+    IP_ADAPTER_ADDRESSES *aa = NULL;
+    int seen = 0, local = 0;
+    if (!gaa) return 0;
+    for (int tries = 0; tries < 3 && rc == ERROR_BUFFER_OVERFLOW; tries++) {
+        if (aa) HeapFree(GetProcessHeap(), 0, aa);
+        aa = (IP_ADAPTER_ADDRESSES *)HeapAlloc(GetProcessHeap(), 0, len);
+        if (!aa) return 0;
+        rc = gaa(AF_UNSPEC, GAA_FLAG_SKIP_UNICAST | GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST |
+                 GAA_FLAG_SKIP_FRIENDLY_NAME, NULL, aa, &len);
+    }
+    if (rc == NO_ERROR) {
+        for (IP_ADAPTER_ADDRESSES *a = aa; a && !local; a = a->Next) {
+            if (a->OperStatus != IfOperStatusUp) continue;
+            for (IP_ADAPTER_DNS_SERVER_ADDRESS *d = a->FirstDnsServerAddress; d && !local; d = d->Next) {
+                const SOCKADDR *sa = d->Address.lpSockaddr;
+                if (!sa) continue;
+                if (sa->sa_family == AF_INET && d->Address.iSockaddrLength >= (INT)sizeof(SOCKADDR_IN)) {
+                    local = netkind_resolver_local(4, (const unsigned char *)&((const SOCKADDR_IN *)sa)->sin_addr);
+                } else if (sa->sa_family == AF_INET6 && d->Address.iSockaddrLength >= (INT)sizeof(SOCKADDR_IN6)) {
+                    local = netkind_resolver_local(6, (const unsigned char *)&((const SOCKADDR_IN6 *)sa)->sin6_addr);
+                } else {
+                    local = 1;                       /* unknown family: proves nothing */
+                }
+                seen = 1;
+            }
+        }
+    }
+    HeapFree(GetProcessHeap(), 0, aa);
+    return rc == NO_ERROR && seen && !local;
+}
+
 static int in_list(unsigned long ip, const char (*list)[16], int n) {
     for (int i = 0; i < n; i++) {
         struct in_addr a;
@@ -1456,9 +1501,12 @@ int probe_collect_netkind(const wchar_t *const *ctl, int nctl, const char (*bloc
     /* meanwhile: does the network's resolver lie about the control sites?
      * (poisoned sites are never evidence of interception). Over TCP first,
      * like probe_collect_facts: with hybrid DNS running the engine drops
-     * forged UDP answers before the system sees them. Any answer at all is
-     * also evidence that the network carries traffic (net_up). And which
-     * control sites belong to one operator (same last two labels). */
+     * forged UDP answers before the system sees them. An answer is also
+     * evidence that the network carries traffic (net_up), but only when no
+     * configured resolver sits on the local network: a router's cache answers
+     * with the WAN down. And which control sites belong to one operator
+     * (same last two labels). */
+    int dns_proves_up = dns_servers_beyond_lan();
     for (int i = 0; i < nctl && !cancelled; i++) {
         char name[256];
         unsigned long ip[16];
@@ -1476,7 +1524,7 @@ int probe_collect_netkind(const wchar_t *const *ctl, int nctl, const char (*bloc
         n = system_dns_a_c(name, SYSDNS_TCP_ONLY, ip, 16);
         if (n != PROBE_CANCELLED && n < 0) n = system_dns_a_c(name, 0, ip, 16);
         if (n == PROBE_CANCELLED) { cancelled = 1; break; }
-        if (n > 0) out->net_up = 1;
+        if (n > 0 && dns_proves_up) out->net_up = 1;
         for (int k = 0; k < n; k++)
             if (dnsw_bogus_ipv4((const unsigned char *)&ip[k]) || in_list(ip[k], block_ips, nblock)) bogus++;
         out->ctl[i].dns_poison = n > 0 && bogus == n;

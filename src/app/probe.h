@@ -117,7 +117,10 @@ int  probe_collect_facts(const wchar_t *host, const char *clean_v4, unsigned sho
  * HTTPS HEAD per control site, at most NETKIND_MAX_CTL = 4, never a second
  * attempt), one DNS query per control site to the network's resolver (over
  * TCP first, then UDP if the resolver refuses TCP - like probe_collect_facts),
- * and local reads (the user's proxy settings, Microsoft's root list in HKLM).
+ * and local reads (the user's proxy settings, Microsoft's root list in HKLM,
+ * the adapters' DNS server list: a DNS answer sets net_up only when no
+ * configured resolver is on the local network - DnsQuery does not say which
+ * one answered, and a router's cache answers with the WAN down).
  * All of it in parallel under ONE deadline (timeout_ms); cancellable like
  * every probe (PROBE_CANCELLED: facts zeroed, nothing to record).
  *
