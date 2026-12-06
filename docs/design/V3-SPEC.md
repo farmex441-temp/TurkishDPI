@@ -186,17 +186,25 @@ Content y 0 is window y 52 when nothing is scrolled; a content item at content y
 
 Every test site gets a row (at most `PROBE_MAX_HOSTS` = 8: the 3 built-in
 targets plus up to 5 of Sitelerim); there is no "… ve {k} site daha" and no
-"Test siteleri ({n})" any more. With no notices and one-line values the content
-is 257 + 32 n high; three sites end at 353 (window 405), so the default page does
-not scroll; a two-line method value with three sites fills the viewport exactly.
+"Test siteleri ({n})" any more. The content ends at the last site row's bottom:
+there is no padding under it (0 px; the 32 px row already leaves 6 px below its
+text). So with no notices and one-line values the content is 257 + 32 n high
+(n >= 1; no sites: one row), plus 16 per two-line value and 36 per notice; three
+sites end at 353 (window 405), so the default page does not scroll; a two-line
+method value with three sites fills the viewport exactly. The offset range and
+the position indicator use this one height (8 sites with one two-line value: 529,
+offsets 0..160, thumb 252 px at 56..307 and at 165..416).
 
 **Scrolling** (content taller than 369 px):
-- Offset 0 .. content - 369. It is reset to 0 when the page is entered, kept
+- Offset 0 .. content - 369. It is reset to 0 when the page is entered, unless
+  the focus returns to a content control, which is brought into view (e.g. back
+  from a page opened from "Yeniden tara"); it is kept
   across repaints and state changes, and clamped when the content shrinks.
 - Input: the mouse wheel anywhere on the page (the system's lines per notch, a
   line = `type.body.line` 20 px, high-resolution wheels accumulate; "one page
-  per notch" scrolls 337 px); Tab / Shift+Tab bring a content control fully into
-  view with its focus ring (4 px around it); Page Up / Page Down (337 px), Home and
+  per notch" scrolls 337 px); focus that does not come from the mouse (Tab /
+  Shift+Tab, UI Automation SetFocus, BM_CLICK / Invoke) brings a content control
+  fully into view with its focus ring (4 px around it; section 7); Page Up / Page Down (337 px), Home and
   End while a content control has the focus (section 7). The offset jumps; there
   is no scroll animation (nothing to reduce for reduced motion).
 - Clipping: everything in the content is painted clipped to the viewport; a
@@ -436,20 +444,39 @@ the viewport less 32 px (337 px), **Home / End** to the top / bottom. With the
 focus on back, "Site kontrolü" or "Günlüğü aç" these keys do nothing (the mouse
 wheel still scrolls). Wheel and page keys are ignored while the page crossfade runs.
 
-Focus rule: only focus moved by Tab / Shift+Tab scrolls the content (into view);
-a mouse click and the focus given back when the window is activated never scroll.
-Whenever the offset changes (wheel, page key, the content shrinking) or the focus
-is given back on activation, a focused content control that is not fully in view
-hands the focus on: to the first control fully in view if it left at the top, the
-last one if it left at the bottom, else to "Site kontrolü" (top) or back
-(bottom). A content control that gets the focus while wholly out of view (UI
-Automation, BM_CLICK) hands it on the same way. A content control whose visible
-part is empty never runs its action, whatever activates it (Space, Enter,
-BM_CLICK / Invoke); F5 is a shortcut, not the control, and still rescans.
+Focus rule:
+- A content control that gets the focus by anything but the mouse (Tab /
+  Shift+Tab, a screen reader's UI Automation SetFocus, BM_CLICK) scrolls fully
+  into view, with its focus ring. Invoke / BM_CLICK on a control out of view
+  brings it into view first, then it runs. So every control stays usable with a
+  screen reader wherever the content is scrolled.
+- Focus from a mouse press never scrolls (the control would move away from the
+  pointer before the button-up). Neither does the focus given back when the
+  window is activated, nor the hand-on below.
+- Whenever the offset or the content's geometry changes (wheel, page key, the
+  content shrinking or growing) and when the focus is given back on activation,
+  a focused content control that is not fully in view hands the focus on: to
+  the first control fully in view if it left at the top, the last one if it left
+  at the bottom, else to "Site kontrolü" (top) or back (bottom). The offset is not
+  touched. Two exceptions keep a mouse click whole: the focus never moves while
+  the control holds the mouse capture or is pushed, and a refresh that moves
+  nothing leaves a partly visible, mouse-focused control alone.
+- So after a wheel step, a page key, a shrink or a re-activation the focus is
+  never on a control that is not fully in view, and Space / Enter never run a
+  control that is not on screen. The last line: a content control whose visible
+  part is empty never runs its action, whatever activates it, for the cases where
+  no reveal is possible (the page is not shown, the crossfade runs, the control is
+  not laid out). F5 is a shortcut, not the control, and still rescans.
 
 `--ui-preview ... --sim-keys` accepts PGUP, PGDN, HOME, END, the wheel steps
 WHEELUP, WHEELDN (one notch) and WHEELHR (a quarter notch down), DEACT / ACT (the
-window loses / regains activation) and CLICK<id> (BM_CLICK to a control); it prints
+window loses / regains activation), CLICK<id> (BM_CLICK to a control, as UI
+Automation's Invoke), FOCUS<id> (SetFocus without the mouse, as UI Automation's
+SetFocus) and MOUSE<id> (a mouse click on the control's visible part, with a view
+refresh and a forced focus check while the button is down) and MOUSEWHEEL<id> (the
+same with three wheel notches while the button is down: the hand-on waits for the
+button-up). The preview's wheel is 3 lines per notch, never the machine's setting;
+`--wheel-lines N|page` picks another. It prints
 `scroll=offset/max` with in-view / PARTLY / OUT-OF-VIEW for the focused control on
 Ayrıntılar, and "click: ran id=N" or "click: BLOCKED id=N (out of view)" after a
 key that reached a control's action.
@@ -780,7 +807,9 @@ taskbar + tooltip), tray menus 14:309 (protecting/dark, paused/light), motion sh
   written to that.
 - **Ayrıntılar:** clean. The method chooser "Otomatik" got a 16 px chevron-down
   (accent) after a first review showed no menu affordance; the technical counters
-  moved into the diagnostic report (decision 16.11). Built in U3c (decision 16.23)
+  left the page (decision 16.11): they are currently only in the `--selftest` log
+  lines, and adding them to the diagnostic report is planned for the next package
+  (see 16.23). Built in U3c (decision 16.23)
   as one scrolling page; the chevron numbers of the first draft (button to 368,
   chevron at 362) did not add up and were replaced by one control right-aligned to
   384 (8 + label + 4 + 16 + 8).
@@ -853,7 +882,9 @@ defaults.
     the notice slot is anchored just above the footer. Window stays 400 x 520.
 11. **Targets:** "{n} bildirim daha ›" is 14 px text with a 40 px target; the
     notice close button is 32 x 32. The counters line in Ayrıntılar (it said
-    "paket" and "HTTPS") moves into the diagnostic report.
+    "paket" and "HTTPS") leaves the page; the counters are currently only in the
+    `--selftest` log lines, and adding them to the diagnostic report is planned
+    for the next package (see 16.23).
 12. **Brand mark:** neutral cut (the notched shield of 2.1), no white tick, so it
     never reads as "ok" beside an error ring.
 13. **Kept:** standby headline "Engel görünmüyor".

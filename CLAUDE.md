@@ -70,7 +70,12 @@ the scenarios `details-many` (8 test sites, blocked / unknown / a long name),
 network name), `details-unknown` (nothing known: every value "—") and the
 `--sim-keys` keys `PGUP`, `PGDN`, `HOME`, `END`, `WHEELUP`, `WHEELDN`, `WHEELHR`
 (a quarter notch), `DEACT` / `ACT` (activation lost / regained), `CLICK<id>`
-(BM_CLICK, as UI Automation's Invoke); on Ayrıntılar each focus line ends with
+(BM_CLICK, as UI Automation's Invoke: reveals, then runs), `FOCUS<id>` (SetFocus
+without the mouse, as UIA SetFocus: reveals), `MOUSE<id>` (a mouse click on the
+visible part with a view refresh while pressed: keeps the focus, no scroll,
+runs), `MOUSEWHEEL<id>` (three wheel notches while pressed: hand-on after the
+button-up); the preview wheel is 3 lines per notch unless `--wheel-lines N|page`;
+on Ayrıntılar each focus line ends with
 `scroll=a/b` and in-view / PARTLY / OUT-OF-VIEW, and a key that reached
 `do_click` adds "click: ran id=N" or "click: BLOCKED id=N (out of view)"; more
 developer options - `--workarea`, `--hc`, `--churn`, `--pv-*`, `--sim-*` -
@@ -227,13 +232,21 @@ src/app/            the app (controller, UI, probes, learning)
                     `SetWindowRgn` of their visible part (empty = no clicks;
                     draw_item clips the same for PrintWindow), the static
                     layer paints the content clipped to the viewport and the
-                    offset is part of the cache key; wheel, Tab reveal (only
-                    focus moved by Tab scrolls: `g_tab_on` from WM_GETDLGCODE),
-                    PgUp/PgDn/Home/End; every offset change ends in
-                    `details_place` -> `details_focus_fix` (the focus never
-                    stays on a content control not fully in view; also after
-                    activation), and `do_click` refuses a content control
-                    with an empty visible part (Space/Enter/BM_CLICK; F5 is
+                    offset is part of the cache key; wheel, PgUp/PgDn/Home/End;
+                    focus by anything but the mouse (Tab, UIA SetFocus,
+                    BM_CLICK) reveals the control (`details_reveal` in
+                    btn_proc_inner WM_SETFOCUS; BM_CLICK reveals then runs, so
+                    screen readers reach every control); mouse focus and the
+                    app's own SetFocus never scroll (`g_focus_by_mouse` /
+                    `g_focus_noscroll`: counters around one synchronous call,
+                    never stale); every offset or geometry change ends in
+                    `details_place` -> `details_focus_fix` (a focused content
+                    control not fully in view hands the focus on, the offset
+                    untouched; also after activation; never while it holds
+                    the capture or is pushed, never on a refresh that moved
+                    nothing), and `do_click` refuses a content control with an
+                    empty visible part as the last line where no reveal is
+                    possible (other page, crossfade, not laid out; F5 is
                     exempt); wheel and page keys wait for the crossfade; a
                     4 px position indicator only on overflow; offset reset on
                     entering, clamped when the content shrinks; two tooltips
