@@ -27,7 +27,7 @@ enum { K_TAB, K_RING, K_PRIMARY, K_SECONDARY, K_SMALL, K_LINK, K_TOGGLE, K_BANNE
 enum { ID_TAB0 = 200, ID_TAB1, ID_TAB2, ID_POWER, ID_ACTION, ID_BANNER, ID_PAYLINE,
        ID_CHANGE, ID_RESCAN, ID_TEST,
        ID_T_AUTO, ID_T_START, ID_T_PAY, ID_T_UPD, ID_L_LOG, ID_L_INI, ID_L_AV, ID_L_GH,
-       ID_UNINSTALL, ID_EXIT, ID_CTL_END };
+       ID_REPORT, ID_UNINSTALL, ID_EXIT, ID_CTL_END };
 
 /* X(id, page, kind, x, y, w, h): logical px; hit areas >= 32 px tall;
  * tabs/small buttons draw a smaller shape; the site-test row (ID_TEST) is
@@ -51,6 +51,7 @@ enum { ID_TAB0 = 200, ID_TAB1, ID_TAB2, ID_POWER, ID_ACTION, ID_BANNER, ID_PAYLI
     X(ID_L_INI,     PG_SETTINGS, K_LINK,      204, 294, 172, 32) \
     X(ID_L_AV,      PG_SETTINGS, K_LINK,       24, 326, 172, 32) \
     X(ID_L_GH,      PG_SETTINGS, K_LINK,      204, 326, 172, 32) \
+    X(ID_REPORT,    PG_SETTINGS, K_SMALL,     288, 362,  88, 32) \
     X(ID_UNINSTALL, PG_SETTINGS, K_DANGER,     24, 474, 180, 36) \
     X(ID_EXIT,      PG_SETTINGS, K_SECONDARY, 276, 474, 100, 36)
 

@@ -29,6 +29,10 @@
 #include "uictl.h"
 #include "traypolicy.h"
 #include "version.h"
+#include "report.h"
+#include "netkind.h"
+#include "diag.h"
+#include "learn.h"
 
 /* ---------- minimal GDI+ flat API ---------- */
 typedef struct { UINT32 ver; void *cb; BOOL no_thread; BOOL no_codecs; } GpStartupInput;
@@ -616,7 +620,9 @@ static int banner_kind(const ui_state_t *st, int *others) {
 
 /* Does the banner of this kind have an action right now? */
 static int banner_enabled(const ui_state_t *st, int bk) {
-    return bk == 2 || (bk == 1 && st->update_state != UPD_UI_BUSY);
+    /* the proxy repair is not offered on a managed network (its proxy is the
+     * network's, netkind_allowed): the banner only says so */
+    return (bk == 2 && st->kind != ST_MANAGED) || (bk == 1 && st->update_state != UPD_UI_BUSY);
 }
 
 /* the tag shown; "-" is the placeholder of a check without a known tag */
@@ -635,6 +641,8 @@ static void banner_text(const ui_state_t *st, int kind, wchar_t *buf, int n) {
         _snwprintf(buf, n - 1, L"%ls hazır: uygun anda kurulacak", st->update_tag);
     else if (kind == 1)
         _snwprintf(buf, n - 1, L"Yeni sürüm hazır: %ls", st->update_tag);
+    else if (kind == 2 && st->kind == ST_MANAGED)
+        _snwprintf(buf, n - 1, L"%ls", L"Bu ağda proxy ayarına dokunulmuyor");
     else if (kind == 2)
         _snwprintf(buf, n - 1, L"%ls", L"Bozuk bir proxy ayarı bulundu");
     else if (kind == 3)
@@ -666,7 +674,7 @@ static const wchar_t *stop(const wchar_t *s) {
  * ("Güncelle →") does not say it. */
 static void banner_name(const ui_state_t *st, int kind, wchar_t *buf, int n) {
     wchar_t t[200];
-    const wchar_t *what = kind == 2 ? L"Onar: proxy ayarını kapatmayı sorar"
+    const wchar_t *what = kind == 2 && banner_enabled(st, 2) ? L"Onar: proxy ayarını kapatmayı sorar"
                         : kind == 1 && st->update_state == UPD_UI_FAILED
                               ? L"Yeniden dene: güncellemeyi yeniden denetler ve indirir"
                         : kind == 1 && st->update_state == UPD_UI_STAGED
@@ -710,6 +718,12 @@ static void banner_rest(const ui_state_t *st, wchar_t *buf, int n) {
 static int req_count(const ui_state_t *st) {
     int n = st->nreq > 0 && st->nreq < st->ntargets ? st->nreq : st->ntargets;
     return n < PROBE_MAX_HOSTS ? n : PROBE_MAX_HOSTS;
+}
+
+/* The site check's hint while it has no result yet. */
+static const wchar_t *site_hint(const ui_state_t *st) {
+    return st->kind == ST_MANAGED ? L"Açılmayan bir siteyi yazın; TurkishDPI bu ağda kapalıyken yalnızca denetler."
+                                  : L"Açılmayan bir siteyi yazın; TurkishDPI uygun yöntemi arar.";
 }
 
 static int ok_count(const ui_state_t *st) {
@@ -1240,8 +1254,7 @@ static void a11y_update(const ui_state_t *st) {
     a11y_set(A_TARGETS, b);
 
     a11y_set(A_SITE_LABEL, L"Site kontrolü, site adresi");
-    _snwprintf(b, 599, L"%ls", st->site_result[0] ? st->site_result
-               : L"Açılmayan bir siteyi yazın; TurkishDPI uygun yöntemi arar.");
+    _snwprintf(b, 599, L"%ls", st->site_result[0] ? st->site_result : site_hint(st));
     b[599] = 0;
     if (st->st_packets) {
         n = wcslen(b);
@@ -1449,6 +1462,7 @@ static void apply_view(int hidden_ok) {
         case ID_L_INI:     wcscpy(buf, L"Gelişmiş ayarlar"); break;
         case ID_L_AV:      wcscpy(buf, L"Antivirüs yardımı"); break;
         case ID_L_GH:      wcscpy(buf, L"GitHub sayfası"); break;
+        case ID_REPORT:    wcscpy(buf, L"Tanı raporu: göster"); break;   /* drawn as "Göster" (paint_label) */
         case ID_UNINSTALL: wcscpy(buf, L"Kaldır ve temizle…"); break;
         case ID_EXIT:      wcscpy(buf, L"Çıkış"); break;
         }
@@ -1671,7 +1685,7 @@ static void paint_details(HDC dc, const ui_state_t *st) {
     fill_round(dc, rc(24, sy + 24, 256, 32), 8, P->sunken,
                (long)(GetFocus() == g_edit ? P->focus : P->border), SF(1));
     text(dc, f_caption, P->text2, rc(24, sy + 62, 352, 34),
-         st->site_result[0] ? st->site_result : L"Açılmayan bir siteyi yazın; TurkishDPI uygun yöntemi arar.",
+         st->site_result[0] ? st->site_result : site_hint(st),
          DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS | DT_EDITCONTROL);
     if (st->st_packets) {
         _snwprintf(buf, 199, L"%lu paket · %lu HTTPS · %lu HTTP · %lu DNS · %lu ödeme atlandı",
@@ -1685,16 +1699,18 @@ static void paint_settings(HDC dc, const ui_state_t *st) {
     wchar_t upd[160];
     update_line(st, upd, 160);
     hline(dc, 24, 290, 352);
-    hline(dc, 24, 362, 352);
-    text(dc, f_caption, P->text3, rc(24, 366, 352, 18),
+    hline(dc, 24, 360, 352);
+    /* the diagnostic report row: its button (ID_REPORT) is on the right */
+    text(dc, f_label, P->text, rc(24, 362, 256, 32), L"Tanı raporu", DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    hline(dc, 24, 398, 352);
+    text(dc, f_caption, P->text3, rc(24, 402, 352, 18),
          L"TurkishDPI " TURKISHDPI_VERSION_W L" · Apache-2.0 · Shroudly çekirdeğinden",
          DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-    text(dc, f_caption, P->text3, rc(24, 384, 352, 18), upd, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-    hline(dc, 24, 406, 352);
-    text(dc, f_label, P->text3, rc(24, 412, 352, 20), L"Kaldırma", DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-    text(dc, f_caption, P->text2, rc(24, 432, 352, 38),
-         L"TurkishDPI durdurulur; başlangıç görevi, ayarlar, öğrenilen bilgiler, günlük ve "
-         L"sürücü bu bilgisayardan silinir.", DT_LEFT | DT_WORDBREAK | DT_EDITCONTROL);
+    text(dc, f_caption, P->text3, rc(24, 420, 352, 18), upd, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    hline(dc, 24, 440, 352);
+    text(dc, f_caption, P->text2, rc(24, 442, 352, 32),
+         L"Kaldırma: TurkishDPI durdurulur; başlangıç görevi, ayarlar, öğrenilen bilgiler, günlük ve "
+         L"sürücü bu bilgisayardan silinir.", DT_LEFT | DT_WORDBREAK | DT_EDITCONTROL | DT_END_ELLIPSIS);
 }
 
 static void paint(HDC dc, RECT client) {
@@ -1743,17 +1759,18 @@ static void draw_banner(HDC mem, RECT r, const ui_state_t *st, int hot) {
     else fill_round(mem, r, 8, mix(P->bg, col, hot ? 24 : 16), (long)mix(P->bg, col, 40), SF(1));
     glyph(mem, bk == 1 ? GL_UP : GL_BANG, SF(20), r.bottom / 2.0f, SF(14), SF(1.5f), on_fill(hot, col));
     tr.left = S(36);
-    tr.right -= S(bk == 3 ? (others ? 40 : 12) : (others ? 96 : 64));
+    int noact = bk != 1 && !banner_enabled(st, bk);   /* rival, or a proxy notice without repair */
+    tr.right -= S(noact ? (others ? 40 : 12) : (others ? 96 : 64));
     text(mem, f_caption, on_fill(hot, P->text), tr, label, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-    if (bk != 3 || others) {
+    if (!noact || others) {
         wchar_t act[24];
         RECT ar = r;
         ar.right -= S(12);
-        if (bk == 3) _snwprintf(act, 23, L"+%d", others);
+        if (noact) _snwprintf(act, 23, L"+%d", others);
         else if (others) _snwprintf(act, 23, L"+%d  %ls", others, bk == 1 ? update_action(st) : L"Onar →");
         else _snwprintf(act, 23, L"%ls", bk == 1 ? update_action(st) : L"Onar →");
         act[23] = 0;
-        text(mem, f_label, on_fill(hot, bk == 3 ? P->text2 : P->link), ar, act, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+        text(mem, f_label, on_fill(hot, noact ? P->text2 : P->link), ar, act, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
     }
 }
 
@@ -1761,6 +1778,7 @@ static void draw_banner(HDC mem, RECT r, const ui_state_t *st, int hot) {
  * window text): glyphs a screen reader would read out literally. */
 static void paint_label(int id, wchar_t *label, int n) {
     if (id == ID_CHANGE) _snwprintf(label, n - 1, L"%ls", L"Değiştir ▾");
+    else if (id == ID_REPORT) _snwprintf(label, n - 1, L"%ls", L"Göster");
     else if (id == ID_RESCAN) _snwprintf(label, n - 1, L"%ls", L"⟳  Yeniden tara");
     else return;
     label[n - 1] = 0;
@@ -2396,8 +2414,212 @@ static LRESULT custom_draw(const NMCUSTOMDRAW *cd) {
 }
 
 static void command(int id);
+static RECT work_area_near(const RECT *r);
 
-static int g_pv_paygate;              /* --sim-paygate: the preview asks before payment protection goes off */
+/* ---------- "Tanı raporu" window ----------
+ * The whole report is shown before anything is copied: a small modal window
+ * owned by the main one, in the system colours like the message boxes (and
+ * so right in High Contrast). The text is shown and, on "Panoya kopyala",
+ * put on the clipboard as CF_UNICODETEXT - nothing is written to disk or
+ * sent. Esc / "Kapat" close it; Tab reaches the text box, whose Ctrl+A and
+ * Ctrl+C work. The text arrives from the controller (WM_REPORT ->
+ * app_report_take) or, in --ui-preview, from preview_report_text. */
+#define RPT_W 600
+#define RPT_H 440
+enum { RPT_NOTE = 101, RPT_EDIT, RPT_DONE, RPT_COPY };
+static HWND g_rpt_wnd, g_rpt_edit;
+static HFONT g_rpt_font, g_rpt_mono;
+static WNDPROC g_rpt_edit_proc;
+
+static LRESULT CALLBACK rpt_edit_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
+    if (msg == WM_GETDLGCODE) {
+        /* Tab, Esc and Enter belong to the window (IsDialogMessage); arrows
+         * and page keys still scroll the text. No select-all on Tab. */
+        LRESULT r = CallWindowProcW(g_rpt_edit_proc, h, msg, wp, lp);
+        return r & ~(LRESULT)(DLGC_WANTALLKEYS | DLGC_WANTTAB | DLGC_HASSETSEL);
+    }
+    if (msg == WM_KEYDOWN && wp == 'A' && GetKeyState(VK_CONTROL) < 0) {
+        SendMessageW(h, EM_SETSEL, 0, -1);
+        return 0;
+    }
+    if (msg == WM_CHAR && wp == 1) return 0;   /* Ctrl+A's character: no beep */
+    return CallWindowProcW(g_rpt_edit_proc, h, msg, wp, lp);
+}
+
+/* the box's whole text to the clipboard; 1 = done */
+static int rpt_copy(HWND owner) {
+    int n = GetWindowTextLengthW(g_rpt_edit), ok = 0;
+    HGLOBAL g;
+    wchar_t *p;
+    if (n <= 0) return 0;
+    g = GlobalAlloc(GMEM_MOVEABLE, ((size_t)n + 1) * sizeof(wchar_t));
+    if (!g) return 0;
+    p = (wchar_t *)GlobalLock(g);
+    if (p) {
+        GetWindowTextW(g_rpt_edit, p, n + 1);
+        p[n] = 0;
+        GlobalUnlock(g);
+        if (OpenClipboard(owner)) {
+            if (EmptyClipboard() && SetClipboardData(CF_UNICODETEXT, g)) {
+                ok = 1;
+                g = NULL;   /* the clipboard owns it now */
+            }
+            CloseClipboard();
+        }
+    }
+    if (g) GlobalFree(g);
+    return ok;
+}
+
+static void rpt_close(HWND h) {
+    if (g_wnd) EnableWindow(g_wnd, TRUE);   /* first: the owner gets the activation back */
+    DestroyWindow(h);
+}
+
+static LRESULT CALLBACK rpt_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+    case WM_CTLCOLORSTATIC:
+        if ((HWND)lp == g_rpt_edit) {      /* a read-only box asks here: keep it white */
+            SetTextColor((HDC)wp, GetSysColor(COLOR_WINDOWTEXT));
+            SetBkColor((HDC)wp, GetSysColor(COLOR_WINDOW));
+            return (LRESULT)GetSysColorBrush(COLOR_WINDOW);
+        }
+        break;
+    case WM_COMMAND: {
+        int id = LOWORD(wp);
+        if (id == IDOK) {                  /* Enter: the focused button */
+            HWND f = GetFocus();
+            id = f && GetParent(f) == h ? GetDlgCtrlID(f) : 0;
+        }
+        if (id == IDCANCEL) {              /* "Kapat", Esc */
+            rpt_close(h);
+        } else if (id == RPT_COPY) {
+            HWND d = GetDlgItem(h, RPT_DONE);
+            SetWindowTextW(d, rpt_copy(h) ? L"Panoya kopyalandı."
+                                          : L"Kopyalanamadı: pano şu anda kullanımda. Tekrar deneyin.");
+            NotifyWinEvent(EVENT_OBJECT_NAMECHANGE, d, OBJID_WINDOW, CHILDID_SELF);
+        }
+        return 0;
+    }
+    case WM_CLOSE:
+        rpt_close(h);
+        return 0;
+    case WM_DESTROY:
+        if (h == g_rpt_wnd) g_rpt_wnd = g_rpt_edit = NULL;
+        return 0;
+    }
+    return DefWindowProcW(h, msg, wp, lp);
+}
+
+/* Opens the window with text (CR LF lines; copied into the box, the caller
+ * may free it at once) and returns it, not yet shown. If it is open already,
+ * only its text is replaced and NULL is returned. */
+static HWND rpt_open(const wchar_t *text) {
+    static const struct { int id; const wchar_t *cls, *txt; DWORD st; int x, y, w, h; } C[] = {
+        { RPT_NOTE, L"STATIC", L"Bu metinde adres, site adı ya da kişisel bilgi yoktur. İsterseniz "
+                               L"geliştiriciye gönderebilirsiniz.", SS_LEFT, 16, 12, RPT_W - 32, 36 },
+        { RPT_EDIT, L"EDIT", L"", WS_TABSTOP | WS_VSCROLL | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL,
+          16, 52, RPT_W - 32, RPT_H - 52 - 60 },
+        { RPT_DONE, L"STATIC", L"", SS_LEFT | SS_CENTERIMAGE, 16, RPT_H - 46, RPT_W - 32 - 266, 30 },
+        { RPT_COPY, L"BUTTON", L"Panoya kopyala", WS_TABSTOP | BS_PUSHBUTTON, RPT_W - 16 - 104 - 146, RPT_H - 46,
+          138, 30 },
+        { IDCANCEL, L"BUTTON", L"Kapat", WS_TABSTOP | BS_PUSHBUTTON, RPT_W - 16 - 104, RPT_H - 46, 104, 30 },
+    };
+    static ATOM atom;
+    DWORD st = WS_POPUP | WS_CAPTION | WS_SYSMENU, ex = WS_EX_DLGMODALFRAME | WS_EX_CONTROLPARENT;
+    RECT r = { 0, 0, S(RPT_W), S(RPT_H) }, o, wa;
+    int w, hh, x, y;
+    HWND h;
+
+    if (g_rpt_wnd) {
+        SetWindowTextW(g_rpt_edit, text);
+        SetDlgItemTextW(g_rpt_wnd, RPT_DONE, L"");
+        SetForegroundWindow(g_rpt_wnd);
+        return NULL;
+    }
+    if (!atom) {
+        WNDCLASSEXW wc;
+        ZeroMemory(&wc, sizeof(wc));
+        wc.cbSize = sizeof(wc);
+        wc.lpfnWndProc = rpt_proc;
+        wc.hInstance = g_inst;
+        wc.hCursor = LoadCursor(NULL, IDC_ARROW);
+        wc.hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1);
+        /* the preview's own class, like its main window */
+        wc.lpszClassName = g_ui_preview ? L"TurkishDPI_preview_report" : L"TurkishDPI_report";
+        atom = RegisterClassExW(&wc);
+        if (!atom) return NULL;
+    }
+    if (g_rpt_font) DeleteObject(g_rpt_font);
+    if (g_rpt_mono) DeleteObject(g_rpt_mono);
+    g_rpt_font = CreateFontW(-S(12), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
+                             CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
+    g_rpt_mono = CreateFontW(-S(12), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
+                             CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, FIXED_PITCH | FF_MODERN, L"Consolas");
+    AdjustWindowRectEx(&r, st, FALSE, ex);
+    w = r.right - r.left;
+    hh = r.bottom - r.top;
+    if (g_preview_shot) {
+        x = y = -32000;                     /* off-screen, like the preview's main window */
+    } else {
+        GetWindowRect(g_wnd, &o);           /* over the main window, inside its work area */
+        wa = work_area_near(&o);
+        x = (o.left + o.right - w) / 2;
+        y = (o.top + o.bottom - hh) / 2;
+        if (x + w > wa.right) x = wa.right - w;
+        if (y + hh > wa.bottom) y = wa.bottom - hh;
+        if (x < wa.left) x = wa.left;
+        if (y < wa.top) y = wa.top;
+    }
+    h = CreateWindowExW(ex | (g_preview_shot ? WS_EX_TOOLWINDOW : 0), (LPCWSTR)(ULONG_PTR)atom, L"Tanı raporu", st,
+                        x, y, w, hh, g_wnd, NULL, g_inst, NULL);
+    if (!h) return NULL;
+    for (size_t i = 0; i < sizeof(C) / sizeof(C[0]); i++) {
+        HWND c = CreateWindowExW(C[i].id == RPT_EDIT ? WS_EX_CLIENTEDGE : 0, C[i].cls, C[i].txt,
+                                 WS_CHILD | WS_VISIBLE | C[i].st, S(C[i].x), S(C[i].y), S(C[i].w), S(C[i].h),
+                                 h, (HMENU)(INT_PTR)C[i].id, g_inst, NULL);
+        if (!c) { DestroyWindow(h); return NULL; }
+        SendMessageW(c, WM_SETFONT, (WPARAM)(C[i].id == RPT_EDIT && g_rpt_mono ? g_rpt_mono : g_rpt_font), 0);
+        if (C[i].id == RPT_EDIT) g_rpt_edit = c;
+    }
+    g_rpt_edit_proc = (WNDPROC)SetWindowLongPtrW(g_rpt_edit, GWLP_WNDPROC, (LONG_PTR)rpt_edit_proc);
+    SetWindowTextW(g_rpt_edit, text);
+    g_rpt_wnd = h;
+    return h;
+}
+
+/* Shows the window modally (owner disabled, own loop) until it is closed. A
+ * WM_QUIT that arrives meanwhile is put back for the outer loop. */
+static void rpt_run(HWND h) {
+    MSG m;
+    EnableWindow(g_wnd, FALSE);
+    ShowWindow(h, SW_SHOW);
+    SetForegroundWindow(h);
+    SetFocus(g_rpt_edit);
+    while (IsWindow(h)) {
+        BOOL r = GetMessageW(&m, NULL, 0, 0);
+        if (r <= 0) {
+            if (r == 0) PostQuitMessage((int)m.wParam);
+            break;
+        }
+        if (!IsDialogMessageW(h, &m)) {
+            TranslateMessage(&m);
+            DispatchMessageW(&m);
+        }
+    }
+    if (IsWindow(h)) rpt_close(h);
+    if (g_wnd) EnableWindow(g_wnd, TRUE);
+}
+
+/* text from the controller or the preview; freed by the caller afterwards */
+static void rpt_show(const wchar_t *text) {
+    HWND h = rpt_open(text);
+    if (h) rpt_run(h);
+}
+
+static void preview_report(void);   /* --ui-preview: the sample report */
+
+static int g_pv_paygate;             /* --sim-paygate: the preview asks before payment protection goes off */
 
 static void do_click(int id) {
     ui_state_t st;
@@ -2499,7 +2721,7 @@ static void do_click(int id) {
         break;
     case ID_BANNER: {
         int others, bk = banner_kind(&st, &others);
-        if (bk == 2) command(IDM_PROXY);
+        if (bk == 2 && banner_enabled(&st, bk)) command(IDM_PROXY);
         break;
     }
     case ID_RESCAN:    ui_post(CMD_RESCAN, 0); break;
@@ -2509,6 +2731,11 @@ static void do_click(int id) {
     case ID_L_INI:     command(IDM_INI); break;
     case ID_L_AV:      command(IDM_AVHELP); break;
     case ID_L_GH:      command(IDM_GITHUB); break;
+    case ID_REPORT:
+        /* the controller builds it and answers with WM_REPORT */
+        if (g_ui_preview) preview_report();
+        else ui_post(CMD_REPORT, 0);
+        break;
     case ID_UNINSTALL: command(IDM_UNINSTALL); break;
     case ID_EXIT:      command(IDM_EXIT); break;
     }
@@ -2552,7 +2779,17 @@ static void command(int id) {
      * files); updates themselves never open a browser */
     case IDM_DOWNLOAD_PAGE: app_open_url(TURKISHDPI_RELEASES_URL); break;
     case IDM_CHECK_UPDATE:  ui_post(CMD_UPDATE_CHECK, UPD_CHECK_USER); break;   /* only checks */
-    case IDM_PROXY:
+    case IDM_PROXY: {
+        int managed;
+        EnterCriticalSection(&g_lock);
+        managed = g_ui.kind == ST_MANAGED;
+        LeaveCriticalSection(&g_lock);
+        if (managed) {   /* the controller refuses it too (app_repair_proxy) */
+            MessageBoxW(g_wnd, L"Bu ağda proxy ayarına dokunulmuyor: ayar ağın kendisine ait olabilir.",
+                        L"TurkishDPI", MB_OK | MB_ICONINFORMATION);
+            break;
+        }
+    }
         if (MessageBoxW(g_wnd, L"Windows'un proxy ayarı bu bilgisayarda artık çalışmayan bir programı "
                                L"gösteriyor (eski bir DPI/proxy aracı). Bu yüzden bazı programlar internete "
                                L"çıkamaz.\n\nProxy kapatılsın mı? (Adres silinmez, isterseniz geri açabilirsiniz.)",
@@ -3077,6 +3314,15 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_UPDATE_DONE:   /* posted by our own controller thread only */
         if (!g_ui_preview) app_update_done((int)wp, (int)lp);
         return 0;
+    case WM_REPORT: {      /* posted by our own controller thread only; no pointer in it */
+        wchar_t *t = g_ui_preview ? NULL : app_report_take();
+        if (t) {
+            HWND r = rpt_open(t);           /* the box keeps its own copy */
+            HeapFree(GetProcessHeap(), 0, t);
+            if (r) rpt_run(r);
+        }
+        return 0;
+    }
     case WM_CLOSE:
         if (g_ui_preview) { DestroyWindow(h); PostQuitMessage(0); return 0; }
         ShowWindow(h, SW_HIDE);
@@ -3228,6 +3474,8 @@ void ui_restore_after_update(int show) {
  *     --scale F            pin the scale (0.5 .. 4)
  *     --page status|details|settings
  *     --shot out.bmp       render off-screen, write the client area, exit
+ *     --report             open the "Tanı raporu" window with a sample report
+ *                          (with --shot: that window's client area is written)
  *     --focus N / --press N  draw control N as focused / pressed
  *     --workarea WxH       pretend the monitor's work area is W x H (tests the
  *                          fit and clamp of the window, also with --shot)
@@ -4128,11 +4376,99 @@ static int preview_sim_hc(const char *prefix, int hc) {
     return ok ? 0 : 4;
 }
 
+/* --report / the "Göster" click in the preview: a sample report built by the
+ * real report_build from made-up facts (a school-like network that re-signs
+ * TLS; nothing of this machine), shown in the real window. Returns the text
+ * (heap, the caller frees it) or NULL. */
+static wchar_t *preview_report_text(void) {
+    static const int ms[] = { 148, 0, 171, 0 };
+    report_in_t in;
+    char *u8 = (char *)HeapAlloc(GetProcessHeap(), 0, REPORT_MAX);
+    wchar_t *w = NULL;
+    int n, wn;
+    if (!u8) return NULL;
+    memset(&in, 0, sizeof(in));
+    in.ver_major = TURKISHDPI_VER_MAJOR;
+    in.ver_minor = TURKISHDPI_VER_MINOR;
+    in.ver_patch = TURKISHDPI_VER_PATCH;
+    in.arch = REPORT_ARCH_X64;
+    in.win_major = 10;
+    in.win_build = 26100;
+    in.elevated = 1;
+    in.state = REPORT_STATE_NOT_HERE;
+    in.reason = 3;
+    in.mode = REPORT_MODE_AUTO;
+    in.netkind = NET_MANAGED_INTERCEPT;
+    in.captive = NK_CAPTIVE_OPEN;
+    in.clock = NK_CLOCK_OK;
+    in.proxy_autodetect = 1;
+    in.net_up = 1;
+    in.nsites = 3;
+    for (int i = 0; i < 3; i++) {
+        in.site[i].seen = 1;
+        in.site[i].https = DIAG_HTTPS_CERT;
+        in.site[i].cert_flags = DIAG_CERT_UNKNOWN_CA;
+        in.site[i].root = NK_ROOT_FOREIGN;
+        in.site[i].issuer_group = 1;
+    }
+    in.dns_hybrid = 1;
+    in.dns_resolver = 2;
+    in.dns_block_count = 1;
+    in.nmethods = 2;
+    in.method[0].index = 0;
+    in.method[0].cls = LEARN_CLASS_WORKED;
+    in.method[0].trials = 12;
+    in.method[0].ok = 11;
+    in.method[0].ms = 152;
+    in.method[1].index = 3;
+    in.method[1].cls = LEARN_CLASS_FAILED;
+    in.method[1].trials = 2;
+    in.ntargets = 4;
+    for (int i = 0; i < 4; i++) {
+        in.target[i].result = ms[i] > 0 ? REPORT_RES_OK : REPORT_RES_NOT_TRIED;
+        in.target[i].ms = ms[i];
+    }
+    in.user_sites = 2;
+    in.user_sites_open = 1;
+    in.has_last_test = 1;
+    in.last_diag = DIAG_CERT;
+    in.last_https = DIAG_HTTPS_CERT;
+    in.last_outcome = REPORT_OUT_NOT_BYPASSABLE;
+    in.payment_protection = 1;
+    in.autostart = 1;
+    in.auto_update = 1;
+    in.watchdog_min = 10;
+    in.age_last_scan_s = 300 + 1;
+    in.age_last_netchange_s = 420 + 1;
+    in.engine_running = REPORT_TRI_NO;
+    in.filter_open = REPORT_TRI_NO;
+    in.proxy_repaired = REPORT_TRI_NO;
+    in.managed_override = REPORT_TRI_NO;
+    in.netkind_runs = 2;
+    in.rescans_1h = 1;
+    n = report_build(&in, u8, REPORT_MAX);
+    wn = n > 0 ? MultiByteToWideChar(CP_UTF8, 0, u8, n, NULL, 0) : 0;
+    if (wn > 0) w = (wchar_t *)HeapAlloc(GetProcessHeap(), 0, ((size_t)wn + 1) * sizeof(wchar_t));
+    if (w) {
+        MultiByteToWideChar(CP_UTF8, 0, u8, n, w, wn);
+        w[wn] = 0;
+    }
+    HeapFree(GetProcessHeap(), 0, u8);
+    return w;
+}
+
+static void preview_report(void) {
+    wchar_t *t = preview_report_text();
+    if (!t) return;
+    rpt_show(t);   /* rpt_open copies it before the window runs */
+    HeapFree(GetProcessHeap(), 0, t);
+}
+
 /* Exit codes: 0 ok, 2 bad arguments/scenario, 3 window failed, 4 capture failed. */
 int ui_preview_main(int argc, char **argv) {
     const char *scenario, *shot = NULL, *churn_out = NULL, *sim_dpi = NULL, *sim_focus = NULL;
     const char *sim_keys = NULL, *sim_keys_out = NULL, *sim_pend = NULL, *sim_hc = NULL, *sim_menu = NULL, *sim_paygate = NULL;
-    int page = PG_STATUS, churn = 0, churn_hidden = 0, hc_arg = 0, unthemed = 0;
+    int page = PG_STATUS, churn = 0, churn_hidden = 0, hc_arg = 0, unthemed = 0, report = 0;
     MSG m;
 
     if (argc < 3 || argv[2][0] == '-') return 2;
@@ -4181,6 +4517,8 @@ int ui_preview_main(int argc, char **argv) {
             sim_paygate = argv[++i];
         } else if (!strcmp(argv[i], "--sim-unthemed")) {
             unthemed = 1;
+        } else if (!strcmp(argv[i], "--report")) {
+            report = 1;
         } else if (!strcmp(argv[i], "--pv-drop")) {
             g_pv_drop = 1;
         } else if (!strcmp(argv[i], "--pv-ticket0") && i + 1 < argc) {
@@ -4223,6 +4561,26 @@ int ui_preview_main(int argc, char **argv) {
     if (sim_hc) return preview_sim_hc(sim_hc, hc_arg);
     if (sim_menu) return preview_sim_menu(sim_menu);
     if (sim_paygate) return preview_sim_paygate(sim_paygate);
+    if (report && shot) {
+        /* the report window alone, off-screen, over the drawn main window */
+        wchar_t *t = preview_report_text();
+        HWND r = t ? rpt_open(t) : NULL;
+        int ok;
+        if (t) HeapFree(GetProcessHeap(), 0, t);
+        if (!r) return 3;
+        ShowWindow(g_wnd, SW_SHOWNOACTIVATE);
+        update_controls();
+        ShowWindow(r, SW_SHOWNOACTIVATE);
+        pump();
+        UpdateWindow(r);
+        ok = preview_capture(r, shot);
+        DestroyWindow(r);
+        return ok ? 0 : 4;
+    }
+    if (report) {   /* the window as a click on "Göster" opens it; the preview goes on after it */
+        ui_show();
+        preview_report();
+    }
     if (shot) {
         ShowWindow(g_wnd, SW_SHOWNOACTIVATE);
         update_controls();
