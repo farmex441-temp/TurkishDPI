@@ -87,6 +87,11 @@ KULLANIM
   "Bir siteyi kontrol et…", "Çıkış"; süreli duraklatmada devam saati soluk
   bir satırda yazar. "Yeniden tara" ve "Güncellemeleri denetle" menüden
   kalktı. Simge ipucu: "TurkishDPI · durum · ağ".
+- Doğrulanamıyor: Test siteleri bu ağda hiç açılamıyorsa (adreslerine
+  bağlanılamıyor ya da adları yok) koruma çalışmaya devam eder, ama pencere
+  ve tepsi "Koruma açık" yerine "Doğrulanamıyor" der: yöntemin çalıştığı
+  bu ağda denetlenemiyor. Bir siteyi "Site kontrolü" ile kendiniz
+  deneyebilirsiniz. (Gerçek bir hatta denenmedi.)
 - Açık tema: Windows açık moddaysa pencere de açık renklidir; yüksek
   karşıtlık her zaman önceliklidir.
 - Klavye: Tab, Boşluk, Enter; Esc, Alt+Sol ok ve (açılan sayfalarda,

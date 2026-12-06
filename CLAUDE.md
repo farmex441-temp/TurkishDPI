@@ -337,6 +337,17 @@ src/app/            the app (controller, UI, probes, learning)
                     Sitelerim's row texts ("kaldırılıyor…", "Kaldır: {site}")
                     and the moved-row click rule (`us_click_armed`), the
                     uninstall page's texts; no printf; uisettings_test
+  reach.c/.h        pure (3.0.0 L2): built-in test sites that cannot be reached
+                    on this network - verdict from one engine-off test
+                    (`reach_classify`: IP = no TCP to any real address from
+                    either resolver while the control connects; NAME = a real
+                    NXDOMAIN/NODATA from the clean resolver), two agreeing
+                    verdicts at least 10 min apart take a target out
+                    (`reach_seen`), re-check delays 1 h / 6 h / 24 h / 72 h
+                    (`reach_delay`/`reach_due`), `reach_required`,
+                    `reach_score`, ini `ur=` in `[net_<id>]` (7 numbers,
+                    built-in names only: `reach_format_list`/`parse_list`);
+                    reach_test
   uisite.c/.h       pure (3.0.0 U3e, V3-SPEC 5, decision 16.25): the
                     controller's site-test outcome codes `SR_*` (app.h
                     includes uisite.h; appended only), `usite_map` (code +
@@ -416,7 +427,7 @@ src/engine/         the packet engine
   syslib.h          load_system_dll / load_dll_path: System32-only loading
                     that also works on Windows 7 without KB2533623
 tests/              unit tests (no admin), listed in .github/scripts/build-tests.sh
-                    (36): core/test_{proto,tcpdpi,udpdpi,rawscope}.c (Shroudly's,
+                    (37, reach_test is the newest): core/test_{proto,tcpdpi,udpdpi,rawscope}.c (Shroudly's,
                     strategy parts removed), exclude, dns, dnswire, diag, learn,
                     startplan, ctlrules (named controller scenarios), netkind
                     (verdict tables, parsers), netgate (gate state machine),
@@ -936,6 +947,36 @@ app.c: 1 = the user chose "Yine de çalıştır" on this network).
   and a one-shot `TIMER_UNARM` repaints it at the arming moment (killed when the
   page is left). So the double click that opened "Kaldır…" or an Enter meant
   for Ayarlar cannot confirm.
+- **Unreachable built-in targets, method change, the unverified state** (3.0.0
+  L2 on dev/v30, not released; rules in reach.c and ctlrules.c, glue in app.c,
+  nothing of it run on a real line):
+  - *Method change:* after a failed trial in a scan that was started because
+    the running method broke, a diagnosis (`method_diag`, 4.5 s in total,
+    cancelled by a command, quit or a network change) may cut the previous
+    method's record on this network to about 4 effective results
+    (`learn_reduce`). It does so only when every failed target is name-based:
+    a forged DNS answer, a TLS reset, or two handshake timeouts whose starts
+    are at least 2 s apart (100 ms slack, measured with the performance
+    counter) while the control site completed TLS (`ctl_diag_one`).
+  - *Unreachable targets:* a built-in target stops counting after two
+    agreeing engine-off verdicts at least 10 min apart. The test
+    (`probe_reach_many`) runs only beside the block-page learning (engine
+    stopped), only when a target is due, with a 3.5 s budget from its own
+    start (TCP 2.5 s); targets whose test did not finish are left as they
+    were. So it runs at most about once a day per network and the re-check
+    times are lower bounds; it can add up to about 3.5 s to that scan's start.
+    Any round in which the target opens brings it back at once. Scores and
+    the self-test count opened/counting targets (`targets_last_raw`; the
+    self-test PASSes only with at least one counting target, all opened).
+  - *Nothing to verify:* when every built-in target is out, the method keeps
+    running and the app says "Doğrulanamıyor" instead of "Koruma açık": home
+    (`uh_in_t.unverified`, warn tone), the tray (warn icon through
+    `tray_icon_pick`, the same headline in the tooltip), the report line
+    "doğrulanamıyor: evet". No balloon is shown for this state, an "active"
+    told before it began is forgotten so the next verified active state is
+    announced again, and the first-run autostart offer waits for a check
+    that verified something (`uh_firstrun_offer`). The control check still
+    catches a dead line. Preview scenario `active-unverified`.
 - **Site kontrolü** (3.0.0 U3e on dev/v30, not released; V3-SPEC 5, decision
   16.25): a pushed page (home's action slot / Ayrıntılar' "Site kontrolü" row,
   Sitelerim's "Site ekle…", Ctrl+K, tray "Bir siteyi kontrol et…"). The field
@@ -1899,7 +1940,7 @@ likewise first ran in CI only.
   user site, Ayarlar and the uninstall page, Site kontrolü, Tray menu and
   tooltip, Timed pause, the 3.0.0 notes of Updates, Diagnostic report and
   Accessibility and tray).
-  Verification: the unit tests (36) build and pass with a local llvm-mingw
+  Verification: the unit tests (37 with L2's reach_test) build and pass with a local llvm-mingw
   build on x64 and x86, and the MSVC + ASan check (`tools/msvc_check.ps1`)
   ran on the packages; the pure UI parts (uihome, uidetails, uisettings,
   uisite, traypolicy, uictl) are pinned by those tests; `--ui-preview` layout
