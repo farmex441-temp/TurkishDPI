@@ -342,7 +342,21 @@ static int cert_vendor(PCCERT_CONTEXT cert, int issuer) {
  * no AIA fetch, no root auto-update, no revocation check - no network traffic.
  * Nothing is trusted or changed because of the result.
  */
-static void chain_root(HINTERNET r, const nk_roots_t *rt, int *root, int *av) {
+/* FNV-1a, 64 bit: the leaf's issuer name (DER) as an opaque id (0 reserved) */
+static unsigned long long issuer_hash(PCCERT_CONTEXT cert) {
+    unsigned long long h = 1469598103934665603ULL;
+    const CERT_NAME_BLOB *b;
+    if (!cert || !cert->pCertInfo) return 0;
+    b = &cert->pCertInfo->Issuer;
+    if (!b->pbData || b->cbData == 0) return 0;
+    for (DWORD i = 0; i < b->cbData; i++) {
+        h ^= b->pbData[i];
+        h *= 1099511628211ULL;
+    }
+    return h ? h : 1;
+}
+
+static void chain_root(HINTERNET r, const nk_roots_t *rt, int *root, int *av, unsigned long long *issuer) {
     PCCERT_CONTEXT cert = NULL;
     PCCERT_CHAIN_CONTEXT chain = NULL;
     DWORD len = sizeof(cert);
@@ -350,9 +364,11 @@ static void chain_root(HINTERNET r, const nk_roots_t *rt, int *root, int *av) {
 
     *root = NK_ROOT_NONE;
     *av = -1;
+    *issuer = 0;
     if (!sysdll_crypt32()) return;
     if (!WinHttpQueryOption(r, WINHTTP_OPTION_SERVER_CERT_CONTEXT, &cert, &len) || !cert) return;
     *root = NK_ROOT_UNKNOWN;
+    *issuer = issuer_hash(cert);
     ZeroMemory(&para, sizeof(para));
     /* the original (Windows 2000) layout: valid on every version */
     para.cbSize = (DWORD)(offsetof(CERT_CHAIN_PARA, RequestedUsage) + sizeof(CERT_USAGE_MATCH));
@@ -400,6 +416,7 @@ typedef struct {
     int has_date;
     long long local_unix;          /* the system clock when the headers came */
     int root, av;                  /* nk_root_t, vendor index */
+    unsigned long long issuer_id;  /* leaf issuer hash, 0 = not seen */
 } req_t;
 
 static void req_init(req_t *q, const wchar_t *host, INTERNET_PORT port, int secure, const wchar_t *verb,
@@ -552,7 +569,7 @@ out:
          * (the handshake reached the server's certificate) */
         if (r && q->secure && q->roots &&
             (ok || (*err == ERROR_WINHTTP_SECURE_FAILURE && (q->secflags & DIAG_CERT_ANY))))
-            chain_root(r, q->roots, &q->root, &q->av);
+            chain_root(r, q->roots, &q->root, &q->av, &q->issuer_id);
     }
     /* this thread's handles, closed by this thread only, children first;
      * closing r aborts anything still pending on it */
@@ -1358,21 +1375,34 @@ static void read_proxy(netkind_facts_t *f) {
     ZeroMemory(&c, sizeof(c));
     if (!sd_WinHttpGetIEProxyConfigForCurrentUser(&c)) return;
     f->proxy_autodetect = c.fAutoDetect != 0;
+    /* 1 local, 0 elsewhere, -1 unparseable (or too long): "not local, kind
+     * unknown" - neither a remote nor a local claim comes from it */
     if (c.lpszAutoConfigUrl && c.lpszAutoConfigUrl[0]) {
-        if (narrow_ascii(c.lpszAutoConfigUrl, a, sizeof(a)) && netkind_pac_url_local(a)) f->proxy_local = 1;
-        else f->proxy_pac = 1;
+        int r = narrow_ascii(c.lpszAutoConfigUrl, a, sizeof(a)) ? netkind_pac_url_local(a) : -1;
+        if (r == 1) f->proxy_local = 1;
+        else if (r == 0) f->proxy_pac = 1;
+        else f->proxy_unknown = 1;
     }
     if (c.lpszProxy && c.lpszProxy[0]) {
-        /* a list too long to parse counts as "elsewhere"; one that names no
-         * host at all is ignored */
-        int r = narrow_ascii(c.lpszProxy, a, sizeof(a)) ? netkind_proxy_list_local(a) : 0;
+        int r = narrow_ascii(c.lpszProxy, a, sizeof(a)) ? netkind_proxy_list_local(a) : -1;
         if (r == 1) f->proxy_local = 1;
         else if (r == 0) f->proxy_manual = 1;
+        else f->proxy_unknown = 1;
     }
     SecureZeroMemory(a, sizeof(a));
-    if (c.lpszAutoConfigUrl) GlobalFree(c.lpszAutoConfigUrl);
-    if (c.lpszProxy) GlobalFree(c.lpszProxy);
-    if (c.lpszProxyBypass) GlobalFree(c.lpszProxyBypass);
+    /* wiped before they go back to the heap */
+    if (c.lpszAutoConfigUrl) {
+        SecureZeroMemory(c.lpszAutoConfigUrl, wcslen(c.lpszAutoConfigUrl) * sizeof(wchar_t));
+        GlobalFree(c.lpszAutoConfigUrl);
+    }
+    if (c.lpszProxy) {
+        SecureZeroMemory(c.lpszProxy, wcslen(c.lpszProxy) * sizeof(wchar_t));
+        GlobalFree(c.lpszProxy);
+    }
+    if (c.lpszProxyBypass) {
+        SecureZeroMemory(c.lpszProxyBypass, wcslen(c.lpszProxyBypass) * sizeof(wchar_t));
+        GlobalFree(c.lpszProxyBypass);
+    }
 }
 
 typedef struct {
@@ -1424,14 +1454,29 @@ int probe_collect_netkind(const wchar_t *const *ctl, int nctl, const char (*bloc
     }
 
     /* meanwhile: does the network's resolver lie about the control sites?
-     * (one UDP query each; poisoned sites are never evidence of interception) */
+     * (poisoned sites are never evidence of interception). Over TCP first,
+     * like probe_collect_facts: with hybrid DNS running the engine drops
+     * forged UDP answers before the system sees them. Any answer at all is
+     * also evidence that the network carries traffic (net_up). And which
+     * control sites belong to one operator (same last two labels). */
     for (int i = 0; i < nctl && !cancelled; i++) {
         char name[256];
         unsigned long ip[16];
         int n, bogus = 0;
+        out->ctl[i].op = i;
         if (WideCharToMultiByte(CP_ACP, 0, ctl[i], -1, name, sizeof(name), NULL, NULL) <= 0) continue;
-        n = system_dns_a_c(name, 0, ip, 16);
+        for (int k = 0; k < i; k++) {
+            char other[256];
+            if (WideCharToMultiByte(CP_ACP, 0, ctl[k], -1, other, sizeof(other), NULL, NULL) > 0 &&
+                netkind_same_operator(name, other)) {
+                out->ctl[i].op = out->ctl[k].op;
+                break;
+            }
+        }
+        n = system_dns_a_c(name, SYSDNS_TCP_ONLY, ip, 16);
+        if (n != PROBE_CANCELLED && n < 0) n = system_dns_a_c(name, 0, ip, 16);
         if (n == PROBE_CANCELLED) { cancelled = 1; break; }
+        if (n > 0) out->net_up = 1;
         for (int k = 0; k < n; k++)
             if (dnsw_bogus_ipv4((const unsigned char *)&ip[k]) || in_list(ip[k], block_ips, nblock)) bogus++;
         out->ctl[i].dns_poison = n > 0 && bogus == n;
@@ -1458,6 +1503,7 @@ int probe_collect_netkind(const wchar_t *const *ctl, int nctl, const char (*bloc
         probe_captive_t cap;
         captive_fill(&job[0].q, job[0].ms, &cap);
         out->captive = cap.verdict;
+        if (cap.status != 0) out->net_up = 1;          /* any HTTP answer */
         if (cap.has_date) {
             server_t = cap.server_unix;
             local_t = cap.local_unix;
@@ -1474,6 +1520,9 @@ int probe_collect_netkind(const wchar_t *const *ctl, int nctl, const char (*bloc
         s->cert_flags = cf;
         s->root = j->q.root;
         s->av = j->q.root == NK_ROOT_AV ? j->q.av : -1;
+        s->issuer_id = j->q.issuer_id;
+        /* a TLS set-up that reached a certificate went through the network */
+        if (s->https == DIAG_HTTPS_OK || s->https == DIAG_HTTPS_CERT) out->net_up = 1;
         if (!have_t && j->ms >= 0 && j->q.has_date && netkind_http_date(j->q.date, &t)) {
             server_t = t;
             local_t = j->q.local_unix;

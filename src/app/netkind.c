@@ -6,52 +6,93 @@
 
 /* ---------- the verdict ---------- */
 
-static int site_failed(const nk_site_t *s) {
-    return s->https != DIAG_HTTPS_OK;
+typedef struct {
+    int n, n_ok, n_local, n_poison, n_date, n_odd, pair;
+    int all_conn_fail;            /* every site failed at connect / time-out / reset level */
+} nk_sum_t;
+
+/* A site that may take part in an agreeing pair: its leaf issuer is known
+ * and either Windows refused the certificate, or it answered over a FOREIGN
+ * root. A PUBLIC root never takes part. */
+static int pair_candidate(const nk_site_t *s) {
+    if (s->issuer_id == 0 || s->root == NK_ROOT_PUBLIC || s->root == NK_ROOT_AV) return 0;
+    if (s->https == DIAG_HTTPS_CERT) return 1;
+    return s->https == DIAG_HTTPS_OK && s->root == NK_ROOT_FOREIGN;
+}
+
+static void summarise(const netkind_facts_t *f, nk_sum_t *m) {
+    int n = f->nctl;
+    memset(m, 0, sizeof(*m));
+    if (n < 0) n = 0;
+    if (n > NETKIND_MAX_CTL) n = NETKIND_MAX_CTL;
+    m->n = n;
+    m->all_conn_fail = n > 0;
+    for (int i = 0; i < n; i++) {
+        const nk_site_t *s = &f->ctl[i];
+        if (s->https == DIAG_HTTPS_OK) m->n_ok++;
+        if (s->root == NK_ROOT_AV) m->n_local++;
+        if (s->dns_poison) m->n_poison++;
+        if (s->https == DIAG_HTTPS_CERT && (s->cert_flags & DIAG_CERT_DATE)) m->n_date++;
+        /* what the 2.2.0 draft rule would have called interception: kept as a
+         * report-only hint */
+        if ((s->https == DIAG_HTTPS_OK && s->root == NK_ROOT_FOREIGN) ||
+            (s->https == DIAG_HTTPS_CERT && s->root != NK_ROOT_PUBLIC && s->root != NK_ROOT_AV))
+            m->n_odd++;
+        if (s->https != DIAG_HTTPS_CONNECT && s->https != DIAG_HTTPS_TIMEOUT && s->https != DIAG_HTTPS_RESET)
+            m->all_conn_fail = 0;
+        for (int j = 0; j < i; j++)
+            if (pair_candidate(s) && pair_candidate(&f->ctl[j]) && s->issuer_id == f->ctl[j].issuer_id &&
+                s->op != f->ctl[j].op)
+                m->pair = 1;
+    }
 }
 
 netkind_t netkind_classify(const netkind_facts_t *f) {
-    int n = f->nctl, n_ok = 0, n_av = 0, n_poison = 0, n_foreign_ok = 0, n_cert_nonpublic = 0;
-    int n_date = 0, n_direct_proven = 0;
-
-    if (n < 0) n = 0;
-    if (n > NETKIND_MAX_CTL) n = NETKIND_MAX_CTL;
-    for (int i = 0; i < n; i++) {
-        const nk_site_t *s = &f->ctl[i];
-        if (!site_failed(s)) n_ok++;
-        if (s->root == NK_ROOT_AV) n_av++;
-        if (s->dns_poison) n_poison++;
-        if (!site_failed(s) && s->root == NK_ROOT_FOREIGN) n_foreign_ok++;
-        if (s->https == DIAG_HTTPS_CERT) {
-            if (s->root != NK_ROOT_PUBLIC && s->root != NK_ROOT_AV) n_cert_nonpublic++;
-            if (s->cert_flags & DIAG_CERT_DATE) n_date++;
-            /* a TLS set-up that reached a public or AV chain went out directly */
-            if (s->root == NK_ROOT_PUBLIC || s->root == NK_ROOT_AV) n_direct_proven++;
-        }
-    }
+    nk_sum_t m;
+    summarise(f, &m);
     /* 1. a login page: it also answers HTTPS with its own certificate */
-    if (f->captive == NK_CAPTIVE_PORTAL && n_ok == 0)
+    if (f->captive == NK_CAPTIVE_PORTAL && m.n_ok == 0)
         return NET_CAPTIVE;
-    /* 2. certificates refused for their dates while the clock is not known good */
-    if (n_date > 0 && f->clock != NK_CLOCK_OK)
+    /* 2. certificates refused for their dates: on two control sites, or on
+     *    one while the clock is known to be off (one site alone with no Date
+     *    header anywhere is just one expired certificate) */
+    if (m.n_date >= 2 && f->clock != NK_CLOCK_OK)
         return NET_CLOCK;
-    /* 3. somebody else's root on the control sites (never on DNS-poisoned
-     *    ones: a block page's certificate is not interception) */
-    if (n_av == 0 && n_poison == 0) {
-        if (n_foreign_ok > 0)
-            return NET_MANAGED_INTERCEPT;
-        if (n > 0 && n_cert_nonpublic == n)
-            return NET_MANAGED_INTERCEPT;
-    }
-    /* 4. the machine's own antivirus re-signs HTTPS: an ordinary network */
-    if (n_av > 0)
+    if (m.n_date >= 1 && f->clock == NK_CLOCK_OFF)
+        return NET_CLOCK;
+    /* 3. an agreeing pair: two operators' sites signed by the same issuer
+     *    that Windows does not trust (or that ends in a foreign root). An
+     *    undetected captive portal that answers every HTTPS site with one
+     *    self-signed certificate lands here too - accepted: no method can
+     *    help before the login, and the caller re-checks later. */
+    if (m.n >= NETKIND_MIN_CTL_INTERCEPT && m.pair && m.n_poison == 0 && m.n_local == 0)
+        return NET_MANAGED_INTERCEPT;
+    /* 4. local security / filter software re-signs HTTPS: an ordinary network */
+    if (m.n_local > 0)
         return NET_INTERCEPT_LOCAL_AV;
-    /* 5. a proxy is configured and nothing goes out directly */
-    if ((f->proxy_manual || f->proxy_pac) && n > 0 && n_ok == 0 && n_direct_proven == 0)
+    /* 5. a proxy is configured, the network demonstrably carries traffic, and
+     *    every direct connection to two or more control sites failed at the
+     *    connection level (a name failure alone does not count) */
+    if ((f->proxy_manual || f->proxy_pac) && f->net_up && m.n >= 2 && m.all_conn_fail)
         return NET_MANAGED_PROXY;
-    if (n_ok > 0)
+    if (m.n_ok > 0)
         return NET_OPEN;
     return NET_UNKNOWN;
+}
+
+unsigned netkind_hint(const netkind_facts_t *f) {
+    nk_sum_t m;
+    netkind_t k = netkind_classify(f);
+    unsigned h = 0;
+    summarise(f, &m);
+    if (m.n_odd > 0 && k != NET_MANAGED_INTERCEPT && k != NET_INTERCEPT_LOCAL_AV && k != NET_CAPTIVE &&
+        k != NET_CLOCK)
+        h |= NK_HINT_CERT_ODD;
+    if ((f->proxy_manual || f->proxy_pac) && k != NET_MANAGED_PROXY && m.n_ok == 0)
+        h |= NK_HINT_PROXY_UNPROVEN;
+    if (f->proxy_unknown)
+        h |= NK_HINT_PROXY_UNPARSED;
+    return h;
 }
 
 const char *netkind_code(netkind_t k) {
@@ -60,7 +101,7 @@ const char *netkind_code(netkind_t k) {
     case NET_OPEN:               return "open";
     case NET_CAPTIVE:            return "captive";
     case NET_CLOCK:              return "clock";
-    case NET_INTERCEPT_LOCAL_AV: return "local_av";
+    case NET_INTERCEPT_LOCAL_AV: return "local_filter";
     case NET_MANAGED_INTERCEPT:  return "managed_intercept";
     case NET_MANAGED_PROXY:      return "managed_proxy";
     }
@@ -84,7 +125,7 @@ unsigned netkind_allowed(netkind_t k) {
     }
 }
 
-/* ---------- antivirus vendors ---------- */
+/* ---------- local security / filter software ---------- */
 
 static const struct {
     const char *vendor;
@@ -95,7 +136,7 @@ static const struct {
     { "avast",       { "avast", NULL } },
     { "avg",         { "avg", NULL } },
     { "bitdefender", { "bitdefender", NULL } },
-    { "norton",      { "norton", "symantec", "gen digital", NULL } },
+    { "norton",      { "norton", "gen digital", NULL } },     /* not "symantec": mostly corporate gateways */
     { "mcafee",      { "mcafee", NULL } },
     { "sophos_home", { "sophos home", NULL } },   /* not plain "sophos": its firewalls intercept */
     { "drweb",       { "dr.web", "drweb", "doctor web", NULL } },
@@ -103,6 +144,11 @@ static const struct {
     { "trendmicro",  { "trend micro", "trendmicro", NULL } },
     { "fsecure",     { "f-secure", "withsecure", NULL } },
     { "avira",       { "avira", NULL } },
+    { "adguard",     { "adguard", NULL } },
+    { "qustodio",    { "qustodio", NULL } },
+    { "netnanny",    { "net nanny", "netnanny", NULL } },
+    { "comodo",      { "comodo", "xcitium", NULL } },
+    { "panda",       { "panda security", "panda", NULL } },
 };
 #define AV_N ((int)(sizeof(AV) / sizeof(AV[0])))
 
@@ -312,15 +358,22 @@ static int host_local(const char *h, size_t n) {
     return 0;
 }
 
+/* the authority of a URL / proxy entry ends at any of these */
+static int auth_end(char c) {
+    return c == '/' || c == '?' || c == '#' || c == '\\';
+}
+
 /* the host part of "[scheme=][scheme://][user@]host[:port][/...]" in [b, e)
- * ("scheme=" only when proxy_entry): 1 local, 0 elsewhere, -1 no host */
+ * ("scheme=" only when proxy_entry): 1 local, 0 elsewhere, -1 no host.
+ * The authority ends at '/', '?', '#' or '\\': an '@' after one of them is
+ * not a user part ("http://evil.com?@127.0.0.1/" names evil.com). */
 static int entry_local(const char *b, const char *e, int proxy_entry) {
     const char *q, *h, *he;
     for (q = b; proxy_entry && q < e; q++)
         if (*q == '=') { b = q + 1; break; }
     for (q = b; q + 2 < e; q++)
         if (q[0] == ':' && q[1] == '/' && q[2] == '/') { b = q + 3; break; }
-    for (q = b; q < e && *q != '/'; q++)
+    for (q = b; q < e && !auth_end(*q); q++)
         if (*q == '@') b = q + 1;
     if (b >= e) return -1;
     if (*b == '[') {
@@ -329,7 +382,7 @@ static int entry_local(const char *b, const char *e, int proxy_entry) {
         if (he >= e) return -1;
     } else {
         h = b;
-        for (he = h; he < e && *he != ':' && *he != '/' && *he != '?' && *he != '#'; he++) {}
+        for (he = h; he < e && *he != ':' && !auth_end(*he); he++) {}
     }
     if (he == h) return -1;
     return host_local(h, (size_t)(he - h));
@@ -337,8 +390,10 @@ static int entry_local(const char *b, const char *e, int proxy_entry) {
 
 int netkind_proxy_list_local(const char *list) {
     const char *p = list;
-    int seen = 0;
+    int seen = 0, remote = 0;
     if (!list) return -1;
+    /* every entry is looked at: one unparseable entry makes the whole list
+     * unparseable, wherever it stands */
     while (*p) {
         const char *b, *e;
         int r;
@@ -349,26 +404,50 @@ int netkind_proxy_list_local(const char *list) {
         e = p;
         r = entry_local(b, e, 1);
         if (r < 0) return -1;
-        if (r == 0) return 0;
+        if (r == 0) remote = 1;
         seen = 1;
     }
-    return seen ? 1 : -1;
+    if (!seen) return -1;
+    return remote ? 0 : 1;
 }
 
 int netkind_pac_url_local(const char *url) {
-    const char *e;
-    if (!url) return 0;
-    /* only http(s) URLs can name this computer; file: and the rest count as elsewhere */
-    if (!((lc((unsigned char)url[0]) == 'h' && lc((unsigned char)url[1]) == 't' &&
-           lc((unsigned char)url[2]) == 't' && lc((unsigned char)url[3]) == 'p')))
-        return 0;
+    const char *e, *q;
+    int has = 0;
+    if (!url) return -1;
     for (e = url; *e && *e != ' ' && *e != '\t'; e++) {}
-    {
-        const char *q;
-        int has = 0;
-        for (q = url; q + 2 < e; q++)
-            if (q[0] == ':' && q[1] == '/' && q[2] == '/') { has = 1; break; }
-        if (!has) return 0;
-    }
-    return entry_local(url, e, 0) == 1;
+    for (q = url; q + 2 < e; q++)
+        if (q[0] == ':' && q[1] == '/' && q[2] == '/') { has = 1; break; }
+    if (!has) return -1;
+    /* only http(s) URLs can name this computer; file: and the rest are elsewhere */
+    if (!(lc((unsigned char)url[0]) == 'h' && lc((unsigned char)url[1]) == 't' &&
+          lc((unsigned char)url[2]) == 't' && lc((unsigned char)url[3]) == 'p'))
+        return 0;
+    return entry_local(url, e, 0);
+}
+
+/* ---------- operators ---------- */
+
+/* the last two labels of a host name, [*b, *e) */
+static int last_two(const char *h, const char **b, const char **e) {
+    size_t n;
+    int dots = 0;
+    if (!h) return 0;
+    n = strlen(h);
+    while (n > 0 && h[n - 1] == '.') n--;              /* trailing root dot */
+    if (n == 0) return 0;
+    *e = h + n;
+    *b = h;
+    for (size_t i = n; i > 0; i--)
+        if (h[i - 1] == '.' && ++dots == 2) { *b = h + i; break; }
+    return 1;
+}
+
+int netkind_same_operator(const char *a, const char *b) {
+    const char *ab, *ae, *bb, *be;
+    if (!last_two(a, &ab, &ae) || !last_two(b, &bb, &be)) return 0;
+    if (ae - ab != be - bb) return 0;
+    for (const char *p = ab, *q = bb; p < ae; p++, q++)
+        if (lc((unsigned char)*p) != lc((unsigned char)*q)) return 0;
+    return 1;
 }

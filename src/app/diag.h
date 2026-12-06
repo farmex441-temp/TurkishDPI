@@ -52,9 +52,12 @@ typedef enum {
                          SNI filtering): DPI tools help                           */
     DIAG_IP_BLOCK,    /* no TCP connection at all while the internet works:
                          an IP-level block or the server is down - DPI cannot help */
-    DIAG_CERT         /* the site's certificate was refused and DNS is not lying:
-                         interception, a captive portal, a wrong clock or a broken
-                         site - no packet trick changes a certificate            */
+    DIAG_CERT         /* the site's certificate was refused and DNS is not lying
+                         (as far as we know): typically a block page served over
+                         TLS, else interception, a portal, a wrong clock or a
+                         broken site. Bypassable (searched like TLS_BLOCK); a
+                         verdict of its own for the log and the report. Whether
+                         the whole network intercepts is netkind's question.    */
 } diag_t;
 
 /*
@@ -66,7 +69,7 @@ typedef enum {
  *      (BEFORE anything certificate-related: a Turkish block-page address
  *      answers HTTPS with a certificate for another name, which is a DNS
  *      block the tool can get around, not interception)
- *   5. https_fail == DIAG_HTTPS_CERT              -> DIAG_CERT
+ *   5. https_fail == DIAG_HTTPS_CERT              -> DIAG_CERT (bypassable)
  *   6. otherwise (reset, time-out, channel error, unknown) -> DIAG_TLS_BLOCK
  */
 diag_t diag_classify(const diag_facts_t *f);

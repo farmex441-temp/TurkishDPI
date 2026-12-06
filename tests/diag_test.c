@@ -49,7 +49,7 @@ int main(void) {
     expect2(1, 1, 2, 1, 1, 0, DIAG_HTTPS_CERT, DIAG_CERT_NAME, DIAG_DNS_POISON);
     expect2(1, 1, 2, 1, 1, 0, DIAG_HTTPS_CERT, DIAG_CERT_NAME | DIAG_CERT_UNKNOWN_CA, DIAG_DNS_POISON);
     expect2(0, 0, 2, 1, 1, 0, DIAG_HTTPS_CERT, DIAG_CERT_UNKNOWN_CA, DIAG_DNS_POISON);
-    /* honest DNS, certificate refused: interception / portal / clock - not bypassable */
+    /* honest DNS, certificate refused: its own verdict, searched like TLS_BLOCK */
     expect2(2, 0, 2, 1, 1, 0, DIAG_HTTPS_CERT, DIAG_CERT_UNKNOWN_CA, DIAG_CERT);
     expect2(2, 0, 2, 1, 1, 0, DIAG_HTTPS_CERT, DIAG_CERT_DATE, DIAG_CERT);
     expect2(2, 1, 2, 1, 1, 0, DIAG_HTTPS_CERT, DIAG_CERT_NAME, DIAG_CERT);    /* not ALL forged */
@@ -66,7 +66,7 @@ int main(void) {
 
     if (!diag_bypassable(DIAG_TLS_BLOCK) || !diag_bypassable(DIAG_DNS_POISON) ||
         diag_bypassable(DIAG_IP_BLOCK) || diag_bypassable(DIAG_NO_DNS) || diag_bypassable(DIAG_OK) ||
-        diag_bypassable(DIAG_CERT)) {
+        !diag_bypassable(DIAG_CERT)) {
         printf("FAIL diag_bypassable\n");
         fails++;
     }

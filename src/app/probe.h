@@ -115,7 +115,8 @@ int  probe_collect_facts(const wchar_t *host, const char *clean_v4, unsigned sho
  * a site test failed) - it is not a background check. Cost: at most 5
  * connections in total (1 plain HTTP GET for the captive-portal check + one
  * HTTPS HEAD per control site, at most NETKIND_MAX_CTL = 4, never a second
- * attempt), one UDP DNS query per control site to the network's resolver,
+ * attempt), one DNS query per control site to the network's resolver (over
+ * TCP first, then UDP if the resolver refuses TCP - like probe_collect_facts),
  * and local reads (the user's proxy settings, Microsoft's root list in HKLM).
  * All of it in parallel under ONE deadline (timeout_ms); cancellable like
  * every probe (PROBE_CANCELLED: facts zeroed, nothing to record).
@@ -127,11 +128,18 @@ int  probe_collect_facts(const wchar_t *host, const char *clean_v4, unsigned sho
  * request itself - the handshake stops there, no request is sent - and the
  * result is never a success); store, log or return a proxy address, a PAC
  * URL or a certificate name (names are reduced to nk_root_t / a vendor index
- * inside the probe).
+ * inside the probe; the leaf issuer only as a 64-bit hash, issuer_id, which
+ * stays in memory).
+ *
+ * Interception needs at least NETKIND_MIN_CTL_INTERCEPT (3) control sites of
+ * different operators with different public issuing CAs: the app's default
+ * control list has two, so the caller adds PROBE_NETKIND_EXTRA_CTL for this
+ * call (or passes its own list).
  *
  * The control sites' DNS answers count as poisoned when every address is a
  * bogon or in block_ips (learned block pages, may be NULL with nblock 0).
  */
+#define PROBE_NETKIND_EXTRA_CTL L"www.apple.com"   /* Apple's own issuing CA */
 int  probe_collect_netkind(const wchar_t *const *ctl, int nctl, const char (*block_ips)[16], int nblock,
                            DWORD timeout_ms, netkind_facts_t *out);
 

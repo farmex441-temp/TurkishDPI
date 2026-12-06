@@ -25,7 +25,10 @@ diag_t diag_classify(const diag_facts_t *f) {
 }
 
 int diag_bypassable(diag_t d) {
-    return d == DIAG_DNS_POISON || d == DIAG_TLS_BLOCK;
+    /* DIAG_CERT too: one site refused while the control sites pass is
+     * usually a block page served over TLS (an ISP's, or a DNS block page
+     * we do not know yet) - a method search is worth it, as for TLS_BLOCK */
+    return d == DIAG_DNS_POISON || d == DIAG_TLS_BLOCK || d == DIAG_CERT;
 }
 
 const char *diag_code(diag_t d) {

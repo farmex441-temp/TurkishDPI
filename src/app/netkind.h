@@ -3,15 +3,18 @@
  *
  * probe_collect_netkind (probe.c) gathers facts about the network as a whole:
  * the captive-portal check, the clock against an HTTP Date header, the user's
- * proxy settings (read only) and, per control site, how the HTTPS request
- * ended, why a certificate was refused and what kind of root its chain ends
- * in. netkind_classify turns them into one verdict; netkind_allowed says what
- * the controller may do on such a network. Kept free of Win32 so every rule
- * is table tested (tests/netkind_test.c).
+ * proxy settings (read only), whether the network carries traffic at all and,
+ * per control site, how the HTTPS request ended, why a certificate was
+ * refused, the leaf certificate's issuer (as a hash) and what kind of root
+ * its chain ends in. netkind_classify turns them into one verdict;
+ * netkind_allowed says what the controller may do on such a network,
+ * netkind_hint what a diagnostic report may mention without acting on it.
+ * Kept free of Win32 so every rule is table tested (tests/netkind_test.c).
  *
  * The "managed network" verdicts rest on strong evidence only (see
  * docs/GELISTIRME-PLANI-V3.md 2.4): a wrong "managed" at home would stop the
  * program from doing its job, a missed one only keeps today's behaviour.
+ * Every doubtful case fails open.
  */
 #ifndef TURKISHDPI_NETKIND_H
 #define TURKISHDPI_NETKIND_H
@@ -19,7 +22,8 @@
 #include <stddef.h>
 #include "diag.h"
 
-#define NETKIND_MAX_CTL 4      /* control sites looked at (one connection each) */
+#define NETKIND_MAX_CTL 4            /* control sites looked at (one connection each) */
+#define NETKIND_MIN_CTL_INTERCEPT 3  /* control sites needed before interception is decided */
 
 /* Captive-portal check (plain HTTP GET of Microsoft's connectivity-test file). */
 typedef enum {
@@ -40,7 +44,9 @@ typedef enum {
 typedef enum {
     NK_ROOT_NONE = 0,          /* no certificate was seen (no TLS set-up) */
     NK_ROOT_PUBLIC,            /* listed in Microsoft's root program      */
-    NK_ROOT_AV,                /* an antivirus product's HTTPS scanning   */
+    NK_ROOT_AV,                /* local security / filter software (antivirus
+                                  HTTPS scanning, parental or ad filter): the
+                                  name is historical, see netkind_av_match */
     NK_ROOT_FOREIGN,           /* neither: someone else's root            */
     NK_ROOT_UNKNOWN            /* a chain was seen, its root not classifiable
                                   (partial chain, root program list missing) */
@@ -53,6 +59,13 @@ typedef struct {
     int av;                    /* vendor index (netkind_av_name) when NK_ROOT_AV, else -1 */
     int dns_poison;            /* the network's resolver gave only forged or
                                   block-page addresses for this site        */
+    unsigned long long issuer_id;  /* 64-bit hash of the LEAF certificate's
+                                  issuer name (DER), 0 = no certificate seen.
+                                  Memory only: never logged or stored.      */
+    int op;                    /* operator: sites with equal op belong to one
+                                  operator (same last two name labels,
+                                  netkind_same_operator); the probe sets it to
+                                  the index of the first such control site  */
 } nk_site_t;
 
 typedef struct {
@@ -64,6 +77,12 @@ typedef struct {
     int proxy_manual;          /* a manual proxy that is not on this computer */
     int proxy_local;           /* a manual proxy or PAC URL on this computer (a local
                                   tool; sys_proxy_repair's business, not a managed network) */
+    int proxy_unknown;         /* a proxy or PAC string that could not be parsed:
+                                  neither local nor remote, never evidence (report only) */
+    int net_up;                /* positive evidence that the network carries traffic:
+                                  the system resolver answered for a control site, the
+                                  captive check got an HTTP answer, or a control site's
+                                  TLS set-up reached a certificate */
     int nctl;                  /* control sites below (0..NETKIND_MAX_CTL) */
     nk_site_t ctl[NETKIND_MAX_CTL];
 } netkind_facts_t;
@@ -73,36 +92,52 @@ typedef enum {
     NET_OPEN,                  /* the internet works; blocks are per site */
     NET_CAPTIVE,               /* a login page holds the connection       */
     NET_CLOCK,                 /* certificates fail because the clock is wrong */
-    NET_INTERCEPT_LOCAL_AV,    /* local antivirus scans HTTPS: carry on as normal */
-    NET_MANAGED_INTERCEPT,     /* the network re-signs TLS with its own root */
+    NET_INTERCEPT_LOCAL_AV,    /* local security / filter software scans HTTPS:
+                                  carry on as normal                       */
+    NET_MANAGED_INTERCEPT,     /* the network re-signs TLS with its own CA */
     NET_MANAGED_PROXY          /* only a configured proxy leads out       */
 } netkind_t;
 
 /*
- * Rules, first match wins (n_ok = control sites that answered; a site with
- * dns_poison never counts as interception evidence):
+ * Rules, first match wins (n = control sites, n_ok = those that answered):
  *  1. NET_CAPTIVE  captive == PORTAL and n_ok == 0.
- *                  First: a portal hijacks HTTPS too, with its own certificate,
- *                  which rules 3/4 would read as interception.
- *  2. NET_CLOCK    a control site failed with DIAG_CERT_DATE and the clock is
- *                  not known to be right (OFF or UNKNOWN). Before interception:
- *                  a wrong clock refuses every certificate, the user can fix it.
+ *                  First: a portal hijacks HTTPS too, with its own certificate.
+ *  2. NET_CLOCK    certificates refused with DIAG_CERT_DATE on >= 2 control
+ *                  sites while the clock is not known good, or on >= 1 while
+ *                  it is known to be off. Before interception: a wrong clock
+ *                  refuses every certificate and the user can fix it.
  *  3. NET_MANAGED_INTERCEPT
- *                  no AV root seen on any control site, no control site
- *                  poisoned, and either
- *                  a) a control site answered over a chain ending in a
- *                     FOREIGN root (trusted here, not public, not AV), or
- *                  b) there is at least one control site and every one failed
- *                     with a certificate error whose chain ends in a FOREIGN /
- *                     UNKNOWN / unseen root (never PUBLIC: a public chain with
- *                     a wrong name is a misrouted site, not interception).
+ *                  n >= NETKIND_MIN_CTL_INTERCEPT (3), no control site
+ *                  DNS-poisoned, no local-filter root on any control site, and
+ *                  an AGREEING PAIR: two control sites of different operators
+ *                  (op) with the same non-zero issuer_id, each of which either
+ *                  a) failed with a certificate error (Windows does not trust
+ *                     the chain - independent of the root list), or
+ *                  b) answered over a chain ending in a FOREIGN root (needs
+ *                     Microsoft's root list; without it b) never fires).
+ *                  A site whose root is PUBLIC never takes part; UNKNOWN /
+ *                  NONE roots never count on their own; one site never decides.
+ *                  Why it holds: different operators' sites carry leaf
+ *                  certificates from different issuing CAs; an intercepting
+ *                  box signs every site with its own CA. Assumes the control
+ *                  sites belong to different operators and do not share a
+ *                  public issuing CA (no two Let's Encrypt / same-CDN sites).
+ *                  Cost: an appliance that passes some control sites through
+ *                  untouched, or signs each site with a different CA, is
+ *                  missed (fails open). An undetected captive portal that
+ *                  answers every site with one self-signed certificate is
+ *                  reported as interception - accepted: no method helps before
+ *                  the login, and the caller re-checks.
  *  4. NET_INTERCEPT_LOCAL_AV
- *                  an AV root on a control site (answered or refused).
+ *                  a local-filter root on a control site (answered or refused).
  *  5. NET_MANAGED_PROXY
- *                  proxy_manual or proxy_pac, and every control site failed
- *                  (any reason except a certificate whose root is PUBLIC or
- *                  AV: those prove a direct TLS path exists).
- *                  proxy_autodetect alone never counts (it is on by default).
+ *                  proxy_manual or proxy_pac (never autodetect, never
+ *                  proxy_local / proxy_unknown), net_up, n >= 2, and every
+ *                  control site failed at the connection level (CONNECT,
+ *                  TIMEOUT or RESET). A NAME failure does not count: a dead
+ *                  line or a Wi-Fi not up yet fails names too; a proxy-only
+ *                  network whose resolver refuses outside names is therefore
+ *                  missed (fails open). Without net_up: never.
  *  6. NET_OPEN     n_ok > 0.
  *  7. NET_UNKNOWN  everything else (all time-outs, resets, no control sites).
  */
@@ -110,6 +145,14 @@ netkind_t netkind_classify(const netkind_facts_t *f);
 const char *netkind_code(netkind_t k);     /* stable short name for the log */
 /* 1 for NET_MANAGED_INTERCEPT and NET_MANAGED_PROXY */
 int netkind_managed(netkind_t k);
+
+/* Report-only observations (bit set); they never change what the app does. */
+#define NK_HINT_CERT_ODD        0x1u  /* a foreign root or a refused non-public chain
+                                         was seen but the verdict is not interception */
+#define NK_HINT_PROXY_UNPROVEN  0x2u  /* a remote proxy / PAC is set, nothing answered
+                                         directly, but rule 5 was not met */
+#define NK_HINT_PROXY_UNPARSED  0x4u  /* proxy_unknown */
+unsigned netkind_hint(const netkind_facts_t *f);
 
 /* What the controller may do on a network of this kind (bit set). */
 #define NK_ALLOW_ENGINE        0x1u   /* run the packet engine                    */
@@ -128,9 +171,13 @@ unsigned netkind_allowed(netkind_t k);
 
 /* ---- helpers for the probes (pure, tested) ---- */
 
-/* Antivirus vendors whose products scan HTTPS with a locally installed root.
- * name: ASCII (non-ASCII already replaced), any case. Returns the vendor
- * index, or -1. Matches whole words only ("eset" is not in "preset"). */
+/* Local security / filter software whose products re-sign HTTPS with a
+ * locally installed root (antivirus HTTPS scanning, parental and ad
+ * filters). name: ASCII (non-ASCII already replaced), any case. Returns the
+ * vendor index, or -1. Whole words only ("eset" is not in "preset").
+ * Limits: kaspersky, eset, mcafee, trend micro, bitdefender also name their
+ * corporate gateways, and "comodo" names a former public CA - such a gateway
+ * or chain reads as local software, i.e. "not managed" (fails open). */
 int netkind_av_match(const char *name);
 const char *netkind_av_name(int index);    /* "kaspersky", ...; NULL if out of range */
 int netkind_av_count(void);
@@ -143,13 +190,22 @@ int netkind_http_date(const char *s, long long *out);
 /* server Date vs local clock, both seconds since 1970 */
 nk_clock_t netkind_clock(long long server_unix, long long local_unix);
 
-/* Proxy setting strings (as WinHttpGetIEProxyConfigForCurrentUser returns
- * them, narrowed to ASCII): 1 if every proxy host named is this computer
- * (127.0.0.0/8, localhost, ::1), 0 if any is elsewhere or it cannot be
- * parsed. Forms: "host:port", "http=host:port;https=host:port",
- * "socks=host:port", lists separated by ';' or whitespace, IPv6 in [ ]. */
+/* A proxy list (as WinHttpGetIEProxyConfigForCurrentUser returns it,
+ * narrowed to ASCII): 1 if every proxy host named is this computer
+ * (127.0.0.0/8, localhost, ::1), 0 if every entry parses and at least one is
+ * elsewhere, -1 if ANY entry cannot be parsed (or there is none) - wherever
+ * it stands in the list. Forms: "host:port", "http=host:port;https=host:port",
+ * "socks=host:port", lists separated by ';' or whitespace, IPv6 in [ ].
+ * The caller treats -1 as "not local, kind unknown" (proxy_unknown): neither
+ * a remote-proxy nor a local-proxy claim may come from it. */
 int netkind_proxy_list_local(const char *list);
-/* A PAC URL: 1 if its host is this computer ("http://127.0.0.1:8/x.pac"). */
+/* A PAC URL: 1 if it is http(s) and its host is this computer
+ * ("http://127.0.0.1:8/x.pac"), 0 if it parses and is elsewhere (also any
+ * non-http scheme such as file:), -1 if it cannot be parsed (no "://", no
+ * host). The authority ends at '/', '?', '#' or '\\'. */
 int netkind_pac_url_local(const char *url);
+/* 1 if two host names have the same last two labels (www.google.com and
+ * mail.google.com), i.e. one operator for the agreeing-pair rule. */
+int netkind_same_operator(const char *a, const char *b);
 
 #endif
