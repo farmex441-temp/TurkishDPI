@@ -115,6 +115,10 @@ void netgate_link_ok(netgate_t *g) {
     g->note = NET_UNKNOWN;
 }
 
+void netgate_cancel(netgate_t *g) {
+    if (g->phase == NG_PENDING) to_idle(g, NG_ACT_NONE);
+}
+
 void netgate_override(netgate_t *g) {
     g->override_on = 1;
     g->note = NET_UNKNOWN;

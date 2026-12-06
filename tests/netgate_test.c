@@ -59,6 +59,15 @@ static void home_odd_once(void) {
     CHECK(netgate_result(&g, NET_MANAGED_INTERCEPT, 0, 1) == NG_ACT_NONE && g.phase == NG_IDLE, "disagreeing pair");
     /* a confirmation without a pending verdict is not a first run */
     CHECK(netgate_result(&g, NET_MANAGED_PROXY, 0, 1) == NG_ACT_NONE && g.phase == NG_IDLE, "stray confirmation");
+    /* a cancelled confirmation drops the pending verdict; a managed state survives a cancel */
+    CHECK(netgate_result(&g, NET_MANAGED_INTERCEPT, 0, 0) == NG_ACT_CONFIRM, "pending before cancel");
+    netgate_cancel(&g);
+    CHECK(g.phase == NG_IDLE && netgate_allowed(&g) == NK_ALLOW_ALL, "cancel drops it");
+    netgate_result(&g, NET_MANAGED_INTERCEPT, 0, 0);
+    netgate_result(&g, NET_MANAGED_INTERCEPT, 0, 1);
+    netgate_cancel(&g);
+    CHECK(netgate_managed(&g), "cancel keeps a managed state");
+    netgate_result(&g, NET_OPEN, 2, 0);
     /* unknown never changes anything */
     CHECK(netgate_result(&g, NET_UNKNOWN, 0, 0) == NG_ACT_NONE && netgate_allowed(&g) == NK_ALLOW_ALL, "unknown");
 }

@@ -87,6 +87,9 @@ int netgate_managed(const netgate_t *g);
 unsigned long netgate_recheck_ms(const netgate_t *g);
 /* A control check worked: a captive / clock note is over. */
 void netgate_link_ok(netgate_t *g);
+/* The confirmation (its wait or its run) was cancelled - a command, exit or
+ * a network change came: the pending verdict is dropped, nothing shown. */
+void netgate_cancel(netgate_t *g);
 /* "Yine de çalıştır": the managed state ends and is skipped from now on. */
 void netgate_override(netgate_t *g);
 const char *netgate_act_code(netgate_act_t a);   /* stable short name for the log */
