@@ -9,7 +9,11 @@
   -HighContrast black|white|system adds "--hc <value>" (the forced high-contrast
   palette; the Windows theme is not touched) and "-hc-<value>" to every name:
 
-    powershell -ExecutionPolicy Bypass -File tools\ui_shots.ps1 -HighContrast black -Pages home,details,settings,site
+    powershell -ExecutionPolicy Bypass -File tools\ui_shots.ps1 -HighContrast black -Pages home,details,settings,site,mysites,uninstall
+
+  The U3d pages (Ayarlar, Sitelerim, the uninstall confirmation) with their scenarios:
+
+    powershell -ExecutionPolicy Bypass -File tools\ui_shots.ps1 -Pages settings,mysites,uninstall -Scenarios settings-upd-offer,mysites-5,mysites-removing,uninstall
 
   -Unthemed adds "--sim-unthemed" (visual styles off for the preview process only, as
   on Windows 7 Classic / High Contrast) and "-unthemed" to every name; the pictures
@@ -42,7 +46,13 @@ param(
                              "banner-update-rolledback", "banner-update-package", "banner-update-checking", "banner-proxy",
                              "banner-rival", "banner-multi", "manual", "payment-off", "conflict",
                              "autostart-unknown", "updated", "autoupdate-off",
-                             "details-many", "details-notices-many", "details-long-net", "details-unknown"),
+                             "details-many", "details-notices-many", "details-long-net", "details-unknown",
+                             # U3d: Ayarlar, Sitelerim, the uninstall confirmation
+                             "autostart-on", "autostart-off", "settings-all-off",
+                             "settings-upd-current", "settings-upd-checking", "settings-upd-downloading",
+                             "settings-upd-offer", "settings-upd-staged", "settings-upd-failed", "settings-upd-checkfail",
+                             "mysites-0", "mysites-1", "mysites-5", "mysites-removing", "mysites-untried",
+                             "mysites-max", "uninstall"),
     [string[]]$Pages = @("home"),
     [string[]]$FullScaleScenarios = @("active", "active-long"),
     [string[]]$ReportScenarios = @("active"),

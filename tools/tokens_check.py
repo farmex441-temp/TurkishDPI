@@ -55,6 +55,12 @@ for bg in ("button.primary.bg", "button.primary.hover", "button.primary.pressed"
 # Primary button body against the page and against a notice tint.
 for bg in ["bg.base", "bg.raised"] + TINTS:
     add("button.primary.bg", bg, NONTEXT, "primary button boundary")
+# Destructive (danger) button: label in all its states, body on the page
+# (the uninstall confirmation's "Kaldır", decision 16.24).
+for bg in ("button.danger.bg", "button.danger.hover", "button.danger.pressed"):
+    add("button.danger.fg", bg, TEXT, "danger button label")
+for bg in ("bg.base", "bg.raised"):
+    add("button.danger.bg", bg, NONTEXT, "danger button boundary")
 # Control borders: secondary button, text field, switch-off track.
 for bg in SURFACES + TINTS:
     add("border.control", bg, NONTEXT, "control border")

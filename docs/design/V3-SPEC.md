@@ -245,9 +245,9 @@ line, end ellipsis), switch at 336, y+18.
 | 213 | Otomatik güncelle | switch, 56; caption "Yeni sürümü kendisi indirir, uygun anda kurar." | |
 | 273 | divider | | |
 | 278 | Tanı raporu | nav, 40 | "Göster" + chevron -> diagnostic report window (copy is done there) |
-| 318 | Antivirüs yardımı | external, 40 | opens the help page in the non-elevated browser |
+| 318 | Antivirüs yardımı | external, 40 | shows the 2.x help box (what to restore, which folder to exclude), then opens Windows Güvenliği's protection history (`windowsdefender://threat`); no browser page |
 | 362 | divider | | |
-| 367 | "Sürüm 3.0.0 · güncel" | action, 40 | text button "Denetle"; while downloading the label reads "İndiriliyor… %40", staged: "Yeniden başlatınca 3.0.1" |
+| 367 | "Sürüm 3.0.0 · güncel" | action, 40 | text button, right-aligned to 384, its label by update state (decision 16.24): "Denetle" / "Güncelle" / "Şimdi kur" / "Yeniden dene" |
 | 407 | Kaldır… | nav, 40 | chevron -> confirmation page; last row |
 | 463 | footer divider 0, 463, 400, 1 | | |
 | 476 | "Çıkış" right-aligned to 384; nothing on the left | | |
@@ -259,13 +259,75 @@ a UI for the user's own list does not exist in 3.0.0 (the `--exclude` file stays
 "Gelişmiş: ayar dosyasını aç" (ini in Notepad) is left out of v3 on purpose; it can
 return under Yardım if the owner wants it.
 
-Sitelerim page: intro 24, 60, 352, 40 (`type.body`, `text.secondary`) "Site
-kontrolünde açılan siteler buraya eklenir ve düzenli olarak denenir."; rows at y 112
-+ 41 i: name 24, y+10 (`text.primary`), remove icon button (trash; accessible name
-"Kaldır: {site}" - no suffix glued to the variable) at 340, y, 40, 40, divider under
-each row; secondary button "Site ekle…" at 24, last + 16, 352, 40
-(opens Site kontrolü). Empty: "Henüz site yok. Site kontrolünde açılan siteler
-buraya eklenir."
+As built (U3d): the version row's label and button follow the update state
+(`us_map` in `uisettings.c`, unit tested; the same states as home's update notice):
+
+| State | Label (24, 377, up to the button) | Button |
+|---|---|---|
+| idle | "Sürüm {x.y.z}" (+ " · güncel" only when the last completed check said "up to date": `g_ui.update_current`, set by update.c, cleared when a check starts or a newer release is known) | "Denetle" |
+| checking (also from the press until the controller has taken the check) | "Güncellemeler denetleniyor…" | "Denetle", busy |
+| busy (downloading, installing, re-checking with a known tag) | "Güncelleniyor: {tag}…" (as home's notice) | "Denetle", busy |
+| offered | "Yeni sürüm hazır: {tag}" | "Güncelle" (installs, like home's notice) |
+| staged | "{tag} kurulmaya hazır" | "Şimdi kur" |
+| failed | the controller's reason when it fits 28 characters ("Güncellemeler denetlenemedi", "{tag} dosyası eksik", "Güncelleme indirilemedi", ...), else "Güncelleme yapılamadı" | "Yeniden dene" |
+
+Its accessible name is "{label}: {button}" (busy: "{label}: {button}, bekleniyor");
+the mirror adds a reason that did not fit, the last check, the licence line and the
+stop line. Busy, the button stays enabled and focusable (a disabled focused button
+would hand the focus to back, and a second Enter would leave the page), is drawn
+as disabled and does nothing. A press runs only the action the button showed: the
+row is mapped again from a fresh snapshot and a different action (e.g. "Denetle"
+pressed just as an offer arrived) runs nothing and refreshes the row. "Denetle"
+stays "checking" from the press until the controller has taken the command, so
+repeated presses queue nothing. There is no download percentage in `g_ui`, so none
+is shown.
+
+### 4.1 Sitelerim (pushed from Ayarlar)
+
+Intro 24, 60, 352, 40 (`type.body`, `text.secondary`) "Site kontrolünde açılan
+siteler buraya eklenir ve düzenli olarak denenir."; rows at y 112 + 41 i (at most 8:
+the controller keeps at most 8 hosts in all, `PROBE_MAX_HOSTS`, so the page never
+scrolls; asserted in `uisettings_test`): a status icon column centred on x 32 (as on
+Ayrıntılar; a dash for a site never tried; the column is left out while no site has
+been tried, the name then starts at 24), name at 48, y+10 (`text.primary`, middle ellipsis),
+value right-aligned to 332 ("{ms} ms" / "engelli" / "açık"; empty when never tried),
+remove icon button (trash, `GL_TRASH`; accessible name "Kaldır: {site}" - no suffix
+glued to the variable) at 340, y, 40, 40, divider under each row; secondary button
+"Site ekle…" at 24, last + 16, 352, 40 (opens Site kontrolü). Empty: "Henüz site
+yok. Site kontrolünde açılan siteler buraya eklenir." with "Site ekle…" at 116.
+
+Removal (decision 16.24): one click removes, no confirmation (the site can be added
+again in seconds through Site kontrolü). The row does not vanish while the
+controller works: its trash is disabled and its value reads "kaldırılıyor…" until
+the site is gone from the state (or the controller goes silent, the usual pending
+timeout). A row whose site changed while the page was shown (the list moved up
+under the pointer) ignores clicks for one double-click time, so a fast second click
+never removes the next site. The focus follows its site when the list moves; if the
+focused site was removed it goes to the next trash, else the previous one, else
+"Site ekle…". A trash button that gets the focus that way (from the pressed one,
+now disabled) is stamped like a moved row: a second Enter / Space within one
+double-click time removes nothing. A refused or failed removal leaves the row as it
+was; the controller's log says why ("site remove: refused (built-in)" / "not
+watched, nothing changed" / "not saved" in `site_remove_command`, "site remove:
+dropped, N removals already waiting" in `post_site_remove`, "command N dropped:
+queue full" in `post_cmd`).
+
+### 4.2 Kaldır confirmation (pushed from Ayarlar, decision 16.24)
+
+Title "TurkishDPI'ı kaldır". Lead 24, 64, 352 (`type.body`, `text.primary`)
+"TurkishDPI kapanır ve bu bilgisayardan şunlar silinir:"; four dot items from y 112,
+pitch 28 (`text.secondary`): "Ayarlar, öğrenilen bilgiler ve günlük", "Windows
+açılışında başlatma görevi", "Program Files'taki kopya (varsa)", "WinDivert sürücü
+hizmeti"; note 24, 236, 352, 80 (`type.caption`, `text.tertiary`) "İndirdiğiniz
+TurkishDPI klasörü silinmez; onu sonra kendiniz silebilirsiniz. Başka bir WinDivert
+aracı kullanıyorsanız onu yeniden başlatmanız gerekebilir." Buttons at y 456:
+"Vazgeç" (secondary, 24, 172 wide) and "Kaldır" (danger, 204, 172 wide; tokens
+`button.danger.*`). The focus starts on "Vazgeç"; Esc, Alt+Left, Backspace and back
+return to Ayarlar with the focus on "Kaldır…". "Kaldır" runs the uninstall at once:
+this page is the only confirmation (the 2.x message box is gone). It is armed only
+once the page has been fully shown (crossfade over) for one double-click time; before
+that a click, Enter or UI Automation Invoke does nothing (the double click that
+opened "Kaldır…" cannot confirm). `app_uninstall` runs at most once.
 
 ## 5. Site kontrolü (pushed page)
 
@@ -372,14 +434,33 @@ a scaled GDI bitmap blurs ClearType text).
 | Home | action slot (one button; "Soruyu göster" in conflict) -> notice action -> notice close -> "n bildirim daha" -> pause toggle (skipped when hidden) -> Ayrıntılar -> Ayarlar (gear). With an empty action slot the pause toggle gets the first focus (Ayrıntılar when it is hidden). The action slot is always reachable in <= 1 Tab. When the window is shown (tray, second start) the focus goes to "Ayrıntılar", never to an action (decision 16.22). |
 | Ayrıntılar | back -> each notice row's action, top to bottom (rows without an action are skipped; their text is read before the next control) -> the method control ("Otomatik" / "Elle") -> "Yeniden tara" -> "Site kontrolü" -> "Günlüğü aç" (value rows are not focusable; their text is in STATIC mirrors). A content control (notice action, method control, "Yeniden tara") that gets the focus from the keyboard scrolls fully into view with its ring. |
 | Ayarlar | back -> Sitelerim -> Banka sitelerine dokunma -> Windows açılışında başlat -> Otomatik güncelle -> Tanı raporu -> Antivirüs yardımı -> Denetle -> Kaldır… -> Çıkış |
-| Sitelerim | back -> remove buttons top to bottom -> Site ekle… |
+| Sitelerim | back (focused on entry) -> remove buttons top to bottom (a disabled one, "kaldırılıyor…", is skipped) -> Site ekle… |
+| Kaldır confirmation | "Vazgeç" (focused on entry) -> "Kaldır" -> back. Neither Enter nor Space on entry can remove anything. |
 | Site kontrolü | field (focused on entry) -> Kontrol et -> card action ("İptal") -> back. After a "Bu engel aşılamıyor" result focus returns to the field with its text selected. |
 
 Shortcuts: **Esc** and **Alt+Left** = back on every pushed page (Esc while a search
 runs cancels it first, a second Esc goes back); **Ctrl+,** = Ayarlar; **Ctrl+K** =
 Site kontrolü; **F5** = "Yeniden tara" on Ayrıntılar; **Enter** in the field =
 Kontrol et; **Space** toggles the focused switch row. Esc on home does nothing (the
-window closes to the tray with the caption's close button, as today).
+window closes to the tray with the caption's close button, as today). **Backspace**
+= back on every pushed page except while the Site kontrolü field has the focus (it
+edits the text there); a held Backspace goes back one page only (its auto-repeats,
+lParam bit 30 set, are swallowed - as for Enter and Space). Back from Sitelerim or the Kaldır confirmation puts the focus
+on the Ayarlar row that opened it ("Sitelerim", "Kaldır…").
+
+Every control runs only on the page that shows it, visible and enabled: a click on a
+control of another page, a hidden or a disabled one (BM_CLICK, UI Automation's
+Invoke, a queued switch click, Enter) does nothing (`do_click`). Shortcuts (F5,
+Esc, Alt+Left, Backspace, Ctrl+, Ctrl+K) are not controls and keep working on the
+pages section 7 names.
+
+`--sim-keys` (U3d) also accepts BKSP, RBKSP (Backspace held: repeats only), P4 / P5
+(jump to Sitelerim / the Kaldır confirmation) and WAIT<ms> (time passes; the
+preview's mock controller answers the queued commands, e.g. a site removal); on
+Sitelerim each line lists the rows, which are "(removing)" and how many clicks were
+ignored (`ignored=N`); on Ayarlar `ver_stale=N` counts version-button presses that
+ran nothing. A refused click prints "click: BLOCKED id=N (reason)": out of view, not
+on this page, hidden or disabled, not armed yet.
 
 Scrolling on Ayrıntılar (section 3), while a content control (notice action, method
 control, "Yeniden tara") has the focus: **Page Up / Page Down** move the content by
@@ -595,6 +676,21 @@ cannot be met on one line; the limit here is tighter on purpose.
 | mysites.intro | Site kontrolünde açılan siteler buraya eklenir ve düzenli olarak denenir. | 73 | 90 | 2 | Sitelerim |
 | mysites.add | Site ekle… | 10 | 28 | 1 | Sitelerim |
 | mysites.remove.name | Kaldır: {site} | - | - | - | accessible name |
+| mysites.empty | Henüz site yok. Site kontrolünde açılan siteler buraya eklenir. | 63 | 90 | 2 | Sitelerim, no sites |
+| mysites.removing | kaldırılıyor… | 13 | - | 1 | Sitelerim row value while the removal waits |
+| settings.ver.checking | Güncellemeler denetleniyor… | 27 | 28 | 1 | Ayarlar version row |
+| settings.ver.busy | Güncelleniyor: {tag}… | 16+{tag} | 28 | 1 | Ayarlar version row, as home's notice (25 with "v12.10.11") |
+| settings.ver.offer | Yeni sürüm hazır: {tag} | 18+{tag} | 28 | 1 | Ayarlar version row; button "Güncelle" |
+| settings.ver.staged | {tag} kurulmaya hazır | 16+{tag} | 28 | 1 | Ayarlar version row; button "Şimdi kur" |
+| settings.ver.failed | {why} when it is <= 28 (e.g. Güncellemeler denetlenemedi, 27), else Güncelleme yapılamadı (21) | - | 28 | 1 | Ayarlar version row; button "Yeniden dene"; a longer reason is in the mirror |
+| settings.ver.name | {label}: {button} / {label}: {button}, bekleniyor (busy) | - | - | - | accessible name of the version button |
+| settings.payment.confirm | "Banka sitelerine dokunma" kapatılırsa banka ve ödeme sitelerinin trafiği de değiştirilir. … Yine de kapatılsın mı? | - | - | - | message box before the switch turns off (names the switch) |
+| settings.report.name | Tanı raporu, göster | - | - | - | accessible name |
+| uninstall.title | TurkishDPI'ı kaldır | 19 | 22 | 1 | page title |
+| uninstall.lead | TurkishDPI kapanır ve bu bilgisayardan şunlar silinir: | 54 | 90 | 2 | Kaldır confirmation |
+| uninstall.items | Ayarlar, öğrenilen bilgiler ve günlük / Windows açılışında başlatma görevi / Program Files'taki kopya (varsa) / WinDivert sürücü hizmeti | <= 37 each | 44 | 1 | Kaldır confirmation, dot list |
+| uninstall.note | İndirdiğiniz TurkishDPI klasörü silinmez; onu sonra kendiniz silebilirsiniz. Başka bir WinDivert aracı kullanıyorsanız onu yeniden başlatmanız gerekebilir. | 155 | 4 caption lines | 4 | Kaldır confirmation |
+| uninstall.cancel / ok | Vazgeç / Kaldır | 6 / 6 | 16 | 1 | Kaldır confirmation (secondary / danger) |
 | tray.tooltip | TurkishDPI · {durum} · {ağ} | - | 127 | 1 | tray |
 | tray.open / pause / pause1h / check / exit | Aç / Duraklat (Devam et) / 1 saat duraklat / Bir siteyi kontrol et… / Çıkış | - | - | 1 | tray menu |
 
@@ -694,9 +790,17 @@ taskbar + tooltip), tray menus 14:309 (protecting/dark, paused/light), motion sh
 ## 13. Not done / known gaps
 
 - High-contrast frames are not drawn in Figma (mapping in section 9 only).
-- No 125 % / 200 % scale frames; no uninstall confirmation page; no "Yine de
-  çalıştır" confirmation; no diagnostic report window; no settings update-progress
-  variants (strings only); light theme only for the frames listed in section 12.
+- No 125 % / 200 % scale frames; no "Yine de çalıştır" confirmation; no diagnostic
+  report window; light theme only for the frames listed in section 12.
+- Ayarlar, Sitelerim and the Kaldır confirmation (U3d, sections 4-4.2) are not drawn
+  in Figma; the `--ui-preview` shots are the reference (scenarios autostart-on,
+  autostart-off, settings-all-off, settings-upd-current / -checking / -downloading /
+  -offer / -staged / -failed / -checkfail, mysites-0 / -1 / -5 / -removing / -untried / -max,
+  uninstall; `--page settings|mysites|uninstall`). Checked only through
+  `--ui-preview` (layout report, cached vs uncached frames, `--sim-keys`): the real
+  uninstall from the new page, a real site removal through the controller, the
+  version button against a real update check and Narrator / NVDA on the new pages
+  were not tried on the running app. No download percentage (no field in `g_ui`).
 - Ayrıntılar (U3c, section 3): the scrolling page is not drawn in Figma; the
   `--ui-preview` shots are the reference (scenarios details-many,
   details-notices-many, details-long-net, details-unknown; `--scroll N|end`).
@@ -867,9 +971,8 @@ defaults.
     "… ve {k} site daha" and "Test siteleri ({n})" are gone, and so are the "Mod"
     row (the method control in the Yöntem row says "Otomatik" / "Elle") and the
     counters line (decision 16.11). Note (U3c review): the diagnostic report
-    does not carry the engine counters yet (report.c has no field for them);
-    only `--selftest` writes them to the log. Adding them to the report is
-    planned for the next package (not done).
+    did not carry the engine counters; closed in U3d (decision 24): the report
+    has a "Sayaçlar" section.
     Ağ shows the network's name as Windows names the interface (`g_ui.network`,
     e.g. "Wi-Fi"), two lines then a middle ellipsis, "—" when unknown; no new state
     field. Hız gets a word (iyi < 250 ms, orta 250-600, yavaş > 600); DNS shows the
@@ -881,6 +984,42 @@ defaults.
     hidden part takes no clicks. Notice rows keep their pitch of 36 (the page
     scrolls, nothing is squeezed); their icon is centred on x 40 and their text
     starts at 56, as built in U3b (the earlier "icon at 40" meant the centre).
+24. **Ayarlar, Sitelerim and the Kaldır confirmation (U3d).**
+    - Ayarlar is section 4's table. Left out of the 2.x page on purpose: the
+      "Otomatik yöntem seçimi" switch (the method control on Ayrıntılar does it),
+      "Günlüğü aç" (on Ayrıntılar), "Gelişmiş: ayar dosyasını aç" (section 4),
+      "GitHub sayfası" (not in this spec; the licence line and the last check are
+      in the version row's mirror).
+    - The version row's button follows the update state (section 4 table) and
+      runs the same command as home's update notice: "Denetle" asks for a check,
+      "Güncelle" / "Şimdi kur" install, "Yeniden dene" checks again. Busy, it
+      is inert but keeps its focus; a press runs only the action it showed
+      (review round 1).
+    - Sitelerim removes on one click with no confirmation, through
+      `post_site_remove`; the row stays (disabled, "kaldırılıyor…") until the
+      controller has removed it; a row whose site moved under the pointer
+      ignores clicks for one double-click time; the focus follows its site
+      (section 4.1). The page never scrolls (8 rows at most fit).
+    - Uninstall is a page, not a message box: honest about what is deleted and
+      what stays, "Vazgeç" (focused on entry) and a destructive "Kaldır" (new
+      `button.danger.*` tokens, both themes; high contrast uses ButtonFace /
+      Highlight / ButtonText). It is the only confirmation; "Kaldır" runs the
+      uninstall at once, armed only after the page has been fully shown for one
+      double-click time. The 2.x box (which still named GoodbyeDPI) is gone.
+    - Backspace is back on pushed pages (section 7).
+    - A control acts only on its own page, visible and enabled (section 7).
+    - The four removed rows keep their control numbers as retired ids
+      (`ID_RETIRED_211/215/216/218` in uictl.h, never dispatched), so every
+      later id keeps its number (`--focus` / `--press` offsets, smoke's
+      CLICK<id> cases). The new controls are 400-412.
+    - The diagnostic report gets a "Sayaçlar" section after "Motor": paket,
+      https, http, dns, each as a bucket ("0", "1-99", "100-999", "1 bin-10
+      bin", "10 bin-100 bin", "100 bin-1 milyon", ">1 milyon"), "bilinmiyor"
+      while the engine is not running or has not sent its first STATS line yet
+      (`g_ui.st_known`) - never an exact count (privacy rule of the report: no
+      number with 5 or more digits). No payment pass-through counter: even as a
+      bucket it would tell whoever receives the report that bank or payment
+      sites were used.
 
 Open questions 1-5 of section 15 are answered by decisions 4, 3, 12, 13 and 10/17.
 Not reviewed by the critic (Figma rate limit): tray icons and menus, the motion

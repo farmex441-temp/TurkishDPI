@@ -79,6 +79,7 @@ static void ui_update(const wchar_t *tag, int state, const wchar_t *why) {
     EnterCriticalSection(&g_lock);
     if (tag) { wcsncpy(g_ui.update_tag, tag, 31); g_ui.update_tag[31] = 0; }
     g_ui.update_state = state;
+    g_ui.update_current = 0;          /* a release is known, or the check / install failed */
     if (why) { wcsncpy(g_ui.update_why, why, 63); g_ui.update_why[63] = 0; }
     LeaveCriticalSection(&g_lock);
     ui_refresh();
@@ -244,8 +245,13 @@ static void check_and_stage(int user, int install_after) {
     char tag_a[32], staged_a[32];
     failed_t fl;
     const char *why = "";
-    int r = sys_check_update(tag, 32), have_stage;
-    unsigned long long now = unix_now();
+    int r, have_stage;
+    unsigned long long now;
+    EnterCriticalSection(&g_lock);
+    g_ui.update_current = 0;          /* "· güncel" only for the answer of this check */
+    LeaveCriticalSection(&g_lock);
+    r = sys_check_update(tag, 32);
+    now = unix_now();
     {
         wchar_t b[24];
         _snwprintf(b, 23, L"%I64u", now);
@@ -266,6 +272,7 @@ static void check_and_stage(int user, int install_after) {
     }
     EnterCriticalSection(&g_lock);
     g_ui.update_checked = (long long)now;
+    g_ui.update_current = r == 0;     /* r > 0: a newer release is known */
     LeaveCriticalSection(&g_lock);
     /* g_fails is reset only when nothing is left to do or the release is
      * staged: a download/verify failure after a successful check keeps

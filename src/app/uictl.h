@@ -21,7 +21,10 @@
 #define UICTL_BASE_W 400
 #define UICTL_BASE_H 520
 
-enum { PG_HOME, PG_DETAILS, PG_SETTINGS, PG_SITE, PG_COUNT, PG_ALL = -1, PG_PUSHED = -2 };
+enum { PG_HOME, PG_DETAILS, PG_SETTINGS, PG_SITE,
+       /* U3d: "Sitelerim" and the uninstall confirmation, both pushed from Ayarlar */
+       PG_MYSITES, PG_UNINSTALL,
+       PG_COUNT, PG_ALL = -1, PG_PUSHED = -2 };
 /* K_ICON: icon button (gear, back; hit 40, visual 32); K_TEXT: text button
  * (h32, optional 16 px icon); K_MORE: the "n bildirim daha ›" link (accent
  * text, 40 px band); K_NOTICE_ACT / K_CLOSE: the notice's action and close
@@ -39,12 +42,25 @@ enum { K_ICON, K_PRIMARY, K_SECONDARY, K_SMALL, K_LINK, K_TOGGLE, K_DANGER, K_TE
  * (section 7: field -> Kontrol et -> back there). */
 enum { ID_BACK = 200, ID_ACTION, ID_ACTION2, ID_N_ACT, ID_N_CLOSE, ID_MORE, ID_PAUSE, ID_DETAILS, ID_GEAR,
        ID_CHANGE, ID_RESCAN,
-       ID_T_AUTO, ID_T_START, ID_T_PAY, ID_T_UPD, ID_L_LOG, ID_L_INI, ID_L_AV, ID_L_GH,
+       /* U3d: four rows left Ayarlar; their numbers stay taken (retired, no
+        * control, never dispatched) so every id after them keeps its number
+        * (--focus / --press offsets, the smoke cases' CLICK<id>) */
+       ID_RETIRED_211 /* was ID_T_AUTO */, ID_T_START, ID_T_PAY, ID_T_UPD,
+       ID_RETIRED_215 /* was ID_L_LOG */, ID_RETIRED_216 /* was ID_L_INI */, ID_L_AV,
+       ID_RETIRED_218 /* was ID_L_GH */,
        ID_REPORT, ID_UNINSTALL, ID_EXIT, ID_TEST,
        /* appended (3.0.0 U3b round 1) so the offsets of the ids above stay */
        ID_DN_ACT0, ID_DN_ACT1, ID_DN_ACT2, ID_DN_ACT3, ID_DN_ACT4, ID_DN_ACT5, ID_SITE_ROW,
        /* appended (3.0.0 U3c) */
        ID_DT_LOG, ID_CTL_END };
+
+/* U3d: a second contiguous block (400..449) for the Ayarlar rows, Sitelerim and
+ * the uninstall confirmation. ID_MS_DEL0 + k is the trash button of user site
+ * row k (at most UICTL_MS_ROWS rows: the 8 hosts the probe list can hold). */
+#define UICTL_MS_ROWS 8
+enum { ID_U3D_FIRST = 400, ID_MYSITES = ID_U3D_FIRST, ID_VER_CHECK,
+       ID_MS_DEL0, ID_MS_DEL1, ID_MS_DEL2, ID_MS_DEL3, ID_MS_DEL4, ID_MS_DEL5, ID_MS_DEL6, ID_MS_DEL7,
+       ID_MS_ADD, ID_UN_CANCEL, ID_UN_OK, ID_U3D_END };
 
 /* X(id, page, kind, x, y, w, h): logical px; hit areas >= 32 px tall.
  * Moved or sized by ui.c at run time (their entries are the nominal place):
@@ -78,17 +94,31 @@ enum { ID_BACK = 200, ID_ACTION, ID_ACTION2, ID_N_ACT, ID_N_CLOSE, ID_MORE, ID_P
     X(ID_RESCAN,    PG_DETAILS,  K_TEXT,       264, 380, 120, 32) \
     X(ID_SITE_ROW,  PG_DETAILS,  K_NAV,         12, 423, 376, 36) \
     X(ID_DT_LOG,    PG_DETAILS,  K_TEXT,        16, 476, 120, 32) \
-    X(ID_T_AUTO,    PG_SETTINGS, K_TOGGLE,      24,  52, 352, 56) \
-    X(ID_T_START,   PG_SETTINGS, K_TOGGLE,      24, 108, 352, 56) \
-    X(ID_T_PAY,     PG_SETTINGS, K_TOGGLE,      24, 164, 352, 56) \
-    X(ID_T_UPD,     PG_SETTINGS, K_TOGGLE,      24, 220, 352, 56) \
-    X(ID_L_LOG,     PG_SETTINGS, K_LINK,        24, 286, 172, 32) \
-    X(ID_L_INI,     PG_SETTINGS, K_LINK,       204, 286, 172, 32) \
-    X(ID_L_AV,      PG_SETTINGS, K_LINK,        24, 318, 172, 32) \
-    X(ID_L_GH,      PG_SETTINGS, K_LINK,       204, 318, 172, 32) \
-    X(ID_REPORT,    PG_SETTINGS, K_SMALL,      288, 354,  88, 32) \
-    X(ID_UNINSTALL, PG_SETTINGS, K_DANGER,      24, 474, 180, 36) \
-    X(ID_EXIT,      PG_SETTINGS, K_SECONDARY,  276, 474, 100, 36) \
+    /* U3d: Ayarlar as ListRows (V3-SPEC 4), top to bottom = Tab order; the version
+     * row's label is painted, "Denetle" sits at its right; "Çıkış" is
+     * right-aligned to 384 (its width from its text) */ \
+    X(ID_MYSITES,   PG_SETTINGS, K_NAV,         12,  52, 376, 40) \
+    X(ID_T_PAY,     PG_SETTINGS, K_TOGGLE,      12,  92, 376, 56) \
+    X(ID_T_START,   PG_SETTINGS, K_TOGGLE,      12, 157, 376, 56) \
+    X(ID_T_UPD,     PG_SETTINGS, K_TOGGLE,      12, 213, 376, 56) \
+    X(ID_REPORT,    PG_SETTINGS, K_NAV,         12, 278, 376, 40) \
+    X(ID_L_AV,      PG_SETTINGS, K_NAV,         12, 318, 376, 40) \
+    X(ID_VER_CHECK, PG_SETTINGS, K_TEXT,       300, 371,  84, 32) \
+    X(ID_UNINSTALL, PG_SETTINGS, K_NAV,         12, 407, 376, 40) \
+    X(ID_EXIT,      PG_SETTINGS, K_TEXT,       300, 476,  84, 32) \
+    /* U3d: Sitelerim (row k at 112 + 41 k; "Site ekle…" 16 below the last row,
+     * moved by ui.c) and the uninstall confirmation */ \
+    X(ID_MS_DEL0,   PG_MYSITES,  K_ICON,       340, 112,  40, 40) \
+    X(ID_MS_DEL1,   PG_MYSITES,  K_ICON,       340, 153,  40, 40) \
+    X(ID_MS_DEL2,   PG_MYSITES,  K_ICON,       340, 194,  40, 40) \
+    X(ID_MS_DEL3,   PG_MYSITES,  K_ICON,       340, 235,  40, 40) \
+    X(ID_MS_DEL4,   PG_MYSITES,  K_ICON,       340, 276,  40, 40) \
+    X(ID_MS_DEL5,   PG_MYSITES,  K_ICON,       340, 317,  40, 40) \
+    X(ID_MS_DEL6,   PG_MYSITES,  K_ICON,       340, 358,  40, 40) \
+    X(ID_MS_DEL7,   PG_MYSITES,  K_ICON,       340, 399,  40, 40) \
+    X(ID_MS_ADD,    PG_MYSITES,  K_SECONDARY,   24, 456, 352, 40) \
+    X(ID_UN_CANCEL, PG_UNINSTALL, K_SECONDARY,  24, 456, 172, 40) \
+    X(ID_UN_OK,     PG_UNINSTALL, K_DANGER,    204, 456, 172, 40) \
     X(ID_TEST,      PG_SITE,     K_PRIMARY,    288,  64,  88, 32)
 
 #define UICTL_CASE_(id, page, kind, x, y, w, h) case id:
@@ -101,6 +131,11 @@ static inline int uictl_known(int id) {
     default:
         return 0;
     }
+}
+
+/* 1 for a retired id: a number that stays taken but has no control */
+static inline int uictl_retired(int id) {
+    return id == ID_RETIRED_211 || id == ID_RETIRED_215 || id == ID_RETIRED_216 || id == ID_RETIRED_218;
 }
 
 /* 1 if a control of page `cp` (a PG_* value or PG_ALL / PG_PUSHED) is on

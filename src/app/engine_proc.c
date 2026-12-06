@@ -142,6 +142,7 @@ static DWORD WINAPI engine_reader(LPVOID p) {
                     EnterCriticalSection(&g_lock);
                     g_ui.st_packets = a; g_ui.st_https = b; g_ui.st_http = c;
                     g_ui.st_excluded = d; g_ui.st_dns = e;
+                    g_ui.st_known = 1;
                     LeaveCriticalSection(&g_lock);
                     ui_refresh();
                 }
@@ -598,6 +599,7 @@ int engine_start(int preset, int dns) {
     ctx_gen = ctx->gen = InterlockedIncrement(&g_engine_gen);   /* older readers stop acting from here */
     EnterCriticalSection(&g_lock);
     g_ui.st_packets = g_ui.st_https = g_ui.st_http = g_ui.st_excluded = g_ui.st_dns = 0;
+    g_ui.st_known = 0;
     LeaveCriticalSection(&g_lock);
     ZeroMemory(&pi, sizeof(pi));
     sp.in = in_rd;
