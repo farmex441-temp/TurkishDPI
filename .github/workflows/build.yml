@@ -161,7 +161,7 @@ jobs:
           # Only the tests that do not include Windows headers (dns and
           # exclude run under MSVC ASan in test-asan-windows). Same table and
           # warning policy as the other jobs: .github/scripts/build-tests.sh
-          export TEST_ONLY="diag_test updpkg_test test_proto test_tcpdpi test_udpdpi test_rawscope xlate_test pieces_test policy_test desync_test startplan_test dnswire_test learn_test decide_test presets_test tray_test updplan_test uictl_test ctlrules_test netkind_test report_test netgate_test evline_test motion_test uihome_test uidetails_test uisettings_test"
+          export TEST_ONLY="diag_test updpkg_test test_proto test_tcpdpi test_udpdpi test_rawscope xlate_test pieces_test policy_test desync_test startplan_test dnswire_test learn_test decide_test presets_test tray_test updplan_test uictl_test ctlrules_test netkind_test report_test netgate_test evline_test motion_test uihome_test uidetails_test uisettings_test uisite_test"
           export TEST_LIBS="" TEST_EXT=""
           bash .github/scripts/build-tests.sh gcc build/san -g -O1 -fsanitize=address,undefined -fno-sanitize-recover=all
           while read -r n; do

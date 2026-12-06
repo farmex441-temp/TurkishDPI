@@ -113,11 +113,14 @@ static void map_version(const us_in_t *in, us_out_t *o) {
     }
     sb_init(&s, o->ver_name, (int)(sizeof(o->ver_name) / sizeof(o->ver_name[0])));
     sb_add(&s, o->ver_label);
-    sb_add(&s, L": ");
-    sb_add(&s, o->ver_btn);
     if (o->ver_busy) {
+        /* busy: the visible text and "bekleyin" - no verb the button does
+         * not perform now */
         o->ver_act = US_VA_NONE;
-        sb_add(&s, L", bekleniyor");
+        sb_add(&s, L", bekleyin");
+    } else {
+        sb_add(&s, L": ");
+        sb_add(&s, o->ver_btn);
     }
     sb_init(&s, o->ver_mirror, (int)(sizeof(o->ver_mirror) / sizeof(o->ver_mirror[0])));
     sb_add(&s, o->ver_label);

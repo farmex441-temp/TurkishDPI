@@ -36,6 +36,7 @@
 #include "report.h"
 #include "netkind.h"
 #include "diag.h"
+#include "dnswire.h"
 #include "learn.h"
 #include "motion.h"
 #include "uihome.h"
@@ -403,6 +404,8 @@ enum { IDM_AUTO = 1000, IDM_AUTOSTART, IDM_PAYMENT, IDM_LOG, IDM_INI, IDM_GITHUB
        IDM_EXIT, IDM_SHOW, IDM_PAUSE, IDM_RESCAN, IDM_UNINSTALL, IDM_AVHELP, IDM_PROXY,
        IDM_DOWNLOAD_PAGE /* wrong WinDivert files (driver error 193/1006): the download page */,
        IDM_CHECK_UPDATE /* "Güncellemeleri denetle": ask GitHub now (no browser) */,
+       IDM_PAUSE_1H /* 3.0.0 tray "1 saat duraklat" (CMD_PAUSE_FOR 60) */,
+       IDM_SITECHECK /* 3.0.0 tray "Bir siteyi kontrol et…": the window on Site kontrolü */,
        IDM_PRESET = 1100 };
 
 #define BASE_W UICTL_BASE_W
@@ -460,11 +463,14 @@ static RECT ctl_rect(const ctl_t *c) {
  */
 /* A_TITLE: the app bar's page title; A_HOME: "{headline}. {sub-line}" over
  * the status glyph and the texts; A_NOTICE: the notice's text (its buttons
- * follow it); A_SITE_LABEL: the site box's name ("Site adresi"); A_DN0..5:
+ * follow it); A_SITE_LABEL: the site field's name ("Site adresi"); A_DN0..5:
  * the text of Ayrıntılar's notice row n (its action button follows it);
  * A_D_*: Ayrıntılar' rows, each "label: value" over its row (the method
  * control follows "Yöntem", "Yeniden tara" the heading), then one per test
- * site ("discord.com: 148 ms"). */
+ * site ("discord.com: 148 ms"). Site kontrolü (U3e) in reading order:
+ * A_SITE_PROMPT, A_SITE_LABEL, the field, A_SITE_ERR (its error line),
+ * "Kontrol et", A_SITE_RESULT (the card: "title. sentence", or the empty
+ * hint; its description is the technical verdict), "İptal", A_SITE_NEXT. */
 enum { A_TITLE, A_HOME, A_NOTICE, A_D_NET, A_D_METHOD, A_D_SPEED, A_D_DNS, A_D_LEARNED, A_D_HEAD,
        A_D_SITE0, A_D_SITE1, A_D_SITE2, A_D_SITE3, A_D_SITE4, A_D_SITE5, A_D_SITE6, A_D_SITE7,
        A_SITE_LABEL, A_SITE_RESULT, A_SETTINGS, A_DN0, A_DN1, A_DN2, A_DN3, A_DN4, A_DN5,
@@ -475,6 +481,8 @@ enum { A_TITLE, A_HOME, A_NOTICE, A_D_NET, A_D_METHOD, A_D_SPEED, A_D_DNS, A_D_L
         * trash button; A_UN_TEXT: what the uninstall confirmation says */
        A_S_CAP0, A_S_CAP1, A_S_CAP2, A_MS_INTRO, A_MS0, A_MS1, A_MS2, A_MS3, A_MS4, A_MS5, A_MS6, A_MS7,
        A_UN_TEXT,
+       /* U3e: Site kontrolü's prompt, error line and next hint */
+       A_SITE_PROMPT, A_SITE_ERR, A_SITE_NEXT,
        A_COUNT };
 _Static_assert(A_D_SITE7 - A_D_SITE0 + 1 == PROBE_MAX_HOSTS, "one site mirror per possible test site");
 _Static_assert(A_MS7 - A_MS0 + 1 == US_MS_MAX && US_MS_MAX == UICTL_MS_ROWS && US_MS_MAX == PROBE_MAX_HOSTS &&
@@ -617,33 +625,6 @@ static int tray_icon_index(state_kind_t k) {
     }
 }
 
-static int driver_problem(const ui_state_t *st) {
-    return st->kind == ST_ERROR && st->driver_err != 0;
-}
-
-/* The tray's short state (tooltip and the menu's first line; the tray is not
- * part of the 3.0.0 home redesign). Home's own texts come from uihome.c. */
-static const wchar_t *kind_headline(const ui_state_t *st) {
-    switch (st->kind) {
-    case ST_ACTIVE:   return L"Koruma açık";
-    case ST_PARTIAL:  return L"Kısmen çalışıyor";
-    case ST_STARTING:
-    case ST_SCANNING: return L"Hazırlanıyor…";
-    case ST_STANDBY:  return L"Engel yok";
-    case ST_PAUSED:   return L"Duraklatıldı";
-    case ST_OFFLINE:
-        if (st->net_note == NOTE_CAPTIVE) return L"Ağa giriş gerekiyor";
-        if (st->net_note == NOTE_CLOCK) return L"Saat yanlış olabilir";
-        return L"İnternet yok";
-    case ST_MANAGED:  return L"Bu ağda kapalı";
-    default:
-        if (st->driver_err == 193 || st->driver_err == 1006) return L"Dosyalar uygun değil";
-        if (st->app_err) return L"Motor başlatılamadı";
-        return driver_problem(st) ? L"Sürücü başlatılamadı" : L"Çalışamıyor";
-    }
-}
-
-
 /* "." unless the text already ends a sentence ("…", ".", "!", "?") */
 static const wchar_t *stop(const wchar_t *s) {
     size_t n = wcslen(s);
@@ -668,13 +649,15 @@ _Static_assert(SAME_NUM(UH_ST_STARTING, ST_STARTING) && SAME_NUM(UH_ST_SCANNING,
 _Static_assert(SAME_NUM(UH_NOTE_NONE, NOTE_NONE) && SAME_NUM(UH_NOTE_CAPTIVE, NOTE_CAPTIVE) &&
                SAME_NUM(UH_NOTE_CLOCK, NOTE_CLOCK),
                "uihome.h note numbers differ from app.h");
+/* the tray offers pause / resume exactly when home's footer does (traypolicy.h) */
+_Static_assert(SAME_NUM(TRAY_FOOT_NONE, UH_FOOT_NONE) && SAME_NUM(TRAY_FOOT_PAUSE, UH_FOOT_PAUSE) &&
+               SAME_NUM(TRAY_FOOT_RESUME, UH_FOOT_RESUME), "traypolicy.h footer numbers differ from uihome.h");
+/* uisite.h numbers the diagnosis like diag.h (site_verdict = diag_t + 1) */
+_Static_assert(SAME_NUM(US_V_OK, DIAG_OK) && SAME_NUM(US_V_NO_DNS, DIAG_NO_DNS) &&
+               SAME_NUM(US_V_DNS_POISON, DIAG_DNS_POISON) && SAME_NUM(US_V_TLS_BLOCK, DIAG_TLS_BLOCK) &&
+               SAME_NUM(US_V_IP_BLOCK, DIAG_IP_BLOCK) && SAME_NUM(US_V_CERT, DIAG_CERT),
+               "uisite.h verdict numbers differ from diag.h");
 #undef SAME_NUM
-
-/* The site check's hint while it has no result yet. */
-static const wchar_t *site_hint(const ui_state_t *st) {
-    return st->kind == ST_MANAGED ? L"Açılmayan bir siteyi yazın; TurkishDPI bu ağda kapalıyken yalnızca denetler."
-                                  : L"Açılmayan bir siteyi yazın; TurkishDPI uygun yöntemi arar.";
-}
 
 /* what the two toggles show: the pending result of a click, else the real value */
 /* 1 on, 0 off, -1 not known yet (the controller has not asked Task Scheduler) */
@@ -1450,6 +1433,47 @@ static int dt_method_w(void) {
     return g_dt_mode_w > 0 ? DTL_EDGE - g_dt_mode_w - 8 - DTL_VALUE_X : DTL_VALUE_W;
 }
 
+/* Site kontrolü's result card (V3-SPEC section 5): its top, its height and
+ * whether the next hint sits under it, as apply_view last laid it out */
+#define SC_CARD_Y 216
+static int g_card_h;                  /* logical px; 0: no card (the empty hint shows) */
+static usite_out_t g_card;               /* what it shows (usite_map; kind US_K_NONE: no card) */
+static int g_site_err;                /* US_IN_* of the field's error line (US_IN_OK: none) */
+static int g_field_edited;            /* the field's text changed since the last check was posted */
+
+/* "Kontrol et" was posted: a checking card for the name until the
+ * controller's test begins (site_seq moves past g_site_seq0) or the post is
+ * answered / given up (pend_over) */
+static pend_t g_site_pend;
+static unsigned g_site_seq0;
+static wchar_t g_site_pend_host[UI_HOST_CAP];
+/* "İptal" was posted: no card until the test numbered g_cancel_seq has ended
+ * (its code is no longer a busy one), a later test began, or the cancel is
+ * answered / given up */
+static pend_t g_site_cancel;
+static unsigned g_cancel_seq;
+static unsigned g_inv_hidden;         /* site_seq + 1 of a refused name the user has edited since */
+
+static int site_code_busy(int c) {
+    return c == SR_CHECKING || c == SR_SEARCHING || c == SR_HELD;
+}
+
+/* the pending test / cancel end when the controller's state shows their effect */
+static void site_pend_check(const ui_state_t *st) {
+    if (g_site_pend.on && (st->site_seq != g_site_seq0 || pend_over(&g_site_pend))) g_site_pend.on = 0;
+    if (g_site_cancel.on && ((int)(st->site_seq - g_cancel_seq) > 0 ||
+                             (st->site_seq == g_cancel_seq && !site_code_busy(st->site_code)) ||
+                             pend_over(&g_site_cancel)))
+        g_site_cancel.on = 0;
+}
+
+/* the field's error line: the user's input refused here, or (rarely: the
+ * check here is the controller's own) by the controller; "" none */
+static const wchar_t *site_err_text(void) {
+    if (g_site_err != US_IN_OK) return us_input_error(g_site_err);
+    return g_card.field_error ? us_input_error(US_IN_BAD) : L"";
+}
+
 static RECT a11y_rect(int i) {
     if (i >= A_DN0 && i <= A_DN5) {
         int k = i - A_DN0;
@@ -1478,8 +1502,11 @@ static RECT a11y_rect(int i) {
     case A_HOME:        return rc(24, 92, 352, 222);   /* the glyph, the headline and the sub-line */
     case A_NOTICE:      return rc(24, 375, 240, 48);
     case A_D_HEAD:      return rc(24, vy(g_dl.rescan_y), 200, 32);
-    case A_SITE_LABEL:  return rc(24, 64, 256, 32);
-    case A_SITE_RESULT: return rc(24, 104, 352, 52);
+    case A_SITE_PROMPT: return rc(24, 64, 352, 20);
+    case A_SITE_LABEL:  return rc(24, 92, 352, 40);    /* over the field: the label before it names it */
+    case A_SITE_ERR:    return rc(24, 136, 352, 16);
+    case A_SITE_RESULT: return rc(24, SC_CARD_Y, 352, g_card_h > 0 ? g_card_h : 32);
+    case A_SITE_NEXT:   return rc(24, SC_CARD_Y + g_card_h + 12, 352, 20);
     default:            return rc(24, 358, 352, 104);
     }
 }
@@ -1498,8 +1525,11 @@ static int a11y_on(int i) {
     case A_MS4: case A_MS5: case A_MS6: case A_MS7:
                         return g_page == PG_MYSITES;
     case A_UN_TEXT:     return g_page == PG_UNINSTALL;
+    case A_SITE_PROMPT:
     case A_SITE_LABEL:
-    case A_SITE_RESULT: return g_page == PG_SITE;
+    case A_SITE_ERR:
+    case A_SITE_RESULT:
+    case A_SITE_NEXT:   return g_page == PG_SITE;
     default:            return g_page == PG_DETAILS;
     }
 }
@@ -1655,6 +1685,97 @@ static void announce_change(wchar_t *last, int n, int *known, const wchar_t *now
     *known = 1;
 }
 
+/*
+ * Accessible descriptions (Site kontrolü, U3e): the result card's technical
+ * verdict ("Teknik ayrıntı: dns_poison") and the field's error text are an
+ * element's description, not its name. A STATIC / EDIT has no description of
+ * its own, so it is set through Dynamic Annotation (IAccPropServices,
+ * oleacc's CLSID_AccPropServices): the MSAA description that UI Automation
+ * reads through its MSAA proxy. Like the announcements: nothing is created
+ * unless an assistive technology is around (uia_ready). COM comes from ole32,
+ * which the exe imports statically (a KnownDLL, on the import allowlist);
+ * oleacc.dll, which implements the service, is loaded by COM itself from its
+ * HKLM class registration (a System32 path). COM is entered on the UI thread
+ * only. A value that could not be set is tried again on the next view update.
+ * When the window is destroyed the annotations are cleared and the service
+ * released (acc_props_release). The interface is declared here (older MinGW
+ * headers lack it); only the methods used are typed.
+ */
+typedef struct acc_props acc_props;
+typedef struct {
+    HRESULT (STDMETHODCALLTYPE *QueryInterface)(acc_props *, REFIID, void **);
+    ULONG (STDMETHODCALLTYPE *AddRef)(acc_props *);
+    ULONG (STDMETHODCALLTYPE *Release)(acc_props *);
+    void *SetPropValue, *SetPropServer, *ClearProps, *SetHwndProp;
+    HRESULT (STDMETHODCALLTYPE *SetHwndPropStr)(acc_props *, HWND, DWORD, DWORD, GUID, LPCWSTR);
+    void *SetHwndPropServer;
+    HRESULT (STDMETHODCALLTYPE *ClearHwndProps)(acc_props *, HWND, DWORD, DWORD, const GUID *, int);
+} acc_props_vtbl;               /* IAccPropServices (oleacc.h), in its order */
+struct acc_props { const acc_props_vtbl *lpVtbl; };
+
+static const GUID g_propid_desc = { 0x4d48dfe4, 0xbd3f, 0x491f, { 0xa6, 0x48, 0x49, 0x2d, 0x6f, 0x20, 0xc5, 0x88 } };
+static acc_props *g_accp;
+static int g_accp_state;              /* 0 not tried, 1 usable, -1 not available */
+/* --ui-preview: the descriptions asked for (shown by --sim-keys) */
+static wchar_t g_pv_desc_card[US_TEXT], g_pv_desc_field[US_TEXT];
+
+static int g_accp_com;                /* CoInitializeEx succeeded: CoUninitialize on release */
+
+static acc_props *acc_props_get(void) {
+    static const GUID clsid = { 0xb5f8350b, 0x0548, 0x48b1, { 0xa6, 0xee, 0x88, 0xbd, 0x00, 0xb4, 0xa5, 0xe7 } };
+    static const GUID iid = { 0x6e26e776, 0x04f0, 0x495d, { 0x80, 0xe4, 0x33, 0x30, 0x35, 0x2e, 0x31, 0x69 } };
+    HRESULT hr;
+    void *p = NULL;
+    if (g_accp_state) return g_accp_state > 0 ? g_accp : NULL;
+    if (!uia_ready()) return NULL;    /* no assistive technology yet: ask again next time */
+    g_accp_state = -1;
+    hr = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+    if (FAILED(hr) && hr != RPC_E_CHANGED_MODE) return NULL;
+    g_accp_com = SUCCEEDED(hr);
+    if (FAILED(CoCreateInstance(&clsid, NULL, CLSCTX_INPROC_SERVER, &iid, &p)) || !p) {
+        if (g_accp_com) CoUninitialize();
+        g_accp_com = 0;
+        return NULL;
+    }
+    g_accp = (acc_props *)p;
+    g_accp_state = 1;
+    return g_accp;
+}
+
+/* the window goes: every annotation we set is removed, the service released */
+static void acc_props_release(void) {
+    if (g_accp) {
+        HWND hw[2];
+        hw[0] = g_a11y[A_SITE_RESULT];
+        hw[1] = g_edit;
+        for (int i = 0; i < 2; i++)
+            if (hw[i]) g_accp->lpVtbl->ClearHwndProps(g_accp, hw[i], (DWORD)OBJID_CLIENT, CHILDID_SELF, &g_propid_desc, 1);
+        g_accp->lpVtbl->Release(g_accp);
+        g_accp = NULL;
+    }
+    if (g_accp_com) CoUninitialize();
+    g_accp_com = 0;
+    g_accp_state = 0;
+}
+
+/* h's description becomes s ("" none); last: what was set on h (n chars) */
+static void acc_desc(HWND h, const wchar_t *s, wchar_t *last, int n, wchar_t *pv) {
+    acc_props *p;
+    HRESULT hr;
+    if (g_ui_preview && pv) {
+        _snwprintf(pv, US_TEXT - 1, L"%ls", s);
+        pv[US_TEXT - 1] = 0;
+    }
+    if (!h || !wcscmp(last, s)) return;
+    p = acc_props_get();
+    if (!p) return;                   /* not set: tried again on the next update */
+    hr = s[0] ? p->lpVtbl->SetHwndPropStr(p, h, (DWORD)OBJID_CLIENT, CHILDID_SELF, g_propid_desc, s)
+              : p->lpVtbl->ClearHwndProps(p, h, (DWORD)OBJID_CLIENT, CHILDID_SELF, &g_propid_desc, 1);
+    if (FAILED(hr)) return;
+    _snwprintf(last, n - 1, L"%ls", s);
+    last[n - 1] = 0;
+}
+
 static const wchar_t *page_title(int p) {
     return p == PG_DETAILS ? L"Ayrıntılar" : p == PG_SETTINGS ? L"Ayarlar" : p == PG_SITE ? L"Site kontrolü"
          : p == PG_MYSITES ? US_T_MYSITES : p == PG_UNINSTALL ? US_UN_TITLE : L"TurkishDPI";
@@ -1749,9 +1870,25 @@ static void a11y_update(const ui_state_t *st, const uh_out_t *uo) {
      * painted rows shorten, the tooltips add, is here), then the sites */
     details_mirrors(st, b, 600);
 
-    /* the label right before the site box is the box's accessible name */
-    a11y_set(A_SITE_LABEL, L"Site adresi");
-    a11y_set(A_SITE_RESULT, st->site_result[0] ? st->site_result : site_hint(st));
+    /* Site kontrolü: the prompt; the label right before the field is the
+     * field's accessible name; its error line; the card as "title.
+     * sentence" (or the empty hint); the next hint under a blocked card */
+    a11y_set(A_SITE_PROMPT, US_PROMPT);
+    a11y_set(A_SITE_LABEL, US_FIELD_NAME);
+    a11y_set(A_SITE_ERR, site_err_text());
+    if (g_card.kind != US_K_NONE) {
+        _snwprintf(b, 599, L"%ls%ls %ls", g_card.title, stop(g_card.title), g_card.text);
+        b[599] = 0;
+        a11y_set(A_SITE_RESULT, b);
+    } else {
+        a11y_set(A_SITE_RESULT, US_HINT);
+    }
+    a11y_set(A_SITE_NEXT, g_card.kind != US_K_NONE && g_card.next ? US_NEXT : L"");
+    {
+        static wchar_t set_card[US_TEXT], set_field[US_TEXT];
+        acc_desc(g_a11y[A_SITE_RESULT], g_card.desc, set_card, US_TEXT, g_pv_desc_card);
+        acc_desc(g_edit, site_err_text(), set_field, US_TEXT, g_pv_desc_field);
+    }
 
     {
         /* Ayarlar' version row: what it shows (and why an update failed),
@@ -1848,8 +1985,8 @@ static void layout(void) {
         RECT r = a11y_rect(i);
         if (g_a11y[i]) MoveWindow(g_a11y[i], r.left, r.top, r.right - r.left, r.bottom - r.top, FALSE);
     }
-    if (g_edit) {   /* inside the site box (paint_site), as in 2.x */
-        RECT r = rc(36, 64, 236, 32);
+    if (g_edit) {   /* inside the field's frame (24, 92, 352, 40; paint_site_live), 12 px in */
+        RECT r = rc(36, 92, 328, 40);
         int fh = S(20);
         MoveWindow(g_edit, r.left, r.top + (r.bottom - r.top - fh) / 2, r.right - r.left, fh, FALSE);
         /* margins from the font, now that the box has its size: an edit
@@ -1874,6 +2011,7 @@ typedef struct {
     ui_state_t st;                 /* started_tick and the engine counters zeroed */
     int page, mode_auto, autostart_shown, pay_shown, upd_shown;
     int home[5];                   /* what only the window knows (home_input) */
+    int site[4];                   /* ... and Site kontrolü (site_pend_check): pending test, cancel, error */
     int ms_removing;               /* U3d: Sitelerim rows whose removal waits (bit k = row k) */
     unsigned long cnt[5];          /* engine counters, compared apart (last member) */
 } view_t;
@@ -1904,6 +2042,11 @@ static void view_make(view_t *v) {
     v->home[2] = g_fr_dismissed;
     v->home[3] = g_updated_dismissed;
     v->home[4] = conflict_box_open();   /* the question's box appeared / went: "Soruyu göster" */
+    site_pend_check(&v->st);
+    v->site[0] = g_site_pend.on;
+    v->site[1] = g_site_cancel.on;
+    v->site[2] = g_site_err;
+    v->site[3] = (int)g_inv_hidden;
 }
 
 /* A window nobody can see (tray only, minimized) is not painted or updated;
@@ -2260,10 +2403,71 @@ static void xf_end(void) {
     if (g_wnd) InvalidateRect(g_wnd, NULL, FALSE);
 }
 
+/* -- Site kontrolü's result card (V3-SPEC sections 5, 8) --
+ * One card at a time: it fades in from the page (result, 200 out); another
+ * card replaces it with the old one fading out (result-out 100) and the new
+ * one in (result-in 150); a card that is removed (cancel, a new test of the
+ * same kind) goes at once. A new step of the same search keeps the card and
+ * moves its progress bar (progress 300 out). Fading = the colours lerp from
+ * bg.base, no movement. */
+#define SC_TEXT_X 76                  /* the text column: after the 24 px glyph at 40 and a 12 px gap */
+#define SC_TEXT_W 284                 /* ... to the card's padding (360) */
+#define SC_TEXT_W_CANCEL 225          /* ... beside "İptal" (section 5) */
+typedef struct {
+    usite_out_t o;                       /* what it says (usite_map) */
+    int h;                            /* its height (logical px) */
+    int tw;                           /* the text column's width */
+    int lines;                        /* the sentence's lines, 1..3 */
+    int brk[2];                       /* where lines 2 and 3 begin (uh_wrap) */
+    wchar_t text[US_TEXT];            /* the sentence as drawn (uh_fit_words) */
+} card_t;
+static card_t g_cd;                   /* the card shown (o.kind US_K_NONE: none) */
+enum { CA_NONE, CA_IN, CA_SWAP };
+static struct { int phase; motion_ms_t t0; card_t old; } g_ca;
+static motion_t g_bar;                /* the card's progress bar, 0..1 */
+
+static int ca_duration(void) {
+    return g_ca.phase == CA_IN ? TOK_MOTION_DURATION_RESULT
+         : g_ca.phase == CA_SWAP ? TOK_MOTION_DURATION_RESULT_OUT + TOK_MOTION_DURATION_RESULT_IN : 0;
+}
+
+/* The card drawn at now (NULL: none, the empty hint shows) and how far it
+ * is in: 0 the page, 1 fully there. */
+static const card_t *card_look(motion_ms_t now, double *a) {
+    const card_t *cur = g_cd.o.kind != US_K_NONE ? &g_cd : NULL;
+    motion_ms_t t = now - g_ca.t0;
+    if (t < 0) t = 0;
+    *a = 1.0;
+    if (g_ca.phase == CA_IN && t < TOK_MOTION_DURATION_RESULT) {
+        *a = ease(MOTION_OUT, (double)t, TOK_MOTION_DURATION_RESULT);
+    } else if (g_ca.phase == CA_SWAP && t < TOK_MOTION_DURATION_RESULT_OUT) {
+        *a = 1.0 - ease(MOTION_OUT, (double)t, TOK_MOTION_DURATION_RESULT_OUT);
+        return &g_ca.old;
+    } else if (g_ca.phase == CA_SWAP && t < TOK_MOTION_DURATION_RESULT_OUT + TOK_MOTION_DURATION_RESULT_IN) {
+        *a = ease(MOTION_OUT, (double)(t - TOK_MOTION_DURATION_RESULT_OUT), TOK_MOTION_DURATION_RESULT_IN);
+    }
+    return cur;
+}
+
+/* the card's fill at now where "İptal" sits (its "under" colour) */
+static COLORREF card_fill_now(void) {
+    double a;
+    const card_t *c = card_look(now_ms(), &a);
+    return c ? lerp_c(P->bg, P->surface, a) : P->bg;
+}
+
+/* the card, the next hint under it and "İptal" changed */
+static void card_invalidate(void) {
+    RECT r = rc(24, SC_CARD_Y, 352, 463 - SC_CARD_Y);
+    if (g_wnd) InvalidateRect(g_wnd, &r, FALSE);
+    if (ctl(ID_SITE_CANCEL)->hwnd) InvalidateRect(ctl(ID_SITE_CANCEL)->hwnd, NULL, FALSE);
+}
+
 static void motion_kick(void) {
     int need = g_spin_on && spin_moving(now_ms());
     for (int i = 0; i < NKNOB; i++) need = need || g_knob[i].running;
     need = need || g_ga.kind != GA_NONE || g_ta.on || g_na.phase != NA_NONE || g_xf.on;
+    need = need || g_ca.phase != CA_NONE || g_bar.running;
     if (need && !g_motion_timer && motion_allowed() && SetTimer(g_wnd, TIMER_MOTION, TOK_MOTION_DURATION_TICK, NULL))
         g_motion_timer = 1;
 }
@@ -2292,6 +2496,8 @@ static void motion_stop_all(void) {
     if (g_ga.kind != GA_NONE) { g_ga.kind = GA_NONE; live_invalidate(glyph_rect()); }
     if (g_ta.on) { g_ta.on = 0; live_invalidate(head_rect()); live_invalidate(sub_rect()); }
     if (g_na.phase != NA_NONE) { g_na.phase = NA_NONE; notice_invalidate(); }
+    if (g_ca.phase != CA_NONE) { g_ca.phase = CA_NONE; card_invalidate(); }
+    if (g_bar.running) { motion_finish(&g_bar); card_invalidate(); }
     if (g_xf.on) xf_free();
     if (g_motion_timer) KillTimer(g_wnd, TIMER_MOTION);
     g_motion_timer = 0;
@@ -2330,6 +2536,15 @@ static void motion_tick(void) {
         notice_invalidate();
         if (now - g_na.t0 >= na_duration()) g_na.phase = NA_NONE;
         else any = 1;
+    }
+    if (g_ca.phase != CA_NONE) {
+        card_invalidate();                     /* the last frame too: the card at rest */
+        if (now - g_ca.t0 >= ca_duration()) g_ca.phase = CA_NONE;
+        else any = 1;
+    }
+    if (g_bar.running) {
+        card_invalidate();
+        if (motion_settle(&g_bar, now)) any = 1;
     }
     if (g_xf.on) {
         if (now - g_xf.t0 >= TOK_MOTION_DURATION_PAGE) xf_free();   /* the page underneath is the end */
@@ -2476,6 +2691,33 @@ static void notice_set(const uh_out_t *was, const uh_out_t *now_out, int animate
     motion_kick();
 }
 
+/* Site kontrolü shows card nw: in place (a new step moves the bar), in,
+ * replacing the one shown, or (no card) at once. */
+static void card_set(const card_t *nw, int animate) {
+    int had = g_cd.o.kind != US_K_NONE, has = nw->o.kind != US_K_NONE;
+    motion_ms_t now = now_ms();
+    double to = nw->o.progress && nw->o.total > 0 ? (double)nw->o.pos / nw->o.total : 0.0;
+    if (has && had && nw->o.id == g_cd.o.id) {
+        if (to != g_bar.to) {
+            motion_start(&g_bar, now, TOK_MOTION_DURATION_PROGRESS, MOTION_OUT, motion_value(&g_bar, now), to,
+                         !animate);
+            if (g_bar.running) motion_kick();
+        }
+    } else {
+        motion_set(&g_bar, to);
+        if (!animate || !has) {
+            g_ca.phase = CA_NONE;
+        } else {
+            if (had) g_ca.old = g_cd;
+            g_ca.phase = had ? CA_SWAP : CA_IN;
+            g_ca.t0 = now;
+            motion_kick();
+        }
+    }
+    g_cd = *nw;
+    card_invalidate();
+}
+
 /* ---------- the page's static layer ----------
  * The page (everything the parent window paints that is not animated: the
  * app bar, rows, dividers, cards) is painted once into g_cache and blitted
@@ -2551,6 +2793,67 @@ static void ctl_geom(ctl_t *c, int x, int y, int w, int h) {
     r = ctl_rect(c);
     MoveWindow(c->hwnd, r.left, r.top, r.right - r.left, r.bottom - r.top, FALSE);
     InvalidateRect(c->hwnd, NULL, FALSE);
+}
+
+/* ---------- Site kontrolü: the card from the controller's codes (uisite.c) ---------- */
+static int measure_dc(void *ctx, const wchar_t *s, int len);
+
+/* What the card says now: the controller's last outcome, a test just posted
+ * (the checking card until it begins) or a cancel just posted (no card).
+ * {site} in a title is shortened in the middle until the title fits its
+ * column on one line (US_SITE_MAX characters at most). */
+static void site_card(const ui_state_t *st, usite_out_t *o) {
+    usite_in_t in;
+    int max = US_SITE_MAX;
+    memset(&in, 0, sizeof(in));
+    in.code = st->site_code;
+    in.verdict = st->site_verdict;
+    in.pos = st->site_pos;
+    in.total = st->site_total;
+    in.site = st->site_host;
+    if (g_site_cancel.on) {
+        in.code = SR_CANCELLED;
+    } else if (g_site_pend.on) {
+        in.code = SR_CHECKING;
+        in.verdict = in.pos = in.total = 0;
+        in.site = g_site_pend_host;
+    }
+    for (;;) {
+        in.site_max = max;
+        usite_map(&in, o);
+        if (max <= 4 || !g_wnd || text_w(f_button, o->title) <= (o->cancel ? SC_TEXT_W_CANCEL : SC_TEXT_W) - 2) break;
+        max--;
+    }
+    if (o->field_error && g_inv_hidden == st->site_seq + 1) o->field_error = 0;   /* edited since */
+}
+
+/* The card's layout: the sentence broken into at most three lines of its
+ * column (uh_wrap; a longer one ends at a word with "…"), the height. */
+static void card_measure(const usite_out_t *o, card_t *c) {
+    HDC dc;
+    int maxw;
+    memset(c, 0, sizeof(*c));
+    c->o = *o;
+    if (o->kind == US_K_NONE) return;
+    c->tw = o->cancel ? SC_TEXT_W_CANCEL : SC_TEXT_W;
+    maxw = S(c->tw) - 2;               /* the rectangle's own rounding never clips the line */
+    dc = g_wnd ? GetDC(g_wnd) : NULL;
+    if (dc) {
+        HGDIOBJ old = SelectObject(dc, f_body);
+        uh_fit_words(o->text, maxw, measure_dc, dc, 2, c->text, US_TEXT);
+        c->lines = uh_wrap(c->text, maxw, measure_dc, dc, c->brk, 2);
+        SelectObject(dc, old);
+        ReleaseDC(g_wnd, dc);
+    } else {
+        _snwprintf(c->text, US_TEXT - 1, L"%ls", o->text);
+        c->text[US_TEXT - 1] = 0;
+    }
+    if (c->lines < 1) c->lines = 1;
+    if (c->lines > 3) c->lines = 3;
+    /* padding 16, the title line, 4, the sentence, 12, the bar, padding 16 */
+    c->h = 16 + TOK_TYPE_BODY_LINE + (c->text[0] ? 4 + TOK_TYPE_BODY_LINE * c->lines : 0) +
+           (o->progress ? 12 + TOK_SIZE_PROGRESS_HEIGHT : 0) + 16;
+    if (c->h < 16 + TOK_SIZE_ICON_LG + 16) c->h = 16 + TOK_SIZE_ICON_LG + 16;
 }
 
 /* The notice's inner layout (logical): its action button at *act_x (width
@@ -2967,6 +3270,14 @@ static void apply_view(int hidden_ok) {
     }
     g_hout = uo;
     g_hout_valid = 1;
+    {
+        /* Site kontrolü: the card (laid out for this scale), its motion */
+        card_t nc;
+        site_card(&st, &g_card);
+        card_measure(&g_card, &nc);
+        card_set(&nc, vis && g_page == PG_SITE && motion_allowed());
+        g_card_h = g_card.kind != US_K_NONE ? nc.h : 0;
+    }
 
     for (int i = 0; i < NCTL; i++) {
         ctl_t *c = &g_ctl[i];
@@ -3071,7 +3382,28 @@ static void apply_view(int hidden_ok) {
             ctl_geom(c, 16, 476, 8 + TOK_SIZE_ICON_SM + 8 + text_w(f_body, buf) + 8, 32);
             break;
         case ID_SITE_ROW:  wcscpy(buf, L"Site kontrolü"); break;
-        case ID_TEST:      wcscpy(buf, L"Kontrol et"); break;
+        case ID_TEST:
+            /* while a test runs: inert but enabled (do_site_test returns),
+             * drawn as disabled (draw_item) - a disabled focused button would
+             * hand the focus to back and the next Enter would leave the page
+             * (as U3d's version button) */
+            wcscpy(buf, US_CHECK);
+            {
+                static int drawn_busy = -1;
+                if (drawn_busy != g_card.busy && c->hwnd) InvalidateRect(c->hwnd, NULL, FALSE);
+                drawn_busy = g_card.busy;
+            }
+            break;
+        case ID_SITE_CANCEL:           /* the searching card's last column, top-aligned with its title */
+            wcscpy(buf, US_CANCEL);
+            show = show && g_card.cancel;
+            /* the search ended while "İptal" had the focus: the field takes it */
+            if (!show && g_page == PG_SITE && c->hwnd && GetFocus() == c->hwnd && g_edit) SetFocus(g_edit);
+            if (show) {
+                int w = text_w(f_body, US_CANCEL) + 16;
+                ctl_geom(c, 360 - w, SC_CARD_Y + 10, w, 32);
+            }
+            break;
         /* U3d: Ayarlar' switches - the name is the setting (", denetleniyor"
          * while not known), on/off the check state, indeterminate and
          * disabled while not known */
@@ -3163,8 +3495,36 @@ static void apply_view(int hidden_ok) {
          * a second quick Enter / Space never removes a second site */
         for (int j = 0; j < ms_n; j++)
             if (to == ctl(ID_MS_DEL0 + j)->hwnd && _wcsicmp(g_ms_laid[j], ms_focus)) g_ms_laid_at[j] = GetTickCount64();
-        if (to != GetFocus() && GetForegroundWindow() == g_wnd) SetFocus(to);
+        if (to != GetFocus() && (GetForegroundWindow() == g_wnd || g_ui_preview)) SetFocus(to);   /* preview: see page_switch */
         focus = to;
+    }
+    {
+        /* the card's mirror and the next hint's follow the card's height */
+        const int moved[2] = { A_SITE_RESULT, A_SITE_NEXT };
+        for (int k = 0; k < 2; k++) {
+            RECT r = a11y_rect(moved[k]);
+            if (g_a11y[moved[k]]) MoveWindow(g_a11y[moved[k]], r.left, r.top, r.right - r.left, r.bottom - r.top, FALSE);
+        }
+    }
+    {
+        /* after a "Bu engel aşılamıyor" (or certificate) result the field
+         * gets the focus with its text selected (section 7), once per result
+         * and only while the user is on the page - never while they are
+         * typing: not when the field's text changed after the check was
+         * posted (g_field_edited). (--ui-preview's sims run without being
+         * the foreground window, so the preview skips that test.) */
+        static unsigned next_seq;
+        static int next_code = -1;
+        if (g_card.kind != US_K_NONE && g_card.next && (st.site_seq != next_seq || st.site_code != next_code)) {
+            next_seq = st.site_seq;
+            next_code = st.site_code;
+            if (vis && g_page == PG_SITE && !g_field_edited &&
+                (GetForegroundWindow() == g_wnd || g_ui_preview)) {
+                SetFocus(g_edit);
+                SendMessageW(g_edit, EM_SETSEL, 0, -1);
+                focus = g_edit;
+            }
+        }
     }
     {
         wchar_t tip[200];
@@ -3178,9 +3538,11 @@ static void apply_view(int hidden_ok) {
     {
         /* said once when it appears or changes while the window is open:
          * home's headline / sub-line when they become another text (not
-         * when only a number in them moves), the top notice, the site result */
+         * when only a number in them moves), the top notice, the site
+         * check's card when it becomes another card or another title (not
+         * on every step of a search: its mirror has the step) */
         static int said_head = -1, said_sub = -1;
-        static wchar_t said_notice[UH_TEXT], said_site[160];
+        static wchar_t said_notice[UH_TEXT], said_site[US_TEXT + 16];
         static int known_notice, known_site;
         if (said_head >= 0 && vis && g_page == PG_HOME && (uo.head_id != said_head || uo.sub_id != said_sub)) {
             wchar_t b[600];
@@ -3191,7 +3553,19 @@ static void apply_view(int hidden_ok) {
         said_sub = uo.sub_id;
         announce_change(said_notice, UH_TEXT, &known_notice, uo.nnotice ? uo.notice[0].text : L"",
                         vis && g_page == PG_HOME);
-        announce_change(said_site, 160, &known_site, st.site_result, vis && g_page == PG_SITE);
+        {
+            wchar_t key[US_TEXT + 16];
+            _snwprintf(key, US_TEXT + 15, L"%d|%ls", g_card.kind != US_K_NONE ? g_card.id : -1, g_card.title);
+            key[US_TEXT + 15] = 0;
+            if (known_site && vis && g_page == PG_SITE && g_card.kind != US_K_NONE && wcscmp(said_site, key)) {
+                wchar_t b[600];
+                _snwprintf(b, 599, L"%ls%ls %ls", g_card.title, stop(g_card.title), g_card.text);
+                b[599] = 0;
+                announce(b);
+            }
+            wcscpy(said_site, key);
+            known_site = 1;
+        }
     }
     if (!focus && GetForegroundWindow() == g_wnd) SetFocus(page_safe(g_page));
     note_hold();
@@ -3230,13 +3604,13 @@ static void spinner_update(void) {
 static void do_click(int id);
 
 /* tab (z-) order of the back button: first on every pushed page, last on
- * Site kontrolü (field, Kontrol et, back); the page title before it */
+ * Site kontrolü (field, Kontrol et, İptal, back); the page title before it */
 static void nav_zorder(void) {
     const UINT fl = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOREDRAW;
     HWND back = ctl(ID_BACK)->hwnd;
     if (!back || !g_a11y[A_TITLE]) return;
     if (g_page == PG_SITE) {
-        SetWindowPos(back, g_a11y[A_SITE_RESULT], 0, 0, 0, 0, fl);
+        SetWindowPos(back, g_a11y[A_SITE_NEXT], 0, 0, 0, 0, fl);
         SetWindowPos(g_a11y[A_TITLE], HWND_TOP, 0, 0, 0, 0, fl);
     } else {
         SetWindowPos(back, HWND_TOP, 0, 0, 0, 0, fl);
@@ -3323,6 +3697,10 @@ static LRESULT CALLBACK xf_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     return DefWindowProcW(h, msg, wp, lp);
 }
 
+static void un_ok_timer(void);
+static int g_pv_un_armed;              /* --ui-preview uninstall-armed: "Kaldır" armed at once (shots) */
+static int g_un_ok_painted = -1;       /* the look "Kaldır" was last painted with: 0 disabled, 1 armed */
+
 static void page_switch(int p, HWND focus_to, int fade) {
     RECT cr;
     int can;
@@ -3347,8 +3725,12 @@ static void page_switch(int p, HWND focus_to, int fade) {
     nav_zorder();
     update_controls();
     spinner_update();
+    /* (--ui-preview's sims may run without being the foreground window, as
+     * in the smoke job: the preview skips that test, so a switch made there
+     * leaves the focus where the real, active window would have it) */
     if (focus_to && ctl_up(focus_to)) SetFocus(focus_to);
-    else if (GetForegroundWindow() == g_wnd || g_preview_shot) SetFocus(page_first(p));
+    else if (GetForegroundWindow() == g_wnd || g_preview_shot || g_ui_preview) SetFocus(page_first(p));
+    un_ok_timer();                     /* U3d: "Kaldır" armed later; or the timer goes with the page */
     if (!can) return;
     if (!xf_capture(1, cr.right, cr.bottom) || !xf_capture(2, cr.right, cr.bottom)) {
         xf_free();
@@ -3373,7 +3755,26 @@ static void page_switch(int p, HWND focus_to, int fade) {
  * cannot confirm it */
 static int un_ok_armed(void) {
     unsigned long long now = GetTickCount64(), at = g_page_at > g_xf_done_at ? g_page_at : g_xf_done_at;
+    if (g_pv_un_armed) return g_page == PG_UNINSTALL;
     return g_page == PG_UNINSTALL && !g_xf.on && at && now >= at && now - at >= GetDoubleClickTime();
+}
+
+/* "Kaldır" looks disabled until un_ok_armed(); this one-shot timer repaints
+ * it once at the arming moment (re-set while a crossfade still runs) and is
+ * killed when the page is left */
+#define TIMER_UNARM 8
+static void un_ok_timer(void) {
+    unsigned long long now = GetTickCount64(), at = g_page_at > g_xf_done_at ? g_page_at : g_xf_done_at;
+    unsigned long long due = at + GetDoubleClickTime();
+    if (!g_wnd) return;
+    if (g_page != PG_UNINSTALL) { KillTimer(g_wnd, TIMER_UNARM); return; }
+    if (un_ok_armed()) {
+        const ctl_t *c = ctl(ID_UN_OK);
+        KillTimer(g_wnd, TIMER_UNARM);
+        if (c && c->hwnd) InvalidateRect(c->hwnd, NULL, FALSE);   /* its armed look */
+        return;
+    }
+    SetTimer(g_wnd, TIMER_UNARM, g_xf.on || due <= now ? GetDoubleClickTime() : (UINT)(due - now) + 1, NULL);
 }
 
 /* the control on the page below that opened this one */
@@ -3407,10 +3808,15 @@ static void nav_push(int p) {
     page_switch(p, page_first(p), 1);
 }
 
+static void site_cancel(void);
+
+/* Leaving Site kontrolü back (the back button, Alt+Left, a second Esc)
+ * cancels the search that runs there (section 5). */
 static void nav_back(void) {
     nav_t e;
     ctl_t *o;
     if (g_nav_n <= 0) return;
+    if (g_page == PG_SITE && g_card.busy) site_cancel();
     e = g_nav[--g_nav_n];
     o = ctl(e.opener);
     page_switch(e.page, o ? o->hwnd : NULL, 1);
@@ -3627,11 +4033,11 @@ static void paint_uninstall(HDC dc) {
          DT_LEFT | DT_WORDBREAK | DT_EDITCONTROL | DT_END_ELLIPSIS);
 }
 
-/* Site kontrolü: today's site box, button and result (no redesign) */
-static void paint_site(HDC dc, const ui_state_t *st) {
-    fill_round(dc, rc(24, 64, 256, 32), 8, P->sunken, (long)(GetFocus() == g_edit ? P->focus : P->control), SF(1));
-    text(dc, f_caption, P->text2, rc(24, 104, 352, 48), st->site_result[0] ? st->site_result : site_hint(st),
-         DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS | DT_EDITCONTROL);
+/* Site kontrolü (section 5): only the prompt is static; the field's frame,
+ * its error line, the hint / the card and the next hint change with focus,
+ * hover and motion and are live (paint_site_live) */
+static void paint_site(HDC dc) {
+    text(dc, f_body, P->text2, rc(24, 64, 352, 20), US_PROMPT, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 }
 
 static void paint(HDC dc, RECT client) {
@@ -3647,7 +4053,7 @@ static void paint(HDC dc, RECT client) {
     else if (g_page == PG_SETTINGS) paint_settings(dc, &st);
     else if (g_page == PG_MYSITES) paint_mysites(dc, &st);
     else if (g_page == PG_UNINSTALL) paint_uninstall(dc);
-    else paint_site(dc, &st);
+    else paint_site(dc);
 }
 
 /* ---------- painting: the live layer ---------- */
@@ -3696,6 +4102,82 @@ static void paint_notice(HDC dc, const uh_notice_t *n, double a) {
     text(dc, f_body, lerp_c(fill, P->text, a), t, n->text, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 }
 
+/* Site kontrolü's card c, a of the way in (0 the page, 1 there): bg.raised,
+ * 1 px border.subtle, r12; the 24 px glyph in its tone at (40, +16); the
+ * title (body-strong, text.primary) and the sentence (body, text.secondary)
+ * in the text column; the progress bar (h4, r2, status.busy on a
+ * border.subtle track) 12 below the sentence */
+static void card_paint(HDC dc, const card_t *c, double a, motion_ms_t now) {
+    static const int gl[] = { GL_CHECK, GL_REFRESH, GL_CROSS, GL_BANG };   /* US_GL_* */
+    int y = SC_CARD_Y, start = 0, len = (int)wcslen(c->text);
+    COLORREF fill = lerp_c(P->bg, P->surface, a);
+    COLORREF tone = c->o.tone == US_TONE_OK ? P->ok : c->o.tone == US_TONE_BUSY ? P->busy
+                  : c->o.tone == US_TONE_ERROR ? P->error : P->warn;
+    int g = c->o.glyph >= 0 && c->o.glyph < (int)(sizeof(gl) / sizeof(gl[0])) ? gl[c->o.glyph] : GL_BANG;
+    fill_round(dc, rc(24, y, 352, c->h), TOK_RADIUS_CARD, fill, (long)lerp_c(P->bg, P->border, a), SF(1));
+    glyph(dc, g, SF(40 + TOK_SIZE_ICON_LG / 2.0f), SF(y + 16 + TOK_SIZE_ICON_LG / 2.0f), SF(TOK_SIZE_ICON_LG), SF(2.0f),
+          lerp_c(fill, tone, a));
+    text(dc, f_button, lerp_c(fill, P->text, a), rc(SC_TEXT_X, y + 16, c->tw, TOK_TYPE_BODY_LINE), c->o.title,
+         DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    y += 16 + TOK_TYPE_BODY_LINE + 4;
+    for (int i = 0; c->text[0] && i < c->lines; i++) {
+        wchar_t line[US_TEXT];
+        int end = i < c->lines - 1 && i < 2 ? c->brk[i] : len, n = end - start;
+        if (n < 0) n = 0;
+        if (n > US_TEXT - 1) n = US_TEXT - 1;
+        memcpy(line, c->text + start, (size_t)n * sizeof(wchar_t));
+        line[n] = 0;
+        text(dc, f_body, lerp_c(fill, P->text2, a), rc(SC_TEXT_X, y, c->tw, TOK_TYPE_BODY_LINE), line,
+             DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        start = end + 1;
+        y += TOK_TYPE_BODY_LINE;
+    }
+    if (c->o.progress && c->o.total > 0) {
+        double v = c == &g_cd ? motion_value(&g_bar, now) : (double)c->o.pos / c->o.total;
+        RECT t = rc(SC_TEXT_X, y + 12, c->tw, TOK_SIZE_PROGRESS_HEIGHT), f = t;
+        if (v < 0) v = 0;
+        if (v > 1) v = 1;
+        f.right = f.left + (int)((t.right - t.left) * v + 0.5);
+        fill_round(dc, t, TOK_SIZE_PROGRESS_HEIGHT / 2.0f, lerp_c(fill, P->border, a), -1, 0);
+        if (f.right - f.left >= 2) fill_round(dc, f, TOK_SIZE_PROGRESS_HEIGHT / 2.0f, lerp_c(fill, P->busy, a), -1, 0);
+    }
+}
+
+/* the pointer is over the site field (edit_proc) */
+static int g_edit_hot;
+
+/* Site kontrolü's live part: the field's frame (TextField: bg.raised; 1 px
+ * border.control, hover 1 px text.secondary, focus 2 px focus, error 2 px
+ * status.error), the error line, the empty hint or the card, the next hint */
+static void paint_site_live(HDC dc, motion_ms_t now) {
+    const wchar_t *err = site_err_text();
+    /* a shot shows the field as it is on entry: focused (unless --focus names a control) */
+    int focus = g_preview_shot ? !g_preview_focus : GetFocus() == g_edit;
+    COLORREF bc = err[0] ? P->error : focus ? P->focus : g_edit_hot ? P->text2 : P->control;
+    double a;
+    const card_t *c;
+    fill_round(dc, rc(24, 92, 352, TOK_SIZE_FIELD_HEIGHT), TOK_RADIUS_CONTROL, P->surface, (long)bc,
+               SF(err[0] || focus ? 2.0f : 1.0f));
+    if (err[0])
+        text(dc, f_caption, P->error, rc(24, 136, 352, 16), err, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    c = card_look(now, &a);
+    if (!c) {
+        text(dc, f_caption, P->text3, rc(24, SC_CARD_Y, 352, 32), US_HINT,
+             DT_LEFT | DT_WORDBREAK | DT_EDITCONTROL | DT_END_ELLIPSIS);
+        return;
+    }
+    if (a > 0) card_paint(dc, c, a, now);
+    if (c == &g_cd && c->o.next)
+        text(dc, f_body, lerp_c(P->bg, P->text2, a), rc(24, SC_CARD_Y + c->h + 12, 352, TOK_TYPE_BODY_LINE), US_NEXT,
+             DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+}
+
+/* the site field's frame changed (focus, hover, error) */
+static void field_invalidate(void) {
+    RECT r = rc(24, 92, 352, 60);    /* the frame and the error line */
+    if (g_wnd) InvalidateRect(g_wnd, &r, FALSE);
+}
+
 /* buttons whose focus ring lies outside them, drawn by the window (V3-SPEC
  * section 1: 2 px, its outer edge 4 px outside the control) */
 static int ring_outside(int kind) {
@@ -3732,6 +4214,7 @@ static void paint_live(HDC dc) {
         n = notice_look(now, &a, &ta);
         if (n && a > 0) paint_notice(dc, n, a);
     }
+    if (g_page == PG_SITE) paint_site_live(dc, now);
     if (focus_cues()) {
         HWND f = g_preview_shot ? (g_preview_focus && ctl(g_preview_focus) ? ctl(g_preview_focus)->hwnd : NULL)
                                 : GetFocus();
@@ -3885,6 +4368,11 @@ static void draw_item(const DRAWITEMSTRUCT *d) {
     }
     dis = (d->itemState & ODS_DISABLED) != 0;
     if (c->id == ID_VER_CHECK && g_us.ver_busy) dis = 1;   /* busy: looks disabled, keeps the focus */
+    if (c->id == ID_UN_OK) {
+        if (!un_ok_armed()) dis = 1;                       /* not armed yet: looks disabled, stays a control */
+        g_un_ok_painted = !dis;
+    }
+    if (c->id == ID_TEST && g_card.busy) dis = 1;           /* U3e: the same while a site test runs */
     hot = g_hot == c->id && !dis;
     pressed = ((d->itemState & ODS_SELECTED) != 0 || c->id == g_preview_press) && !dis;
     focus = ((d->itemState & ODS_FOCUS) && !(d->itemState & ODS_NOFOCUSRECT)) ||
@@ -3898,6 +4386,7 @@ static void draw_item(const DRAWITEMSTRUCT *d) {
     }
     if (c->kind == K_ROW_ACT && g_hout_valid && c->id - ID_DN_ACT0 < g_hout.nnotice)
         under_col = notice_tint(g_hout.notice[c->id - ID_DN_ACT0].tone);   /* on its row's tint, no motion */
+    if (c->id == ID_SITE_CANCEL) under_col = card_fill_now();   /* on the card, coming in with it */
 
     mem = CreateCompatibleDC(d->hDC);
     bmp = CreateCompatibleBitmap(d->hDC, r.right, r.bottom);
@@ -3924,8 +4413,15 @@ static void draw_item(const DRAWITEMSTRUCT *d) {
         break;
     }
     case K_PRIMARY: {
-        /* high contrast: a ButtonFace button with a ButtonText border */
+        /* high contrast: a ButtonFace button with a ButtonText border; disabled
+         * it looks like a disabled secondary (Window fill, GrayText border and
+         * text): GrayText on the Highlight fill is unreadable in some themes */
         COLORREF f = dis ? P->pressed : pressed ? P->accent_pressed : hot ? P->accent_hover : P->accent;
+        if (g_hc && dis) {
+            fill_round(mem, v, TOK_RADIUS_CONTROL, P->surface, (long)P->disabled, SF(1));
+            text(mem, f_button, P->disabled, v, label, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+            break;
+        }
         fill_round(mem, v, TOK_RADIUS_CONTROL, f, g_hc ? (long)P->on_accent : -1, g_hc ? SF(1) : 0);
         text(mem, f_button, dis ? P->disabled : on_fill(hot || pressed, P->on_accent), v, label,
              DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
@@ -3934,8 +4430,9 @@ static void draw_item(const DRAWITEMSTRUCT *d) {
     case K_DANGER: {
         /* U3d: the destructive button (button.danger.*; high contrast: a
          * ButtonFace button with a ButtonText border, like the primary) */
-        COLORREF f = dis ? P->pressed : pressed ? P->danger_pressed : hot ? P->danger_hover : P->danger;
-        fill_round(mem, v, TOK_RADIUS_CONTROL, f, g_hc ? (long)P->on_danger : -1, g_hc ? SF(1) : 0);
+        COLORREF f = dis ? (g_hc ? P->bg : P->pressed) : pressed ? P->danger_pressed : hot ? P->danger_hover : P->danger;
+        /* high contrast, disabled: GrayText on the window colour with a GrayText border */
+        fill_round(mem, v, TOK_RADIUS_CONTROL, f, g_hc ? (long)(dis ? P->disabled : P->on_danger) : -1, g_hc ? SF(1) : 0);
         text(mem, f_button, dis ? P->disabled : on_fill(hot || pressed, P->on_danger), v, label,
              DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
         break;
@@ -4159,17 +4656,23 @@ static int g_tray_known;
 static HICON g_tray_sent_icon;
 static wchar_t g_tray_sent_tip[128];
 
+/* The tooltip (traypolicy.h tray_tooltip): home's headline (uihome.c, the
+ * same words the window shows) and the network, or a timed pause's end. */
+static void tray_tip(const ui_state_t *st, wchar_t *tip, int n) {
+    uh_out_t uo;
+    wchar_t at[16];
+    home_map(st, &uo);
+    pause_at_text(st->kind == ST_PAUSED ? st->pause_until : 0, at, 16);
+    tray_tooltip(uo.head, st->kind != ST_OFFLINE && ud_network_known(st->network) ? st->network : L"", at, tip, n);
+}
+
 static void tray_update(void) {
     ui_state_t st;
     HICON icon;
     wchar_t tip[128];
     snapshot(&st);
     icon = g_tray_icons[tray_icon_index(st.kind)];
-    if (st.network[0] && st.kind != ST_OFFLINE)
-        _snwprintf(tip, 127, L"TurkishDPI · %ls · %ls", kind_headline(&st), st.network);
-    else
-        _snwprintf(tip, 127, L"TurkishDPI · %ls", kind_headline(&st));
-    tip[127] = 0;
+    tray_tip(&st, tip, 128);
     if (g_tray_known && icon == g_tray_sent_icon && !wcscmp(tip, g_tray_sent_tip)) return;
     g_nid.uFlags = NIF_TIP | NIF_ICON | NIF_MESSAGE | NIF_SHOWTIP;   /* version 4 hides the tip without NIF_SHOWTIP */
     g_nid.hIcon = icon;
@@ -4364,20 +4867,41 @@ static LRESULT CALLBACK menu_letter_filter(int code, WPARAM wp, LPARAM lp) {
 /* The tray menu at (x, y): the pointer, or for the keyboard the anchor on our
  * icon. g_tray_menu_open keeps a WM_TRAY that arrives meanwhile (the shell's
  * own second message, or a forged one) from opening another. */
+/* The items: traypolicy.h's model (tray_menu_items, unit tested) from home's
+ * footer and a timed pause's end, as menu entries. */
+static void tray_menu_fill(HMENU m) {
+    ui_state_t st;
+    uh_out_t uo;
+    wchar_t at[16];
+    tray_item_t it[TRAY_MENU_MAX];
+    int n;
+    snapshot(&st);
+    home_map(&st, &uo);
+    pause_at_text(st.kind == ST_PAUSED ? st.pause_until : 0, at, 16);
+    n = tray_menu_items(uo.footer, at, it, TRAY_MENU_MAX);
+    g_menu_resume = 0;
+    for (int i = 0; i < n && i < TRAY_MENU_MAX; i++) {
+        UINT fl = MF_STRING | ((it[i].flags & TRAY_F_GRAYED) ? MF_GRAYED : 0);
+        UINT_PTR id = 0;
+        switch (it[i].what) {
+        case TRAY_IT_SEP:      AppendMenuW(m, MF_SEPARATOR, 0, NULL); continue;
+        case TRAY_IT_OPEN:     id = IDM_SHOW; break;
+        case TRAY_IT_PAUSE:    id = IDM_PAUSE; break;
+        case TRAY_IT_RESUME:   id = IDM_PAUSE; g_menu_resume = 1; break;   /* the item does what it says */
+        case TRAY_IT_PAUSE_1H: id = IDM_PAUSE_1H; break;
+        case TRAY_IT_SITE:     id = IDM_SITECHECK; break;
+        case TRAY_IT_EXIT:     id = IDM_EXIT; break;
+        default:               id = 0; break;                                /* TRAY_IT_INFO: grayed text */
+        }
+        AppendMenuW(m, fl, id, it[i].label);
+        /* bold default item (AppendMenu ignores MF_DEFAULT) */
+        if ((it[i].flags & TRAY_F_DEFAULT) && id) SetMenuDefaultItem(m, (UINT)id, FALSE);
+    }
+}
+
 static void tray_menu_at(long x, long y) {
     HMENU m = CreatePopupMenu();
-    ui_state_t st;
-    snapshot(&st);
-    AppendMenuW(m, MF_STRING | MF_GRAYED, 0, kind_headline(&st));
-    AppendMenuW(m, MF_SEPARATOR, 0, NULL);
-    AppendMenuW(m, MF_STRING | MF_DEFAULT, IDM_SHOW, L"TurkishDPI'ı aç");
-    /* the item does what its label says (IDM_PAUSE in command()) */
-    g_menu_resume = st.kind == ST_PAUSED;
-    AppendMenuW(m, MF_STRING, IDM_PAUSE, g_menu_resume ? L"Devam et" : L"Duraklat");
-    AppendMenuW(m, MF_STRING, IDM_RESCAN, L"Yeniden tara");
-    AppendMenuW(m, MF_STRING, IDM_CHECK_UPDATE, L"Güncellemeleri denetle");
-    AppendMenuW(m, MF_SEPARATOR, 0, NULL);
-    AppendMenuW(m, MF_STRING, IDM_EXIT, L"Çıkış");
+    tray_menu_fill(m);
     g_tray_menu_open = 1;
     g_menu_hook = SetWindowsHookExW(WH_MSGFILTER, menu_letter_filter, NULL, GetCurrentThreadId());
     if (g_ui_preview && g_pv_menu_nofilter && g_menu_hook) {   /* --sim-menu control run only */
@@ -4403,14 +4927,73 @@ void ui_tray_menu(HWND owner) {
 }
 
 /* ---------- input ---------- */
+/* --ui-preview: the name the mock controller tests (pv_tick) */
+static wchar_t g_pv_site[UI_HOST_CAP];
+
+/* "Kontrol et" / Enter in the field (section 5): what was typed is checked
+ * the way the controller checks it (us_check_input, then the controller's
+ * own probe_normalize_host - IDN names included), so nothing the controller
+ * would refuse is sent; a refusal shows on the field's error line and the
+ * focus stays in the field. Nothing happens while a test runs. */
 static void do_site_test(void) {
-    wchar_t buf[256];
-    GetWindowTextW(g_edit, buf, 256);
-    if (!buf[0]) return;
-    if (g_ui_preview) { preview_action(L"Site testi"); return; }
-    /* the site test has no pending item: its result line answers it, so the
-     * ticket post_site_test returns is not needed */
-    (void)post_site_test(buf);
+    wchar_t buf[US_INPUT_MAX + 2], host[UI_HOST_CAP], norm[DNSW_MAX_NAME + 2];
+    ui_state_t st;
+    unsigned t;
+    int r;
+    if (g_card.busy) return;
+    GetWindowTextW(g_edit, buf, US_INPUT_MAX + 2);
+    r = us_check_input(buf, host, UI_HOST_CAP);
+    if (r == US_IN_OK || r == US_IN_IDN) {
+        /* the controller's conversion, into a buffer that holds any name:
+         * its ASCII (punycode) form must fit the controller's host[128] */
+        int ok = probe_normalize_host(host, norm, DNSW_MAX_NAME + 2);
+        r = us_check_normalized(r, ok, ok ? (int)wcslen(norm) : -1, UI_HOST_CAP);
+    }
+    if (r != US_IN_OK && r != US_IN_IDN) {
+        g_site_err = r;
+        SetFocus(g_edit);
+        field_invalidate();
+        update_controls();
+        return;
+    }
+    g_site_err = US_IN_OK;
+    snapshot(&st);
+    if (g_ui_preview) {
+        _snwprintf(g_pv_site, UI_HOST_CAP - 1, L"%ls", host);
+        g_pv_site[UI_HOST_CAP - 1] = 0;
+        t = pv_post(CMD_TESTSITE, 0);
+    } else {
+        t = post_site_test(host);
+    }
+    if (t) {                           /* the checking card at once, until the test begins */
+        g_field_edited = 0;
+        g_site_cancel.on = 0;
+        g_site_seq0 = st.site_seq;
+        _snwprintf(g_site_pend_host, UI_HOST_CAP - 1, L"%ls", host);
+        g_site_pend_host[UI_HOST_CAP - 1] = 0;
+        pend_start(&g_site_pend, 1, t);
+    }
+    field_invalidate();
+    update_controls();
+}
+
+/* "İptal", Esc and back while a test runs (section 5): the test ends, the
+ * controller restores what ran before it (site_test), nothing is recorded;
+ * the card goes at once. */
+static void site_cancel(void) {
+    ui_state_t st;
+    unsigned t;
+    if (!g_card.busy) return;
+    snapshot(&st);
+    t = ui_post(CMD_SITE_CANCEL, 0);
+    if (!t) return;                    /* dropped: nothing will happen, the card stays */
+    g_cancel_seq = g_site_pend.on && st.site_seq == g_site_seq0 ? g_site_seq0 + 1 : st.site_seq;
+    g_site_pend.on = 0;
+    pend_start(&g_site_cancel, 1, t);
+    /* "İptal" goes with the card: the focus it held moves to the field (the
+     * next name is typed there), never to nothing */
+    if (GetFocus() == ctl(ID_SITE_CANCEL)->hwnd) SetFocus(g_edit);
+    update_controls();
 }
 
 static LRESULT CALLBACK edit_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
@@ -4427,7 +5010,41 @@ static LRESULT CALLBACK edit_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     }
     if (msg == WM_CHAR && (wp == L'\r' || wp == L'\n')) return 0;
     if ((msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) && nav_key(msg, wp, lp)) return 0;
-    if (msg == WM_SETFOCUS || msg == WM_KILLFOCUS) page_invalidate(NULL);  /* focus border */
+    if (msg == WM_SETFOCUS || msg == WM_KILLFOCUS) field_invalidate();   /* the frame shows the focus */
+    if (msg == WM_MOUSEMOVE && !g_edit_hot) {   /* the frame's hover border */
+        TRACKMOUSEEVENT t = { sizeof(t), TME_LEAVE, h, 0 };
+        g_edit_hot = 1;
+        TrackMouseEvent(&t);
+        field_invalidate();
+    }
+    if (msg == WM_MOUSELEAVE && g_edit_hot) {
+        g_edit_hot = 0;
+        field_invalidate();
+    }
+    if (msg == WM_PAINT || msg == WM_PRINTCLIENT) {
+        /* the cue ("örnek: discord.com") in text.tertiary - EM_SETCUEBANNER
+         * draws it in a system grey that ignores the theme - over the empty
+         * field, at the edit's own text position, focused or not */
+        LRESULT r = CallWindowProcW(g_edit_proc, h, msg, wp, lp);
+        if (GetWindowTextLengthW(h) == 0) {
+            HDC dc = msg == WM_PRINTCLIENT ? (HDC)wp : GetDC(h);
+            RECT fr;
+            if (dc) {
+                int sv = SaveDC(dc);
+                HideCaret(h);
+                SendMessageW(h, EM_GETRECT, 0, (LPARAM)&fr);
+                fr.right += S(4);
+                SelectObject(dc, f_body);
+                SetTextColor(dc, P->text3);
+                SetBkMode(dc, TRANSPARENT);
+                DrawTextW(dc, US_CUE, -1, &fr, DT_LEFT | DT_TOP | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+                ShowCaret(h);
+                RestoreDC(dc, sv);
+                if (msg != WM_PRINTCLIENT) ReleaseDC(h, dc);
+            }
+        }
+        return r;
+    }
     return CallWindowProcW(g_edit_proc, h, msg, wp, lp);
 }
 
@@ -5041,6 +5658,10 @@ static void do_click(int id) {
         notice_action(NS_DN_ACT0 + id - ID_DN_ACT0);
         return;
     case ID_SITE_ROW: nav_push(PG_SITE); return;
+    /* the site check posts through ui_post (the preview's mock controller
+     * answers): the same in the real app and in the preview */
+    case ID_TEST:        do_site_test(); return;
+    case ID_SITE_CANCEL: site_cancel(); return;
     /* U3d: Ayarlar' nav rows, Sitelerim's "Site ekle…", the confirmation's
      * "Vazgeç" */
     case ID_MYSITES:   nav_push(PG_MYSITES); return;
@@ -5127,7 +5748,6 @@ static void do_click(int id) {
         post_pause_or_resume(g_hout_valid && g_hout.footer == UH_FOOT_RESUME);
         break;
     case ID_RESCAN:    ui_post(CMD_RESCAN, 0); break;
-    case ID_TEST:      do_site_test(); break;
     case ID_T_PAY:     command(IDM_PAYMENT); break;
     case ID_DT_LOG:    command(IDM_LOG); break;   /* Ayrıntılar' footer */
     case ID_L_AV:      command(IDM_AVHELP); break;
@@ -5246,6 +5866,8 @@ static void command(int id) {
         break;
     case IDM_SHOW:      ui_show(); break;
     case IDM_PAUSE:     post_pause_or_resume(g_menu_resume); break;
+    case IDM_PAUSE_1H:  ui_post(CMD_PAUSE_FOR, 60); break;   /* tray "1 saat duraklat" */
+    case IDM_SITECHECK: ui_show(); nav_push(PG_SITE); break; /* tray "Bir siteyi kontrol et…" */
     case IDM_RESCAN:    ui_post(CMD_RESCAN, 0); break;
     }
 }
@@ -5491,6 +6113,18 @@ static DWORD ctl_style(const ctl_t *c) {
     return BS_OWNERDRAW;
 }
 
+/* --ui-preview: what a scenario typed into the site field and the error line
+ * it shows (preview_fill; applied when the field exists and after --from) */
+static wchar_t g_pv_field[US_INPUT_MAX + 1];
+static int g_pv_err;
+
+static void pv_site_field(void) {
+    if (!g_ui_preview || !g_edit) return;
+    SetWindowTextW(g_edit, g_pv_field);   /* its EN_CHANGE clears the error line ... */
+    g_site_err = g_pv_err;                /* ... which the scenario sets */
+    g_field_edited = 0;                   /* the scenario's text is what was checked */
+}
+
 static void create_controls(HWND h) {
     const UINT zf = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
     /* tab order = creation (z-) order = uictl.h's list: home's action slot,
@@ -5505,8 +6139,9 @@ static void create_controls(HWND h) {
     g_edit = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | WS_CLIPSIBLINGS | WS_TABSTOP | ES_AUTOHSCROLL,
                              0, 0, 10, 10, h, (HMENU)100, g_inst, NULL);
     SendMessageW(g_edit, WM_SETFONT, (WPARAM)f_body, FALSE);
-    SendMessageW(g_edit, EM_SETCUEBANNER, TRUE, (LPARAM)L"ör. discord.com");
-    SendMessageW(g_edit, EM_SETLIMITTEXT, 200, 0);
+    /* no EM_SETCUEBANNER: edit_proc draws the cue in the theme's colour; a
+     * pasted address with a long path still fits (us_check_input cuts it) */
+    SendMessageW(g_edit, EM_SETLIMITTEXT, US_INPUT_MAX, 0);
     g_edit_proc = (WNDPROC)SetWindowLongPtrW(g_edit, GWLP_WNDPROC, (LONG_PTR)edit_proc);
 
     /* screen-reader text, inserted into the reading (z-) order after the
@@ -5545,10 +6180,19 @@ static void create_controls(HWND h) {
     for (int k = 1; k < US_MS_MAX; k++)
         SetWindowPos(g_a11y[A_MS0 + k], ctl(ID_MS_DEL0 + k - 1)->hwnd, 0, 0, 0, 0, zf);
     SetWindowPos(g_a11y[A_UN_TEXT], ctl(ID_MS_ADD)->hwnd, 0, 0, 0, 0, zf);
-    SetWindowPos(g_a11y[A_SITE_LABEL], ctl(ID_EXIT)->hwnd, 0, 0, 0, 0, zf);
+    /* Site kontrolü (U3e): prompt, the field's name, the field, its error
+     * line, "Kontrol et", the card, "İptal", the next hint (back follows:
+     * nav_zorder); after the last U3d control */
+    SetWindowPos(g_a11y[A_SITE_PROMPT], ctl(ID_UN_OK)->hwnd, 0, 0, 0, 0, zf);
+    SetWindowPos(g_a11y[A_SITE_LABEL], g_a11y[A_SITE_PROMPT], 0, 0, 0, 0, zf);
     SetWindowPos(g_edit, g_a11y[A_SITE_LABEL], 0, 0, 0, 0, zf);
+    SetWindowPos(g_a11y[A_SITE_ERR], g_edit, 0, 0, 0, 0, zf);
+    SetWindowPos(ctl(ID_TEST)->hwnd, g_a11y[A_SITE_ERR], 0, 0, 0, 0, zf);
     SetWindowPos(g_a11y[A_SITE_RESULT], ctl(ID_TEST)->hwnd, 0, 0, 0, 0, zf);
+    SetWindowPos(ctl(ID_SITE_CANCEL)->hwnd, g_a11y[A_SITE_RESULT], 0, 0, 0, 0, zf);
+    SetWindowPos(g_a11y[A_SITE_NEXT], ctl(ID_SITE_CANCEL)->hwnd, 0, 0, 0, 0, zf);
     nav_zorder();
+    pv_site_field();                   /* --ui-preview: the scenario's typed text and error */
 
     /* Ayrıntılar' two tooltips (tips_place / tip_set); system colours, also
      * in high contrast */
@@ -5650,9 +6294,13 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_SYSKEYDOWN:                /* no control has the focus */
         if (nav_key(msg, wp, lp)) return 0;
         break;
-    case WM_LBUTTONDOWN:
+    case WM_LBUTTONDOWN: {
+        RECT fr = rc(24, 92, 352, TOK_SIZE_FIELD_HEIGHT);
+        POINT pt = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
         note_end();                    /* the first click ends the one-time note's hold */
+        if (g_page == PG_SITE && g_edit && PtInRect(&fr, pt)) SetFocus(g_edit);   /* the field's frame is the field */
         return 0;
+    }
     case WM_MOUSEWHEEL:                /* from a control too (its default procedure passes it up) */
         if (g_page == PG_DETAILS) {
             details_wheel(GET_WHEEL_DELTA_WPARAM(wp));
@@ -5715,8 +6363,24 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         if (id == IDCANCEL) {              /* Esc (IsDialogMessage) */
             /* back on a pushed page; nothing on home (V3-SPEC section 7: the
              * caption's close button takes the window to the tray). An open
-             * menu or message box takes Esc itself before it gets here. */
-            if (g_page != PG_HOME) nav_back();
+             * menu or message box takes Esc itself before it gets here. On
+             * Site kontrolü a running search is cancelled first; the next
+             * Esc goes back. */
+            if (g_page == PG_SITE && g_card.busy) site_cancel();
+            else if (g_page != PG_HOME) nav_back();
+        } else if (id == 100 && code == EN_CHANGE && (HWND)lp == g_edit && g_edit) {
+            /* the site field changed: its error line goes; the cue may
+             * have to be drawn or wiped over the whole field */
+            ui_state_t st;
+            snapshot(&st);
+            g_field_edited = 1;
+            if (g_site_err != US_IN_OK || g_card.field_error) {
+                g_site_err = US_IN_OK;
+                if (g_card.field_error) g_inv_hidden = st.site_seq + 1;
+                field_invalidate();
+                update_controls();
+            }
+            InvalidateRect(g_edit, NULL, TRUE);
         } else if (id == IDOK) {           /* Enter (IsDialogMessage) */
             HWND f = GetFocus();
             int fid = f ? GetDlgCtrlID(f) : 0;
@@ -5781,10 +6445,12 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             view_t v;
             view_make(&v);   /* lets answered or expired clicks drop out */
             update_controls();
-            if (!g_pend_update.on && !g_pend_start.on && !g_pend_upd.on && !g_pend_check.on && !ms_any_pending())
+            if (!g_pend_update.on && !g_pend_start.on && !g_pend_upd.on && !g_pend_check.on && !ms_any_pending() &&
+                !g_site_pend.on && !g_site_cancel.on)
                 KillTimer(h, TIMER_PEND);
             return 0;
         }
+        if (wp == TIMER_UNARM) { un_ok_timer(); return 0; }
         if (wp == TIMER_MOTION) motion_tick();
         if (wp == TIMER_STILL) {           /* the indeterminate wait has lasted still-trying */
             KillTimer(h, TIMER_STILL);
@@ -5848,6 +6514,12 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         }
         return 0;
     }
+    case WM_DESTROY:
+        /* the children still exist here: their annotations are removed and
+         * the annotation service released (the app itself ends without
+         * destroying the window; the preview destroys it) */
+        acc_props_release();
+        break;
     case WM_CLOSE:
         if (g_ui_preview) { DestroyWindow(h); PostQuitMessage(0); return 0; }
         ShowWindow(h, SW_HIDE);
@@ -6047,8 +6719,13 @@ void ui_restore_after_update(int show) {
  *                          ENTER ESC LEFT RIGHT UP DOWN BACK CTRLK CTRLCOMMA F5
  *                          PGUP PGDN HOME END, WHEELUP WHEELDN: a wheel notch,
  *                          WHEELHR: a quarter notch down (high-resolution
- *                          wheel), P0-P3 page jumps), focus log (on Ayrıntılar
- *                          with its scroll offset)
+ *                          wheel), P0-P3 page jumps, T=text: the site field's
+ *                          text, WAIT: one second of the mock controller,
+ *                          ENDB / ENDC: the mock's running site test ends
+ *                          blocked / certificate refused),
+ *                          focus log (on Ayrıntılar with its scroll offset, on
+ *                          Site kontrolü with the card, buttons, field and
+ *                          accessible descriptions)
  *     --sim-pend out.txt   the pending feedback against the mock controller:
  *                          never answered, answered, failed, two clicks, repeat,
  *                          dropped, merged rescan
@@ -6059,6 +6736,8 @@ void ui_restore_after_update(int show) {
  *                          confirmation box open: region, hit test, repaint
  *     --sim-menu out.txt   the tray menu opened from the preview, keys typed into
  *                          it (letters must do nothing; arrows + Enter work)
+ *     --sim-tray out.txt   the tray menu's items (label, id, default / grayed)
+ *                          and the tooltip for the scenario's state
  *     --sim-unthemed       visual styles off for the preview process only (the
  *                          common controls draw as on Windows 7 Classic / HC)
  *     --pv-drop            the mock controller drops every post (ticket 0)
@@ -6163,6 +6842,60 @@ static void pv_driver(long e) {
     pv_state(ST_ERROR, st, det);
 }
 
+/* U3e: the Site kontrolü scenarios "site-<s>" (use with --page site): the
+ * outcome codes app.c sets (uisite.h SR_*), the verdict, the step, the name,
+ * and what the field holds. 0 for an unknown one. */
+static int pv_site_scenario(const char *s) {
+    static const struct {
+        const char *name;
+        int code, verdict, pos, total, err;
+        const wchar_t *host, *typed;
+    } t[] = {
+        { "empty",         SR_NONE,          0,                   0, 0,  US_IN_OK,  L"", L"" },
+        { "checking",      SR_CHECKING,      0,                   0, 0,  US_IN_OK,  L"discord.com", L"discord.com" },
+        { "step1",         SR_SEARCHING,     US_V_TLS_BLOCK + 1,  1, 10, US_IN_OK,  L"discord.com", L"discord.com" },
+        { "step9",         SR_SEARCHING,     US_V_DNS_POISON + 1, 9, 10, US_IN_OK,  L"discord.com", L"discord.com" },
+        { "ok",            SR_OK,            0,                   0, 0,  US_IN_OK,  L"wikipedia.org", L"wikipedia.org" },
+        { "fixed",         SR_FIXED,         US_V_TLS_BLOCK + 1,  4, 10, US_IN_OK,  L"discord.com", L"discord.com" },
+        { "full",          SR_FIXED_FULL,    US_V_TLS_BLOCK + 1,  4, 10, US_IN_OK,  L"roblox.com", L"roblox.com" },
+        { "blocked",       SR_BLOCKED,       US_V_IP_BLOCK + 1,   0, 0,  US_IN_OK,  L"engelli-site.com", L"engelli-site.com" },
+        { "noaddr",        SR_NO_ADDRESS,    US_V_NO_DNS + 1,     0, 0,  US_IN_OK,  L"discrod.com", L"discrod.com" },
+        { "notfound",      SR_NOT_FOUND,     US_V_DNS_POISON + 1, 10, 10, US_IN_OK, L"wattpad.com", L"wattpad.com" },
+        { "cert",          SR_CERT,          US_V_CERT + 1,       0, 0,  US_IN_OK,  L"ornek.com.tr", L"ornek.com.tr" },
+        { "held",          SR_HELD,          US_V_TLS_BLOCK + 1,  2, 10, US_IN_OK,  L"discord.com", L"discord.com" },
+        { "longname",      SR_FIXED,         US_V_TLS_BLOCK + 1,  3, 10, US_IN_OK,
+          L"cok-uzun-bir-alt-alan-adi.bir-baska-uzun-alan.ornek-site.com.tr",
+          L"https://cok-uzun-bir-alt-alan-adi.bir-baska-uzun-alan.ornek-site.com.tr/yol/sayfa?a=1" },
+        { "longname-busy", SR_CHECKING,      0,                   0, 0,  US_IN_OK,
+          L"cok-uzun-bir-alt-alan-adi.bir-baska-uzun-alan.ornek-site.com.tr",
+          L"cok-uzun-bir-alt-alan-adi.bir-baska-uzun-alan.ornek-site.com.tr" },
+        { "invalid",       SR_NONE,          0,                   0, 0,  US_IN_BAD, L"", L"discord" },
+        { "empty-error",   SR_NONE,          0,                   0, 0,  US_IN_EMPTY, L"", L"" },
+        { "paused",        SR_PAUSED_FAIL,   0,                   0, 0,  US_IN_OK,  L"discord.com", L"discord.com" },
+    };
+    for (size_t i = 0; i < sizeof(t) / sizeof(t[0]); i++) {
+        if (strcmp(s, t[i].name)) continue;
+        g_ui.site_seq = t[i].code != SR_NONE;
+        g_ui.site_code = t[i].code;
+        g_ui.site_verdict = t[i].verdict;
+        g_ui.site_pos = t[i].pos;
+        g_ui.site_total = t[i].total;
+        _snwprintf(g_ui.site_host, UI_HOST_CAP - 1, L"%ls", t[i].host);
+        g_ui.site_host[UI_HOST_CAP - 1] = 0;
+        _snwprintf(g_pv_field, US_INPUT_MAX, L"%ls", t[i].typed);
+        g_pv_field[US_INPUT_MAX] = 0;
+        g_pv_err = t[i].err;
+        if (t[i].code == SR_PAUSED_FAIL) {
+            g_paused = 1;
+            pv_state(ST_PAUSED, L"Duraklatıldı", L"");
+            g_ui.preset = -1;
+            g_ui.st_packets = 0;
+        }
+        return 1;
+    }
+    return 0;
+}
+
 /* Returns 0 for an unknown scenario. All values are mock data; the codes
  * (phase, first_run, new_method, why, no_method, retry_due, conflict, ...)
  * are what the controller sets with those states. */
@@ -6198,6 +6931,8 @@ static int preview_fill(const char *name) {
     g_fr_scan_seen = g_fr_dismissed = g_updated_dismissed = g_still_trying = 0;
     g_wait_since = 0;
     g_pv_conflict_box = 0;
+    g_pv_field[0] = 0;                /* Site kontrolü: nothing typed, no error */
+    g_pv_err = US_IN_OK;
     g_auto_update = 1;
     pv_targets(3, t3, ok3, ms3);
     g_ui.st_packets = 18432; g_ui.st_https = 812; g_ui.st_http = 37;
@@ -6494,11 +7229,16 @@ static int preview_fill(const char *name) {
         g_ui.scan_total = 0;
         g_ui.phase = PH_CHECK;
         pv_state(ST_SCANNING, L"Hazırlanıyor…", L"");
+    /* U3e */
+    } else if (!strncmp(name, "site-", 5) && pv_site_scenario(name + 5)) {
+        /* Site kontrolü (pv_site_scenario) */
     /* U3d: Ayarlar (every switch and update state), Sitelerim (0 / 1 / 5 / 8
      * user sites, one very long name, untried, a removal waiting) and the
      * uninstall confirmation (--page uninstall) */
     } else if (!strcmp(name, "autostart-on") || !strcmp(name, "uninstall")) {
         g_ui.autostart = 1;                 /* the defaults; named for the sweep */
+    } else if (!strcmp(name, "uninstall-armed")) {
+        g_pv_un_armed = 1;                  /* the confirmation's "Kaldır" in its armed look */
     } else if (!strcmp(name, "autostart-off")) {
         g_ui.autostart = 0;
     } else if (!strcmp(name, "settings-all-off")) {
@@ -6689,6 +7429,18 @@ static void pv_tick(void) {
         }
         else if (c.cmd == CMD_AUTOUPDATE) g_auto_update = c.arg != 0;
         else if (c.cmd == CMD_AUTOSTART_OFFERED) g_ui.autostart_offered = 1;
+        else if (c.cmd == CMD_TESTSITE) {
+            /* the test begins and has found a block: the first method of ten */
+            g_ui.site_seq++;
+            g_ui.site_code = SR_SEARCHING;
+            g_ui.site_verdict = US_V_TLS_BLOCK + 1;
+            g_ui.site_pos = 1;
+            g_ui.site_total = 10;
+            _snwprintf(g_ui.site_host, UI_HOST_CAP - 1, L"%ls", g_pv_site);
+            g_ui.site_host[UI_HOST_CAP - 1] = 0;
+        } else if (c.cmd == CMD_SITE_CANCEL && site_code_busy(g_ui.site_code)) {
+            g_ui.site_code = SR_CANCELLED;
+        }
     } else if (c.cmd == CMD_UPDATE || c.cmd == CMD_UPDATE_CHECK) {
         g_ui.update_state = UPD_UI_FAILED;
         wcscpy(g_ui.update_why, L"Güncelleme indirilemedi");
@@ -6922,12 +7674,28 @@ static void sim_focus_line(FILE *f, const char *key) {
             cls[0] == L'B' ? "button" : cls[0] == L'E' ? "edit" : cls[0] ? "other" : "none",
             fh ? IsWindowVisible(fh) != 0 : 0, fh && cls[0] == L'B' ? (int)SendMessageW(fh, BM_GETCHECK, 0, 0) : -1,
             u8(t, a, 600));
+    if (g_page == PG_SITE) {           /* Site kontrolü: the card, the field, the descriptions */
+        wchar_t fv[US_INPUT_MAX + 1];
+        DWORD s0 = 0, s1 = 0;
+        GetWindowTextW(g_edit, fv, US_INPUT_MAX + 1);
+        SendMessageW(g_edit, EM_GETSEL, (WPARAM)&s0, (LPARAM)&s1);
+        fprintf(f, " | card=%s", g_card.kind == US_K_NONE ? "none" : u8(g_card.title, a, 600));
+        fprintf(f, " busy=%d cancel=%d cancelbtn=%s checkbtn=%s field='%s' sel=%lu-%lu", g_card.busy, g_card.cancel,
+                IsWindowVisible(ctl(ID_SITE_CANCEL)->hwnd) ? "shown" : "hidden",
+                !IsWindowEnabled(ctl(ID_TEST)->hwnd) ? "disabled" : g_card.busy ? "inert" : "enabled",
+                u8(fv, a, 600), s0, s1);
+        fprintf(f, " err='%s'", u8(site_err_text(), a, 600));
+        fprintf(f, " desc='%s'", u8(g_pv_desc_card, a, 600));
+        fprintf(f, " fielddesc='%s'", u8(g_pv_desc_field, a, 600));
+    }
     if (g_page == PG_DETAILS) {        /* the content's offset, and whether the focused control is in view */
         ctl_t *c = uictl_known(id) ? ctl(id) : NULL;
         fprintf(f, " scroll=%d/%d%s", g_scroll, ud_max_offset(g_dl.height, UD_VIEW_H),
                 c && ctl_scrolls(c) ? (c->clip_full ? " in-view" : IsRectEmpty(&c->clip) ? " OUT-OF-VIEW" : " PARTLY")
                                     : "");
     }
+    if (g_page == PG_UNINSTALL)        /* U3d: the look "Kaldır" is painted with */
+        fprintf(f, " un_ok_look=%s", g_un_ok_painted == 1 ? "armed" : g_un_ok_painted == 0 ? "disabled" : "unpainted");
     if (g_page == PG_SETTINGS)         /* U3d: version-button presses that ran nothing (stale / busy) */
         fprintf(f, " ver_stale=%u", g_ver_stale);
     if (g_page == PG_MYSITES) {        /* U3d: the rows, which are being removed, clicks ignored */
@@ -7057,6 +7825,41 @@ static int preview_sim_keys(const char *keys, const char *out) {
             sim_focus_line(f, k);
             if (g_clicks_run != r0) fprintf(f, "       click: ran id=%d\n", g_click_last);
             if (g_clicks_blocked != b0) fprintf(f, "       click: BLOCKED id=%d (%s)\n", g_click_last, g_click_why);
+            continue;
+        }
+        if (!strncmp(k, "T=", 2)) {
+            /* U3e: the site field's text is set (as if typed; no comma) */
+            wchar_t w[US_INPUT_MAX + 1];
+            int n = MultiByteToWideChar(CP_ACP, 0, k + 2, -1, w, US_INPUT_MAX + 1);
+            if (n <= 0) w[0] = 0;
+            w[US_INPUT_MAX] = 0;
+            SetWindowTextW(g_edit, w);
+            pump_dlg();
+            sim_focus_line(f, "T=");
+            continue;
+        }
+        if (!strcmp(k, "WAIT")) {
+            /* U3e: the mock controller answers what is queued (one second) */
+            SetTimer(g_wnd, TIMER_PV, 100, NULL);
+            sim_wait(1000);
+            KillTimer(g_wnd, TIMER_PV);
+            sim_focus_line(f, k);
+            continue;
+        }
+        if (!strcmp(k, "ENDB") || !strcmp(k, "ENDC")) {
+            /* U3e: the mock controller's running test ends "Bu engel
+             * aşılamıyor" (ENDB, ip_block) or "Güvenli bağlantı kurulamıyor"
+             * (ENDC, cert) - the field's focus rule after such a result */
+            EnterCriticalSection(&g_lock);
+            if (site_code_busy(g_ui.site_code)) {
+                g_ui.site_code = k[3] == 'B' ? SR_BLOCKED : SR_CERT;
+                g_ui.site_verdict = (k[3] == 'B' ? US_V_IP_BLOCK : US_V_CERT) + 1;
+                g_ui.site_pos = g_ui.site_total = 0;
+            }
+            LeaveCriticalSection(&g_lock);
+            ui_refresh();
+            pump_dlg();
+            sim_focus_line(f, k);
             continue;
         }
         if (!strcmp(k, "DEACT") || !strcmp(k, "ACT")) {
@@ -7284,6 +8087,7 @@ static int preview_sim_menu(const char *out) {
     static const struct { const char *keys; int nofilter; } runs[] = {
         { "d", 0 }, { "c", 0 }, { "y", 0 }, { "ENTER", 0 }, { "d,c,ENTER", 0 },
         { "DOWN,ENTER", 0 }, { "DOWN,DOWN,ENTER", 0 }, { "DOWN,DOWN,DOWN,ENTER", 0 },
+        { "DOWN,DOWN,DOWN,DOWN,ENTER", 0 }, { "DOWN,DOWN,DOWN,DOWN,DOWN,ENTER", 0 },
         { "c", 1 }, { "d", 1 },
     };
     FILE *f = fopen(out, "wb");
@@ -7301,14 +8105,54 @@ static int preview_sim_menu(const char *out) {
         SetTimer(NULL, 0, 150, sm_timer);
         tray_menu_at(r.left + 60, r.top + 300);   /* returns when the menu closes */
         pump();
-        fprintf(f, "%-26s filter=%-3s command=%-5d%-14s menu still open after the keys=%d\n", runs[i].keys,
+        fprintf(f, "%-32s filter=%-3s command=%-5d%-14s menu still open after the keys=%d\n", runs[i].keys,
                 runs[i].nofilter ? "off" : "on", g_pv_menu_cmd,
-                g_pv_menu_cmd == IDM_EXIT ? " (Çıkış)" : g_pv_menu_cmd == IDM_PAUSE ? " (Duraklat)" :
-                g_pv_menu_cmd == IDM_RESCAN ? " (Yeniden)" : g_pv_menu_cmd == IDM_SHOW ? " (aç)" : "",
+                g_pv_menu_cmd == IDM_EXIT ? " (exit)" : g_pv_menu_cmd == IDM_PAUSE ? " (pause/resume)" :
+                g_pv_menu_cmd == IDM_PAUSE_1H ? " (pause 1 h)" : g_pv_menu_cmd == IDM_SITECHECK ? " (site check)" :
+                g_pv_menu_cmd == IDM_SHOW ? " (open)" : "",
                 g_sm_still_open);
     }
     g_pv_menu_nofilter = 0;
     g_pv_menu_record = 0;
+    return fclose(f) == 0 ? 0 : 4;
+}
+
+/* --sim-tray out.txt (U3e): the scenario's tray menu as the shell would get
+ * it (the HMENU tray_menu_at builds, read back: label, command, default,
+ * grayed, separators) and its tooltip. No menu is shown. */
+static int preview_sim_tray(const char *out) {
+    FILE *f = fopen(out, "wb");
+    HMENU m = CreatePopupMenu();
+    ui_state_t st;
+    wchar_t tip[128];
+    char a[600];
+    int n;
+    if (!f || !m) {
+        if (f) fclose(f);
+        if (m) DestroyMenu(m);
+        return 4;
+    }
+    tray_menu_fill(m);
+    n = GetMenuItemCount(m);
+    for (int i = 0; i < n; i++) {
+        MENUITEMINFOW mi;
+        wchar_t label[TRAY_LABEL];
+        ZeroMemory(&mi, sizeof(mi));
+        mi.cbSize = sizeof(mi);
+        mi.fMask = MIIM_FTYPE | MIIM_STATE | MIIM_ID | MIIM_STRING;
+        mi.dwTypeData = label;
+        mi.cch = TRAY_LABEL;
+        label[0] = 0;
+        if (!GetMenuItemInfoW(m, (UINT)i, TRUE, &mi)) continue;
+        if (mi.fType & MFT_SEPARATOR) { fprintf(f, "  ----\n"); continue; }
+        fprintf(f, "  %-28s id=%-5u%s%s\n", u8(label, a, 600), mi.wID, (mi.fState & MFS_DEFAULT) ? " default" : "",
+                (mi.fState & MFS_GRAYED) ? " grayed" : "");
+    }
+    DestroyMenu(m);
+    snapshot(&st);
+    tray_tip(&st, tip, 128);
+    fprintf(f, "tooltip: %s\n", u8(tip, a, 600));
+    fprintf(f, "resume item: %s\n", g_menu_resume ? "Devam et" : "-");
     return fclose(f) == 0 ? 0 : 4;
 }
 
@@ -7878,7 +8722,7 @@ static int parse_from(const char *arg, char *scen, int n, int *page, int *theme,
 int ui_preview_main(int argc, char **argv) {
     const char *scenario, *shot = NULL, *churn_out = NULL, *sim_dpi = NULL, *sim_focus = NULL;
     const char *sim_keys = NULL, *sim_keys_out = NULL, *sim_pend = NULL, *sim_hc = NULL, *sim_menu = NULL, *sim_paygate = NULL;
-    const char *sim_motion = NULL;
+    const char *sim_motion = NULL, *sim_tray = NULL;
     int page = PG_HOME, churn = 0, churn_hidden = 0, hc_arg = 0, unthemed = 0, report = 0;
     int theme = 1, layout_report = 0, from_page = -1, from_theme = -1;
     float from_scale = 0.0f;
@@ -7928,6 +8772,8 @@ int ui_preview_main(int argc, char **argv) {
             if (!hc_arg) return 2;
         } else if (!strcmp(argv[i], "--sim-menu") && i + 1 < argc) {
             sim_menu = argv[++i];
+        } else if (!strcmp(argv[i], "--sim-tray") && i + 1 < argc) {
+            sim_tray = argv[++i];
         } else if (!strcmp(argv[i], "--sim-paygate") && i + 1 < argc) {
             sim_paygate = argv[++i];
         } else if (!strcmp(argv[i], "--sim-motion") && i + 1 < argc) {
@@ -8013,6 +8859,7 @@ int ui_preview_main(int argc, char **argv) {
         preview_fill(scenario);
         g_ui.cmd_done = g_pv_ticket;
         LeaveCriticalSection(&g_lock);
+        pv_site_field();
         if (g_force_theme != theme) {
             g_force_theme = theme;
             SendMessageW(g_wnd, WM_SETTINGCHANGE, 0, (LPARAM)L"ImmersiveColorSet");
@@ -8064,6 +8911,7 @@ int ui_preview_main(int argc, char **argv) {
     if (sim_pend) return preview_sim_pend(sim_pend);
     if (sim_hc) return preview_sim_hc(sim_hc, hc_arg);
     if (sim_menu) return preview_sim_menu(sim_menu);
+    if (sim_tray) return preview_sim_tray(sim_tray);
     if (sim_paygate) return preview_sim_paygate(sim_paygate);
     if (sim_motion) return preview_sim_motion(sim_motion);
     if (report && shot) {

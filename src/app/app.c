@@ -1340,6 +1340,21 @@ static int cmd_pending(void) {
     return n > 0 || g_quitting;
 }
 
+/* 3.0.0: the site test just popped was cancelled before it began - a
+ * CMD_SITE_CANCEL waits in the queue with no other CMD_TESTSITE before it
+ * (a cancel after a newer test belongs to that one). Reads the queue only. */
+static int site_cancel_queued(void) {
+    int r = 0;
+    EnterCriticalSection(&g_lock);
+    for (int i = 0; i < g_cmdq_count && i < CMD_QUEUE; i++) {
+        LONG c = g_cmdq[(g_cmdq_head + i) % CMD_QUEUE].cmd;
+        if (c == CMD_TESTSITE) break;
+        if (c == CMD_SITE_CANCEL) { r = 1; break; }
+    }
+    LeaveCriticalSection(&g_lock);
+    return r;
+}
+
 /* ---------- activities, cancellation, tickets (controller side) ---------- */
 
 /* What the controller is doing now; NULL while it waits for work. */
@@ -1414,7 +1429,8 @@ static int engine_try(int p, int restore) {
 static const char *cmd_name(LONG c) {
     static const char *const names[] = { "none", "rescan", "select", "auto", "pause", "resume", "testsite",
                                          "autostart", "update", "payment", "conflict_done", "update_check",
-                                         "autoupdate", "netgate_run", "report", "pause_for", "site_remove" };
+                                         "autoupdate", "netgate_run", "report", "pause_for", "site_remove",
+                                         "autostart_offered", "site_cancel" };
     return c >= 0 && c < (LONG)(sizeof(names) / sizeof(names[0])) ? names[c] : "unknown";
 }
 
@@ -2827,7 +2843,9 @@ static const wchar_t *site_display(const wchar_t *raw, const wchar_t *host) {
     return host;
 }
 
-static void site_result(const wchar_t *fmt, const wchar_t *host) {
+/* code: the outcome for the Site kontrolü page (uisite.h SR_*); the text is
+ * the log's line */
+static void site_result(int code, const wchar_t *fmt, const wchar_t *host) {
     wchar_t h[81], buf[160];
     wcsncpy(h, host, 80);
     h[80] = 0;
@@ -2835,6 +2853,43 @@ static void site_result(const wchar_t *fmt, const wchar_t *host) {
     buf[159] = 0;
     EnterCriticalSection(&g_lock);
     wcscpy(g_ui.site_result, buf);
+    g_ui.site_code = code;
+    wcsncpy(g_ui.site_host, host, UI_HOST_CAP - 1);
+    g_ui.site_host[UI_HOST_CAP - 1] = 0;
+    LeaveCriticalSection(&g_lock);
+    ui_refresh();
+}
+
+/* A site test begins (3.0.0): a new card; no verdict, no progress yet. */
+static void site_begin(const wchar_t *raw) {
+    EnterCriticalSection(&g_lock);
+    g_ui.site_seq++;
+    g_ui.site_code = SR_CHECKING;
+    g_ui.site_verdict = g_ui.site_pos = g_ui.site_total = 0;
+    wcsncpy(g_ui.site_host, raw, UI_HOST_CAP - 1);
+    g_ui.site_host[UI_HOST_CAP - 1] = 0;
+    LeaveCriticalSection(&g_lock);
+}
+
+/* The diagnosis (diag_t + 1) and the search's step (pos of total). */
+static void site_facts(int verdict, int pos, int total) {
+    EnterCriticalSection(&g_lock);
+    g_ui.site_verdict = verdict;
+    g_ui.site_pos = pos;
+    g_ui.site_total = total;
+    LeaveCriticalSection(&g_lock);
+    ui_refresh();
+}
+
+/* A site test cancelled before it began: the outcome is published WITHOUT
+ * moving site_seq - the window matches a newer "Kontrol et" it is waiting for
+ * by that number, and this test never began. */
+static void site_skipped(const wchar_t *raw) {
+    EnterCriticalSection(&g_lock);
+    g_ui.site_code = SR_CANCELLED;
+    g_ui.site_verdict = g_ui.site_pos = g_ui.site_total = 0;
+    wcsncpy(g_ui.site_host, raw, UI_HOST_CAP - 1);
+    g_ui.site_host[UI_HOST_CAP - 1] = 0;
     LeaveCriticalSection(&g_lock);
     ui_refresh();
 }
@@ -2868,11 +2923,23 @@ static struct { int valid, diag, https, out; } g_last_site;
 
 /* EV type=site (format: app.h). plain: 0 the full test, 1 the plain check
  * while paused, 2 the plain check on a managed network. */
+static void ev_site_log(const char *out, int plain) {
+    ev_line_t e;
+    char c[16];
+    ev_begin(&e, "site");
+    if (plain) ev_str(&e, "plain", plain == 1 ? "paused" : "managed");
+    ev_str(&e, "diag", g_site_ev.diag ? g_site_ev.diag : "-");
+    ev_str(&e, "https", g_site_ev.https ? g_site_ev.https : "-");
+    snprintf(c, sizeof(c), "%x", g_site_ev.cert);
+    ev_str(&e, "cert", c);
+    ev_int(&e, "tried", g_site_ev.tried);
+    ev_str(&e, "out", out);
+    log_line("%s", ev_end(&e));
+}
+
 static void ev_site(site_end_t end, int plain) {
     static const char *const SITE_OUTS[] = { "untouched", "nonet", "interrupted", "notfound", "settled", "offline",
                                        "gated", "restored" };
-    ev_line_t e;
-    char c[16];
     g_last_site.valid = 1;
     g_last_site.diag = g_site_ev.diag ? g_site_ev.diag_v : -1;
     g_last_site.https = g_site_ev.https ? g_site_ev.https_v : -1;
@@ -2881,15 +2948,7 @@ static void ev_site(site_end_t end, int plain) {
                     : end == SITE_NOT_FOUND ? REPORT_OUT_NOT_FOUND
                     : g_site_ev.diag && g_site_ev.diag_v != DIAG_OK && !diag_bypassable((diag_t)g_site_ev.diag_v)
                     ? REPORT_OUT_NOT_BYPASSABLE : REPORT_OUT_NONE;
-    ev_begin(&e, "site");
-    if (plain) ev_str(&e, "plain", plain == 1 ? "paused" : "managed");
-    ev_str(&e, "diag", g_site_ev.diag ? g_site_ev.diag : "-");
-    ev_str(&e, "https", g_site_ev.https ? g_site_ev.https : "-");
-    snprintf(c, sizeof(c), "%x", g_site_ev.cert);
-    ev_str(&e, "cert", c);
-    ev_int(&e, "tried", g_site_ev.tried);
-    ev_str(&e, "out", (unsigned)end < sizeof(SITE_OUTS) / sizeof(SITE_OUTS[0]) ? SITE_OUTS[end] : "?");
-    log_line("%s", ev_end(&e));
+    ev_site_log((unsigned)end < sizeof(SITE_OUTS) / sizeof(SITE_OUTS[0]) ? SITE_OUTS[end] : "?", plain);
 }
 
 enum { SGATE_NONE = 0, SGATE_STOPPED, SGATE_MANAGED, SGATE_OFFLINE };
@@ -2941,31 +3000,35 @@ static void identify_if_changed(const char *who) {
 static site_end_t site_test_run(const wchar_t *raw, int prev) {
     wchar_t host[128];
     const wchar_t *h[1], *show;
-    int order[PRESET_COUNT], r, stopped = 0;
+    int order[PRESET_COUNT], r, stopped = 0, total;
 
     memset(&g_site_ev, 0, sizeof(g_site_ev));
-    if (!probe_normalize_host(raw, host, 128)) { site_result(L"Geçersiz adres: %ls", raw); return SITE_UNTOUCHED; }
+    site_begin(raw);
+    if (!probe_normalize_host(raw, host, 128)) {
+        site_result(SR_INVALID, L"Geçersiz adres: %ls", raw);
+        return SITE_UNTOUCHED;
+    }
     identify_if_changed("site test");
     show = site_display(raw, host);
     h[0] = host;
-    site_result(g_site_again ? L"%ls yeniden test ediliyor…" : L"%ls test ediliyor…", show);
+    site_result(SR_CHECKING, g_site_again ? L"%ls yeniden test ediliyor…" : L"%ls test ediliyor…", show);
     probe_flush_dns_cache();
     r = probe_https_many(h, 1, 6000, NULL, NULL);
     reach_touch(host);   /* a built-in name: the 60 s rule (reach.h) */
     if (r == CANCELLED) goto interrupted;
     if (r == 1) {
-        site_result(L"✓ %ls açılıyor", show);
+        site_result(SR_OK, L"✓ %ls açılıyor", show);
         return SITE_UNTOUCHED;
     }
     r = control_ok();
     if (r == CANCELLED) goto interrupted;
     if (!r) {
         /* the link, or a network that inspects connections? (netgate.h) */
-        site_result(L"İnternet yok, %ls test edilemedi", show);
+        site_result(SR_NO_NET, L"İnternet yok, %ls test edilemedi", show);
         switch (site_gate()) {
         case CANCELLED:     goto interrupted;
         case SGATE_MANAGED:
-            site_result(L"✗ %ls test edilemedi; bu ağ bağlantıları denetliyor olabilir", show);
+            site_result(SR_GATED, L"✗ %ls test edilemedi; bu ağ bağlantıları denetliyor olabilir", show);
             return SITE_GATED;
         case SGATE_OFFLINE: return SITE_OFFLINE;
         case SGATE_STOPPED: return SITE_RESTORE;
@@ -2979,7 +3042,7 @@ static site_end_t site_test_run(const wchar_t *raw, int prev) {
     {
         diag_facts_t f;
         diag_t d;
-        site_result(L"%ls inceleniyor…", show);
+        site_result(SR_CHECKING, L"%ls inceleniyor…", show);
         if (probe_collect_facts(host, DNS_SERVERS[g_dns].v4, DNS_SERVERS[g_dns].port,
                                 (const char (*)[16])g_block_ips, g_n_block_ips, 4000, &f) == CANCELLED) {
             reach_touch(host);
@@ -2992,12 +3055,14 @@ static site_end_t site_test_run(const wchar_t *raw, int prev) {
         g_site_ev.cert = f.cert_flags;
         g_site_ev.diag_v = (int)d;
         g_site_ev.https_v = f.https_fail;
+        site_facts((int)d + 1, 0, 0);
         log_line("site test: diagnosis %s (system dns %d/%d forged, clean dns %d, tcp %d/%d, https=%s cert=0x%x)",
                  diag_code(d), f.sys_bogus, f.sys_n, f.clean_n, f.tcp_ok, f.tcp_tried,
                  f.https_ok ? "ok" : diag_https_code((diag_https_t)f.https_fail), f.cert_flags);
         if (!diag_bypassable(d)) {
             /* short: the result line is one line wide */
-            site_result(d == DIAG_OK ? L"✓ %ls açılıyor"
+            site_result(d == DIAG_OK ? SR_OK : d == DIAG_NO_DNS ? SR_NO_ADDRESS : SR_BLOCKED,
+                        d == DIAG_OK ? L"✓ %ls açılıyor"
                       : d == DIAG_NO_DNS ? L"✗ %ls: alan adı bulunamadı (yazım hatası?)"
                       : L"✗ %ls: IP engeli ya da sunucu kapalı – DPI ile aşılamaz", show);
             return SITE_UNTOUCHED;
@@ -3008,8 +3073,8 @@ static site_end_t site_test_run(const wchar_t *raw, int prev) {
              * question, asked before any preset is tried */
             switch (site_gate()) {
             case CANCELLED:     goto interrupted;
-            case SGATE_MANAGED: site_result(SITE_CERT_TEXT, show); return SITE_GATED;
-            case SGATE_OFFLINE: site_result(SITE_CERT_TEXT, show); return SITE_OFFLINE;
+            case SGATE_MANAGED: site_result(SR_CERT, SITE_CERT_TEXT, show); return SITE_GATED;
+            case SGATE_OFFLINE: site_result(SR_CERT, SITE_CERT_TEXT, show); return SITE_OFFLINE;
             case SGATE_STOPPED: stopped = 1; break;
             default:            break;
             }
@@ -3017,7 +3082,8 @@ static site_end_t site_test_run(const wchar_t *raw, int prev) {
         /* this network's kind allows no search (netkind_allowed) */
         if (!((unsigned)g_gate_allowed & NK_ALLOW_SEARCH)) {
             log_line("site test: no preset search on this network (its kind allows none)");
-            site_result(d == DIAG_CERT ? SITE_CERT_TEXT : L"✗ %ls açılmıyor; bu ağda çözüm aranmıyor", show);
+            site_result(d == DIAG_CERT ? SR_CERT : SR_NO_SEARCH,
+                        d == DIAG_CERT ? SITE_CERT_TEXT : L"✗ %ls açılmıyor; bu ağda çözüm aranmıyor", show);
             return stopped ? SITE_RESTORE : SITE_UNTOUCHED;
         }
         /* Manual mode: the user's fixed preset is not replaced by a search
@@ -3025,7 +3091,7 @@ static site_end_t site_test_run(const wchar_t *raw, int prev) {
          * the site and where a solution would be searched. */
         if (!g_auto) {
             log_line("site test: manual mode, no preset search (preset %d kept)", g_preset);
-            site_result(d == DIAG_DNS_POISON
+            site_result(SR_MANUAL, d == DIAG_DNS_POISON
                         ? L"✗ %ls: DNS engeli – seçili yöntem açamıyor; çözümü otomatik mod arar"
                         : d == DIAG_CERT
                         ? L"✗ %ls: güvenli bağlantı kurulamıyor – seçili yöntem açamıyor; çözümü otomatik mod arar"
@@ -3034,33 +3100,35 @@ static site_end_t site_test_run(const wchar_t *raw, int prev) {
         }
         switch (d) {
         case DIAG_DNS_POISON:
-            site_result(L"%ls: DNS engeli – çözüm aranıyor…", show);
+            site_result(SR_SEARCHING, L"%ls: DNS engeli – çözüm aranıyor…", show);
             break;
         case DIAG_CERT:
-            site_result(L"%ls: güvenli bağlantı kurulamıyor – çözüm aranıyor…", show);
+            site_result(SR_SEARCHING, L"%ls: güvenli bağlantı kurulamıyor – çözüm aranıyor…", show);
             break;
         default:
-            site_result(L"%ls: SNI/TLS engeli – çözüm aranıyor…", show);
+            site_result(SR_SEARCHING, L"%ls: SNI/TLS engeli – çözüm aranıyor…", show);
             break;
         }
     }
     set_state_x(ST_SCANNING, PH_SITE, 0, L"Site için çözüm aranıyor…", show);
     smart_order(order, PRESET_COUNT);
+    total = PRESET_COUNT - (prev >= 0 && prev < PRESET_COUNT);   /* the running one is not tried again */
     for (int k = 0; k < PRESET_COUNT; k++) {
         int p = order[k], s, es;
         if (cmd_pending()) {
             /* not "no preset opened it": the search simply did not finish */
             log_line("site test: interrupted by a command after %d of %d presets", k, PRESET_COUNT);
-            site_result(L"%ls testi yarıda kesildi", show);
+            site_result(SR_INTERRUPTED, L"%ls testi yarıda kesildi", show);
             return SITE_INTERRUPTED;
         }
         if (p == prev) continue;
         g_site_ev.tried++;
+        site_facts(g_site_ev.diag_v + 1, g_site_ev.tried, total);
         es = ENGINE_TRY(p);
         if (es == ENGINE_START_CANCELLED) goto interrupted;
         if (es != ENGINE_START_OK) {
             if (engine_fatal()) {
-                site_result(L"✗ %ls test edilemedi: sürücü başlatılamadı", show);
+                site_result(SR_DRIVER, L"✗ %ls test edilemedi: sürücü başlatılamadı", show);
                 return SITE_SETTLED;
             }
             continue;
@@ -3076,7 +3144,7 @@ static site_end_t site_test_run(const wchar_t *raw, int prev) {
             if (link == CANCELLED) goto interrupted;
             if (!link) {
                 log_line("site test: link lost after %d of %d presets", k + 1, PRESET_COUNT);
-                site_result(L"İnternet bağlantısı kesildi, %ls testi yarıda kaldı", show);
+                site_result(SR_OFFLINE, L"İnternet bağlantısı kesildi, %ls testi yarıda kaldı", show);
                 return SITE_OFFLINE;
             }
             continue;
@@ -3086,16 +3154,20 @@ static site_end_t site_test_run(const wchar_t *raw, int prev) {
         s = targets_score(NULL);
         if (s == CANCELLED) goto interrupted;
         if (s >= g_ntargets) {
+            int before = g_nsites, full = g_ntargets + g_nsites >= PROBE_MAX_HOSTS, added;
             g_site_ev.opened = 1;
             if (((unsigned)g_gate_allowed & NK_ALLOW_LEARN) && reach_required() > 0) smart_record(p, 1, 0);
-            site_result(targets_add(host)
-                        ? L"✓ %ls açıldı – yöntem değişti ve site hatırlandı"
-                        : L"✓ %ls açıldı – yöntem değişti (izleme listesi dolu)", show);
+            added = targets_add(host);   /* 1: added, or watched already */
+            site_result(!added ? (full ? SR_FIXED_FULL : SR_FIXED_UNSAVED)
+                               : g_nsites > before ? SR_FIXED : SR_FIXED_KNOWN,
+                        added ? L"✓ %ls açıldı – yöntem değişti ve site hatırlandı"
+                              : L"✓ %ls açıldı – yöntem değişti (izleme listesi dolu)", show);
             announce(p, g_ntargets);
             return SITE_SETTLED;
         }
     }
-    site_result(g_site_ev.diag && !strcmp(g_site_ev.diag, diag_code(DIAG_CERT)) ? SITE_CERT_TEXT
+    site_result(g_site_ev.diag && !strcmp(g_site_ev.diag, diag_code(DIAG_CERT)) ? SR_CERT : SR_NOT_FOUND,
+                g_site_ev.diag && !strcmp(g_site_ev.diag, diag_code(DIAG_CERT)) ? SITE_CERT_TEXT
                 : L"✗ %ls: hiçbir yöntem açamadı (DPI'ın aşamadığı bir engel)", show);
     return SITE_NOT_FOUND;
 
@@ -3103,7 +3175,7 @@ interrupted:
     /* a probe gave way to a command or exit: the same ending as an
      * interruption between two presets (nothing recorded) */
     log_line("site test: interrupted by a command during a check");
-    site_result(L"%ls testi yarıda kesildi", show);
+    site_result(SR_INTERRUPTED, L"%ls testi yarıda kesildi", show);
     return SITE_INTERRUPTED;
 }
 
@@ -3118,33 +3190,35 @@ static int site_test_plain(const wchar_t *raw, int managed) {   /* 1: interrupte
     const char *who = managed ? "site test on a managed network" : "site test while paused";
     int r;
     memset(&g_site_ev, 0, sizeof(g_site_ev));
-    if (!probe_normalize_host(raw, host, 128)) { site_result(L"Geçersiz adres: %ls", raw); return 0; }
+    site_begin(raw);
+    if (!probe_normalize_host(raw, host, 128)) { site_result(SR_INVALID, L"Geçersiz adres: %ls", raw); return 0; }
     show = site_display(raw, host);
     h[0] = host;
     log_line("%s: checked without the engine", who);
     if (managed)
-        site_result(g_site_again ? L"%ls yeniden test ediliyor (TurkishDPI bu ağda kapalı)…"
+        site_result(SR_CHECKING, g_site_again ? L"%ls yeniden test ediliyor (TurkishDPI bu ağda kapalı)…"
                                  : L"%ls test ediliyor (TurkishDPI bu ağda kapalı)…", show);
     else
-        site_result(g_site_again ? L"%ls yeniden test ediliyor (koruma duraklatıldı)…"
+        site_result(SR_CHECKING, g_site_again ? L"%ls yeniden test ediliyor (koruma duraklatıldı)…"
                                  : L"%ls test ediliyor (koruma duraklatıldı)…", show);
     probe_flush_dns_cache();
     r = probe_https_many(h, 1, 6000, NULL, NULL);
     reach_touch(host);
     if (r == CANCELLED) {
         log_line("%s: interrupted by a command", who);
-        site_result(L"%ls testi yarıda kesildi", show);
+        site_result(SR_INTERRUPTED, L"%ls testi yarıda kesildi", show);
         ev_site(SITE_INTERRUPTED, managed ? 2 : 1);
         return 1;
     }
     ev_site(SITE_UNTOUCHED, managed ? 2 : 1);
     if (managed) {
-        site_result(r == 1 ? L"✓ %ls açılıyor (TurkishDPI bu ağda kapalı, onsuz denendi)"
+        site_result(r == 1 ? SR_MANAGED_OK : SR_MANAGED_FAIL,
+                    r == 1 ? L"✓ %ls açılıyor (TurkishDPI bu ağda kapalı, onsuz denendi)"
                            : L"✗ %ls açılmadı – TurkishDPI bu ağda kapalı", show);
     } else if (r == 1) {
-        site_result(L"✓ %ls açılıyor (koruma duraklatıldı, TurkishDPI olmadan denendi)", show);
+        site_result(SR_PAUSED_OK, L"✓ %ls açılıyor (koruma duraklatıldı, TurkishDPI olmadan denendi)", show);
     } else {
-        site_result(L"✗ %ls açılmadı – koruma duraklatıldı; Devam et'e basıp yeniden deneyin", show);
+        site_result(SR_PAUSED_FAIL, L"✗ %ls açılmadı – koruma duraklatıldı; Devam et'e basıp yeniden deneyin", show);
     }
     return 0;
 }
@@ -3892,7 +3966,8 @@ static int held_while_conflict(LONG cmd, LONG arg) {
         EnterCriticalSection(&g_lock);
         wcscpy(raw, g_site_req);
         LeaveCriticalSection(&g_lock);
-        site_result(L"%ls test edilmedi: önce çakışan hizmet sorusunu yanıtlayın",
+        site_begin(raw);
+        site_result(SR_CONFLICT, L"%ls test edilmedi: önce çakışan hizmet sorusunu yanıtlayın",
                     probe_normalize_host(raw, host, 128) ? site_display(raw, host) : L"Site");
         return 1;
     }
@@ -4074,7 +4149,7 @@ static void site_retry_hold(const wchar_t *h) {
         g_cur_ticket = 0;
     }
     log_line("site test: interrupted, repeated after the command");
-    site_result(L"%ls testi başka bir işlem için durduruldu; ardından yeniden denenecek", g_site_retry_show);
+    site_result(SR_HELD, L"%ls testi başka bir işlem için durduruldu; ardından yeniden denenecek", g_site_retry_show);
 }
 
 /*
@@ -4089,13 +4164,13 @@ static void site_retry_hold(const wchar_t *h) {
  * (site_remove_command). */
 static int site_retry_dropped_by(LONG cmd, LONG arg) {
     return cmd == CMD_PAUSE || cmd == CMD_TESTSITE || cmd == CMD_RESCAN || cmd == CMD_AUTO ||
-           cmd == CMD_SELECT || (cmd == CMD_PAUSE_FOR && ctl_pause_minutes_ok((long)arg));
+           cmd == CMD_SELECT || cmd == CMD_SITE_CANCEL || (cmd == CMD_PAUSE_FOR && ctl_pause_minutes_ok((long)arg));
 }
 
 static void site_retry_drop(LONG cmd) {
     g_site_retry_on = 0;
     log_line("site test: not repeated (%s)", cmd_name(cmd));
-    site_result(L"%ls testi yarıda kesildi", g_site_retry_show);
+    site_result(cmd == CMD_SITE_CANCEL ? SR_CANCELLED : SR_INTERRUPTED, L"%ls testi yarıda kesildi", g_site_retry_show);
     site_release();
 }
 
@@ -4137,6 +4212,7 @@ static const char *cmd_activity(LONG c) {
     case CMD_REPORT:                          return "report";
     case CMD_SITE_REMOVE:                     return "site removal";
     case CMD_AUTOSTART_OFFERED:               return "setting";
+    case CMD_SITE_CANCEL:                     return "site test";
     default:                                  return "command";
     }
 }
@@ -4692,6 +4768,18 @@ static DWORD WINAPI controller(LPVOID unused) {
                 EnterCriticalSection(&g_lock);
                 wcscpy(h, g_site_req);
                 LeaveCriticalSection(&g_lock);
+                if (site_cancel_queued()) {
+                    /* 3.0.0: "İptal" came before the test began - it never runs.
+                     * The EV line has codes only (no name); g_last_site is NOT
+                     * updated: a test that never ran is not the diagnostic
+                     * report's "last site test" (coordinator's decision). */
+                    log_line("site test: cancelled before it began");
+                    memset(&g_site_ev, 0, sizeof(g_site_ev));
+                    ev_site_log("cancelled", 0);
+                    site_skipped(h);
+                    if (interrupted) finish_interrupted_scan();
+                    break;
+                }
                 if (site_run(h)) site_retry_hold(h);
                 break;
             }
@@ -4716,6 +4804,13 @@ static DWORD WINAPI controller(LPVOID unused) {
                               break;
             case CMD_AUTOSTART_OFFERED:   /* 3.0.0 home: asked once per installation */
                               config_autostart_offered();
+                              if (interrupted) finish_interrupted_scan();
+                              break;
+            case CMD_SITE_CANCEL: /* 3.0.0 Site kontrolü "İptal": posting it interrupted the
+                                   * test (site_test restored what ran before and the test
+                                   * was held); site_retry_dropped_by dropped it above.
+                                   * Nothing else to do; a scan it interrupted finishes. */
+                              log_line("site test: cancel requested");
                               if (interrupted) finish_interrupted_scan();
                               break;
             default: break;
