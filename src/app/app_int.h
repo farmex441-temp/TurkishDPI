@@ -76,6 +76,8 @@ extern HANDLE g_engine_active;
 extern volatile LONG g_engine_err;
 void engine_stop(void);
 int  engine_alive(void);
+/* The engine's last "Reset distance" note (the last engine started), -1 = none / unknown. */
+void engine_reset_distance(int *blocker_hops, int *server_hops);
 /* A duplicate of the running engine's process handle (SYNCHRONIZE) for the
  * controller's wait, or NULL; the caller closes it. Unlike g_engine.hProcess
  * it cannot be closed under the wait by engine_stop on another thread. */

@@ -530,7 +530,23 @@ static void test_mask(void) {
     CHECK(ctl_changed_mask(a, b, 7) == 1u, "missing key");
 }
 
+/* ---------- the scan's early stop (K2 review) ---------- */
+static void test_scan_stop(void) {
+    const long one = 1000000;
+    /* a strong known method on a network with history: stop at once */
+    CHECK(ctl_scan_stop_known(1, 3, 0, 800000, one) == 1, "4/4 stops");
+    CHECK(ctl_scan_stop_known(1, 2, 0, 500000, one) == 1, "exactly the middle stops");
+    /* a weak one that keeps working (about 1 of 3): keep exploring */
+    CHECK(ctl_scan_stop_known(1, 3, 0, 180000, one) == 0, "weak keeps exploring");
+    CHECK(ctl_scan_stop_known(1, 3, 0, 499999, one) == 0, "just below the middle");
+    /* the old preconditions are unchanged */
+    CHECK(ctl_scan_stop_known(0, 3, 0, 900000, one) == 0, "not known before");
+    CHECK(ctl_scan_stop_known(1, 1, 0, 900000, one) == 0, "only one known");
+    CHECK(ctl_scan_stop_known(1, 3, 1, 900000, one) == 0, "an extra trial was made");
+}
+
 int main(void) {
+    test_scan_stop();
     test_health();
     test_watch();
     test_crash();

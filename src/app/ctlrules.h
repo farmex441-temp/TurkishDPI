@@ -114,6 +114,19 @@ ctl_trial_t ctl_zero_trial(int ctl_on, int ctl_off);
  * recorded a second time. 1 = record this trial. */
 int ctl_trial_record(int ok, int preset, int wd_failed);
 
+/* ---------- the scan's early stop ---------- */
+/*
+ * A trial of a preset that was already known on this network opened every
+ * built-in target, and no extra trial was made yet (extra == 0): the scan
+ * stops at once when more than one preset is known here (learned_before > 1)
+ * - unless the working preset's reliability (learn_score_q, millionths, after
+ * this success was recorded) is below the middle (score_q < one / 2): a weak
+ * method that keeps working (1 of 3) must not keep the untried ones from
+ * ever being tried. Then the walk goes on; the caller's limit of at most two
+ * extra trials after a winner still holds. 1 = stop now.
+ */
+int ctl_scan_stop_known(int known_before, int learned_before, int extra, long score_q, long one);
+
 /* ---------- engine crash ---------- */
 /*
  * fails: crashes close together, this one included. Automatic mode: up to 3

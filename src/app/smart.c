@@ -564,6 +564,9 @@ int smart_best(void) {
     return learn_best(g_stats, PRESET_COUNT, today(), g_winner);
 }
 
+long smart_score(int preset) { return preset >= 0 && preset < PRESET_COUNT ? learn_score_q(&g_stats[preset], today()) : 0; }
+int smart_rec(int preset, int *cls, int *trials, int *ok, int *ms) { if (preset < 0 || preset >= PRESET_COUNT) return 0; *cls = learn_class(&g_stats[preset], today()); *trials = g_stats[preset].trials; *ok = g_stats[preset].ok; *ms = g_stats[preset].ms; return 1; }
+
 int smart_get_dns(int def) {
     wchar_t sec[64];
     section(sec, 64);

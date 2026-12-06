@@ -24,7 +24,7 @@
 static const char *const T_ARCH[]   = { "bilinmiyor", "x64", "x86" };
 static const char *const T_STATE[]  = { "diger", "basliyor", "taraniyor", "aktif", "kismen aktif",
                                         "beklemede", "duraklatildi", "hata", "cevrimdisi",
-                                        "bu agda calismiyor" };
+                                        "bu agda kapali" };
 static const char *const T_MODE[]   = { "bilinmiyor", "otomatik", "elle" };
 static const char *const T_CAPTIVE[] = { "unknown", "open", "portal" };
 static const char *const T_CLOCK[]  = { "unknown", "ok", "off" };
@@ -223,7 +223,8 @@ static void build_body(sb_t *b, const report_in_t *in) {
     sb_put(b, ".");
     sb_num(b, clampl(in->win_build, 0, 99999));
     sb_put(b, "\r\n");
-    line(b, "yönetici olarak çalışıyor", yn(in->elevated));
+    /* report.h: elevated as the shell user itself (not over-the-shoulder) */
+    line(b, "oturum kullanıcısıyla aynı hesap", yn(in->elevated));
 
     heading(b, "Durum");
     line(b, "durum", pick(T_STATE, NELEM(T_STATE), in->state));

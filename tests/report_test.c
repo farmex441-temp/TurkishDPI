@@ -82,7 +82,7 @@ static const char GOLDEN[] =
     "== Sistem ==\r\n"
     "program: 2.2.0 x64\r\n"
     "windows: 10.0.26100\r\n"
-    "y\xC3\xB6netici olarak \xC3\xA7""al\xC4\xB1\xC5\x9F\xC4\xB1yor: evet\r\n"
+    "oturum kullan\xC4\xB1""c\xC4\xB1s\xC4\xB1yla ayn\xC4\xB1 hesap: evet\r\n"
     "\r\n"
     "== Durum ==\r\n"
     "durum: aktif\r\n"
@@ -245,7 +245,7 @@ static void test_selfcheck_cases(void) {
         }
     }
     /* words and buckets the report really uses must pass */
-    CHECK(report_selfcheck("durum: bu agda calismiyor\r\n") == 0);
+    CHECK(report_selfcheck("durum: bu agda kapali\r\n") == 0);
     CHECK(report_selfcheck("hiz=<100 hiz=100-300 hiz=300-1000 hiz=>1000 deneme=2-5 basari=6-20\r\n") == 0);
     CHECK(report_selfcheck("kisisel bilgi yoktur.\r\n") == 0);
     CHECK(report_selfcheck("sertifika=rev_failed,invalid,revoked,unknown_ca,name,date,usage\r\n") == 0);
