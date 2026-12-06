@@ -1504,7 +1504,8 @@ static RECT a11y_rect(int i) {
     if (i >= A_DN0 && i <= A_DN5) {
         int k = i - A_DN0;
         /* inside notice row k, left of its button (empty and hidden when there is no row) */
-        return rc(52, vy(k < g_dl.nnotice ? g_dl.notice_y[k] : 0), 236, UD_NOTICE_H);
+        int in = k < g_dl.nnotice;
+        return rc(52, vy(in ? g_dl.notice_y[k] : 0), 236, in ? g_dl.notice_h[k] : UD_NOTICE_H);
     }
     if (i >= A_D_SITE0 && i <= A_D_SITE7)
         return rc(24, vy(g_dl.sites_y + UD_SITE_H * (i - A_D_SITE0)), 352, UD_SITE_H);
@@ -2912,6 +2913,63 @@ static void dn_geom(const uh_notice_t *n, int *act_x, int *act_w) {
     }
 }
 
+/* a notice's text column (logical): home's notice from 66 to its action (or
+ * close button), an Ayrıntılar row from 56 to its action (or the row's end) */
+static void notice_col(const uh_notice_t *n, int home, int *x, int *w) {
+    int ax, aw, tr;
+    if (home) {
+        notice_geom(n, &ax, &aw, &tr);
+        *x = 66;
+        *w = tr - 66;
+    } else {
+        dn_geom(n, &ax, &aw);
+        *x = 56;
+        *w = (aw ? ax - 8 : 368) - 56;
+    }
+}
+
+/* The notice's text fitted to its column with f_body on dc (decision 16.26:
+ * one line, else two, else ended at a word with "…"; uh_notice_fit), the
+ * width counted in device px as DrawText draws it. Returns 1 or 2 lines. */
+static int notice_fit(HDC dc, const uh_notice_t *n, int home, wchar_t *out, int cap, int *brk) {
+    int x, w, lines;
+    HGDIOBJ o;
+    notice_col(n, home, &x, &w);
+    o = SelectObject(dc, f_body);
+    lines = uh_notice_fit(n->text, uh_notice_maxw(x, w, g_scale), measure_dc, dc, out, cap, brk);
+    SelectObject(dc, o);
+    return lines;
+}
+
+/* the same with the window's dc (layout, outside painting) */
+static int notice_lines(const uh_notice_t *n, int home) {
+    wchar_t s[UH_TEXT];
+    int brk, lines = 1;
+    HDC dc = g_wnd ? GetDC(g_wnd) : NULL;
+    if (!dc) return 1;
+    lines = notice_fit(dc, n, home, s, UH_TEXT, &brk);
+    ReleaseDC(g_wnd, dc);
+    return lines;
+}
+
+/* draws the notice's text in its column, y..y+h (logical), centred: one line,
+ * or two lines of type.body.line */
+static void notice_text(HDC dc, const uh_notice_t *n, int home, int y, int h, COLORREF col) {
+    wchar_t s[UH_TEXT];
+    int x, w, brk = 0, lines = notice_fit(dc, n, home, s, UH_TEXT, &brk);
+    notice_col(n, home, &x, &w);
+    if (lines < 2 || brk <= 0 || brk >= (int)wcslen(s)) {
+        text(dc, f_body, col, rc(x, y, w, h), s, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    } else {
+        int top = y + (h - 2 * TOK_TYPE_BODY_LINE) / 2;
+        s[brk] = 0;
+        text(dc, f_body, col, rc(x, top, w, TOK_TYPE_BODY_LINE), s,
+             DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        text(dc, f_body, col, rc(x, top + TOK_TYPE_BODY_LINE, w, TOK_TYPE_BODY_LINE), s + brk + 1,
+             DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    }
+}
+
 /* the one-time "Sürüm x yüklendi" note: held note-hold while the window is
  * on screen, then it fades out (or at the first click into the window).
  * Hidden or minimised, the hold stops (note_pause) and starts again from the
@@ -3167,7 +3225,7 @@ static int dt_nsites(const ui_state_t *st) {
 
 /* the content's geometry for this state (apply_view); the offset is kept,
  * clamped when the content shrank */
-static void details_measure(const ui_state_t *st, int nnotice) {
+static void details_measure(const ui_state_t *st, const uh_out_t *uo) {
     dt_text_t t;
     ud_in_t in;
     HDC dc;
@@ -3180,7 +3238,9 @@ static void details_measure(const ui_state_t *st, int nnotice) {
         in.net_two = t.net_lines > 1;
         in.method_two = t.method_lines > 1;
     }
-    in.nnotice = nnotice;
+    in.nnotice = uo->nnotice;
+    for (int k = 0; k < uo->nnotice && k < UH_MAX_NOTICES; k++)
+        in.notice_two[k] = notice_lines(&uo->notice[k], 0) > 1;   /* decision 16.26 */
     in.nsites = dt_nsites(st);
     ud_layout(&in, &g_dl);
     g_scroll = ud_clamp(g_scroll, g_dl.height, UD_VIEW_H);
@@ -3396,7 +3456,7 @@ static void apply_view(int hidden_ok) {
     g_ms_n = ms_n;
     /* home: what it shows now, and how it gets there from what it showed */
     home_map(&st, &uo);
-    details_measure(&st, uo.nnotice);  /* Ayrıntılar' content: its rows, its height, the offset clamped */
+    details_measure(&st, &uo);  /* Ayrıntılar' content: its rows, its height, the offset clamped */
     anim = vis && g_page == PG_HOME && g_hout_valid && motion_allowed();
     was = g_hout;
     glyph_set(uo.glyph, uo.tone,
@@ -3492,7 +3552,7 @@ static void apply_view(int hidden_ok) {
                 int ax, aw;
                 size_t len;
                 dn_geom(n, &ax, &aw);
-                dt_geom(c, ax, g_dl.notice_y[k], aw, UD_NOTICE_H);
+                dt_geom(c, ax, g_dl.notice_y[k], aw, g_dl.notice_h[k]);   /* the row's height (K_ROW_ACT) */
                 _snwprintf(buf, 199, L"%ls", n->text);   /* "{notice}: {action}", as on home */
                 buf[199] = 0;
                 len = wcslen(buf);
@@ -4034,18 +4094,17 @@ static void paint_appbar(HDC dc) {
     }
 }
 
-/* Ayrıntılar' notice row (decision 16.18) at window y: the notice's tint, its
- * 16 px icon centred at x 40, its text from 56 on one line (ended with "…"
- * when it does not fit; the screen-reader mirror has all of it) and room for
- * its button (ID_DN_ACTk) */
-static void paint_dn_row(HDC dc, const uh_notice_t *n, int y) {
-    int ax, aw, kind = n->tone == UH_NT_ERROR ? GL_CIRCLE_CROSS : n->tone == UH_NT_WARN ? GL_CIRCLE_BANG : GL_INFO;
+/* Ayrıntılar' notice row (decision 16.18) at window y, h high: the notice's
+ * tint, its 16 px icon centred at x 40, its text from 56 on one line or two
+ * (decision 16.26: the row is then 48 high; past two lines it ends at a word
+ * with "…", the screen-reader mirror has all of it) and room for its button
+ * (ID_DN_ACTk) */
+static void paint_dn_row(HDC dc, const uh_notice_t *n, int y, int h) {
+    int kind = n->tone == UH_NT_ERROR ? GL_CIRCLE_CROSS : n->tone == UH_NT_WARN ? GL_CIRCLE_BANG : GL_INFO;
     COLORREF fill = notice_tint(n->tone);
-    fill_round(dc, rc(24, y, 352, UD_NOTICE_H), TOK_RADIUS_CONTROL, fill, g_hc ? (long)P->border : -1, SF(1));
-    glyph(dc, kind, SF(40), SF(y + UD_NOTICE_H / 2.0f), SF(16), SF(1.5f), notice_color(n->tone));
-    dn_geom(n, &ax, &aw);
-    text(dc, f_body, P->text, rc(56, y, (aw ? ax - 8 : 368) - 56, UD_NOTICE_H), n->text,
-         DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    fill_round(dc, rc(24, y, 352, h), TOK_RADIUS_CONTROL, fill, g_hc ? (long)P->border : -1, SF(1));
+    glyph(dc, kind, SF(40), SF(y + h / 2.0f), SF(16), SF(1.5f), notice_color(n->tone));
+    notice_text(dc, n, 0, y, h, P->text);
 }
 
 /* one info row at content y: the label at 24, the value at 136 on one or two
@@ -4078,7 +4137,7 @@ static void paint_details(HDC dc, const ui_state_t *st) {
 
     IntersectClipRect(dc, v.left, v.top, v.right, v.bottom);
     for (int k = 0; g_hout_valid && k < g_dl.nnotice && k < g_hout.nnotice; k++)
-        paint_dn_row(dc, &g_hout.notice[k], vy(g_dl.notice_y[k]));
+        paint_dn_row(dc, &g_hout.notice[k], vy(g_dl.notice_y[k]), g_dl.notice_h[k]);
 
     details_texts(st, dc, &t);
     dt_row(dc, g_dl.row_y[UD_ROW_NET], L"Ağ", t.net, t.net_lines, t.net_brk, t.net_known, DTL_VALUE_W);
@@ -4240,15 +4299,12 @@ static void paint_sub(HDC dc, const wchar_t *in, COLORREF col) {
 static void paint_notice(HDC dc, const uh_notice_t *n, double a) {
     RECT r = notice_rect();
     COLORREF fill = lerp_c(P->bg, notice_tint(n->tone), a);
-    int ax, aw, tr, kind = n->tone == UH_NT_ERROR ? GL_CIRCLE_CROSS : n->tone == UH_NT_WARN ? GL_CIRCLE_BANG : GL_INFO;
-    RECT t;
+    int kind = n->tone == UH_NT_ERROR ? GL_CIRCLE_CROSS : n->tone == UH_NT_WARN ? GL_CIRCLE_BANG : GL_INFO;
     fill_round(dc, r, TOK_RADIUS_CONTROL, fill, g_hc ? (long)P->border : -1, SF(1));
     glyph(dc, kind, SF(46), SF(399), SF(16), SF(1.5f), lerp_c(fill, notice_color(n->tone), a));
-    notice_geom(n, &ax, &aw, &tr);
-    /* one line, ended with "…" when it does not fit (the mirror and
-     * Ayrıntılar' list have the whole text) */
-    t = rc(66, 375, tr - 66, 48);
-    text(dc, f_body, lerp_c(fill, P->text, a), t, n->text, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    /* one line, or two beside the action (decision 16.26); past two lines it
+     * ends at a word with "…" (the mirror and Ayrıntılar' list have it all) */
+    notice_text(dc, n, 1, 375, TOK_SIZE_NOTICE_HEIGHT, lerp_c(fill, P->text, a));
 }
 
 /* Site kontrolü's card c, a of the way in (0 the page, 1 there): bg.raised,
@@ -4670,7 +4726,7 @@ static void draw_item(const DRAWITEMSTRUCT *d) {
              * the button, which has the row's height - draw the row's shape
              * here too, at the same device pixels, so the outline is not cut;
              * the hover fill stays inside it */
-            RECT cr = ctl_rect(c), row = rc(24, c->y, 352, UD_NOTICE_H);
+            RECT cr = ctl_rect(c), row = rc(24, c->y, 352, c->h);
             OffsetRect(&row, -cr.left, -cr.top);
             fill_round(mem, row, TOK_RADIUS_CONTROL, under_col, (long)P->border, SF(1));
             InflateRect(&hv, 0, -S(2));
@@ -7470,6 +7526,40 @@ static int preview_fill(const char *name) {
         g_ui.update_state = UPD_UI_FAILED;
         wcscpy(g_ui.update_why, L"Güncellemeler denetlenemedi");
         g_ui.update_checked = 1796220000;
+    } else if (!strncmp(name, "notice-", 7)) {
+        /* U3f: every notice text update.c / app.c can give that no other
+         * scenario shows, beside its action (decision 16.26: one line, else
+         * two; Ayrıntılar lists the same notice). The longest tag. */
+        static const struct { const char *v; const wchar_t *why; } fails[] = {
+            { "upd-saved", L"Güncelleme kaydedilemedi" },
+            { "upd-verify", L"Güncelleme doğrulanamadı" },
+            { "upd-start", L"v12.10.11 açılamadı; sonraki açılışta denenecek" },
+            { "upd-install", L"Güncelleme kurulamadı" },
+            { "upd-generic", L"" },   /* no reason: uihome's "Güncelleme yapılamadı." */
+        };
+        const char *v = name + 7;
+        int known = 0;
+        for (size_t i = 0; i < sizeof(fails) / sizeof(fails[0]); i++) {
+            if (strcmp(v, fails[i].v)) continue;
+            wcscpy(g_ui.update_tag, L"v12.10.11");
+            g_ui.update_state = UPD_UI_FAILED;
+            wcscpy(g_ui.update_why, fails[i].why);
+            known = 1;
+        }
+        if (!strcmp(v, "proxy-managed")) {
+            g_ui.proxy_broken = 1;   /* never repaired on a managed network: no action */
+            pv_targets(3, t3, unk, NULL);
+            g_ui.preset = -1;
+            g_ui.st_packets = 0;
+            pv_state(ST_MANAGED, L"Bu ağda kapalı",
+                     L"Okul ya da kurum ağı bağlantıları denetliyor olabilir. TurkishDPI bu ağda kapalı kalır.");
+            known = 1;
+        } else if (!strcmp(v, "rival-warp") || !strcmp(v, "rival-winws")) {
+            /* the longest names system.c reports */
+            wcscpy(g_ui.rival, !strcmp(v, "rival-warp") ? L"Cloudflare WARP" : L"zapret (winws)");
+            known = 1;
+        }
+        if (!known) return 0;
     } else if (!strncmp(name, "mysites-", 8)) {
         static const wchar_t *ms_names[] = { L"discord.com", L"www.roblox.com", L"www.wattpad.com",
                                              L"pastebin.com",

@@ -71,7 +71,7 @@ Figma fits in the app, but line breaks can differ. The final word is the
 | Headline | 24, 212, 352, 34 (1 line, centred) | `type.display`, `text.primary` |
 | Sub-line | 24, 254, 352, 60 (top-aligned, centred, <= 2 lines, balanced break; 3 reserved) | `type.body`, `text.secondary` |
 | Action slot | 24, 326, 352, 40 | Button primary/secondary |
-| Notice slot | 24, 375, 352, 48 (ends at 423) | Notice; its text is one line, ended with "…" when it does not fit (decision 16.18) |
+| Notice slot | 24, 375, 352, 48 (ends at 423) | Notice; its text is one line, two when it does not fit beside its action, ended at a word with "…" only past two lines (decisions 16.18, 16.26) |
 | "n bildirim daha ›" link | 24, 433, auto, 20 (hit 24, 423, w, 40: the band 423-463) | `type.body`, `accent` |
 | Footer divider | 0, 463, 400, 1 | `border.subtle` |
 | Pause toggle (left) | 16, 476, auto, 32 | TextButton, icon 16; hidden in the states listed in 2.2 |
@@ -449,7 +449,7 @@ and a state change raises one UIA notification.
 | | hover / pressed | `bg.hover` / `bg.pressed` | - | same | |
 | | focus | ring | | | |
 | | disabled | none | - | `text.disabled` | |
-| IconButton (hit 40, visual 32 r8, icon 20) | rest / hover / pressed | none / `bg.hover` / `bg.pressed` | - | `text.primary` | push button; name + tooltip: "Ayarlar" (gear), "Geri" (back), "Kaldır: {site}" (trash) |
+| IconButton (hit 40, visual 32 r8, icon 20) | rest / hover / pressed | none / `bg.hover` / `bg.pressed` | - | `text.primary` (back, gear); `text.secondary` for Sitelerim's trash, a quiet row action (decision 16.26) | push button; name + tooltip: "Ayarlar" (gear), "Geri" (back), "Kaldır: {site}" (trash) |
 | | focus | ring 40x40 r12 | | | |
 | ListRow (376x40 at x 12, r8; switch rows 376x56 with a caption) | rest / hover / pressed | none / `bg.hover` / `bg.pressed` | - | label `text.primary`, value `text.secondary`, chevron/external `text.secondary` | nav: push button "Sitelerim, 3 site"; external: push button (link); switch row: check box with toggle state, name = label; action: the trailing text button is the control, the label is its name prefix ("Sürüm 3.0.0 · güncel: Denetle") |
 | | focus | 2 px `focus` ring inside the row, r8 | | | |
@@ -685,7 +685,7 @@ cannot be met on one line; the limit here is tighter on purpose.
 | notice.upd.package | {tag} dosyası eksik | 14+{tag} | 34 | 1 | notice (warn) + action "Yeniden dene"; the downloaded package lacked a file (update.c ui_blocked); "dosyası", not "paketi" (paket is a banned word); fits beside the action with "v12.10.11" (23, preview scenario banner-update-package); the log keeps the details |
 | notice.proxy | Proxy ayarı bozuk. | 18 | 34 | 1 | notice (warn) + action "Onar" (4) |
 | notice.rival | {ad} çalışıyor; birini kapatın. | 27+{ad} | 40 | 1 | notice (warn), no action |
-| details.notice.row | (the notice's own text) | - | 1 line, end "…" | 1 | Ayrıntılar notice rows |
+| details.notice.row | (the notice's own text) | - | 2 lines (row 48 high), then end "…" at a word (decision 16.26) | 1 | Ayrıntılar notice rows |
 | details.sitecheck | Site kontrolü | 13 | 28 | 1 | Ayrıntılar (ListRow nav) |
 | notice.close.name | Kapat | 5 | - | - | accessible name |
 | site.title | Site kontrolü | 13 | - | 1 | page title, tray "Bir siteyi kontrol et…" opens it |
@@ -1133,19 +1133,36 @@ defaults.
       follow the build (regular).
     - **Icon buttons.** Every IconButton draws a 20 px icon (`size.icon.md`,
       stroke `size.icon.stroke-regular`) in its 32 px visual / 40 px hit area:
-      back, gear and Sitelerim's trash (was 16). The trash keeps
-      `text.secondary` (the spec's table says `text.primary`; left for the owner).
-      Row status icons (not buttons) stay 16.
+      back, gear and Sitelerim's trash (was 16). Back and gear use
+      `text.primary`; the trash uses `text.secondary`: it is a quiet row action,
+      and `text.primary` would compete with the site name beside it (section 6.2's
+      table says so). Row status icons (not buttons) stay 16.
     - **Whole-pixel strokes.** Borders and the focus ring cover whole device
       pixel rows: width = logical width × scale, rounded down, at least 1 (1 px
       borders: 1/1/1/2 device px at 100/125/150/200 %; the 2 px ring and the
-      field's 2 px focus border 2/2/3/4). The ring's outer edge stays 4 logical px
+      field's 2 px focus border 2/2/3/4). A 1 px border becoming 2 device px at
+      200 % is intended: it is the exact double of 100 %, as every other length
+      at 200 %. The ring's outer edge stays 4 logical px
       (rounded) outside the control, so the gap is the rest: 2/3/3/4. Fills cover
       exactly their rectangle (no half-covered edge pixel). This applies to every
       shape drawn with `fill_round`: buttons, cards, notices, the field, switch
       tracks, progress bars, scroll indicator.
     - "Kontrol et" is named "Kontrol et, bekleyin" while a check runs (inert, drawn
       disabled), as Ayarlar' busy version button.
+    - **Notice texts.** A notice's text (home's notice and Ayrıntılar' notice
+      rows) stays on one line when it fits beside its action (or close button);
+      otherwise it takes two lines broken at the space nearest the middle, and
+      only a text longer than two lines ends at a word with "…" (`uh_notice_fit`
+      in uihome.c; the Turkish text is never shortened otherwise). The width is
+      the device px of the text's rectangle at the current scale less 2 (each
+      edge rounded as the rectangle is), so a text measured to fit is never
+      clipped at 125/150 %. Home's notice keeps its 48 px; the two lines (2 ×
+      `type.body.line`) are centred in it. An Ayrıntılar row with two lines is
+      48 high instead of 32 (its action button takes the row's height); the rows
+      below move down, 4 apart as before. Preview scenarios `notice-upd-saved`,
+      `-upd-verify`, `-upd-start`, `-upd-install`, `-upd-generic`,
+      `-proxy-managed`, `-rival-warp`, `-rival-winws` show every notice text that
+      no other scenario shows.
     - Preview scenarios `site-too-long` ("Adres çok uzun.") and `site-typed` (a
       name typed, no result yet).
 
