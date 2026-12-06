@@ -52,7 +52,7 @@ param(
                              "settings-upd-current", "settings-upd-checking", "settings-upd-downloading",
                              "settings-upd-offer", "settings-upd-staged", "settings-upd-failed", "settings-upd-checkfail",
                              "mysites-0", "mysites-1", "mysites-5", "mysites-removing", "mysites-untried",
-                             "mysites-max", "uninstall"),
+                             "mysites-max", "uninstall", "uninstall-armed"),
     [string[]]$Pages = @("home"),
     [string[]]$FullScaleScenarios = @("active", "active-long"),
     [string[]]$ReportScenarios = @("active"),

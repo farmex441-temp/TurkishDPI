@@ -271,7 +271,7 @@ As built (U3d): the version row's label and button follow the update state
 | staged | "{tag} kurulmaya hazır" | "Şimdi kur" |
 | failed | the controller's reason when it fits 28 characters ("Güncellemeler denetlenemedi", "{tag} dosyası eksik", "Güncelleme indirilemedi", ...), else "Güncelleme yapılamadı" | "Yeniden dene" |
 
-Its accessible name is "{label}: {button}" (busy: "{label}: {button}, bekleniyor");
+Its accessible name is "{label}: {button}" (busy: "{label}, bekleyin" - no verb the button does not perform then);
 the mirror adds a reason that did not fit, the last check, the licence line and the
 stop line. Busy, the button stays enabled and focusable (a disabled focused button
 would hand the focus to back, and a second Enter would leave the page), is drawn
@@ -327,7 +327,12 @@ return to Ayarlar with the focus on "Kaldır…". "Kaldır" runs the uninstall a
 this page is the only confirmation (the 2.x message box is gone). It is armed only
 once the page has been fully shown (crossfade over) for one double-click time; before
 that a click, Enter or UI Automation Invoke does nothing (the double click that
-opened "Kaldır…" cannot confirm). `app_uninstall` runs at most once.
+opened "Kaldır…" cannot confirm). Until it is armed it is painted in the disabled
+look (high contrast: GrayText on Window with a GrayText border) but stays an enabled,
+focusable control; a one-shot timer repaints it once at the arming moment (no fade,
+so reduced motion changes nothing) and is killed when the page is left. `--sim-keys`
+reports the painted look as `un_ok_look=disabled|armed`; the preview scenario
+`uninstall-armed` shows the armed look at once. `app_uninstall` runs at most once.
 
 ## 5. Site kontrolü (pushed page)
 
@@ -683,7 +688,7 @@ cannot be met on one line; the limit here is tighter on purpose.
 | settings.ver.offer | Yeni sürüm hazır: {tag} | 18+{tag} | 28 | 1 | Ayarlar version row; button "Güncelle" |
 | settings.ver.staged | {tag} kurulmaya hazır | 16+{tag} | 28 | 1 | Ayarlar version row; button "Şimdi kur" |
 | settings.ver.failed | {why} when it is <= 28 (e.g. Güncellemeler denetlenemedi, 27), else Güncelleme yapılamadı (21) | - | 28 | 1 | Ayarlar version row; button "Yeniden dene"; a longer reason is in the mirror |
-| settings.ver.name | {label}: {button} / {label}: {button}, bekleniyor (busy) | - | - | - | accessible name of the version button |
+| settings.ver.name | {label}: {button} / {label}, bekleyin (busy) | - | - | - | accessible name of the version button |
 | settings.payment.confirm | "Banka sitelerine dokunma" kapatılırsa banka ve ödeme sitelerinin trafiği de değiştirilir. … Yine de kapatılsın mı? | - | - | - | message box before the switch turns off (names the switch) |
 | settings.report.name | Tanı raporu, göster | - | - | - | accessible name |
 | uninstall.title | TurkishDPI'ı kaldır | 19 | 22 | 1 | page title |
@@ -1005,7 +1010,8 @@ defaults.
       `button.danger.*` tokens, both themes; high contrast uses ButtonFace /
       Highlight / ButtonText). It is the only confirmation; "Kaldır" runs the
       uninstall at once, armed only after the page has been fully shown for one
-      double-click time. The 2.x box (which still named GoodbyeDPI) is gone.
+      double-click time (painted disabled until then, section 4.2). The 2.x box
+      (which still named GoodbyeDPI) is gone.
     - Backspace is back on pushed pages (section 7).
     - A control acts only on its own page, visible and enabled (section 7).
     - The four removed rows keep their control numbers as retired ids
