@@ -1450,13 +1450,10 @@ likewise first ran in CI only.
   NOT verified: nothing of this was run elevated or with the real app on a real
   line (no real start with H1, no real managed / captive / proxy / school
   network, no antivirus HTTPS scanning, no real interrupted update, no real
-  over-the-shoulder UAC case); no GCC or MSVC build yet (CI has not run on this
-  branch; nothing is pushed); the 20 s confirmation and the 2/30 min re-checks
+  over-the-shoulder UAC case); the 20 s confirmation and the 2/30 min re-checks
   only in unit scenarios; Windows 7/8.1; other ISPs; IPv6.
   Open: elevated end-to-end tests (tools/e2e.ps1, measure.ps1 for the H1
-  start time); a CI run (GCC/MSVC warnings only show there; netgate_test and
-  evline_test are pure C but not yet in the Linux sanitizer job's TEST_ONLY);
-  the release decision (version bump, release notes); the v3.0.0 UI is not
+  start time); the release decision (version bump, release notes); the v3.0.0 UI is not
   started (spec in docs/design/V3-SPEC.md and the Figma file
   `egLE8rp74Z64lN1VhLkXXg` exist); report fields still unknown (provider,
   ipv6, dns_forged, latencies). Known gaps the reviewers accepted: the update
@@ -1466,6 +1463,15 @@ likewise first ran in CI only.
   undetected captive portal with one self-signed certificate reads as managed
   until the login; local filter vendors' corporate gateways are missed (read
   as local software).
+  CI (draft PR 7 from `dev/v3`, 2026-12-06): the first run found a GCC
+  built-in name clash (a static `yn` in report.c), advapi32 missing from the
+  MSVC link of probe_loop_test (probe.c reads the registry now) and a cppcheck
+  doubleFree report on `rpt_copy` (SetClipboardData ownership; restructured,
+  one inline suppression). The run after those fixes passed every job (tests
+  with GCC, MSVC ASan, Linux ASan/UBSan, cppcheck, fuzz, build x64/x86, smoke,
+  reproducible) except CodeQL, which flagged two "offset used before range
+  check" loops in `ev_str`; the bound is tested first since then. A local
+  `tools/msvc_check.ps1` run (every source, all 31 tests under ASan) was clean.
 - Size and memory of the released v2.0.1 (measured 2026-11-14, idle): exe
   2.16 MB, x64 zip about 0.57 MB; app process 16 MB working set / 7 MB private,
   engine process 3 MB / 2 MB (README quotes these; do not quote older figures).
