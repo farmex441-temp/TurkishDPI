@@ -80,9 +80,11 @@ typedef struct {
     int proxy_unknown;         /* a proxy or PAC string that could not be parsed:
                                   neither local nor remote, never evidence (report only) */
     int net_up;                /* positive evidence that the network carries traffic:
-                                  the system resolver answered for a control site, the
-                                  captive check got an HTTP answer, or a control site's
-                                  TLS set-up reached a certificate */
+                                  the system resolver answered for a control site while
+                                  every configured resolver is beyond the local network
+                                  (netkind_resolver_local), the captive check got an
+                                  HTTP answer, or a control site's TLS set-up reached
+                                  a certificate */
     int nctl;                  /* control sites below (0..NETKIND_MAX_CTL) */
     nk_site_t ctl[NETKIND_MAX_CTL];
 } netkind_facts_t;
@@ -111,8 +113,12 @@ typedef enum {
  *                  DNS-poisoned, no local-filter root on any control site, and
  *                  an AGREEING PAIR: two control sites of different operators
  *                  (op) with the same non-zero issuer_id, each of which either
- *                  a) failed with a certificate error (Windows does not trust
- *                     the chain - independent of the root list), or
+ *                  a) failed with a TRUST error (DIAG_CERT_UNKNOWN_CA or
+ *                     DIAG_CERT_INVALID: Windows does not trust the chain -
+ *                     independent of the root list; a name, date, usage or
+ *                     revocation error alone never counts: one valid public
+ *                     certificate for another name served for every site,
+ *                     e.g. an ISP redirect, says nothing about the signer), or
  *                  b) answered over a chain ending in a FOREIGN root (needs
  *                     Microsoft's root list; without it b) never fires).
  *                  A site whose root is PUBLIC never takes part; UNKNOWN /
@@ -207,5 +213,13 @@ int netkind_pac_url_local(const char *url);
 /* 1 if two host names have the same last two labels (www.google.com and
  * mail.google.com), i.e. one operator for the agreeing-pair rule. */
 int netkind_same_operator(const char *a, const char *b);
+/* 1 if a DNS resolver address is on this computer or the local network, so
+ * an answer from it proves nothing about the line beyond (a home router's
+ * cache answers while the WAN is down): IPv4 0/8, 10/8, 127/8, 172.16/12,
+ * 192.168/16, 169.254/16; IPv6 ::, ::1, fc00::/7, fe80::/10, fec0::/10 and
+ * IPv4-mapped forms of the above. Carrier CGNAT 100.64/10 is NOT local (the
+ * carrier's resolver is beyond the line). family 4 (addr: 4 bytes, network
+ * order) or 6 (16 bytes); anything else, or addr NULL, counts as local. */
+int netkind_resolver_local(int family, const unsigned char *addr);
 
 #endif
