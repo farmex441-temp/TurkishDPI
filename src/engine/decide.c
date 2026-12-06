@@ -186,12 +186,28 @@ static int decide_udp(decide_ctx *d, desync_out *out, const pkt_view *v, uint32_
          * fragment was dropped as malformed or broke its reassembly - nor
          * voice decoys (sized for a datagram, not a piece of one). A later
          * fragment carries no UDP header at all: what parses as ports is
-         * payload. Only the first fragment of a QUIC Initial is still
-         * dropped, as before: without it the Initial never reassembles,
-         * which is what the drop is for. */
+         * payload; it passes (without its first fragment it never
+         * reassembles). Dropped are only first fragments:
+         *  - of a QUIC Initial, as before: without it the Initial never
+         *    reassembles, which is what the drop is for;
+         *  - inbound DNS answers while the hybrid race is on: a fragmented
+         *    answer cannot be judged, and passing it would let a forged one
+         *    (an ISP's block page sent as a fragment) reach the program
+         *    unchecked. The name is still served: by the other resolver's
+         *    answer of the race, or by the program's retry over TCP. The
+         *    clean resolver's port counts too (the same test as for whole
+         *    answers below; the filter diverts that port only from the
+         *    clean resolver's address): its answer cannot be rewritten
+         *    piecewise, so passed it would only reach the program from an
+         *    address it did not ask - one rule for every DNS answer of the
+         *    race. Without the race (redirection only, or payment
+         *    learning) answers are not judged, so nothing is dropped. */
         int first = (rd16(v->pkt + 6) & 0x1fff) == 0;
-        if (first && v->outbound && d->cfg.quic_block && v->dport == 443 && v->plen > 0 &&
+        if (!first) return DECIDE_PASS;
+        if (v->outbound && d->cfg.quic_block && v->dport == 443 && v->plen > 0 &&
             quic_is_initial(up, v->plen) && !is_local(v, v->dst))
+            return DECIDE_DROP;
+        if (!v->outbound && d->dns_hybrid && (v->sport == 53 || (d->dns4 && v->sport == d->dns4_port)))
             return DECIDE_DROP;
         return DECIDE_PASS;
     }

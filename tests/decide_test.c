@@ -1177,6 +1177,48 @@ static void test_udp_fragments(void) {
         len = mk(&s, disc, 74);
         CHECK(run(0, 1, len, 1000, &r) == DECIDE_SEND && out.n > 0);
     }
+    /* the hybrid race on: an inbound first fragment of an answer cannot be
+     * judged - dropped (from :53 and from the clean resolver's port); a
+     * later fragment, an outbound first fragment and whole answers as
+     * without the race */
+    for (int port = 0; port <= 1; port++) {
+        memset(&s, 0, sizeof(s));
+        s.proto = 17; s.out = 0; s.sport = port ? 1253 : 53; s.dport = 50000; s.ttl = 60; s.mf = 1;
+        preset0();
+        ctx.dns_hybrid = 1;
+        len = mk(&s, pay, (int)sizeof(pay));
+        wr16(pkt + 24, 2000);
+        CHECK(run(0, 0, len, 1000, &r) == DECIDE_DROP);
+        ctx.dns_hybrid = 0;                                            /* the same packet, no race */
+        len = mk(&s, pay, (int)sizeof(pay));
+        wr16(pkt + 24, 2000);
+        CHECK(run(0, 0, len, 1000, &r) == DECIDE_PASS);
+        ctx.dns_hybrid = 1;
+        s.mf = 0;                                                     /* whole: dns.c decides */
+        len = mk(&s, pay, 100);
+        CHECK(run(0, 0, len, 1000, &r) == DECIDE_DNS_IN && r.l4 == 20);
+    }
+    {
+        preset0();
+        ctx.dns_hybrid = 1;
+        memset(&s, 0, sizeof(s));
+        s.proto = 17; s.out = 0; s.sport = 53; s.dport = 50000; s.ttl = 60;
+        len = mk(&s, pay, 520);                                       /* later fragment, "port 53" */
+        wr16(pkt + 6, 185);
+        memcpy(copy, pkt, (size_t)len);
+        CHECK(run(0, 0, len, 1000, &r) == DECIDE_PASS && !memcmp(copy, pkt, (size_t)len));
+        wr16(pkt + 6, 0x2000 | 185);                                  /* a middle one */
+        CHECK(run(0, 0, len, 1000, &r) == DECIDE_PASS);
+        s.out = 1; s.sport = 50000; s.dport = 53; s.mf = 1;           /* outbound first fragment to :53 */
+        len = mk(&s, pay, 600);
+        CHECK(run(0, 1, len, 1000, &r) == DECIDE_PASS);
+        s.mf = 0;                                                     /* a whole question */
+        len = mk(&s, pay, 40);
+        CHECK(run(0, 1, len, 1000, &r) == DECIDE_DNS_OUT);
+        s.out = 0; s.sport = 5353; s.dport = 5353; s.mf = 1;          /* other ports: passed */
+        len = mk(&s, pay, 600);
+        CHECK(run(0, 0, len, 1000, &r) == DECIDE_PASS);
+    }
     /* IPv6: a DNS answer behind a Fragment header (next header 44) */
     {
         memset(&s, 0, sizeof(s));

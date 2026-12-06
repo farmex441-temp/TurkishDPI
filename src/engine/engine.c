@@ -124,8 +124,10 @@ static DWORD WINAPI stats_reporter(LPVOID unused) {
  * and every diverted packet with it. Its lines go into a small queue that
  * note_writer prints; when the queue is full a line is dropped and counted
  * (one "Engine note: N note lines dropped" line once the writer has caught
- * up). Without the writer (it could not be
- * started, or before it is) a line is printed directly, as before 2.2.0.
+ * up). Without the writer (it could not be started) lines are still only
+ * queued - never printed from the loop - and come out at the end of the
+ * run (note_flush from the main thread); what does not fit is dropped and
+ * counted the same way.
  * Lines are short ASCII and never start with one of the app's protocol
  * prefixes ("TurkishDPI engine", "Filter activated", "Error opening
  * filter:", "STATS "). */
@@ -134,7 +136,7 @@ static DWORD WINAPI stats_reporter(LPVOID unused) {
 static CRITICAL_SECTION note_cs;    /* the queue */
 static CRITICAL_SECTION note_out;   /* taking and printing, so lines keep their order */
 static char note_q[NOTE_LINES][NOTE_LEN];
-static int note_head, note_count, note_async;
+static int note_head, note_count;
 static unsigned long note_lost, note_lost_told;
 static HANDLE note_wake;
 
@@ -145,10 +147,6 @@ static void note(const char *fmt, ...) {
     vsnprintf(line, sizeof(line), fmt, ap);
     va_end(ap);
     line[sizeof(line) - 1] = 0;
-    if (!note_async) {
-        fputs(line, stdout);
-        return;
-    }
     EnterCriticalSection(&note_cs);
     if (note_count < NOTE_LINES) {
         memcpy(note_q[(note_head + note_count) % NOTE_LINES], line, sizeof(line));
@@ -157,7 +155,7 @@ static void note(const char *fmt, ...) {
         note_lost++;
     }
     LeaveCriticalSection(&note_cs);
-    SetEvent(note_wake);
+    if (note_wake) SetEvent(note_wake);   /* NULL: no writer, the queue waits for the end of the run */
 }
 
 /* Prints every queued line (the writer thread, and once more at the end of
@@ -204,9 +202,12 @@ static void start_note_writer(void) {
     note_wake = CreateEventW(NULL, FALSE, FALSE, NULL);
     if (!note_wake) return;
     t = CreateThread(NULL, 64 * 1024, note_writer, NULL, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
-    if (!t) return;
+    if (!t) {
+        CloseHandle(note_wake);
+        note_wake = NULL;
+        return;
+    }
     CloseHandle(t);
-    note_async = 1;
 }
 
 /* ---------- sending ---------- */

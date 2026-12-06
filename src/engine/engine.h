@@ -18,6 +18,10 @@
  * run, only when the pair changes; no addresses), "Engine note: N note lines
  * dropped (output stalled)", "Engine stopping: ...", "Engine stopped".
  * Counters are unsigned 32-bit (%lu), counting modulo 2^32.
+ * The packet loop never writes to stdout: its lines (Large first segment,
+ * Length field differs, Translation table full, Reset distance) go into a
+ * 16-line queue printed by a writer thread, so a stalled reader of the pipe
+ * cannot stop packet handling; a full queue drops lines and says so.
  *
  * --check-args: parse, build the filter, check it with WinDivert.dll
  * (compile + the synthetic packets of filtercase.c) and exit - 0 valid,

@@ -54,6 +54,7 @@ typedef struct {
     int no_decoy;            /* never a TCP decoy */
     int dns4, dns6;          /* a clean resolver for that family */
     uint16_t dns4_port, dns6_port;   /* host order */
+    int dns_hybrid;          /* the hybrid race is on (engine_args_hybrid): DNS answers are judged */
     desync_cfg dcfg;
     int exclude;             /* payment exclusion active */
     policy_name_fn name_listed;
