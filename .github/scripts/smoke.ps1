@@ -261,10 +261,11 @@ foreach ($w in 'x64', 'x86') {
                      @('mysites-5', 'P4,TAB,ENTER,ENTER,ENTER,WAIT1500',
                        @('^WAIT1500 .* rows=4 ', 'ignored=2'), @()),
                      @('mysites-5', 'P2,CLICK220,CLICK412,WAIT800,CLICK412',
-                       @('click: BLOCKED id=412 \(not armed yet\)', 'click: ran id=412'), @()),
+                       @('click: BLOCKED id=412 \(not armed yet\)', 'click: ran id=412',
+                         '^CLICK412 .*un_ok_look=disabled', '^WAIT800 .*un_ok_look=armed'), @()),
                      @('mysites-5', 'P4,BKSP,RBKSP', @('^RBKSP +page=2 '), @('^RBKSP +page=0 ')),
                      @('settings-upd-current', 'P2,FOCUS401,ENTER,ENTER',
-                       @('^ENTER .*focus id=401 .*bekleniyor.* ver_stale=1'), @('^ENTER +page=0 ')))) {
+                       @('^ENTER .*focus id=401 .*, bekleyin.* ver_stale=1'), @('^ENTER +page=0 ')))) {
         $out = Join-Path $shotDir ("keys-u3d-" + ($k[1] -replace '[^A-Z0-9]', '') + ".txt")
         $code = Invoke-Timed $exe "--ui-preview $($k[0]) --sim-keys $($k[1]) `"$out`"" 60 $null
         if ($code -ne 0 -or -not (Test-Path $out)) { Fail "${w}: --sim-keys $($k[1]) exit code $code"; continue }

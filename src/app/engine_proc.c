@@ -139,12 +139,19 @@ static DWORD WINAPI engine_reader(LPVOID p) {
                 unsigned long a = 0, b = 0, c = 0, d = 0, e = 0;
                 if (current && sscanf(line + 6, "packets=%lu https=%lu http=%lu excluded=%lu dns=%lu",
                                       &a, &b, &c, &d, &e) == 5) {
+                    int wrote = 0;
                     EnterCriticalSection(&g_lock);
-                    g_ui.st_packets = a; g_ui.st_https = b; g_ui.st_http = c;
-                    g_ui.st_excluded = d; g_ui.st_dns = e;
-                    g_ui.st_known = 1;
+                    /* the generation again, under the lock engine_start zeroes
+                     * the counters under: an old engine's late line never
+                     * lands after the new engine's reset */
+                    if (ctx->gen == g_engine_gen) {
+                        g_ui.st_packets = a; g_ui.st_https = b; g_ui.st_http = c;
+                        g_ui.st_excluded = d; g_ui.st_dns = e;
+                        g_ui.st_known = 1;
+                        wrote = 1;
+                    }
                     LeaveCriticalSection(&g_lock);
-                    ui_refresh();
+                    if (wrote) ui_refresh();
                 }
                 ll = 0;
                 continue;

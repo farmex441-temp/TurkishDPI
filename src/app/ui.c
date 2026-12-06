@@ -3321,6 +3321,10 @@ static LRESULT CALLBACK xf_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     return DefWindowProcW(h, msg, wp, lp);
 }
 
+static void un_ok_timer(void);
+static int g_pv_un_armed;              /* --ui-preview uninstall-armed: "Kaldır" armed at once (shots) */
+static int g_un_ok_painted = -1;       /* the look "Kaldır" was last painted with: 0 disabled, 1 armed */
+
 static void page_switch(int p, HWND focus_to, int fade) {
     RECT cr;
     int can;
@@ -3347,6 +3351,7 @@ static void page_switch(int p, HWND focus_to, int fade) {
     spinner_update();
     if (focus_to && ctl_up(focus_to)) SetFocus(focus_to);
     else if (GetForegroundWindow() == g_wnd || g_preview_shot) SetFocus(page_first(p));
+    un_ok_timer();                     /* U3d: "Kaldır" armed later; or the timer goes with the page */
     if (!can) return;
     if (!xf_capture(1, cr.right, cr.bottom) || !xf_capture(2, cr.right, cr.bottom)) {
         xf_free();
@@ -3371,7 +3376,26 @@ static void page_switch(int p, HWND focus_to, int fade) {
  * cannot confirm it */
 static int un_ok_armed(void) {
     unsigned long long now = GetTickCount64(), at = g_page_at > g_xf_done_at ? g_page_at : g_xf_done_at;
+    if (g_pv_un_armed) return g_page == PG_UNINSTALL;
     return g_page == PG_UNINSTALL && !g_xf.on && at && now >= at && now - at >= GetDoubleClickTime();
+}
+
+/* "Kaldır" looks disabled until un_ok_armed(); this one-shot timer repaints
+ * it once at the arming moment (re-set while a crossfade still runs) and is
+ * killed when the page is left */
+#define TIMER_UNARM 8
+static void un_ok_timer(void) {
+    unsigned long long now = GetTickCount64(), at = g_page_at > g_xf_done_at ? g_page_at : g_xf_done_at;
+    unsigned long long due = at + GetDoubleClickTime();
+    if (!g_wnd) return;
+    if (g_page != PG_UNINSTALL) { KillTimer(g_wnd, TIMER_UNARM); return; }
+    if (un_ok_armed()) {
+        const ctl_t *c = ctl(ID_UN_OK);
+        KillTimer(g_wnd, TIMER_UNARM);
+        if (c && c->hwnd) InvalidateRect(c->hwnd, NULL, FALSE);   /* its armed look */
+        return;
+    }
+    SetTimer(g_wnd, TIMER_UNARM, g_xf.on || due <= now ? GetDoubleClickTime() : (UINT)(due - now) + 1, NULL);
 }
 
 /* the control on the page below that opened this one */
@@ -3883,6 +3907,10 @@ static void draw_item(const DRAWITEMSTRUCT *d) {
     }
     dis = (d->itemState & ODS_DISABLED) != 0;
     if (c->id == ID_VER_CHECK && g_us.ver_busy) dis = 1;   /* busy: looks disabled, keeps the focus */
+    if (c->id == ID_UN_OK) {
+        if (!un_ok_armed()) dis = 1;                       /* not armed yet: looks disabled, stays a control */
+        g_un_ok_painted = !dis;
+    }
     hot = g_hot == c->id && !dis;
     pressed = ((d->itemState & ODS_SELECTED) != 0 || c->id == g_preview_press) && !dis;
     focus = ((d->itemState & ODS_FOCUS) && !(d->itemState & ODS_NOFOCUSRECT)) ||
@@ -3932,8 +3960,9 @@ static void draw_item(const DRAWITEMSTRUCT *d) {
     case K_DANGER: {
         /* U3d: the destructive button (button.danger.*; high contrast: a
          * ButtonFace button with a ButtonText border, like the primary) */
-        COLORREF f = dis ? P->pressed : pressed ? P->danger_pressed : hot ? P->danger_hover : P->danger;
-        fill_round(mem, v, TOK_RADIUS_CONTROL, f, g_hc ? (long)P->on_danger : -1, g_hc ? SF(1) : 0);
+        COLORREF f = dis ? (g_hc ? P->bg : P->pressed) : pressed ? P->danger_pressed : hot ? P->danger_hover : P->danger;
+        /* high contrast, disabled: GrayText on the window colour with a GrayText border */
+        fill_round(mem, v, TOK_RADIUS_CONTROL, f, g_hc ? (long)(dis ? P->disabled : P->on_danger) : -1, g_hc ? SF(1) : 0);
         text(mem, f_button, dis ? P->disabled : on_fill(hot || pressed, P->on_danger), v, label,
              DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
         break;
@@ -5783,6 +5812,7 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
                 KillTimer(h, TIMER_PEND);
             return 0;
         }
+        if (wp == TIMER_UNARM) { un_ok_timer(); return 0; }
         if (wp == TIMER_MOTION) motion_tick();
         if (wp == TIMER_STILL) {           /* the indeterminate wait has lasted still-trying */
             KillTimer(h, TIMER_STILL);
@@ -6497,6 +6527,8 @@ static int preview_fill(const char *name) {
      * uninstall confirmation (--page uninstall) */
     } else if (!strcmp(name, "autostart-on") || !strcmp(name, "uninstall")) {
         g_ui.autostart = 1;                 /* the defaults; named for the sweep */
+    } else if (!strcmp(name, "uninstall-armed")) {
+        g_pv_un_armed = 1;                  /* the confirmation's "Kaldır" in its armed look */
     } else if (!strcmp(name, "autostart-off")) {
         g_ui.autostart = 0;
     } else if (!strcmp(name, "settings-all-off")) {
@@ -6925,6 +6957,8 @@ static void sim_focus_line(FILE *f, const char *key) {
                 c && ctl_scrolls(c) ? (c->clip_full ? " in-view" : IsRectEmpty(&c->clip) ? " OUT-OF-VIEW" : " PARTLY")
                                     : "");
     }
+    if (g_page == PG_UNINSTALL)        /* U3d: the look "Kaldır" is painted with */
+        fprintf(f, " un_ok_look=%s", g_un_ok_painted == 1 ? "armed" : g_un_ok_painted == 0 ? "disabled" : "unpainted");
     if (g_page == PG_SETTINGS)         /* U3d: version-button presses that ran nothing (stale / busy) */
         fprintf(f, " ver_stale=%u", g_ver_stale);
     if (g_page == PG_MYSITES) {        /* U3d: the rows, which are being removed, clicks ignored */
