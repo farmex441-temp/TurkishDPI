@@ -1,0 +1,170 @@
+/*
+ * GENERATED FILE - do not edit. Source: docs/design/tokens.json
+ * Generator: tools/gen_ui_tokens.py (python -I tools/gen_ui_tokens.py;
+ * --check exits 1 when this file differs from what it would write).
+ *
+ * Colours are 0xRRGGBB (web order). Win32 wants COLORREF = 0x00BBGGRR:
+ * use TOK_COLORREF(TOK_COLOR_...). Sizes are logical px at 96 DPI, motion
+ * durations are ms. No Win32 header is needed here.
+ */
+#ifndef TURKISHDPI_UI_TOKENS_H
+#define TURKISHDPI_UI_TOKENS_H
+
+/* 0xRRGGBB -> 0x00BBGGRR (the layout of Win32's RGB() / COLORREF) */
+#define TOK_COLORREF(rgb) ((unsigned long)((((unsigned long)(rgb) >> 16) & 0xFFUL) | \
+                                           ((unsigned long)(rgb) & 0xFF00UL) | \
+                                           (((unsigned long)(rgb) & 0xFFUL) << 16)))
+
+#define TOK_COLOR_DARK_ACCENT                            0x5AA2FFU  /* color.dark.accent */
+#define TOK_COLOR_DARK_ACCENT_ON                         0x101114U  /* color.dark.accent.on */
+#define TOK_COLOR_DARK_BG_BASE                           0x101114U  /* color.dark.bg.base */
+#define TOK_COLOR_DARK_BG_HOVER                          0x1F2228U  /* color.dark.bg.hover */
+#define TOK_COLOR_DARK_BG_PRESSED                        0x262A31U  /* color.dark.bg.pressed */
+#define TOK_COLOR_DARK_BG_RAISED                         0x17191EU  /* color.dark.bg.raised */
+#define TOK_COLOR_DARK_BORDER_CONTROL                    0x737983U  /* color.dark.border.control */
+#define TOK_COLOR_DARK_BORDER_SUBTLE                     0x2A2E36U  /* color.dark.border.subtle */
+#define TOK_COLOR_DARK_BRAND_ON                          0xFFFFFFU  /* color.dark.brand.on */
+#define TOK_COLOR_DARK_BRAND_RED                         0xE5293AU  /* color.dark.brand.red */
+#define TOK_COLOR_DARK_BUTTON_PRIMARY_BG                 0xEDEEF0U  /* color.dark.button.primary.bg */
+#define TOK_COLOR_DARK_BUTTON_PRIMARY_FG                 0x101114U  /* color.dark.button.primary.fg */
+#define TOK_COLOR_DARK_BUTTON_PRIMARY_HOVER              0xFFFFFFU  /* color.dark.button.primary.hover */
+#define TOK_COLOR_DARK_BUTTON_PRIMARY_PRESSED            0xD2D5DAU  /* color.dark.button.primary.pressed */
+#define TOK_COLOR_DARK_FOCUS                             0x5AA2FFU  /* color.dark.focus */
+#define TOK_COLOR_DARK_STATUS_BUSY                       0x5AA2FFU  /* color.dark.status.busy */
+#define TOK_COLOR_DARK_STATUS_ERROR                      0xFF7A70U  /* color.dark.status.error */
+#define TOK_COLOR_DARK_STATUS_IDLE                       0x9AA1ACU  /* color.dark.status.idle */
+#define TOK_COLOR_DARK_STATUS_OK                         0x3DD68CU  /* color.dark.status.ok */
+#define TOK_COLOR_DARK_STATUS_WARN                       0xF2B93BU  /* color.dark.status.warn */
+#define TOK_COLOR_DARK_SWITCH_KNOB                       0x101114U  /* color.dark.switch.knob */
+#define TOK_COLOR_DARK_SWITCH_KNOB_OFF                   0xA4A9B3U  /* color.dark.switch.knob-off */
+#define TOK_COLOR_DARK_TEXT_DISABLED                     0x5C626CU  /* color.dark.text.disabled */
+#define TOK_COLOR_DARK_TEXT_PRIMARY                      0xEDEEF0U  /* color.dark.text.primary */
+#define TOK_COLOR_DARK_TEXT_SECONDARY                    0xA4A9B3U  /* color.dark.text.secondary */
+#define TOK_COLOR_DARK_TEXT_TERTIARY                     0x8F95A0U  /* color.dark.text.tertiary */
+#define TOK_COLOR_DARK_TINT_BUSY                         0x192230U  /* color.dark.tint.busy */
+#define TOK_COLOR_DARK_TINT_ERROR                        0x2D1E1FU  /* color.dark.tint.error */
+#define TOK_COLOR_DARK_TINT_IDLE                         0x1C1E23U  /* color.dark.tint.idle */
+#define TOK_COLOR_DARK_TINT_OK                           0x152922U  /* color.dark.tint.ok */
+#define TOK_COLOR_DARK_TINT_WARN                         0x2B2519U  /* color.dark.tint.warn */
+#define TOK_COLOR_LIGHT_ACCENT                           0x0F62D6U  /* color.light.accent */
+#define TOK_COLOR_LIGHT_ACCENT_ON                        0xFFFFFFU  /* color.light.accent.on */
+#define TOK_COLOR_LIGHT_BG_BASE                          0xF6F7F9U  /* color.light.bg.base */
+#define TOK_COLOR_LIGHT_BG_HOVER                         0xEEF0F3U  /* color.light.bg.hover */
+#define TOK_COLOR_LIGHT_BG_PRESSED                       0xE4E7EBU  /* color.light.bg.pressed */
+#define TOK_COLOR_LIGHT_BG_RAISED                        0xFFFFFFU  /* color.light.bg.raised */
+#define TOK_COLOR_LIGHT_BORDER_CONTROL                   0x7D838CU  /* color.light.border.control */
+#define TOK_COLOR_LIGHT_BORDER_SUBTLE                    0xE1E4E8U  /* color.light.border.subtle */
+#define TOK_COLOR_LIGHT_BRAND_ON                         0xFFFFFFU  /* color.light.brand.on */
+#define TOK_COLOR_LIGHT_BRAND_RED                        0xE5293AU  /* color.light.brand.red */
+#define TOK_COLOR_LIGHT_BUTTON_PRIMARY_BG                0x16181DU  /* color.light.button.primary.bg */
+#define TOK_COLOR_LIGHT_BUTTON_PRIMARY_FG                0xFFFFFFU  /* color.light.button.primary.fg */
+#define TOK_COLOR_LIGHT_BUTTON_PRIMARY_HOVER             0x2C3038U  /* color.light.button.primary.hover */
+#define TOK_COLOR_LIGHT_BUTTON_PRIMARY_PRESSED           0x3D424BU  /* color.light.button.primary.pressed */
+#define TOK_COLOR_LIGHT_FOCUS                            0x0F62D6U  /* color.light.focus */
+#define TOK_COLOR_LIGHT_STATUS_BUSY                      0x0F62D6U  /* color.light.status.busy */
+#define TOK_COLOR_LIGHT_STATUS_ERROR                     0xC42B1CU  /* color.light.status.error */
+#define TOK_COLOR_LIGHT_STATUS_IDLE                      0x5D6470U  /* color.light.status.idle */
+#define TOK_COLOR_LIGHT_STATUS_OK                        0x0C7542U  /* color.light.status.ok */
+#define TOK_COLOR_LIGHT_STATUS_WARN                      0x8A5A00U  /* color.light.status.warn */
+#define TOK_COLOR_LIGHT_SWITCH_KNOB                      0xFFFFFFU  /* color.light.switch.knob */
+#define TOK_COLOR_LIGHT_SWITCH_KNOB_OFF                  0x5F6570U  /* color.light.switch.knob-off */
+#define TOK_COLOR_LIGHT_TEXT_DISABLED                    0xA3A8B0U  /* color.light.text.disabled */
+#define TOK_COLOR_LIGHT_TEXT_PRIMARY                     0x16181DU  /* color.light.text.primary */
+#define TOK_COLOR_LIGHT_TEXT_SECONDARY                   0x4F555FU  /* color.light.text.secondary */
+#define TOK_COLOR_LIGHT_TEXT_TERTIARY                    0x5F6570U  /* color.light.text.tertiary */
+#define TOK_COLOR_LIGHT_TINT_BUSY                        0xE4EBF6U  /* color.light.tint.busy */
+#define TOK_COLOR_LIGHT_TINT_ERROR                       0xF6E9E8U  /* color.light.tint.error */
+#define TOK_COLOR_LIGHT_TINT_IDLE                        0xECEEF1U  /* color.light.tint.idle */
+#define TOK_COLOR_LIGHT_TINT_OK                          0xE4EDEBU  /* color.light.tint.ok */
+#define TOK_COLOR_LIGHT_TINT_WARN                        0xF1EBE1U  /* color.light.tint.warn */
+#define TOK_MOTION_CURVE_IN_OUT_X1                       0.65       /* motion.curve.in-out.x1 */
+#define TOK_MOTION_CURVE_IN_OUT_X2                       0.35       /* motion.curve.in-out.x2 */
+#define TOK_MOTION_CURVE_IN_OUT_Y1                       0          /* motion.curve.in-out.y1 */
+#define TOK_MOTION_CURVE_IN_OUT_Y2                       1          /* motion.curve.in-out.y2 */
+#define TOK_MOTION_CURVE_OUT_X1                          0.22       /* motion.curve.out.x1 */
+#define TOK_MOTION_CURVE_OUT_X2                          0.36       /* motion.curve.out.x2 */
+#define TOK_MOTION_CURVE_OUT_Y1                          1          /* motion.curve.out.y1 */
+#define TOK_MOTION_CURVE_OUT_Y2                          1          /* motion.curve.out.y2 */
+#define TOK_MOTION_DISTANCE_SWITCH                       20         /* motion.distance.switch */
+#define TOK_MOTION_DURATION_CHECK_IN                     150        /* motion.duration.check-in */
+#define TOK_MOTION_DURATION_NOTE_FADE                    150        /* motion.duration.note-fade */
+#define TOK_MOTION_DURATION_NOTE_HOLD                    6000       /* motion.duration.note-hold */
+#define TOK_MOTION_DURATION_NOTICE_IN                    200        /* motion.duration.notice-in */
+#define TOK_MOTION_DURATION_NOTICE_OUT                   150        /* motion.duration.notice-out */
+#define TOK_MOTION_DURATION_NOTICE_SWAP_IN               200        /* motion.duration.notice-swap-in */
+#define TOK_MOTION_DURATION_NOTICE_SWAP_OUT              150        /* motion.duration.notice-swap-out */
+#define TOK_MOTION_DURATION_PAGE                         200        /* motion.duration.page */
+#define TOK_MOTION_DURATION_PROGRESS                     300        /* motion.duration.progress */
+#define TOK_MOTION_DURATION_RESULT                       200        /* motion.duration.result */
+#define TOK_MOTION_DURATION_RING_COMPLETE                300        /* motion.duration.ring-complete */
+#define TOK_MOTION_DURATION_SPIN_MAX                     60000      /* motion.duration.spin-max */
+#define TOK_MOTION_DURATION_SPIN_TURN                    1200       /* motion.duration.spin-turn */
+#define TOK_MOTION_DURATION_STATUS                       200        /* motion.duration.status */
+#define TOK_MOTION_DURATION_STATUS_SETTLE                240        /* motion.duration.status-settle */
+#define TOK_MOTION_DURATION_STILL_TRYING                 15000      /* motion.duration.still-trying */
+#define TOK_MOTION_DURATION_SWITCH                       150        /* motion.duration.switch */
+#define TOK_MOTION_DURATION_TEXT_IN                      150        /* motion.duration.text-in */
+#define TOK_MOTION_DURATION_TEXT_OUT                     100        /* motion.duration.text-out */
+#define TOK_MOTION_DURATION_TICK                         16         /* motion.duration.tick */
+#define TOK_MOTION_FPS_SPIN_CAP                          30         /* motion.fps.spin-cap */
+#define TOK_RADIUS_CARD                                  12         /* radius.card */
+#define TOK_RADIUS_CHIP                                  4          /* radius.chip */
+#define TOK_RADIUS_CONTROL                               8          /* radius.control */
+#define TOK_RADIUS_FULL                                  999        /* radius.full */
+#define TOK_SIZE_APPBAR_HEIGHT                           48         /* size.appbar.height */
+#define TOK_SIZE_BUTTON_HEIGHT                           40         /* size.button.height */
+#define TOK_SIZE_BUTTON_WIDTH                            352        /* size.button.width */
+#define TOK_SIZE_DIVIDER                                 1          /* size.divider */
+#define TOK_SIZE_FIELD_HEIGHT                            40         /* size.field.height */
+#define TOK_SIZE_FOCUS_GAP                               2          /* size.focus.gap */
+#define TOK_SIZE_FOCUS_WIDTH                             2          /* size.focus.width */
+#define TOK_SIZE_FOOTER_HEIGHT                           56         /* size.footer.height */
+#define TOK_SIZE_GLYPH_ICON                              40         /* size.glyph.icon */
+#define TOK_SIZE_GLYPH_ICON_STROKE                       4          /* size.glyph.icon-stroke */
+#define TOK_SIZE_GLYPH_RING                              96         /* size.glyph.ring */
+#define TOK_SIZE_GLYPH_RING_STROKE                       3          /* size.glyph.ring-stroke */
+#define TOK_SIZE_HIT_MIN                                 40         /* size.hit.min */
+#define TOK_SIZE_HIT_TEXT                                32         /* size.hit.text */
+#define TOK_SIZE_ICON_BUTTON_SIZE                        32         /* size.icon-button.size */
+#define TOK_SIZE_ICON_LG                                 24         /* size.icon.lg */
+#define TOK_SIZE_ICON_MD                                 20         /* size.icon.md */
+#define TOK_SIZE_ICON_SM                                 16         /* size.icon.sm */
+#define TOK_SIZE_ICON_STROKE_REGULAR                     1.5        /* size.icon.stroke-regular */
+#define TOK_SIZE_ICON_STROKE_STRONG                      2          /* size.icon.stroke-strong */
+#define TOK_SIZE_NOTICE_HEIGHT                           48         /* size.notice.height */
+#define TOK_SIZE_PROGRESS_HEIGHT                         4          /* size.progress.height */
+#define TOK_SIZE_ROW_HEIGHT                              40         /* size.row.height */
+#define TOK_SIZE_ROW_HEIGHT_TWO                          56         /* size.row.height-two */
+#define TOK_SIZE_ROW_SITE                                32         /* size.row.site */
+#define TOK_SIZE_SWITCH_HEIGHT                           20         /* size.switch.height */
+#define TOK_SIZE_SWITCH_KNOB                             14         /* size.switch.knob */
+#define TOK_SIZE_SWITCH_WIDTH                            40         /* size.switch.width */
+#define TOK_SIZE_TEXT_BUTTON_HEIGHT                      32         /* size.text-button.height */
+#define TOK_SIZE_WINDOW_HEIGHT                           520        /* size.window.height */
+#define TOK_SIZE_WINDOW_HEIGHT_COMPACT                   460        /* size.window.height-compact */
+#define TOK_SIZE_WINDOW_WIDTH                            400        /* size.window.width */
+#define TOK_SPACE_12                                     12         /* space.12 */
+#define TOK_SPACE_16                                     16         /* space.16 */
+#define TOK_SPACE_2                                      2          /* space.2 */
+#define TOK_SPACE_24                                     24         /* space.24 */
+#define TOK_SPACE_32                                     32         /* space.32 */
+#define TOK_SPACE_4                                      4          /* space.4 */
+#define TOK_SPACE_8                                      8          /* space.8 */
+#define TOK_SPACE_PAGE                                   24         /* space.page */
+#define TOK_TYPE_BODY_STRONG_LINE                        20         /* type.body-strong.line */
+#define TOK_TYPE_BODY_STRONG_SIZE                        14         /* type.body-strong.size */
+#define TOK_TYPE_BODY_STRONG_WEIGHT                      600        /* type.body-strong.weight */
+#define TOK_TYPE_BODY_LINE                               20         /* type.body.line */
+#define TOK_TYPE_BODY_SIZE                               14         /* type.body.size */
+#define TOK_TYPE_BODY_WEIGHT                             400        /* type.body.weight */
+#define TOK_TYPE_CAPTION_LINE                            16         /* type.caption.line */
+#define TOK_TYPE_CAPTION_SIZE                            12         /* type.caption.size */
+#define TOK_TYPE_CAPTION_WEIGHT                          400        /* type.caption.weight */
+#define TOK_TYPE_DISPLAY_LINE                            34         /* type.display.line */
+#define TOK_TYPE_DISPLAY_SIZE                            26         /* type.display.size */
+#define TOK_TYPE_DISPLAY_WEIGHT                          600        /* type.display.weight */
+#define TOK_TYPE_TITLE_LINE                              22         /* type.title.line */
+#define TOK_TYPE_TITLE_SIZE                              16         /* type.title.size */
+#define TOK_TYPE_TITLE_WEIGHT                            600        /* type.title.weight */
+
+#endif

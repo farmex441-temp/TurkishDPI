@@ -74,6 +74,7 @@ handover_test|tests/handover_test.c src/app/handover.c|-Isrc/app|-
 uictl_test|tests/uictl_test.c|-Isrc/app|-
 netgate_test|tests/netgate_test.c src/app/netgate.c src/app/netkind.c|-Isrc/app|-
 evline_test|tests/evline_test.c src/app/evline.c|-Isrc/app|-
+motion_test|tests/motion_test.c src/app/motion.c|-Isrc/app|-
 "
 
 mkdir -p "$OUT"

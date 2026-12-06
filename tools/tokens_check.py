@@ -9,7 +9,8 @@ Exit code 0 when every rule passes, 1 on any failure (each failure printed).
 The contrast pairs below are the rules from docs/design/V3-SPEC.md: text
 >= 4.5:1 on every surface it can sit on; display text, control borders, the
 focus ring, switch tracks/knobs and status glyphs >= 3:1 against what they
-touch. Each pair is checked in both themes ("dark" and "light"); "{t}" in a
+touch; the busy ring's track (decision 16.8) >= 2:1 against the surfaces
+it sits on. Each pair is checked in both themes ("dark" and "light"); "{t}" in a
 name is replaced by the theme. High contrast uses system colours only and is
 not in the file (see V3-SPEC.md, "High contrast").
 """
@@ -23,6 +24,7 @@ THEMES = ("dark", "light")
 
 TEXT = 4.5
 NONTEXT = 3.0
+BUSY_TRACK = 2.0   # V3-SPEC.md decision 16.8: the busy track is visible, not a control boundary
 
 SURFACES = ["bg.base", "bg.raised", "bg.hover", "bg.pressed"]
 TINTS = ["tint.ok", "tint.warn", "tint.error", "tint.busy", "tint.idle"]
@@ -71,6 +73,11 @@ add("accent.on", "accent", TEXT, "text on accent")
 # notice glyph on its tint.
 for s in STATUS:
     add(s, "bg.base", NONTEXT, "status ring / glyph")
+# Busy (indeterminate) ring: the full-circle track under the moving arc is
+# border.control (decision 16.8); it sits on the page and, in the 2.x ring
+# button, on the raised ring fill.
+for bg in ("bg.base", "bg.raised"):
+    add("border.control", bg, BUSY_TRACK, "busy ring track (16.8)")
 # Display text (headline) is text.primary on base; already >= 4.5 above.
 add("text.primary", "bg.base", NONTEXT, "display text")
 # Brand mark: white cut-out on red (logo, tray), decorative but keep 3:1.

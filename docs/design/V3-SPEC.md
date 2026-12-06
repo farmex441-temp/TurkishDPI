@@ -306,11 +306,13 @@ lerped toward the solid background behind it (no alpha, works with ClearType).
 |---|---|---|---|---|---|
 | Page push / back | `page` 200 | out | none: crossfade between two cached page bitmaps (`AlphaBlend` on whole bitmaps is safe with ClearType); no 8 px slide (decision 16.9) | client area | instant |
 | Protection turns on (signature, once) | `ring-complete` 300 arc to 360°, then `status` 200 colour busy->ok, then `check-in` 150 check fade | out / in-out / out | - | glyph rect | final check at once |
+| Busy -> warn / error (decision 16.9) | `status-settle` 240: the ring's arc fades to the state colour while the mark fades in | in-out | - | glyph rect | instant |
 | Other status change | `status` 200 | in-out | - | glyph rect | instant |
 | Headline / sub-line swap | `text-out` 100 + `text-in` 150 | out | none (no rise) | headline + sub-line rects | instant |
 | Notice in / out | `notice-in` 200 / `notice-out` 150 | out | none | notice slot | instant |
+| Notice reflow: the count or the first notice changes (decision 16.9) | `notice-swap-out` 150, then `notice-swap-in` 200 (old notice fades out, new one fades in; nothing moves) | out | none | notice slot | instant |
 | One-time "updated" note | holds `note-hold` 6000 (or first click), then `note-fade` 150 | out | none | notice slot | removed at once |
-| Switch | `switch` 150 | out | knob 20 px | switch rect + 4 | instant |
+| Switch | `switch` 150 | out | knob `distance.switch` 20 px | switch rect + 4 | instant |
 | Determinate progress step | `progress` 300 | out | arc angle | glyph rect (or bar rect) | instant |
 | Indeterminate wait | `spin-turn` 1200 per turn, `fps.spin-cap` 30 | linear | 90° arc | glyph rect | static 3/4 arc |
 | "Hâlâ deneniyor…" | text swap after `still-trying` 15000 | out | - | text rects | text swaps at once |
