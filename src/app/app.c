@@ -4389,7 +4389,9 @@ static int conflict_running(void) {
  * any process could copy), and the service it asks about (g_ui.conflict_name).
  * Both under g_lock; the hook exists only while MessageBoxW runs.
  * g_conflict_tid: the asking thread (the main thread, or conflict_thread at
- * a logon start - never the window's), the only thread whose box counts. */
+ * a logon start), the only thread whose box counts. The main thread asks
+ * before it creates the window; it owns the window afterwards, but the
+ * question is over by then, so the hook never sees the window's own boxes. */
 static HWND g_conflict_box;
 static DWORD g_conflict_tid;
 

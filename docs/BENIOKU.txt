@@ -18,7 +18,8 @@ KULLANIM
 5) Pencerenin sayfaları:
    - Durum      : Koruma durumu, ağ ve hız; Duraklat / Devam et
    - Ayrıntılar : Kullanılan yöntem ve DNS, test siteleri, site kontrolü,
-                  "Değiştir" (yöntemi elle seçmek) ve "Yeniden tara"
+                  "Otomatik" / "Elle" düğmesi (yöntemi elle seçmek) ve
+                  "Yeniden tara"
    - Ayarlar    : Otomatik yöntem seçimi, Windows açılışında başlat,
                   Ödeme koruması, Otomatik güncelle, Günlüğü aç,
                   Gelişmiş ayarlar, Antivirüs yardımı, Tanı raporu,
@@ -92,9 +93,9 @@ KULLANIM
 - Öğrenme eskiyen sonuçları unutur ve yöntemi belirgin bir fark olmadıkça
   değiştirmez. İlk açılışta, bir yöntem açıkça daha hızlıysa, öğrenilmiş sıra
   değişebilir.
-- Süzgeç daraldı: motor yalnızca işine yarayan paketleri yakalar. Pencerede
-  ve günlükte görünen "paket" sayısı bu yüzden eski sürümlerden çok daha
-  küçüktür; karşılaştırılamaz.
+- Süzgeç daraldı: motor yalnızca işine yarayan paketleri yakalar.
+  "--selftest" seçeneğinin günlüğe yazdığı "paket" sayısı bu yüzden eski
+  sürümlerden çok daha küçüktür; karşılaştırılamaz.
 - Motor başlatılırken yeni güvenlik denetimleri var (hata adları: JOB, IMAGE,
   SPAWN; aşağıda "SÜRÜCÜ HATALARI").
 - İndirme boyutu için sürüm sayfasına bakın.

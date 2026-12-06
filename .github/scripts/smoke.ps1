@@ -71,7 +71,7 @@ $presetsH = Get-Content -Raw (Join-Path $PSScriptRoot '..\..\src\app\presets.h')
 $pBlock = [regex]::Match($presetsH, 'PRESETS\[\]\s*=\s*\{(.*?)\n\};', 'Singleline').Groups[1].Value
 $presetArgs = @([regex]::Matches($pBlock, '"(--[^"]*)"') | ForEach-Object { $_.Groups[1].Value })
 $dBlock = [regex]::Match($presetsH, 'DNS_SERVERS\[\]\s*=\s*\{(.*?)\n\};', 'Singleline').Groups[1].Value
-$dnsServers = @([regex]::Matches($dBlock, '\{\s*"([0-9.]+)",\s*"([0-9a-fA-F:.]+)",\s*(\d+)\s*\}') |
+$dnsServers = @([regex]::Matches($dBlock, '\{\s*"([0-9.]+)",\s*"([0-9a-fA-F:.]+)",\s*(\d+)\s*(?:,\s*L"[^"]*"\s*)?\}') |
                 ForEach-Object { [pscustomobject]@{ V4 = $_.Groups[1].Value; V6 = $_.Groups[2].Value; Port = $_.Groups[3].Value } })
 if ($presetArgs.Count -lt 10 -or $dnsServers.Count -lt 1) {
     throw "could not read the presets from src/app/presets.h (got $($presetArgs.Count) presets, $($dnsServers.Count) DNS servers)"
@@ -160,7 +160,9 @@ foreach ($w in 'x64', 'x86') {
     $jobs.Add([pscustomobject]@{ Scenario = 'active'; Page = 'status'; Report = $false })            # 2.x name of home
     $jobs.Add([pscustomobject]@{ Scenario = 'active'; Page = 'details'; Report = $false })
     $jobs.Add([pscustomobject]@{ Scenario = 'notices-several'; Page = 'details'; Report = $false }) # the notice list
-    $jobs.Add([pscustomobject]@{ Scenario = 'notices-all'; Page = 'details'; Report = $false })     # six rows, sites cut
+    $jobs.Add([pscustomobject]@{ Scenario = 'notices-all'; Page = 'details'; Report = $false })     # six rows, the page scrolls
+    $jobs.Add([pscustomobject]@{ Scenario = 'details-notices-many'; Page = 'details'; Report = $false; Extra = ' --scroll end' })   # scrolled to the end
+    $jobs.Add([pscustomobject]@{ Scenario = 'details-long-net'; Page = 'details'; Report = $false })  # two-line names
     $jobs.Add([pscustomobject]@{ Scenario = 'notices-several'; Page = 'settings'; Report = $false })
     $jobs.Add([pscustomobject]@{ Scenario = 'active'; Page = 'site'; Report = $false })
     $jobs.Add([pscustomobject]@{ Scenario = 'active-long'; Page = 'site'; Report = $false })       # a long result
@@ -174,6 +176,7 @@ foreach ($w in 'x64', 'x86') {
         if (-not $s -or -not $page) { Fail "${w}: internal error, empty scenario/page in the job list"; continue }
         $name = if ($j.Report) { "$s-report" } elseif ($page -eq 'home') { $s } else { "$s-$page" }
         $rep = if ($j.Report) { ' --report' } else { '' }
+        if ($j.PSObject.Properties['Extra']) { $rep += $j.Extra; $name += '-scrolled' }
         $bmp = Join-Path $shotDir "$name.bmp"
         $code = Invoke-Timed $exe "--ui-preview $s --page $page$rep --shot `"$bmp`"" 60 $null
         if ($code -ne 0) { Fail "${w}: --ui-preview $s --page $page$rep exit code $code (-9999 = timeout)"; continue }
@@ -188,7 +191,8 @@ foreach ($w in 'x64', 'x86') {
     # pairs below hold no edit control (its cue text is the system's own drawing).
     foreach ($u in @(@('active', 'settings', ''), @('active', 'home', ''), @('autostart-unknown', 'settings', ''),
                      @('active', 'settings', 'black'), @('banner-update', 'home', 'white'),
-                     @('notices-several', 'home', ''), @('active', 'details', ''))) {
+                     @('notices-several', 'home', ''), @('active', 'details', ''),
+                     @('details-many', 'details', ''))) {
         $s = $u[0]; $page = $u[1]; $hc = $u[2]
         $name = "$s-$page-$(if ($hc) { $hc } else { 'dark' })"
         $t = Join-Path $shotDir "$name-themed.bmp"
@@ -199,6 +203,44 @@ foreach ($w in 'x64', 'x86') {
         if ($c1 -ne 0 -or $c2 -ne 0) { Fail "${w}: unthemed check $name exit codes $c1 / $c2"; continue }
         if ((Get-FileHash $t).Hash -ne (Get-FileHash $un).Hash) { Fail "${w}: $name differs without visual styles" }
         else { Write-Host "ok  $w ${name}: same picture with and without visual styles" }
+    }
+
+    # Ayrintilar' scrolling content (V3-SPEC section 7): after a wheel step, a
+    # page key or a new activation the focus is never on a content control that
+    # is not fully in view, and a key never runs a control that is not fully in
+    # view. Focus without the mouse (FOCUS: UI Automation's SetFocus) and
+    # Invoke (CLICK: BM_CLICK) on a hidden control scroll it into view first;
+    # a mouse click on a partly visible one (MOUSE, with a view refresh while
+    # pressed) keeps the focus and runs; Invoke while the page is not shown is
+    # refused. Per case: scenario, keys, extra arguments, lines that must
+    # appear, lines that must not.
+    foreach ($k in @(@('details-notices-many', 'TAB,TAB,STAB,WHEELDN,WHEELHR,WHEELHR,ENTER', '', @(), @()),
+                     @('details-notices-many', 'TAB,PGDN,PGDN,PGUP,PGUP,END,HOME', '', @(), @()),
+                     @('details-notices-many', 'TAB,DEACT,WHEELDN,WHEELDN,WHEELDN,ACT,ENTER', '',
+                       @('^ACT .*focus id=228 .*scroll=180/.* in-view'), @()),
+                     @('details-notices-many', 'CLICK223', ' --scroll end',
+                       @('^CLICK223 .* scroll=0/', 'click: ran id=223'), @('click: BLOCKED')),
+                     @('details-notices-many', 'FOCUS223,ENTER', ' --scroll end',
+                       @('^FOCUS223 .*focus id=223 .* in-view', 'click: ran id=223'), @('click: BLOCKED')),
+                     @('details-notices-many', 'MOUSE224', ' --scroll 60',
+                       @('^MOUSE224 .*focus id=224 .* scroll=60/.* PARTLY', 'click: ran id=224'), @()),
+                     @('details-notices-many', 'P0,CLICK223', ' --scroll end',
+                       @('click: BLOCKED id=223'), @('click: ran')))) {
+        $out = Join-Path $shotDir ("keys-" + ($k[1] -replace '[^A-Z0-9]', '') + ".txt")
+        $code = Invoke-Timed $exe "--ui-preview $($k[0]) --page details$($k[2]) --sim-keys $($k[1]) `"$out`"" 60 $null
+        if ($code -ne 0 -or -not (Test-Path $out)) { Fail "${w}: --sim-keys $($k[1]) exit code $code"; continue }
+        $lines = @(Get-Content $out)
+        $prev = ''
+        $bad = 0
+        foreach ($l in $lines) {
+            if ($l -match '^(WHEEL|PGUP|PGDN|HOME|END|ACT|DEACT|CLICK|FOCUS)\S*\s' -and $l -match 'PARTLY|OUT-OF-VIEW') { $bad++ }
+            if ($l -match 'click: ran' -and $prev -notmatch '^MOUSE' -and $prev -match 'PARTLY|OUT-OF-VIEW') { $bad++ }
+            $prev = $l
+        }
+        foreach ($m in $k[3]) { if (-not ($lines -match $m)) { $bad++; Write-Host "missing: $m" } }
+        foreach ($m in $k[4]) { if ($lines -match $m) { $bad++; Write-Host "unexpected: $m" } }
+        if ($bad) { Fail "${w}: --sim-keys $($k[1]): focus or action not as V3-SPEC section 7 says"; $lines | Write-Host }
+        else { Write-Host "ok  $w sim-keys $($k[1])" }
     }
     Write-Host '::endgroup::'
 }

@@ -63,7 +63,19 @@ controller's own `windivert_error_text`), `notices-all` (six notices),
 lines 19b/19c (note hold while hidden / minimised) and 22b/22c (a size or scale
 change ends the crossfade); the preview scenarios set the controller's codes
 (`phase`, `first_run`, `new_method`, `why`, ...), not texts the window would
-parse; more
+parse; U3c (branch `wp/u3c-details`) added `--scroll N|end` (Ayrıntılar
+scrolled; with `--shot`, `--layout-report`, `--from`, `--race`, `--sim-keys`),
+the scenarios `details-many` (8 test sites, blocked / unknown / a long name),
+`details-notices-many` (six notices + 8 sites), `details-long-net` (a 61-character
+network name), `details-unknown` (nothing known: every value "—") and the
+`--sim-keys` keys `PGUP`, `PGDN`, `HOME`, `END`, `WHEELUP`, `WHEELDN`, `WHEELHR`
+(a quarter notch), `DEACT` / `ACT` (activation lost / regained), `CLICK<id>`
+(BM_CLICK, as UI Automation's Invoke: reveals, then runs), `FOCUS<id>` (SetFocus
+without the mouse, as UIA SetFocus: reveals), `MOUSE<id>` (a mouse click on the
+visible part with a view refresh while pressed: keeps the focus, no scroll,
+runs); on Ayrıntılar each focus line ends with
+`scroll=a/b` and in-view / PARTLY / OUT-OF-VIEW, and a key that reached
+`do_click` adds "click: ran id=N" or "click: BLOCKED id=N (out of view)"; more
 developer options - `--workarea`, `--hc`, `--churn`, `--pv-*`, `--sim-*` -
 are documented above the preview code in ui.c; they open windows, so do not run
 them while the owner is using the machine).
@@ -205,12 +217,38 @@ src/app/            the app (controller, UI, probes, learning)
                     (app bar with back; Esc / Alt+Left back, Ctrl+K, Ctrl+,,
                     F5; focus returns to the opener; 200 ms crossfade of the
                     two page pictures in an overlay child, own DIB blend);
-                    Ayrıntılar / Ayarlar keep their 2.x content (Ayrıntılar
-                    adds every current notice as a row at its top - text,
-                    own action `ID_DN_ACT0..5`, mirrors `A_DN0..5` - and the
-                    "Site kontrolü" ListRow `ID_SITE_ROW` at the bottom; the
-                    rows below the notices move down, the test-site list
-                    ends with "… ve k site daha"); the live
+                    Ayarlar keeps its 2.x content; Ayrıntılar (U3c, V3-SPEC
+                    section 3, decision 16.23) is one scrolling content area
+                    between 52 and 421 (every notice as a row - text, own
+                    action `ID_DN_ACT0..5`, mirrors `A_DN0..5` - the rows Ağ,
+                    Yöntem with the method menu control `ID_CHANGE` (K_MENU),
+                    Hız, DNS, Öğrenilen, "Test siteleri" + `ID_RESCAN`, every
+                    site row) with fixed "Site kontrolü" (`ID_SITE_ROW`) and
+                    "Günlüğü aç" (`ID_DT_LOG`) below; geometry and scroll
+                    arithmetic from uidetails.c. Scrolling: content controls
+                    sit at window y 52 + cy - `g_scroll` and carry a
+                    `SetWindowRgn` of their visible part (empty = no clicks;
+                    draw_item clips the same for PrintWindow), the static
+                    layer paints the content clipped to the viewport and the
+                    offset is part of the cache key; wheel, PgUp/PgDn/Home/End;
+                    focus by anything but the mouse (Tab, UIA SetFocus,
+                    BM_CLICK) reveals the control (`details_reveal` in
+                    btn_proc_inner WM_SETFOCUS; BM_CLICK reveals then runs, so
+                    screen readers reach every control); mouse focus and the
+                    app's own SetFocus never scroll (`g_focus_by_mouse` /
+                    `g_focus_noscroll`: counters around one synchronous call,
+                    never stale); every offset or geometry change ends in
+                    `details_place` -> `details_focus_fix` (a focused content
+                    control not fully in view hands the focus on, the offset
+                    untouched; also after activation; never while it holds
+                    the capture or is pushed, never on a refresh that moved
+                    nothing), and `do_click` refuses a content control with an
+                    empty visible part as the last line where no reveal is
+                    possible (other page, crossfade, not laid out; F5 is
+                    exempt); wheel and page keys wait for the crossfade; a
+                    4 px position indicator only on overflow; offset reset on
+                    entering, clamped when the content shrinks; two tooltips
+                    (method reason, DNS address/mode); the live
                     layer (glyph, texts, notice, outside focus rings) is drawn
                     over the cached static layer on every paint; home's
                     animations (signature ring -> check, status, settle,
@@ -241,6 +279,13 @@ src/app/            the app (controller, UI, probes, learning)
                     (uh_in_t); balanced line break (uh_wrap), word-boundary
                     "…" (uh_fit_words), surrogate-safe middle ellipsis; unit
                     tested
+  uidetails.c/.h    pure: the Ayrıntılar page - content geometry (notice rows,
+                    info rows 40/56, divider, heading, 32 px site rows),
+                    scroll arithmetic (clamp, reveal, indicator thumb, wheel
+                    with high-resolution remainder, page keys), row texts
+                    (Hız words, DNS, Öğrenilen, site values and mirrors,
+                    method control name) and fitting (two lines, then middle
+                    or word-end ellipsis); no printf; unit tested
   motion.c/.h       pure: easing (cubic bezier), motion_t progress/value,
                     colour lerp, spinner cycle and frame cap; unit tested
   sysdll.c/.h       winhttp.dll + iphlpapi.dll resolved at run time from
@@ -311,7 +356,7 @@ src/engine/         the packet engine
   syslib.h          load_system_dll / load_dll_path: System32-only loading
                     that also works on Windows 7 without KB2533623
 tests/              unit tests (no admin), listed in .github/scripts/build-tests.sh
-                    (33): core/test_{proto,tcpdpi,udpdpi,rawscope}.c (Shroudly's,
+                    (34): core/test_{proto,tcpdpi,udpdpi,rawscope}.c (Shroudly's,
                     strategy parts removed), exclude, dns, dnswire, diag, learn,
                     startplan, ctlrules (named controller scenarios), netkind
                     (verdict tables, parsers), netgate (gate state machine),
@@ -327,7 +372,8 @@ tests/              unit tests (no admin), listed in .github/scripts/build-tests
                     upd_swap (the updater's install half), upd_stage (staging, manifest, journal),
                     updplan, handover (against stand-in processes), uictl,
                     tray (traypolicy.h), motion (easing, progress, frame cap),
-                    uihome (one case per row of the home table)
+                    uihome (one case per row of the home table), uidetails
+                    (Ayrıntılar layout, scroll arithmetic, row texts, fitting)
                     _test.c. Not in the list: windivert_hash_test.c (DLL +
                     driver pinning, stand-in DLL, never the driver; run by its own
                     CI step); manual tools: probe_test.c (network/latency/
@@ -698,6 +744,22 @@ app.c: 1 = the user chose "Yine de çalıştır" on this network).
   `--tray` (not paused, as before). An automatic install still waits while a
   timed pause runs (`app_controller_idle`/`app_update_blocked`).
   `EV type=pause act=start|timeout`.
+- **Ayrıntılar page** (3.0.0 U3c, branch `wp/u3c-details`, not released;
+  V3-SPEC section 3, decision 16.23): one scrolling page (see ui.c above). Ağ is
+  `g_ui.network` (Windows' interface alias, e.g. "Wi-Fi"; "—" for "" and smart.c's
+  placeholder "Ağ"; no new state field), Yöntem wraps to two lines beside the
+  "Otomatik"/"Elle" menu control (the Mod row is gone), Hız "{ms} ms · iyi|orta|
+  yavaş" (< 250, 250-600, > 600), DNS "{name} · {ms} ms" (`dns_server_t.name`
+  in presets.h; address and mode only in tooltip and mirror), no counters line
+  (decision 16.11). U3b carry-overs done here: `notice_action` runs only when a fresh
+  `home_map` of a live `snapshot()` still has the laid-out notice with the
+  laid-out action (`g_laid_notice`/`g_laid_action`; otherwise it refreshes), the token `size.window.height-compact` is gone.
+  Verified only through `--ui-preview` (layout report 0 findings for 61 scenarios
+  x dark/light x 1/1.25/1.5/2 x home/details/details scrolled to the end; cached
+  = uncached shots incl. scrolled, `--from`/`--race`; `--sim-keys` for the Tab
+  order, reveal, page keys and wheel steps): a real wheel, tooltip hover,
+  Narrator/NVDA while scrolled and moving between monitors of different DPI were
+  not tried on the running app.
 - **Home codes** (3.0.0 U3b): the window decides from codes in `g_ui`, never
   from `status` / `detail` / `reason` text (those stay for the log, the tray
   and verbatim display). Appended to `ui_state_t`, set by the controller under
@@ -1058,7 +1120,7 @@ follow; releases never use it, and the CI tag guard reads the unchanged
 `-fdata-sections` (GNU ld then stored ~0.9 MB of zeros in `.data`).
 
 Unit tests: the one list of tests lives in `.github/scripts/build-tests.sh`
-(31 tests in 2.2.0, 33 with motion_test and uihome_test on the 3.0.0 work; `<exe>|<sources>|<flags>|<libs>` per line, `-Wall -Wextra
+(31 tests in 2.2.0, 34 with motion_test, uihome_test and uidetails_test on the 3.0.0 work; `<exe>|<sources>|<flags>|<libs>` per line, `-Wall -Wextra
 -Werror`, the same script for the native, cross (-static, x64/x86) and
 sanitizer builds; the Linux sanitizer job's `TEST_ONLY` in build.yml lists the
 tests without Windows headers - add a new pure test there too):

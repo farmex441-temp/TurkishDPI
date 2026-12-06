@@ -150,42 +150,77 @@ Rules:
 
 ## 3. Ayrıntılar (pushed page)
 
-App bar: back icon button 8, 4, 40, 40 (chevron-left, name "Geri"), title
-"Ayrıntılar" 52, 13 (`type.title`). Technical words are allowed on this page.
+What 3.0.0 builds (package U3c, decision 16.23; the earlier "U3b keeps the 2.x
+rows" table is gone). Technical words are allowed on this page. The geometry of
+the scrolling content, the scroll arithmetic and the row texts live in the pure
+module `src/app/uidetails.c` (unit test `tests/uidetails_test.c`); ui.c measures
+text, moves the controls and paints.
 
-| Element | x, y, w, h | Style / colour |
+**Fixed parts** (never scroll):
+
+| Element | x, y, w, h | Style / notes |
 |---|---|---|
-| Labels column | 24, row.y + 10, 104, 20 | `type.body`, `text.secondary` |
-| Values column | 136, row.y + 10, 240, 20 (wraps to 2 lines -> row 56) | `type.body`, `text.primary` |
-| Row "Ağ" | y 52, h 40 (56 if the name wraps) | value = network name, never truncated (2 lines max, then middle ellipsis) |
-| Row "Yöntem" | y 92, h 40 | value = human name of the method (w 150), plus text button "Otomatik" (accent) right-aligned to 368 at y + 4 with a 16 px chevron-down (accent) at 362, y + 12; button + chevron are one control that opens the method menu (Otomatik + presets) |
-| Row "Hız" | y 132 | "149 ms · iyi" |
-| Row "DNS" | y 172 | "OpenDNS · 42 ms"; the IP only in tooltip / accessible description |
-| Row "Öğrenilen" | y 212 | "3 / 10 yöntem bu ağda denendi" |
-| Divider | 24, 260, 352, 1 | `border.subtle` |
-| Heading "Test siteleri" | 24, 279 | `type.body-strong`, `text.primary` |
-| "Yeniden tara" text button (refresh icon) | right edge 384, 273, auto, 32 | neutral |
-| Site rows | y 309 + 32 i, h 32: icon 16 at 24, y+8; name at 48, y+6; value right-aligned 256..376 | ok: check `status.ok` + "148 ms" `text.secondary`; blocked: cross `status.error` + "engelli" `status.error`; unknown: minus `text.tertiary` + "—" |
-| Footer divider | 0, 463, 400, 1 | `border.subtle` |
-| "Günlüğü aç" | 16, 476, auto, 32 | TextButton neutral, external icon 16; opens the log in System32 Notepad |
-
-Unknown values are "—" (em dash), never guessed. There is no counters line: the
-packet counters ("paket", "HTTPS") live in the diagnostic report only (decision
-16.11). More than 4 test sites: the list scrolls (rows 309..455) - not drawn in
-Figma (open item).
-
-### 3.1 What 3.0.0 builds (U3b)
-
-U3b keeps the 2.x rows (Yöntem, Mod, DNS, Bağlantı, Öğrenilen, test sites, the
-counters line) re-housed on this page; the row design above is for a later
-package. Added on top of them (decisions 16.18 and 16.20):
-
-| Element | x, y, w, h | Notes |
-|---|---|---|
-| Notice rows | 24, 52 + pitch i, 352, 32; pitch 36 (32 when all six notices are up) | one row per current notice, in home's priority order; tint of the notice's tone (none in high contrast: `border` outline), icon 16 at 40, text 56..(button - 8), one line with end ellipsis; the action button (same command as on home) right-aligned to 368, 32 high, `type.body-strong`; no close button (closing is done on home). Each row's text has its own screen-reader mirror, read before its button; the button's name is "{notice}: {action}" as on home |
-| Rows below | moved down by the rows' height | "Değiştir ▾" and "Yeniden tara" move with them |
-| Test sites | from 220 + rows' height, 20 per row, ending above 421 | a list that does not fit ends with "… ve {k} site daha"; with no room for a single row the heading reads "Test siteleri ({n})"; the mirror reads every site |
+| Back icon button | 8, 4, 40, 40 | chevron-left, name "Geri" |
+| Title "Ayrıntılar" | 52, 13 | `type.title` |
 | "Site kontrolü" | 12, 423, 376, 36 | ListRow nav (label at 24, chevron-right 16 at 360, `text.secondary`); opens Site kontrolü; present in every state (decision 16.20) |
+| Footer divider | 0, 463, 400, 1 | `border.subtle` |
+| "Günlüğü aç" | 16, 476, auto, 32 | TextButton neutral with the external icon 16 before the label; opens the log in System32 Notepad (same command as the Ayarlar row) |
+
+**The scrolling content area** is the viewport 0, 52 .. 400, 421 (369 px high).
+Content y 0 is window y 52 when nothing is scrolled; a content item at content y
+`cy` is drawn at window y `52 + cy - offset`. From top to bottom:
+
+| Element | Content y, x, w, h | Style / notes |
+|---|---|---|
+| Notice rows | 36 i, x 24, w 352, h 32 (pitch always 36: the page scrolls, six rows squeeze nothing) | one row per current notice in home's priority order (decision 16.18); tint of the notice's tone (none in high contrast: `border` outline); icon 16 centred on x 40 (32..48), text from 56 to (action - 8), one line with end ellipsis; the action button (same command as on home) right-aligned to 368, 32 high, `type.body-strong`; no close button. Each row's text has its own STATIC mirror, read before its button; the button's name is "{notice}: {action}" as on home |
+| Info rows | after the notices; h 40, or 56 when the value takes two lines | label at 24, row y + 10, 104 wide (`type.body`, `text.secondary`); value at 136, row y + 10, w 240 (`type.body`, `text.primary`; "—" in `text.secondary`) |
+| "Ağ" | | the network name `g_ui.network` (Windows' interface alias, e.g. "Wi-Fi", "Ethernet"): two lines broken at the space nearest the middle, then shortened in the middle with "…"; "—" when empty or smart.c's placeholder "Ağ" |
+| "Yöntem" | | the method's human name (`PRESETS[i].name`) in the width left of the method control (136 .. control - 8): two lines, then ended at a word with "…"; "—" when no method runs. The method control (K_MENU) sits in the row at row y + 4, 32 high, right edge 384: accent text "Otomatik" or "Elle", a 4 px gap, a 16 px chevron-down (accent), 8 px padding on both sides; it opens the method menu (Otomatik + presets) right-aligned under itself; accessible name "Yöntem: Otomatik, değiştir" / "Yöntem: Elle, değiştir". Tooltip on the value: why it was chosen ("Otomatik seçildi: {reason}" / "Elle seçildi") |
+| "Hız" | | "{ms} ms · iyi" (under 250 ms), "· orta" (250-600), "· yavaş" (over 600); "—" without a measurement |
+| "DNS" | | "{server name} · {ms} ms" (name from `DNS_SERVERS[i].name`: Yandex, AdGuard, OpenDNS), without the time when it is unknown, "—" without a server. The address, port and mode (hybrid / plain) only in the tooltip and the mirror |
+| "Öğrenilen" | | "{n} / {total} yöntem bu ağda denendi" |
+| Divider | last row's bottom + 8; x 24, w 352, h 1 | `border.subtle` |
+| Heading "Test siteleri" | divider + 13, 32 high band (text centred in it), x 24 | `type.body-strong`, `text.primary` |
+| "Yeniden tara" | divider + 13, right edge 384, w 8 + 16 + 8 + text + 8, h 32 | TextButton neutral with the refresh icon 16 before the label (F5 does the same) |
+| Site rows | divider + 49 + 32 i, h 32 | icon 16 at 24, y + 8; name at 48, y + 6, w 200, shortened in the middle; value right-aligned in 256..376. ok: check `status.ok` + "148 ms" (no time: "açık") `text.secondary`; blocked: cross `status.error` + "engelli" `status.error`; unknown: minus `text.tertiary` + "—". No sites: one row "Test sitesi yok" (`text.secondary`) |
+
+Every test site gets a row (at most `PROBE_MAX_HOSTS` = 8: the 3 built-in
+targets plus up to 5 of Sitelerim); there is no "… ve {k} site daha" and no
+"Test siteleri ({n})" any more. With no notices and one-line values the content
+is 257 + 32 n high; three sites end at 353 (window 405), so the default page does
+not scroll; a two-line method value with three sites fills the viewport exactly.
+
+**Scrolling** (content taller than 369 px):
+- Offset 0 .. content - 369. It is reset to 0 when the page is entered, kept
+  across repaints and state changes, and clamped when the content shrinks.
+- Input: the mouse wheel anywhere on the page (the system's lines per notch, a
+  line = `type.body.line` 20 px, high-resolution wheels accumulate; "one page
+  per notch" scrolls 337 px); focus that does not come from the mouse (Tab /
+  Shift+Tab, UI Automation SetFocus, BM_CLICK / Invoke) brings a content control
+  fully into view with its focus ring (4 px around it; section 7); Page Up / Page Down (337 px), Home and
+  End while a content control has the focus (section 7). The offset jumps; there
+  is no scroll animation (nothing to reduce for reduced motion).
+- Clipping: everything in the content is painted clipped to the viewport; a
+  content control is clipped to its visible part (`SetWindowRgn`) so the part
+  outside takes no clicks, and one fully outside takes none at all.
+- Position indicator, only when the content overflows: a 4 px wide thumb
+  (`size.scroll.indicator`, radius 2) at x 392 in a track from 56 to 417, height
+  track x 369 / content (at least `size.scroll.indicator-min` 24), colour
+  `border.control` (`COLOR_WINDOWTEXT` in high contrast). It is not a control: it
+  takes no clicks and no focus.
+- The cached static layer includes the offset in its key; cached and uncached
+  frames are identical at every offset (`--ui-preview ... --scroll N|end`,
+  `--no-cache`).
+
+**Screen readers**: every value has a STATIC mirror, in reading order: notice
+texts (each before its action), "Ağ: {name}." ("bilinmiyor" when unknown),
+"Yöntem: {name}. {why}.", the method control, "Hız: {ms} ms, {word}; test
+sitelerine TCP ve TLS kurulumunun ortalaması.", "DNS: {name}, {ms} ms. Adres {ip},
+port {p}. {mode}", "Öğrenilen: …", "Test siteleri", "Yeniden tara", then one
+mirror per site ("discord.com: 148 ms", "…: engelli", "…: denenmedi"). Mirrors
+move with the content; a row scrolled out of view keeps its mirror (it is still
+read) as a 1 px band at the viewport edge it left by, so a reader's highlight
+never lands on the app bar or the footer.
 
 ## 4. Ayarlar (pushed page) and Sitelerim
 
@@ -328,7 +363,7 @@ a scaled GDI bitmap blurs ClearType text).
 | Page | Tab order (first item gets focus when the page opens) |
 |---|---|
 | Home | action slot (one button; "Soruyu göster" in conflict) -> notice action -> notice close -> "n bildirim daha" -> pause toggle (skipped when hidden) -> Ayrıntılar -> Ayarlar (gear). With an empty action slot the pause toggle gets the first focus (Ayrıntılar when it is hidden). The action slot is always reachable in <= 1 Tab. When the window is shown (tray, second start) the focus goes to "Ayrıntılar", never to an action (decision 16.22). |
-| Ayrıntılar | back -> each notice row's action, top to bottom (rows without an action are skipped; their text is read before the next control) -> "Değiştir" -> "Yeniden tara" -> "Site kontrolü" (value rows are not focusable; their text is in STATIC mirrors). 3.0.0 has no "Günlüğü aç" here yet (it stays in Ayarlar). |
+| Ayrıntılar | back -> each notice row's action, top to bottom (rows without an action are skipped; their text is read before the next control) -> the method control ("Otomatik" / "Elle") -> "Yeniden tara" -> "Site kontrolü" -> "Günlüğü aç" (value rows are not focusable; their text is in STATIC mirrors). A content control (notice action, method control, "Yeniden tara") that gets the focus from the keyboard scrolls fully into view with its ring. |
 | Ayarlar | back -> Sitelerim -> Banka sitelerine dokunma -> Windows açılışında başlat -> Otomatik güncelle -> Tanı raporu -> Antivirüs yardımı -> Denetle -> Kaldır… -> Çıkış |
 | Sitelerim | back -> remove buttons top to bottom -> Site ekle… |
 | Site kontrolü | field (focused on entry) -> Kontrol et -> card action ("İptal") -> back. After a "Bu engel aşılamıyor" result focus returns to the field with its text selected. |
@@ -338,6 +373,46 @@ runs cancels it first, a second Esc goes back); **Ctrl+,** = Ayarlar; **Ctrl+K**
 Site kontrolü; **F5** = "Yeniden tara" on Ayrıntılar; **Enter** in the field =
 Kontrol et; **Space** toggles the focused switch row. Esc on home does nothing (the
 window closes to the tray with the caption's close button, as today).
+
+Scrolling on Ayrıntılar (section 3), while a content control (notice action, method
+control, "Yeniden tara") has the focus: **Page Up / Page Down** move the content by
+the viewport less 32 px (337 px), **Home / End** to the top / bottom. With the
+focus on back, "Site kontrolü" or "Günlüğü aç" these keys do nothing (the mouse
+wheel still scrolls). Wheel and page keys are ignored while the page crossfade runs.
+
+Focus rule:
+- A content control that gets the focus by anything but the mouse (Tab /
+  Shift+Tab, a screen reader's UI Automation SetFocus, BM_CLICK) scrolls fully
+  into view, with its focus ring. Invoke / BM_CLICK on a control out of view
+  brings it into view first, then it runs. So every control stays usable with a
+  screen reader wherever the content is scrolled.
+- Focus from a mouse press never scrolls (the control would move away from the
+  pointer before the button-up). Neither does the focus given back when the
+  window is activated, nor the hand-on below.
+- Whenever the offset or the content's geometry changes (wheel, page key, the
+  content shrinking or growing) and when the focus is given back on activation,
+  a focused content control that is not fully in view hands the focus on: to
+  the first control fully in view if it left at the top, the last one if it left
+  at the bottom, else to "Site kontrolü" (top) or back (bottom). The offset is not
+  touched. Two exceptions keep a mouse click whole: the focus never moves while
+  the control holds the mouse capture or is pushed, and a refresh that moves
+  nothing leaves a partly visible, mouse-focused control alone.
+- So after a wheel step, a page key, a shrink or a re-activation the focus is
+  never on a control that is not fully in view, and Space / Enter never run a
+  control that is not on screen. The last line: a content control whose visible
+  part is empty never runs its action, whatever activates it, for the cases where
+  no reveal is possible (the page is not shown, the crossfade runs, the control is
+  not laid out). F5 is a shortcut, not the control, and still rescans.
+
+`--ui-preview ... --sim-keys` accepts PGUP, PGDN, HOME, END, the wheel steps
+WHEELUP, WHEELDN (one notch) and WHEELHR (a quarter notch down), DEACT / ACT (the
+window loses / regains activation), CLICK<id> (BM_CLICK to a control, as UI
+Automation's Invoke), FOCUS<id> (SetFocus without the mouse, as UI Automation's
+SetFocus) and MOUSE<id> (a mouse click on the control's visible part, with a view
+refresh and a forced focus check while the button is down); it prints
+`scroll=offset/max` with in-view / PARTLY / OUT-OF-VIEW for the focused control on
+Ayrıntılar, and "click: ran id=N" or "click: BLOCKED id=N (out of view)" after a
+key that reached a control's action.
 
 ## 8. Motion
 
@@ -471,8 +546,6 @@ cannot be met on one line; the limit here is tighter on purpose.
 | notice.rival | {ad} çalışıyor; birini kapatın. | 27+{ad} | 40 | 1 | notice (warn), no action |
 | details.notice.row | (the notice's own text) | - | 1 line, end "…" | 1 | Ayrıntılar notice rows |
 | details.sitecheck | Site kontrolü | 13 | 28 | 1 | Ayrıntılar (ListRow nav) |
-| details.sites.more | … ve {k} site daha | 15+{k} | 40 | 1 | Ayrıntılar, last row of a list that does not fit |
-| details.sites.count | Test siteleri ({n}) | 16+{n} | 28 | 1 | Ayrıntılar heading when no site row fits |
 | notice.close.name | Kapat | 5 | - | - | accessible name |
 | site.title | Site kontrolü | 13 | - | 1 | page title, tray "Bir siteyi kontrol et…" opens it |
 | site.prompt | Açılmayan sitenin adresini yazın. | 33 | 60 | 1 | site check |
@@ -495,7 +568,15 @@ cannot be met on one line; the limit here is tighter on purpose.
 | site.noaddr.text | Böyle bir site yok ya da adres yanlış yazılmış. | 47 | 90 | 2 | result |
 | site.notfound.title | Çözüm bulunamadı | 16 | 32 | 1 | result |
 | site.notfound.text | Denenen yöntemlerin hiçbiri bu siteyi açamadı. | 46 | 90 | 2 | result |
-| details.* | Ağ, Yöntem, Otomatik, Hız, DNS, Öğrenilen, Test siteleri, Yeniden tara, engelli, —, Günlüğü aç | - | - | 1 | Ayrıntılar (technical words allowed) |
+| details.* | Ağ, Yöntem, Otomatik, Elle, Hız, DNS, Öğrenilen, Test siteleri, Yeniden tara, engelli, açık, —, Günlüğü aç | - | - | 1 | Ayrıntılar (technical words allowed) |
+| details.method.name | Yöntem: {Otomatik\|Elle}, değiştir | - | - | - | accessible name of the method control |
+| details.speed | {ms} ms · iyi / orta / yavaş | - | - | 1 | "Hız" value: iyi under 250 ms, orta 250-600, yavaş over 600 |
+| details.dns | {ad} · {ms} ms | - | - | 1 | "DNS" value (Yandex, AdGuard, OpenDNS) |
+| details.learned | {n} / {total} yöntem bu ağda denendi | - | - | 1 | "Öğrenilen" value |
+| details.nosites | Test sitesi yok | 15 | - | 1 | the only site row when there are none |
+| details.tip.method | Otomatik seçildi: {neden} / Elle seçildi: {neden} / Elle seçildi | - | - | - | tooltip of the "Yöntem" value |
+| details.tip.dns | Adres {ip}, port {p}. Hibrit: her soru sistemin DNS'ine de sorulur, ilk güvenilir yanıt kullanılır. / Düz: sorular yalnızca bu sunucuya gider. | - | - | - | tooltip of the "DNS" value (also in its mirror) |
+| details.mirror.unknown | bilinmiyor / denenmedi | - | - | - | mirror words for "—" (values / sites) |
 | settings.* | Ayarlar, Sitelerim, {n} site, Windows açılışında başlat, Otomatik güncelle, Tanı raporu, Göster, Antivirüs yardımı, Sürüm {x.y.z} · güncel, Denetle, Kaldır…, Çıkış | - | 28 per label | 1 | Ayarlar |
 | settings.payment | Banka sitelerine dokunma | 24 | 28 | 1 | Ayarlar (switch row) |
 | settings.payment.caption | Banka ve ödeme siteleri değiştirilmeden geçer. | 46 | 50 | 1 | Ayarlar (caption) |
@@ -525,7 +606,8 @@ maintained. Why 520:
 - Sub-pages fit without scrolling: Ayarlar's last row ends at 447, footer 464-520;
   Ayrıntılar with 3 test sites ends at 405, "Günlüğü aç" sits in the footer. At 460
   both would need a scroll region, i.e. owner-drawn scrolling, more code and a
-  worse keyboard story.
+  worse keyboard story. (Ayrıntılar got one anyway in U3c, decision 16.23, for
+  notices and more test sites; in the default state it still does not scroll.)
 - It fits a 1366 x 768 screen at 125 %: client 520 x 1.25 = 650 px, plus caption
   and frame about 39 + 10 px = ~699 px, inside the ~708 px work area (768 minus a
   60 px Windows 11 taskbar at 125 %; Windows 10's 50 px taskbar leaves ~718). The
@@ -602,10 +684,19 @@ taskbar + tooltip), tray menus 14:309 (protecting/dark, paused/light), motion sh
 ## 13. Not done / known gaps
 
 - High-contrast frames are not drawn in Figma (mapping in section 9 only).
-- No 125 % / 200 % scale frames; no Ayrıntılar with more than 4 sites (needs the
-  scroll design); no uninstall confirmation page; no "Yine de çalıştır"
-  confirmation; no diagnostic report window; no settings update-progress variants
-  (strings only); light theme only for the frames listed in section 12.
+- No 125 % / 200 % scale frames; no uninstall confirmation page; no "Yine de
+  çalıştır" confirmation; no diagnostic report window; no settings update-progress
+  variants (strings only); light theme only for the frames listed in section 12.
+- Ayrıntılar (U3c, section 3): the scrolling page is not drawn in Figma; the
+  `--ui-preview` shots are the reference (scenarios details-many,
+  details-notices-many, details-long-net, details-unknown; `--scroll N|end`).
+  Checked only through `--ui-preview` (layout report, cached vs uncached frames,
+  `--sim-keys`): a real mouse wheel, tooltip hover, Narrator / NVDA reading the
+  mirrors while scrolled, and moving the window between monitors of different DPI
+  were not tried on the running app. The scroll is instant (no animation); there is
+  no draggable scroll bar (the indicator only shows the position). The
+  accessible-description property does not exist for the STATIC mirrors: the DNS
+  address and the method's reason are in the mirror text itself and the tooltip.
 - The motion sheet's mini frames are scaled copies drawn by hand; the page-push
   minis follow the new home layout, the other rows show components only.
 - Variables carry no code syntax (Figma offers only WEB/ANDROID/iOS; the C name rule
@@ -627,7 +718,12 @@ taskbar + tooltip), tray menus 14:309 (protecting/dark, paused/light), motion sh
   written to that.
 - **Ayrıntılar:** clean. The method chooser "Otomatik" got a 16 px chevron-down
   (accent) after a first review showed no menu affordance; the technical counters
-  moved into the diagnostic report (decision 16.11).
+  left the page (decision 16.11): they are currently only in the `--selftest` log
+  lines, and adding them to the diagnostic report is planned for the next package
+  (see 16.23). Built in U3c (decision 16.23)
+  as one scrolling page; the chevron numbers of the first draft (button to 368,
+  chevron at 362) did not add up and were replaced by one control right-aligned to
+  384 (8 + label + 4 + 16 + 8).
 - **Spacing:** the 9 px gap between the action slot and the notice is tight; to be
   judged on real renders in U3b (decision 16.16).
 - **Figma fidelity:** Inter vs Segoe UI and Figma's anti-aliasing differ from GDI;
@@ -697,7 +793,9 @@ defaults.
     the notice slot is anchored just above the footer. Window stays 400 x 520.
 11. **Targets:** "{n} bildirim daha ›" is 14 px text with a 40 px target; the
     notice close button is 32 x 32. The counters line in Ayrıntılar (it said
-    "paket" and "HTTPS") moves into the diagnostic report.
+    "paket" and "HTTPS") leaves the page; the counters are currently only in the
+    `--selftest` log lines, and adding them to the diagnostic report is planned
+    for the next package (see 16.23).
 12. **Brand mark:** neutral cut (the notched shield of 2.1), no white tick, so it
     never reads as "ok" beside an error ring.
 13. **Kept:** standby headline "Engel görünmüyor".
@@ -751,6 +849,28 @@ defaults.
     forged message must never leave the focus on an action (Duraklat, Yeniden
     dene, Şimdi kur, a switch) that a following Enter or Space would trigger.
     "Ayrıntılar" only opens a page.
+23. **Ayrıntılar is one scrolling page (U3c, the owner's decisions).** Fixed: the
+    app bar, "Site kontrolü" (12, 423), the footer divider (463) and "Günlüğü aç"
+    (16, 476; external icon, opens the log). Everything between 52 and 421 scrolls
+    as one content area: the notice rows, the info rows (Ağ, Yöntem, Hız, DNS,
+    Öğrenilen), a divider, "Test siteleri" with "Yeniden tara", every site row.
+    "… ve {k} site daha" and "Test siteleri ({n})" are gone, and so are the "Mod"
+    row (the method control in the Yöntem row says "Otomatik" / "Elle") and the
+    counters line (decision 16.11). Note (U3c review): the diagnostic report
+    does not carry the engine counters yet (report.c has no field for them);
+    only `--selftest` writes them to the log. Adding them to the report is
+    planned for the next package (not done).
+    Ağ shows the network's name as Windows names the interface (`g_ui.network`,
+    e.g. "Wi-Fi"), two lines then a middle ellipsis, "—" when unknown; no new state
+    field. Hız gets a word (iyi < 250 ms, orta 250-600, yavaş > 600); DNS shows the
+    server's name and time, the address and mode only in tooltip and mirror.
+    Scrolling: wheel, Tab brings a control into view, Page Up / Page Down / Home /
+    End with the focus in the content, a thin position indicator only on overflow,
+    no scroll animation. The arithmetic is pure C (`uidetails.c`, unit tested);
+    controls are moved with the content and clipped with a window region so a
+    hidden part takes no clicks. Notice rows keep their pitch of 36 (the page
+    scrolls, nothing is squeezed); their icon is centred on x 40 and their text
+    starts at 56, as built in U3b (the earlier "icon at 40" meant the centre).
 
 Open questions 1-5 of section 15 are answered by decisions 4, 3, 12, 13 and 10/17.
 Not reviewed by the critic (Figma rate limit): tray icons and menus, the motion

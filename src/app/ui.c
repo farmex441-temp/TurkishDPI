@@ -39,6 +39,7 @@
 #include "learn.h"
 #include "motion.h"
 #include "uihome.h"
+#include "uidetails.h"
 #include "ui_tokens.h"
 
 /* ---------- minimal GDI+ flat API ---------- */
@@ -353,7 +354,7 @@ static float g_scale = 1.0f;
 static HFONT f_display, f_title, f_body, f_caption, f_label, f_button;
 static HBRUSH g_sunken_brush;
 static HICON g_logo, g_tray_icons[6];
-static int g_hot = 0, g_layout_n = -1;
+static int g_hot = 0;
 static NOTIFYICONDATAW g_nid;
 static WNDPROC g_edit_proc, g_btn_proc;
 int g_payment_domains = 100;
@@ -375,6 +376,7 @@ static int g_was_min;                /* the last WM_SIZE was a minimize */
 static HWND g_last_focus;            /* control that had the focus when the window went inactive */
 static int g_no_cache;               /* --no-cache: paint the page directly (compare with the cache) */
 static int g_force_reduced;          /* 0 system; --reduced-motion 1: as if animations were off; --full-motion 2: on */
+static int g_pv_scroll = -1;         /* --scroll N: Ayrıntılar' offset after the page is shown; -2 = end */
 static void preview_action(const wchar_t *what);
 static void cache_drop(void);
 static void page_invalidate(const RECT *r);
@@ -403,11 +405,17 @@ static float SF(float v) { return v * g_scale; }
 /* the ids, kinds, pages and positions: uictl.h (one list, unit tested) */
 typedef struct {
     int id, page, kind;
-    int x, y, w, h;          /* logical px; site-test row is moved by layout() */
+    int x, y, w, h;          /* logical px in the window */
     HWND hwnd;
+    /* Ayrıntılar' scrolling content (ctl_scrolls): the content y (y is
+     * UD_VIEW_TOP + cy - g_scroll) and the part inside the viewport, in the
+     * control's own device px (its window region; empty: out of view) */
+    int cy;
+    RECT clip;
+    int clip_full, clip_known;
 } ctl_t;
 
-#define UICTL_CTL_(id, page, kind, x, y, w, h) { id, page, kind, x, y, w, h, NULL },
+#define UICTL_CTL_(id, page, kind, x, y, w, h) { id, page, kind, x, y, w, h, NULL, 0, { 0, 0, 0, 0 }, 0, 0 },
 static ctl_t g_ctl[] = { UICTL_LIST(UICTL_CTL_) };
 #define NCTL ((int)(sizeof(g_ctl) / sizeof(g_ctl[0])))
 static int g_quiet[NCTL];             /* btn_proc: nesting depth of a quiet call per control */
@@ -443,9 +451,14 @@ static RECT ctl_rect(const ctl_t *c) {
 /* A_TITLE: the app bar's page title; A_HOME: "{headline}. {sub-line}" over
  * the status glyph and the texts; A_NOTICE: the notice's text (its buttons
  * follow it); A_SITE_LABEL: the site box's name ("Site adresi"); A_DN0..5:
- * the text of Ayrıntılar's notice row n (its action button follows it). */
-enum { A_TITLE, A_HOME, A_NOTICE, A_DETAILS, A_TARGETS, A_SITE_LABEL, A_SITE_RESULT, A_SETTINGS,
-       A_DN0, A_DN1, A_DN2, A_DN3, A_DN4, A_DN5, A_COUNT };
+ * the text of Ayrıntılar's notice row n (its action button follows it);
+ * A_D_*: Ayrıntılar' rows, each "label: value" over its row (the method
+ * control follows "Yöntem", "Yeniden tara" the heading), then one per test
+ * site ("discord.com: 148 ms"). */
+enum { A_TITLE, A_HOME, A_NOTICE, A_D_NET, A_D_METHOD, A_D_SPEED, A_D_DNS, A_D_LEARNED, A_D_HEAD,
+       A_D_SITE0, A_D_SITE1, A_D_SITE2, A_D_SITE3, A_D_SITE4, A_D_SITE5, A_D_SITE6, A_D_SITE7,
+       A_SITE_LABEL, A_SITE_RESULT, A_SETTINGS, A_DN0, A_DN1, A_DN2, A_DN3, A_DN4, A_DN5, A_COUNT };
+_Static_assert(A_D_SITE7 - A_D_SITE0 + 1 == PROBE_MAX_HOSTS, "one site mirror per possible test site");
 static HWND g_a11y[A_COUNT];
 static WNDPROC g_static_proc;
 
@@ -595,9 +608,6 @@ static const wchar_t *kind_headline(const ui_state_t *st) {
     }
 }
 
-static const wchar_t *speed_word(int ms) {
-    return ms < 250 ? L"iyi" : ms < 600 ? L"orta" : L"yavaş";
-}
 
 /* "." unless the text already ends a sentence ("…", ".", "!", "?") */
 static const wchar_t *stop(const wchar_t *s) {
@@ -611,13 +621,19 @@ static const wchar_t *shown_tag(const ui_state_t *st) {
     return wcscmp(st->update_tag, L"-") ? st->update_tag : L"";
 }
 
-/* uihome.h numbers the controller's states and notes like app.h */
-_Static_assert(UH_ST_STARTING == ST_STARTING && UH_ST_SCANNING == ST_SCANNING && UH_ST_ACTIVE == ST_ACTIVE &&
-               UH_ST_PARTIAL == ST_PARTIAL && UH_ST_STANDBY == ST_STANDBY && UH_ST_PAUSED == ST_PAUSED &&
-               UH_ST_OFFLINE == ST_OFFLINE && UH_ST_ERROR == ST_ERROR && UH_ST_MANAGED == ST_MANAGED,
+/* uihome.h numbers the controller's states and notes like app.h (compared as
+ * int: two enum types, MSVC C5287) */
+#define SAME_NUM(a, b) ((int)(a) == (int)(b))
+_Static_assert(SAME_NUM(UH_ST_STARTING, ST_STARTING) && SAME_NUM(UH_ST_SCANNING, ST_SCANNING) &&
+               SAME_NUM(UH_ST_ACTIVE, ST_ACTIVE) && SAME_NUM(UH_ST_PARTIAL, ST_PARTIAL) &&
+               SAME_NUM(UH_ST_STANDBY, ST_STANDBY) && SAME_NUM(UH_ST_PAUSED, ST_PAUSED) &&
+               SAME_NUM(UH_ST_OFFLINE, ST_OFFLINE) && SAME_NUM(UH_ST_ERROR, ST_ERROR) &&
+               SAME_NUM(UH_ST_MANAGED, ST_MANAGED),
                "uihome.h state numbers differ from app.h");
-_Static_assert(UH_NOTE_NONE == NOTE_NONE && UH_NOTE_CAPTIVE == NOTE_CAPTIVE && UH_NOTE_CLOCK == NOTE_CLOCK,
+_Static_assert(SAME_NUM(UH_NOTE_NONE, NOTE_NONE) && SAME_NUM(UH_NOTE_CAPTIVE, NOTE_CAPTIVE) &&
+               SAME_NUM(UH_NOTE_CLOCK, NOTE_CLOCK),
                "uihome.h note numbers differ from app.h");
+#undef SAME_NUM
 
 /* The site check's hint while it has no result yet. */
 static const wchar_t *site_hint(const ui_state_t *st) {
@@ -672,8 +688,10 @@ static int g_pv_conflict_box;         /* --ui-preview: the conflict question's b
 #define TIMER_STILL 6                 /* the still-trying moment */
 #define TIMER_NOTE 7                  /* the one-time note's hold */
 
-_Static_assert(UH_PH_NONE == PH_NONE && UH_PH_CHECK == PH_CHECK && UH_PH_SCAN == PH_SCAN &&
-               UH_PH_RESTART == PH_RESTART && UH_PH_SITE == PH_SITE && UH_PH_START == PH_START,
+/* (int) casts: two different enum types compared (MSVC C5287) */
+_Static_assert((int)UH_PH_NONE == (int)PH_NONE && (int)UH_PH_CHECK == (int)PH_CHECK &&
+               (int)UH_PH_SCAN == (int)PH_SCAN && (int)UH_PH_RESTART == (int)PH_RESTART &&
+               (int)UH_PH_SITE == (int)PH_SITE && (int)UH_PH_START == (int)PH_START,
                "uihome.h phase numbers differ from app.h");
 
 /* a scan trial with a known step: home shows "k / n" (uh_map) */
@@ -848,7 +866,7 @@ static void focus_ring(HDC dc, RECT r, float rad) {
 /* Line icons (V3-SPEC section 1: outline, round caps and joins). */
 enum { GL_CHECK, GL_BANG, GL_PAUSE, GL_PLAY, GL_CROSS, GL_DASH, GL_SHIELD, GL_NOWIFI, GL_UP, GL_CHEVRON_L,
        GL_CHEVRON_R, GL_GEAR, GL_INFO, GL_QUESTION, GL_GLOBE, GL_CLOCK, GL_SHIELD_OFF, GL_PLAY_O, GL_CIRCLE_BANG,
-       GL_CIRCLE_CROSS };
+       GL_CIRCLE_CROSS, GL_CHEVRON_D, GL_REFRESH, GL_EXTERNAL };
 
 /* the six corners of the shield (GL_SHIELD, GL_SHIELD_OFF) */
 static void shield_points(GpPointF *pts, float cx, float cy, float s) {
@@ -932,6 +950,33 @@ static void glyph_g(GpGraphics *g, int kind, float cx, float cy, float s, float 
         GpPointF pts[3] = { { cx + d * s * 0.16f, cy - s * 0.32f }, { cx - d * s * 0.16f, cy },
                             { cx + d * s * 0.16f, cy + s * 0.32f } };
         GdipDrawLines(g, pen, pts, 3);
+        break;
+    }
+    case GL_CHEVRON_D: {
+        GpPointF pts[3] = { { cx - s * 0.32f, cy - s * 0.16f }, { cx, cy + s * 0.16f },
+                            { cx + s * 0.32f, cy - s * 0.16f } };
+        GdipDrawLines(g, pen, pts, 3);
+        break;
+    }
+    case GL_REFRESH: {
+        /* an open circle, clockwise from 1 o'clock round to 11, and its arrow head at the end */
+        float r = s * 0.36f;
+        double a = (-60.0) * 3.14159265358979 / 180.0;
+        float ex = cx + (float)cos(a) * r, ey = cy + (float)sin(a) * r;
+        GdipDrawArc(g, pen, cx - r, cy - r, r * 2, r * 2, -30, 300);
+        GdipDrawLine(g, pen, ex, ey, ex - s * 0.02f, ey - s * 0.26f);
+        GdipDrawLine(g, pen, ex, ey, ex - s * 0.26f, ey + s * 0.02f);
+        break;
+    }
+    case GL_EXTERNAL: {
+        /* a box open at the top right, and an arrow out of it */
+        GpPointF box[5] = { { cx + s * 0.06f, cy - s * 0.38f }, { cx - s * 0.38f, cy - s * 0.38f },
+                            { cx - s * 0.38f, cy + s * 0.38f }, { cx + s * 0.38f, cy + s * 0.38f },
+                            { cx + s * 0.38f, cy - s * 0.06f } };
+        GdipDrawLines(g, pen, box, 5);
+        GdipDrawLine(g, pen, cx - s * 0.04f, cy + s * 0.04f, cx + s * 0.42f, cy - s * 0.42f);
+        GdipDrawLine(g, pen, cx + s * 0.14f, cy - s * 0.42f, cx + s * 0.42f, cy - s * 0.42f);
+        GdipDrawLine(g, pen, cx + s * 0.42f, cy - s * 0.42f, cx + s * 0.42f, cy - s * 0.14f);
         break;
     }
     case GL_GEAR:
@@ -1247,59 +1292,78 @@ static void fonts_create(void) {
 
 /* ---------- layout ---------- */
 /*
- * Ayrıntılar (decision 16.18, 16.20): every current notice as a row at the
- * top (y 52, one row per notice, 32 high, pitch 36 - 32 with six rows, which
- * only happens when every notice is up at once), the 2.x rows moved down by
- * the rows' height, the test sites in what is left above the "Site kontrolü"
- * row (y 423, 36 high): a list that does not fit ends with "… ve k site daha"
- * (with no room for a single row: the header says how many). g_dn_n is the
- * number of rows laid out (apply_view sets it; a change re-runs layout()).
+ * Ayrıntılar (decision 16.23): the app bar (0..52) and the bottom (the "Site
+ * kontrolü" row at 423, the footer divider at 463, "Günlüğü aç" at 476) stay
+ * where they are; everything between y 52 and 421 is ONE content that
+ * scrolls (uidetails.c lays it out): the notice rows, the info rows, a
+ * divider, the "Test siteleri" heading with "Yeniden tara", every test site.
+ * Its controls stay children of the window, placed at UD_VIEW_TOP + content
+ * y - g_scroll and clipped to the viewport by a window region (ctl_clip: a
+ * control out of view takes no click and paints nothing; draw_item clips
+ * too, for PrintWindow). The static layer paints the content at the same
+ * offset, clipped to the viewport (paint_details); a scroll drops it.
  */
-static int g_dn_n;
 _Static_assert(A_DN5 - A_DN0 + 1 == UH_MAX_NOTICES && ID_DN_ACT5 - ID_DN_ACT0 + 1 == UH_MAX_NOTICES,
                "one notice row (text + button) per possible notice");
-#define DN_TOP 52
-#define DN_H 32
-#define DET_LIMIT 421                  /* the test-site rows end above the "Site kontrolü" row */
-static int dn_pitch(int n) { return n <= 5 ? 36 : 32; }
-static int dn_dy(int n) { return n * dn_pitch(n); }
-static int dn_row_y(int i, int n) { return DN_TOP + dn_pitch(n) * i; }
+_Static_assert(A_D_LEARNED - A_D_NET == UD_ROW_LEARNED && A_D_METHOD - A_D_NET == UD_ROW_METHOD,
+               "one row mirror per info row, in the rows' order");
+static ud_layout_t g_dl;              /* the content's geometry (apply_view: details_measure) */
+static int g_scroll;                  /* the content y at the viewport's top */
+static int g_wheel_acc;               /* ud_wheel's remainder (1/120 px) */
+/* How a content control got the focus (btn_proc_inner WM_SETFOCUS). Both are
+ * counters raised and lowered around one synchronous call, so they cannot go
+ * stale: g_focus_by_mouse around a mouse button-down handed to the button,
+ * g_focus_noscroll around the app's own SetFocus calls that must leave the
+ * offset alone (the activation's restore, details_focus_fix's hand-on).
+ * Focus from anything else (Tab, a screen reader's SetFocus, BM_CLICK)
+ * scrolls the control into view. (BM_CLICK reveals in its own handler first;
+ * the button-down it makes then counts as the mouse, harmlessly.) */
+static int g_focus_by_mouse;
+static int g_focus_noscroll;
+static int g_dt_mode_w;               /* the method control's width (0: not laid out yet) */
+static int g_dt_auto = 1;             /* g_auto as this layout pass read it (view_make): the method
+                                         control's label, its width and the method tooltip agree */
+static int g_click_shortcut;          /* do_click from a shortcut (F5), not from the control itself */
+static unsigned g_clicks_run, g_clicks_blocked;   /* do_click (sim-keys reports them) */
+static int g_click_last;
+#define DTL_EDGE 384                   /* the right edge of the method control and "Yeniden tara" */
+#define DTL_VALUE_X 136                /* the info rows' values */
+#define DTL_VALUE_W 240
 
-/* the test-site rows that fit: *shown names, then (*more > 0) "… ve k site
- * daha" in one more row when there is room for it */
-static void details_targets_fit(int ntargets, int n, int *shown, int *more) {
-    int first = 220 + dn_dy(n), cap = (DET_LIMIT - first) / 20;
-    int nt = ntargets > PROBE_MAX_HOSTS ? PROBE_MAX_HOSTS : ntargets < 0 ? 0 : ntargets;
-    if (cap < 0) cap = 0;
-    if (nt <= cap) { *shown = nt; *more = 0; }
-    else if (cap >= 1) { *shown = cap - 1; *more = nt - (cap - 1); }
-    else { *shown = 0; *more = nt; }
+/* the window y (logical) of content y */
+static int vy(int cy) { return UD_VIEW_TOP + cy - g_scroll; }
+
+static RECT view_rect(void) { return rc(0, UD_VIEW_TOP, BASE_W, UD_VIEW_H); }
+
+/* a control of Ayrıntılar' scrolling content */
+static int ctl_scrolls(const ctl_t *c) {
+    return (c->id >= ID_DN_ACT0 && c->id <= ID_DN_ACT5) || c->id == ID_CHANGE || c->id == ID_RESCAN;
 }
 
-/* Ayrıntılar: y below the last test-site row */
-static int details_rows_end(int ntargets) {
-    int shown, more, rows, first = 220 + dn_dy(g_dn_n);
-    details_targets_fit(ntargets, g_dn_n, &shown, &more);
-    rows = shown + (more > 0 && first + 20 * (shown + 1) <= DET_LIMIT);
-    if (rows < 1) rows = 1;
-    return first + 20 * rows > DET_LIMIT ? DET_LIMIT : first + 20 * rows;
+/* the width of the "Yöntem" value: up to 8 px before the method control */
+static int dt_method_w(void) {
+    return g_dt_mode_w > 0 ? DTL_EDGE - g_dt_mode_w - 8 - DTL_VALUE_X : DTL_VALUE_W;
 }
 
 static RECT a11y_rect(int i) {
     if (i >= A_DN0 && i <= A_DN5) {
         int k = i - A_DN0;
         /* inside notice row k, left of its button (empty and hidden when there is no row) */
-        return rc(52, k < g_dn_n ? dn_row_y(k, g_dn_n) : DN_TOP, 236, DN_H);
+        return rc(52, vy(k < g_dl.nnotice ? g_dl.notice_y[k] : 0), 236, UD_NOTICE_H);
+    }
+    if (i >= A_D_SITE0 && i <= A_D_SITE7)
+        return rc(24, vy(g_dl.sites_y + UD_SITE_H * (i - A_D_SITE0)), 352, UD_SITE_H);
+    if (i >= A_D_NET && i <= A_D_LEARNED) {
+        int r = i - A_D_NET;
+        /* "Yöntem": label and value, left of the method control that follows it */
+        return rc(24, vy(g_dl.row_y[r]), r == UD_ROW_METHOD ? DTL_VALUE_X - 24 + dt_method_w() : 352,
+                  g_dl.row_h[r] > 0 ? g_dl.row_h[r] : UD_ROW_H);
     }
     switch (i) {
     case A_TITLE:       return rc(52, 13, 300, 22);
     case A_HOME:        return rc(24, 92, 352, 222);   /* the glyph, the headline and the sub-line */
     case A_NOTICE:      return rc(24, 375, 240, 48);
-    case A_DETAILS:     return rc(24, 62 + dn_dy(g_dn_n), 256, 120);
-    case A_TARGETS: {
-        int top = 192 + dn_dy(g_dn_n), end = details_rows_end(g_layout_n);
-        return rc(24, top, 224, end - top > 24 ? end - top : 24);
-    }
+    case A_D_HEAD:      return rc(24, vy(g_dl.rescan_y), 200, 32);
     case A_SITE_LABEL:  return rc(24, 64, 256, 32);
     case A_SITE_RESULT: return rc(24, 104, 352, 52);
     default:            return rc(24, 358, 352, 104);
@@ -1481,10 +1545,76 @@ static void home_sentence(const uh_out_t *uo, wchar_t *b, int n) {
     b[n - 1] = 0;
 }
 
+/* the DNS server's address and mode (the "DNS" row's tooltip and mirror) */
+static void dns_detail(const ui_state_t *st, wchar_t *out, int n) {
+    wchar_t ip[32];
+    out[0] = 0;
+    if (st->preset < 0 || st->dns < 0 || st->dns >= DNS_SERVER_COUNT) return;
+    MultiByteToWideChar(CP_ACP, 0, DNS_SERVERS[st->dns].v4, -1, ip, 32);
+    ip[31] = 0;
+    _snwprintf(out, n - 1, L"Adres %ls, port %u. %ls", ip, (unsigned)DNS_SERVERS[st->dns].port,
+               st->hybrid ? L"Hibrit: her soru sistemin DNS'ine de sorulur, ilk güvenilir yanıt kullanılır."
+                          : L"Düz: sorular yalnızca bu sunucuya gider.");
+    out[n - 1] = 0;
+}
+
+/* why the method was chosen (the "Yöntem" row's tooltip and mirror; "" none) */
+static void method_detail(const ui_state_t *st, wchar_t *out, int n) {
+    out[0] = 0;
+    if (st->preset < 0 || st->preset >= PRESET_COUNT) return;
+    if (st->reason[0])
+        _snwprintf(out, n - 1, L"%ls: %ls", g_dt_auto ? L"Otomatik seçildi" : L"Elle seçildi", st->reason);
+    else if (!g_dt_auto) _snwprintf(out, n - 1, L"%ls", L"Elle seçildi");
+    out[n - 1] = 0;
+}
+
+/* Ayrıntılar' mirrors (b: a scratch buffer of n) */
+static void details_mirrors(const ui_state_t *st, wchar_t *b, int n) {
+    wchar_t v[200], d[200];
+    int nt = st->ntargets < 0 ? 0 : st->ntargets > PROBE_MAX_HOSTS ? PROBE_MAX_HOSTS : st->ntargets;
+    _snwprintf(b, n - 1, L"Ağ: %ls.", ud_network_known(st->network) ? st->network : L"bilinmiyor");
+    b[n - 1] = 0;
+    a11y_set(A_D_NET, b);
+    method_detail(st, d, 200);
+    _snwprintf(b, n - 1, L"Yöntem: %ls.%ls%ls%ls",
+               st->preset >= 0 && st->preset < PRESET_COUNT ? PRESETS[st->preset].name : L"bilinmiyor",
+               d[0] ? L" " : L"", d, d[0] ? L"." : L"");
+    b[n - 1] = 0;
+    a11y_set(A_D_METHOD, b);
+    if (ud_speed(st->avg_ms) == UD_SPEED_NONE) {
+        _snwprintf(b, n - 1, L"%ls", L"Hız: bilinmiyor.");
+    } else {
+        _snwprintf(b, n - 1, L"Hız: %d ms, %ls; test sitelerine TCP ve TLS kurulumunun ortalaması.", st->avg_ms,
+                   ud_speed_word(ud_speed(st->avg_ms)));
+    }
+    b[n - 1] = 0;
+    a11y_set(A_D_SPEED, b);
+    dns_detail(st, d, 200);
+    if (d[0]) {
+        if (st->dns_ms > 0)
+            _snwprintf(b, n - 1, L"DNS: %ls, %d ms. %ls", DNS_SERVERS[st->dns].name, st->dns_ms, d);
+        else
+            _snwprintf(b, n - 1, L"DNS: %ls. %ls", DNS_SERVERS[st->dns].name, d);
+    } else {
+        _snwprintf(b, n - 1, L"%ls", L"DNS: bilinmiyor.");
+    }
+    b[n - 1] = 0;
+    a11y_set(A_D_DNS, b);
+    ud_learned_text(st->learned, PRESET_COUNT, v, 200);
+    _snwprintf(b, n - 1, L"Öğrenilen: %ls.", v);
+    b[n - 1] = 0;
+    a11y_set(A_D_LEARNED, b);
+    a11y_set(A_D_HEAD, L"Test siteleri");
+    for (int i = 0; i < PROBE_MAX_HOSTS; i++) {
+        if (i < nt) ud_site_mirror(st->target[i], st->target_ok[i], st->target_ms[i], b, n);
+        else wcscpy(b, i == 0 ? L"Test sitesi yok" : L"");
+        a11y_set(A_D_SITE0 + i, b);
+    }
+}
+
 /* The same words the paint_* functions draw, as sentences. */
 static void a11y_update(const ui_state_t *st, const uh_out_t *uo) {
-    wchar_t b[600], line[200];
-    size_t n;
+    wchar_t b[600];
 
     CNT(g_cnt_a11y);
     a11y_set(A_TITLE, page_title(g_page));
@@ -1494,58 +1624,9 @@ static void a11y_update(const ui_state_t *st, const uh_out_t *uo) {
     for (int k = 0; k < UH_MAX_NOTICES; k++)   /* Ayrıntılar: every notice, each before its button */
         a11y_set(A_DN0 + k, k < uo->nnotice ? uo->notice[k].text : L"");
 
-    /* details: rows */
-    if (st->preset >= 0 && st->preset < PRESET_COUNT)
-        _snwprintf(b, 599, L"Yöntem: %ls.", PRESETS[st->preset].name);
-    else
-        wcscpy(b, L"Yöntem: yok.");
-    b[599] = 0;
-    n = wcslen(b);
-    if (st->preset >= 0 && st->reason[0])
-        _snwprintf(b + n, 599 - n, L" Mod: %ls, %ls.", g_auto ? L"otomatik" : L"elle", st->reason);
-    else
-        _snwprintf(b + n, 599 - n, L" Mod: %ls.", g_auto ? L"otomatik" : L"elle seçildi");
-    b[599] = 0;
-    n = wcslen(b);
-    if (st->preset >= 0 && st->dns >= 0 && st->dns < DNS_SERVER_COUNT) {
-        wchar_t ip[32];
-        MultiByteToWideChar(CP_ACP, 0, DNS_SERVERS[st->dns].v4, -1, ip, 32);
-        ip[31] = 0;
-        if (st->dns_ms > 0)
-            _snwprintf(b + n, 599 - n, L" DNS: %ls%ls, %d ms.", st->hybrid ? L"hibrit, " : L"", ip, st->dns_ms);
-        else
-            _snwprintf(b + n, 599 - n, L" DNS: %ls%ls.", st->hybrid ? L"hibrit, " : L"", ip);
-    } else {
-        _snwprintf(b + n, 599 - n, L" DNS: yok.");
-    }
-    b[599] = 0;
-    n = wcslen(b);
-    if (st->avg_ms > 0)
-        _snwprintf(b + n, 599 - n, L" Bağlantı: %d ms, TCP ve TLS ortalaması, %ls.", st->avg_ms, speed_word(st->avg_ms));
-    b[599] = 0;
-    n = wcslen(b);
-    _snwprintf(b + n, 599 - n, L" Öğrenilen: %d / %d yöntem bu ağda denendi.", st->learned, PRESET_COUNT);
-    b[599] = 0;
-    a11y_set(A_DETAILS, b);
-
-    /* details: test sites, then the engine's counters */
-    wcscpy(b, L"Test siteleri:");
-    for (int i = 0; i < st->ntargets && i < PROBE_MAX_HOSTS; i++) {
-        int ok = st->target_ok[i];
-        if (ok < 0) _snwprintf(line, 199, L" %ls, denenmedi;", st->target[i]);
-        else if (ok) _snwprintf(line, 199, L" %ls, açık, %d ms;", st->target[i], st->target_ms[i]);
-        else _snwprintf(line, 199, L" %ls, engelli;", st->target[i]);
-        line[199] = 0;
-        if (wcslen(b) + wcslen(line) < 599) wcscat(b, line);
-    }
-    if (!st->ntargets) wcscat(b, L" yok.");
-    if (st->st_packets) {
-        n = wcslen(b);
-        _snwprintf(b + n, 599 - n, L" İstatistik: %lu paket, %lu HTTPS, %lu HTTP, %lu DNS, %lu ödeme atlandı.",
-                   st->st_packets, st->st_https, st->st_http, st->st_dns, st->st_excluded);
-        b[599] = 0;
-    }
-    a11y_set(A_TARGETS, b);
+    /* details: each row as "label: value" (the full values: what the
+     * painted rows shorten, the tooltips add, is here), then the sites */
+    details_mirrors(st, b, 600);
 
     /* the label right before the site box is the box's accessible name */
     a11y_set(A_SITE_LABEL, L"Site adresi");
@@ -1588,6 +1669,8 @@ static void update_line(const ui_state_t *st, wchar_t *out, int n) {
     out[n - 1] = 0;
 }
 
+static void details_place(void);
+
 static void layout(void) {
     for (int i = 0; i < NCTL; i++) {
         RECT r = ctl_rect(&g_ctl[i]);
@@ -1607,6 +1690,7 @@ static void layout(void) {
          * font was set (and keeps the old scale's margins after a DPI change) */
         SendMessageW(g_edit, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, MAKELONG(EC_USEFONTINFO, EC_USEFONTINFO));
     }
+    details_place();                   /* the content's regions in device px, the tooltips */
     cache_drop();
     RedrawWindow(g_wnd, NULL, NULL, RDW_INVALIDATE | RDW_ALLCHILDREN);
 }
@@ -1731,6 +1815,8 @@ static int g_hout_valid;
  * it since - never on whatever now holds the button's index. */
 enum { NS_HOME_ACT, NS_HOME_CLOSE, NS_DN_ACT0, NS_COUNT = NS_DN_ACT0 + UH_MAX_NOTICES };
 static int g_laid_notice[NS_COUNT] = { -1, -1, -1, -1, -1, -1, -1, -1 };
+/* ... and its action (UH_NA_*) then: a click runs only while the notice still has it */
+static int g_laid_action[NS_COUNT];
 _Static_assert(NS_COUNT == 8, "g_laid_notice's initialiser has one -1 per slot");
 
 /* -- status glyph -- */
@@ -2219,25 +2305,24 @@ static void notice_set(const uh_out_t *was, const uh_out_t *now_out, int animate
  * focus ring) is drawn over it on every paint. The controls are child
  * windows (WS_CLIPCHILDREN) and an animation frame repaints only its own
  * rectangle, so the page is not painted again for it. The cache is dropped
- * on anything that changes the page: a view change (apply_view), the
- * counters line, the page, the layout (scale, DPI, target rows), the theme,
- * the size, the site box's focus border. --no-cache paints directly every
- * time (to compare). */
+ * on anything that changes the page: a view change (apply_view), the page,
+ * the layout (scale, DPI), Ayrıntılar' scroll offset, the theme, the size,
+ * the site box's focus border. --no-cache paints directly every time (to
+ * compare). */
 static HBITMAP g_cache;
 static int g_cache_w, g_cache_h, g_cache_ok;
 /* the state the layer was painted from: paint() reads the live g_ui, which
  * the controller may change between two WM_STATUS; a layer painted from
  * another state than the current one is painted again (page_blit) */
 static ui_state_t g_cache_st;
-static int g_cache_page;
+static int g_cache_page, g_cache_scroll;
 
 static void cache_state(ui_state_t *st) {
     memset(st, 0, sizeof(*st));
     snapshot(st);
     st->started_tick = 0;              /* shown nowhere */
     st->cmd_done = 0;
-    if (g_page != PG_DETAILS)          /* the counters line is on Ayrıntılar only */
-        st->st_packets = st->st_https = st->st_http = st->st_excluded = st->st_dns = 0;
+    st->st_packets = st->st_https = st->st_http = st->st_excluded = st->st_dns = 0;   /* not painted (16.11) */
 }
 
 static void cache_drop(void) {
@@ -2386,6 +2471,255 @@ static HWND page_safe(int p) {
     return ctl(ID_BACK)->hwnd;
 }
 
+/* ---------- Ayrıntılar: the scrolling content (uidetails.c) ---------- */
+static int measure_dc(void *ctx, const wchar_t *s, int len);
+
+/* The part of a content control inside the viewport becomes its window
+ * region: out of view it takes no click and paints nothing (it stays
+ * WS_VISIBLE, so Tab still reaches it and brings it into view). */
+static void ctl_clip(ctl_t *c) {
+    RECT r = ctl_rect(c), v = view_rect(), x;
+    int full;
+    if (!ctl_scrolls(c)) return;
+    if (!IntersectRect(&x, &r, &v)) SetRectEmpty(&x);
+    full = EqualRect(&x, &r);
+    if (IsRectEmpty(&x)) SetRectEmpty(&x);
+    else OffsetRect(&x, -r.left, -r.top);
+    if (c->clip_known && c->clip_full == full && EqualRect(&x, &c->clip)) return;
+    c->clip = x;
+    c->clip_full = full;
+    c->clip_known = 1;
+    if (IsRectEmpty(&x) && g_hot == c->id) g_hot = 0;
+    if (!c->hwnd) return;
+    if (full) {
+        SetWindowRgn(c->hwnd, NULL, FALSE);
+    } else {
+        HRGN g = CreateRectRgnIndirect(&x);
+        if (g && !SetWindowRgn(c->hwnd, g, FALSE)) DeleteObject(g);   /* the system owns it once set */
+    }
+}
+
+/* a content control at content y cy */
+static void dt_geom(ctl_t *c, int x, int cy, int w, int h) {
+    c->cy = cy;
+    ctl_geom(c, x, vy(cy), w, h);
+    ctl_clip(c);
+}
+
+/* The rows' value texts, fitted to their width with the font of the dc
+ * (f_body): "Ağ" two lines, then shortened in the middle; "Yöntem" two
+ * lines, then ended at a word with "…" (the mirror has the whole name). */
+typedef struct {
+    wchar_t net[128], method[128];
+    int net_lines, net_brk, method_lines, method_brk;
+    int net_known, method_known, speed_known, dns_known;
+    wchar_t speed[48], dns[96], learned[64];
+} dt_text_t;
+
+static void details_texts(const ui_state_t *st, HDC dc, dt_text_t *t) {
+    HGDIOBJ o = SelectObject(dc, f_body);
+    t->net_known = ud_network_known(st->network);
+    t->net_lines = t->method_lines = 1;
+    t->net_brk = t->method_brk = 0;
+    if (t->net_known)
+        t->net_lines = ud_fit_two(st->network, S(DTL_VALUE_W), measure_dc, dc, 1, t->net, 128, &t->net_brk);
+    else
+        wcscpy(t->net, UD_UNKNOWN);
+    t->method_known = st->preset >= 0 && st->preset < PRESET_COUNT;
+    if (t->method_known)
+        t->method_lines = ud_fit_two(PRESETS[st->preset].name, S(dt_method_w()), measure_dc, dc, 0, t->method, 128,
+                                     &t->method_brk);
+    else
+        wcscpy(t->method, UD_UNKNOWN);
+    ud_speed_text(st->avg_ms, t->speed, 48);
+    t->speed_known = ud_speed(st->avg_ms) != UD_SPEED_NONE;
+    t->dns_known = st->preset >= 0 && st->dns >= 0 && st->dns < DNS_SERVER_COUNT;
+    ud_dns_text(t->dns_known ? DNS_SERVERS[st->dns].name : NULL, st->dns_ms, t->dns, 96);
+    ud_learned_text(st->learned, PRESET_COUNT, t->learned, 64);
+    SelectObject(dc, o);
+}
+
+static int dt_nsites(const ui_state_t *st) {
+    return st->ntargets < 0 ? 0 : st->ntargets > PROBE_MAX_HOSTS ? PROBE_MAX_HOSTS : st->ntargets;
+}
+
+/* the content's geometry for this state (apply_view); the offset is kept,
+ * clamped when the content shrank */
+static void details_measure(const ui_state_t *st, int nnotice) {
+    dt_text_t t;
+    ud_in_t in;
+    HDC dc;
+    g_dt_mode_w = 8 + text_w(f_body, ud_mode_label(g_dt_auto)) + 4 + TOK_SIZE_ICON_SM + 8;
+    memset(&in, 0, sizeof(in));
+    dc = g_wnd ? GetDC(g_wnd) : NULL;
+    if (dc) {
+        details_texts(st, dc, &t);
+        ReleaseDC(g_wnd, dc);
+        in.net_two = t.net_lines > 1;
+        in.method_two = t.method_lines > 1;
+    }
+    in.nnotice = nnotice;
+    in.nsites = dt_nsites(st);
+    ud_layout(&in, &g_dl);
+    g_scroll = ud_clamp(g_scroll, g_dl.height, UD_VIEW_H);
+}
+
+/* Tooltips: the "Yöntem" value (why it was chosen) and the "DNS" value (the
+ * server's address and mode); their rectangles follow the scroll, empty off
+ * Ayrıntılar or out of view. */
+enum { TIP_METHOD = 1, TIP_DNS = 2 };
+static HWND g_tip;
+static wchar_t g_tip_text[2][200];
+
+static void tip_set(UINT id, RECT r, const wchar_t *text) {
+    TTTOOLINFOW ti;
+    if (!g_tip || id < TIP_METHOD || id > TIP_DNS) return;
+    ZeroMemory(&ti, sizeof(ti));
+    ti.cbSize = sizeof(ti);
+    ti.hwnd = g_wnd;
+    ti.uId = id;
+    ti.rect = r;
+    if (text) {
+        if (!wcscmp(g_tip_text[id - 1], text)) return;
+        _snwprintf(g_tip_text[id - 1], 199, L"%ls", text);
+        g_tip_text[id - 1][199] = 0;
+        ti.hinst = g_inst;
+        ti.lpszText = g_tip_text[id - 1];
+        SendMessageW(g_tip, TTM_UPDATETIPTEXTW, 0, (LPARAM)&ti);
+    } else {
+        SendMessageW(g_tip, TTM_NEWTOOLRECTW, 0, (LPARAM)&ti);
+    }
+}
+
+static void tips_place(void) {
+    RECT v = view_rect(), r, x;
+    int on = g_page == PG_DETAILS;
+    r = rc(DTL_VALUE_X, vy(g_dl.row_y[UD_ROW_METHOD]), dt_method_w(), g_dl.row_h[UD_ROW_METHOD]);
+    if (!on || !IntersectRect(&x, &r, &v)) SetRectEmpty(&x);
+    tip_set(TIP_METHOD, x, NULL);
+    r = rc(DTL_VALUE_X, vy(g_dl.row_y[UD_ROW_DNS]), DTL_VALUE_W, g_dl.row_h[UD_ROW_DNS]);
+    if (!on || !IntersectRect(&x, &r, &v)) SetRectEmpty(&x);
+    tip_set(TIP_DNS, x, NULL);
+}
+
+/* The focus does not stay on a content control that a scroll left not fully
+ * in view (a wheel step, a page key, the content shrinking or growing) or that
+ * an activation gave back out of view: it goes to the first control fully in
+ * view when the old one went out at the top, to the last one when it went out
+ * at the bottom, else to "Site kontrolü" (top) or back (bottom). The offset is
+ * not touched: what the user scrolled to stays.
+ * Without force it acts only when the offset or the content's geometry changed
+ * since its last call: a view refresh that moves nothing leaves alone a partly
+ * visible control the mouse gave the focus to. It never moves the focus from a
+ * control that is being pressed (mouse capture or pushed): that would cancel
+ * the click. */
+static void details_focus_fix(int force) {
+    static ud_layout_t last_dl;
+    static int last_scroll = -1;
+    HWND fh = GetFocus();
+    ctl_t *c, *to = NULL;
+    int above, moved = last_scroll != g_scroll || memcmp(&last_dl, &g_dl, sizeof(g_dl)) != 0;
+    last_scroll = g_scroll;
+    last_dl = g_dl;
+    if (!moved && !force) return;
+    if (!g_wnd || g_page != PG_DETAILS || !fh || GetParent(fh) != g_wnd) return;
+    c = ctl(GetDlgCtrlID(fh));
+    if (!c || c->hwnd != fh || !ctl_scrolls(c) || (c->clip_known && c->clip_full)) return;
+    if (GetCapture() == fh || (SendMessageW(fh, BM_GETSTATE, 0, 0) & BST_PUSHED)) return;
+    above = vy(c->cy) < UD_VIEW_TOP;
+    for (int i = 0; i < NCTL; i++) {
+        ctl_t *k = &g_ctl[i];
+        if (!ctl_scrolls(k) || !k->clip_known || !k->clip_full || !ctl_up(k->hwnd)) continue;
+        to = k;
+        if (above) break;              /* the first one; otherwise the last */
+    }
+    if (!to) to = ctl(above ? ID_SITE_ROW : ID_BACK);
+    if (to && to->hwnd && ctl_up(to->hwnd)) {
+        g_focus_noscroll++;            /* not even the 4 px of its focus ring */
+        SetFocus(to->hwnd);
+        g_focus_noscroll--;
+    }
+}
+
+/* A mirror's rectangle inside the viewport: a row scrolled out of view keeps
+ * its mirror (screen readers read every row) as a 1 px band at the edge it
+ * left by, so a reader's highlight never lands on the app bar or the footer. */
+static RECT a11y_view_rect(int i) {
+    RECT r = a11y_rect(i), v = view_rect(), x;
+    if (IntersectRect(&x, &r, &v)) return x;
+    if (r.bottom <= v.top) { r.top = v.top; r.bottom = v.top + 1; }
+    else { r.top = v.bottom - 1; r.bottom = v.bottom; }
+    return r;
+}
+
+/* every content control and mirror at the current offset; then the focus
+ * rule above (the one place every offset change passes) */
+static void details_place(void) {
+    for (int i = 0; i < NCTL; i++) {
+        ctl_t *c = &g_ctl[i];
+        if (!ctl_scrolls(c)) continue;
+        ctl_geom(c, c->x, vy(c->cy), c->w, c->h);
+        ctl_clip(c);
+    }
+    for (int i = 0; i < A_COUNT; i++) {
+        RECT r;
+        if (!g_a11y[i] || !((i >= A_D_NET && i <= A_D_SITE7) || (i >= A_DN0 && i <= A_DN5))) continue;
+        r = a11y_view_rect(i);
+        MoveWindow(g_a11y[i], r.left, r.top, r.right - r.left, r.bottom - r.top, FALSE);
+    }
+    tips_place();
+    details_focus_fix(0);
+}
+
+/* the content scrolled to off (clamped): at once, no animation (nothing to
+ * reduce for reduced motion) */
+static void details_scroll(int off) {
+    off = ud_clamp(off, g_dl.height, UD_VIEW_H);
+    if (off == g_scroll) return;
+    g_scroll = off;
+    if (!g_wnd || g_page != PG_DETAILS) return;
+    details_place();
+    cache_drop();
+    RedrawWindow(g_wnd, NULL, NULL, RDW_INVALIDATE | RDW_ALLCHILDREN);
+}
+
+/* a content control that takes the focus comes fully into view, with its
+ * focus ring (4 px around it) */
+static void details_reveal(const ctl_t *c) {
+    details_scroll(ud_reveal(g_scroll, c->cy - 4, c->cy + c->h + 4, g_dl.height, UD_VIEW_H));
+}
+
+/* the mouse wheel on Ayrıntılar: the system's lines per notch, a line is
+ * type.body.line; WHEEL_PAGESCROLL a page */
+static void details_wheel(int delta) {
+    UINT lines = 3;
+    int l, px;
+    if (g_xf.on) return;               /* the crossfade shows pictures of the page: nothing moves under it */
+    if (!SystemParametersInfoW(SPI_GETWHEELSCROLLLINES, 0, &lines, 0)) lines = 3;
+    l = lines == WHEEL_PAGESCROLL ? -1 : lines > 100 ? 100 : (int)lines;
+    px = ud_wheel(&g_wheel_acc, delta, l, TOK_TYPE_BODY_LINE, UD_VIEW_H - 32);
+    if (px) details_scroll(g_scroll - px);
+}
+
+/* Page Up / Page Down / Home / End while a content control has the focus;
+ * 1 = handled. A control the scroll took out of view hands the focus on
+ * (details_focus_fix, run by details_place). */
+static int details_key(HWND h, WPARAM vk) {
+    ctl_t *c = ctl(GetDlgCtrlID(h));
+    int key;
+    if (g_page != PG_DETAILS || !c || c->hwnd != h || !ctl_scrolls(c)) return 0;
+    switch (vk) {
+    case VK_PRIOR: key = UD_KEY_PAGE_UP; break;
+    case VK_NEXT:  key = UD_KEY_PAGE_DOWN; break;
+    case VK_HOME:  key = UD_KEY_HOME; break;
+    case VK_END:   key = UD_KEY_END; break;
+    default:       return 0;
+    }
+    if (g_xf.on) return 1;             /* swallowed while the crossfade runs */
+    details_scroll(ud_key(key, g_scroll, g_dl.height, UD_VIEW_H, UD_VIEW_H - 32));
+    return 1;
+}
+
 /* Texts, visibility and positions that depend on the state. Does nothing
  * while the window is not visible (unless hidden_ok) or when the view is the
  * same as the last one applied. */
@@ -2405,24 +2739,16 @@ static void apply_view(int hidden_ok) {
     if (g_shown_valid && !memcmp(&cur, &g_shown, VIEW_CORE)) {
         if (!memcmp(cur.cnt, g_shown.cnt, sizeof(cur.cnt))) return;   /* nothing new */
         memcpy(g_shown.cnt, cur.cnt, sizeof(cur.cnt));
-        if (g_page == PG_DETAILS) {   /* only the counters line (and its screen-reader text) */
-            RECT sr = rc(24, 480, 352, 20);
-            a11y_update(&st, &g_hout);
-            page_invalidate(&sr);
-        }
-        return;
+        return;                        /* only the engine counters: shown nowhere (decision 16.11) */
     }
     CNT(g_cnt_ctl);
     g_shown = cur;
     g_shown_valid = 1;
+    g_dt_auto = cur.mode_auto;         /* one reading of g_auto for this pass (label, width, tooltip) */
     focus = GetFocus();
     /* home: what it shows now, and how it gets there from what it showed */
     home_map(&st, &uo);
-    if (st.ntargets != g_layout_n || uo.nnotice != g_dn_n) {
-        g_layout_n = st.ntargets;
-        g_dn_n = uo.nnotice;           /* Ayrıntılar' notice rows move what is below them */
-        layout();
-    }
+    details_measure(&st, uo.nnotice);  /* Ayrıntılar' content: its rows, its height, the offset clamped */
     anim = vis && g_page == PG_HOME && g_hout_valid && motion_allowed();
     was = g_hout;
     glyph_set(uo.glyph, uo.tone,
@@ -2458,6 +2784,7 @@ static void apply_view(int hidden_ok) {
             const uh_notice_t *n = uo.nnotice ? &uo.notice[0] : NULL;
             show = show && n && n->action_label && n->action_label[0];
             g_laid_notice[NS_HOME_ACT] = show ? (int)n->id : -1;
+            g_laid_action[NS_HOME_ACT] = show ? n->action : UH_NA_NONE;
             if (show) {
                 int ax, aw, tr;
                 size_t len;
@@ -2475,6 +2802,7 @@ static void apply_view(int hidden_ok) {
         case ID_N_CLOSE:
             show = show && uo.nnotice && uo.notice[0].closable;
             g_laid_notice[NS_HOME_CLOSE] = show ? (int)uo.notice[0].id : -1;
+            g_laid_action[NS_HOME_CLOSE] = show ? uo.notice[0].action : UH_NA_NONE;
             wcscpy(buf, L"Kapat");
             break;
         case ID_MORE:
@@ -2503,11 +2831,12 @@ static void apply_view(int hidden_ok) {
             const uh_notice_t *n = k < uo.nnotice ? &uo.notice[k] : NULL;
             show = show && n && n->action_label && n->action_label[0];
             g_laid_notice[NS_DN_ACT0 + k] = show ? (int)n->id : -1;
+            g_laid_action[NS_DN_ACT0 + k] = show ? n->action : UH_NA_NONE;
             if (show) {
                 int ax, aw;
                 size_t len;
                 dn_geom(n, &ax, &aw);
-                ctl_geom(c, ax, dn_row_y(k, uo.nnotice), aw, DN_H);
+                dt_geom(c, ax, g_dl.notice_y[k], aw, UD_NOTICE_H);
                 _snwprintf(buf, 199, L"%ls", n->text);   /* "{notice}: {action}", as on home */
                 buf[199] = 0;
                 len = wcslen(buf);
@@ -2516,14 +2845,23 @@ static void apply_view(int hidden_ok) {
             }
             break;
         }
-        /* names without the glyphs the buttons show (paint_label) */
+        /* Ayrıntılar: the method control in the "Yöntem" row (it shows
+         * "Otomatik" / "Elle", paint_label; the name says what it is),
+         * "Yeniden tara" beside the heading, "Günlüğü aç" in the footer */
         case ID_CHANGE:
-            wcscpy(buf, L"Yöntemi değiştir");
-            ctl_geom(c, 288, 58 + dn_dy(uo.nnotice), 88, 32);
+            ud_mode_name(g_dt_auto, buf, 200);
+            dt_geom(c, DTL_EDGE - g_dt_mode_w, g_dl.row_y[UD_ROW_METHOD] + 4, g_dt_mode_w, 32);
             break;
-        case ID_RESCAN:
+        case ID_RESCAN: {
+            int w;
             wcscpy(buf, L"Yeniden tara");
-            ctl_geom(c, 256, 188 + dn_dy(uo.nnotice), 120, 32);
+            w = 8 + TOK_SIZE_ICON_SM + 8 + text_w(f_body, buf) + 8;
+            dt_geom(c, DTL_EDGE - w, g_dl.rescan_y, w, 32);
+            break;
+        }
+        case ID_DT_LOG:
+            wcscpy(buf, L"Günlüğü aç");
+            ctl_geom(c, 16, 476, 8 + TOK_SIZE_ICON_SM + 8 + text_w(f_body, buf) + 8, 32);
             break;
         case ID_SITE_ROW:  wcscpy(buf, L"Site kontrolü"); break;
         case ID_TEST:      wcscpy(buf, L"Kontrol et"); break;
@@ -2580,6 +2918,14 @@ static void apply_view(int hidden_ok) {
     }
     ShowWindow(g_edit, g_page == PG_SITE ? SW_SHOWNA : SW_HIDE);
     if (g_page != PG_SITE && focus == g_edit) focus = NULL;
+    {
+        wchar_t tip[200];
+        method_detail(&st, tip, 200);
+        tip_set(TIP_METHOD, rc(0, 0, 0, 0), tip);
+        dns_detail(&st, tip, 200);
+        tip_set(TIP_DNS, rc(0, 0, 0, 0), tip);
+    }
+    details_place();                   /* the content at the (clamped) offset, the mirrors, the tooltips */
     a11y_update(&st, &uo);
     {
         /* said once when it appears or changes while the window is open:
@@ -2741,6 +3087,10 @@ static void page_switch(int p, HWND focus_to, int fade) {
         can = xf_capture(0, cr.right, cr.bottom);
         if (!can) xf_free();
     }
+    if (p == PG_DETAILS && g_page != PG_DETAILS) {   /* a visit to Ayrıntılar starts at its top */
+        g_scroll = 0;
+        g_wheel_acc = 0;
+    }
     g_page = p;
     g_hot = 0;
     nav_zorder();
@@ -2834,7 +3184,9 @@ static int nav_key(UINT msg, WPARAM wp) {
         return 1;
     }
     if (!ctrl && wp == VK_F5 && g_page == PG_DETAILS) {
+        g_click_shortcut = 1;          /* runs also while "Yeniden tara" is scrolled away */
         do_click(ID_RESCAN);
+        g_click_shortcut = 0;
         return 1;
     }
     return 0;
@@ -2851,108 +3203,90 @@ static void paint_appbar(HDC dc) {
     }
 }
 
-static void info_row(HDC dc, int y, const wchar_t *label, const wchar_t *value, COLORREF vcol, int vw) {
-    text(dc, f_label, P->text3, rc(24, y, 92, 24), label, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-    text(dc, f_body, vcol, rc(116, y, vw, 24), value, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-}
-
-/* Ayrıntılar' notice row k (decision 16.18): the notice's tint, its icon,
- * its text on one line (ended with "…" when it does not fit; the screen-reader
- * mirror has all of it) and room for its button (ID_DN_ACTk) */
+/* Ayrıntılar' notice row (decision 16.18) at window y: the notice's tint, its
+ * 16 px icon centred at x 40, its text from 56 on one line (ended with "…"
+ * when it does not fit; the screen-reader mirror has all of it) and room for
+ * its button (ID_DN_ACTk) */
 static void paint_dn_row(HDC dc, const uh_notice_t *n, int y) {
     int ax, aw, kind = n->tone == UH_NT_ERROR ? GL_CIRCLE_CROSS : n->tone == UH_NT_WARN ? GL_CIRCLE_BANG : GL_INFO;
     COLORREF fill = notice_tint(n->tone);
-    fill_round(dc, rc(24, y, 352, DN_H), TOK_RADIUS_CONTROL, fill, g_hc ? (long)P->border : -1, SF(1));
-    glyph(dc, kind, SF(40), SF(y + DN_H / 2.0f), SF(16), SF(1.5f), notice_color(n->tone));
+    fill_round(dc, rc(24, y, 352, UD_NOTICE_H), TOK_RADIUS_CONTROL, fill, g_hc ? (long)P->border : -1, SF(1));
+    glyph(dc, kind, SF(40), SF(y + UD_NOTICE_H / 2.0f), SF(16), SF(1.5f), notice_color(n->tone));
     dn_geom(n, &ax, &aw);
-    text(dc, f_body, P->text, rc(56, y, (aw ? ax - 8 : 368) - 56, DN_H), n->text,
+    text(dc, f_body, P->text, rc(56, y, (aw ? ax - 8 : 368) - 56, UD_NOTICE_H), n->text,
          DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 }
 
-/* Ayrıntılar: every current notice at the top, the 2.x rows (re-housed, no
- * redesign) below them, the test sites in the room left above the "Site
- * kontrolü" row, and the counters line above the footer divider */
+/* one info row at content y: the label at 24, the value at 136 on one or two
+ * lines (brk: the space where line 2 begins; "—" in text.secondary) */
+static void dt_row(HDC dc, int cy, const wchar_t *label, const wchar_t *value, int lines, int brk, int known, int w) {
+    int y = vy(cy) + UD_ROW_TEXT_DY;
+    COLORREF col = known ? P->text : P->text2;
+    text(dc, f_body, P->text2, rc(24, y, DTL_VALUE_X - 8 - 24, UD_LINE_H), label, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    if (lines > 1 && brk > 0 && brk < (int)wcslen(value)) {
+        wchar_t first[128];
+        int k = brk < 127 ? brk : 127;
+        memcpy(first, value, (size_t)k * sizeof(wchar_t));
+        first[k] = 0;
+        text(dc, f_body, col, rc(DTL_VALUE_X, y, w, UD_LINE_H), first, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        text(dc, f_body, col, rc(DTL_VALUE_X, y + UD_LINE_H, w, UD_LINE_H), value + brk + 1,
+             DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    } else {
+        text(dc, f_body, col, rc(DTL_VALUE_X, y, w, UD_LINE_H), value, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    }
+}
+
+/* Ayrıntılar (decision 16.23): the scrolling content between 52 and 421,
+ * clipped to it - every notice, the info rows, a divider, the "Test siteleri"
+ * heading (its "Yeniden tara" is a control), every test site - then the
+ * position indicator when the content overflows, the footer divider. */
 static void paint_details(HDC dc, const ui_state_t *st) {
-    wchar_t buf[200];
-    int dy = dn_dy(g_dn_n), shown, more;
+    RECT v = view_rect();
+    dt_text_t t;
+    int sv = SaveDC(dc), nt = dt_nsites(st), ty, th;
 
-    for (int k = 0; g_hout_valid && k < g_dn_n && k < g_hout.nnotice; k++)
-        paint_dn_row(dc, &g_hout.notice[k], dn_row_y(k, g_dn_n));
+    IntersectClipRect(dc, v.left, v.top, v.right, v.bottom);
+    for (int k = 0; g_hout_valid && k < g_dl.nnotice && k < g_hout.nnotice; k++)
+        paint_dn_row(dc, &g_hout.notice[k], vy(g_dl.notice_y[k]));
 
-    if (st->preset >= 0 && st->preset < PRESET_COUNT)
-        info_row(dc, 62 + dy, L"Yöntem", PRESETS[st->preset].name, P->text, 164);
-    else
-        info_row(dc, 62 + dy, L"Yöntem", L"—", P->text2, 164);
-    if (st->preset >= 0 && st->reason[0]) {
-        _snwprintf(buf, 199, L"%ls · %ls", g_auto ? L"Otomatik" : L"Elle", st->reason);
-        buf[199] = 0;
-        info_row(dc, 86 + dy, L"Mod", buf, P->text, 260);
-    } else {
-        info_row(dc, 86 + dy, L"Mod", g_auto ? L"Otomatik" : L"Elle seçildi", P->text, 260);
-    }
-    if (st->preset >= 0 && st->dns >= 0 && st->dns < DNS_SERVER_COUNT) {
-        wchar_t ip[32];
-        MultiByteToWideChar(CP_ACP, 0, DNS_SERVERS[st->dns].v4, -1, ip, 32);
-        ip[31] = 0;
-        if (st->dns_ms > 0)
-            _snwprintf(buf, 199, L"%ls%ls · %d ms", st->hybrid ? L"Hibrit · " : L"", ip, st->dns_ms);
-        else
-            _snwprintf(buf, 199, L"%ls%ls", st->hybrid ? L"Hibrit · " : L"", ip);
-        buf[199] = 0;
-        info_row(dc, 110 + dy, L"DNS", buf, P->text, 260);
-    } else {
-        info_row(dc, 110 + dy, L"DNS", L"—", P->text2, 260);
-    }
-    if (st->avg_ms > 0) {
-        _snwprintf(buf, 199, L"%d ms (TCP+TLS ortalaması)", st->avg_ms);
-        buf[199] = 0;
-        info_row(dc, 134 + dy, L"Bağlantı", buf, P->text, 260);
-    } else {
-        info_row(dc, 134 + dy, L"Bağlantı", L"—", P->text2, 260);
-    }
-    _snwprintf(buf, 199, L"%d / %d yöntem bu ağda denendi", st->learned, PRESET_COUNT);
-    buf[199] = 0;
-    info_row(dc, 158 + dy, L"Öğrenilen", buf, P->text, 260);
+    details_texts(st, dc, &t);
+    dt_row(dc, g_dl.row_y[UD_ROW_NET], L"Ağ", t.net, t.net_lines, t.net_brk, t.net_known, DTL_VALUE_W);
+    dt_row(dc, g_dl.row_y[UD_ROW_METHOD], L"Yöntem", t.method, t.method_lines, t.method_brk, t.method_known,
+           dt_method_w());
+    dt_row(dc, g_dl.row_y[UD_ROW_SPEED], L"Hız", t.speed, 1, 0, t.speed_known, DTL_VALUE_W);
+    dt_row(dc, g_dl.row_y[UD_ROW_DNS], L"DNS", t.dns, 1, 0, t.dns_known, DTL_VALUE_W);
+    dt_row(dc, g_dl.row_y[UD_ROW_LEARNED], L"Öğrenilen", t.learned, 1, 0, 1, DTL_VALUE_W);
 
-    hline(dc, 24, 186 + dy, 352);
-    details_targets_fit(st->ntargets, g_dn_n, &shown, &more);
-    if (more > 0 && shown == 0 && 220 + dy + 20 > DET_LIMIT) {
-        /* no room for a single row: the header says how many there are */
-        _snwprintf(buf, 199, L"Test siteleri (%d)", st->ntargets);
-        buf[199] = 0;
-    } else {
-        wcscpy(buf, L"Test siteleri");
-    }
-    text(dc, f_label, P->text3, rc(24, 192 + dy, 200, 24), buf, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-    for (int i = 0; i < shown; i++) {
-        int y = 220 + dy + i * 20;
-        int ok = st->target_ok[i];
+    hline(dc, 24, vy(g_dl.divider_y), 352);
+    text(dc, f_button, P->text, rc(24, vy(g_dl.rescan_y), 200, 32), L"Test siteleri",
+         DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    for (int i = 0; i < nt; i++) {
+        /* icon 16 at x 24, the name from 48 (shortened in the middle), the
+         * value right-aligned in 256..376 */
+        int y = vy(g_dl.sites_y + UD_SITE_H * i), ok = st->target_ok[i];
+        wchar_t name[UI_HOST_CAP], val[32];
+        HGDIOBJ o;
         COLORREF gc = ok < 0 ? P->text3 : ok ? P->ok : P->error;
-        glyph(dc, ok < 0 ? GL_DASH : ok ? GL_CHECK : GL_CROSS, SF(31), SF(y + 10.0f), SF(10), SF(1.5f), gc);
-        text(dc, f_body, P->text, rc(44, y, 240, 20), st->target[i],
-             DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-        if (ok < 0) wcscpy(buf, L"—");
-        else if (ok) { _snwprintf(buf, 31, L"%d ms", st->target_ms[i]); buf[31] = 0; }
-        else wcscpy(buf, L"engelli");
-        text(dc, f_body, ok == 0 ? P->error : P->text2, rc(288, y, 88, 20), buf,
+        glyph(dc, ok < 0 ? GL_DASH : ok ? GL_CHECK : GL_CROSS, SF(32), SF(y + UD_SITE_H / 2.0f),
+              SF(TOK_SIZE_ICON_SM), SF(1.5f), gc);
+        o = SelectObject(dc, f_body);
+        ud_fit_middle(st->target[i], S(200), measure_dc, dc, name, UI_HOST_CAP);
+        SelectObject(dc, o);
+        text(dc, f_body, P->text, rc(48, y + 6, 200, UD_LINE_H), name, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        ud_site_value(ok, st->target_ms[i], val, 32);
+        text(dc, f_body, ok < 0 ? P->text3 : ok ? P->text2 : P->error, rc(256, y + 6, 120, UD_LINE_H), val,
              DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
     }
-    if (more > 0 && 220 + dy + 20 * (shown + 1) <= DET_LIMIT) {
-        _snwprintf(buf, 199, L"… ve %d site daha", more);
-        buf[199] = 0;
-        text(dc, f_body, P->text2, rc(44, 220 + dy + shown * 20, 332, 20), buf,
+    if (!nt)
+        text(dc, f_body, P->text2, rc(24, vy(g_dl.sites_y) + 6, 352, UD_LINE_H), L"Test sitesi yok",
              DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-    }
-    if (!st->ntargets)
-        text(dc, f_body, P->text2, rc(24, 220 + dy, 352, 20), L"Test sitesi yok", DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    RestoreDC(dc, sv);
 
+    /* the position indicator: only when the content overflows; no scroll bar */
+    if (ud_thumb(g_scroll, g_dl.height, UD_VIEW_H, UD_VIEW_H - 8, TOK_SIZE_SCROLL_INDICATOR_MIN, &ty, &th))
+        fill_round(dc, rc(392, UD_VIEW_TOP + 4 + ty, TOK_SIZE_SCROLL_INDICATOR, th), TOK_SIZE_SCROLL_INDICATOR / 2.0f,
+                   P->control, -1, 0);
     hline(dc, 0, 463, 400);
-    if (st->st_packets) {
-        _snwprintf(buf, 199, L"%lu paket · %lu HTTPS · %lu HTTP · %lu DNS · %lu ödeme atlandı",
-                   st->st_packets, st->st_https, st->st_http, st->st_dns, st->st_excluded);
-        buf[199] = 0;
-        text(dc, f_caption, P->text3, rc(24, 480, 352, 20), buf, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-    }
 }
 
 /* Ayarlar: the 2.x page (re-housed, no redesign), 8 px higher, the footer
@@ -3046,7 +3380,7 @@ static void paint_notice(HDC dc, const uh_notice_t *n, double a) {
 /* buttons whose focus ring lies outside them, drawn by the window (V3-SPEC
  * section 1: 2 px, its outer edge 4 px outside the control) */
 static int ring_outside(int kind) {
-    return kind == K_PRIMARY || kind == K_SECONDARY || kind == K_DANGER || kind == K_TEXT;
+    return kind == K_PRIMARY || kind == K_SECONDARY || kind == K_DANGER || kind == K_TEXT || kind == K_MENU;
 }
 
 static int focus_cues(void) {
@@ -3084,8 +3418,15 @@ static void paint_live(HDC dc) {
                                 : GetFocus();
         int id = f && GetParent(f) == g_wnd ? GetDlgCtrlID(f) : 0;
         ctl_t *c = uictl_known(id) ? ctl(id) : NULL;
-        if (c && ring_outside(c->kind) && ctl_up(c->hwnd))
+        if (c && ring_outside(c->kind) && ctl_up(c->hwnd)) {
+            int sv = SaveDC(dc);
+            if (ctl_scrolls(c)) {      /* Ayrıntılar' content: clipped at the viewport's edge */
+                RECT v = view_rect();
+                IntersectClipRect(dc, v.left, v.top, v.right, v.bottom);
+            }
             focus_ring(dc, ring_rect(c), TOK_RADIUS_CONTROL + 4);
+            RestoreDC(dc, sv);
+        }
     }
 }
 
@@ -3141,7 +3482,7 @@ static void page_blit(HDC dc, const RECT *r) {
         ui_state_t st;
         old = (HBITMAP)SelectObject(mem, g_cache);
         cache_state(&st);
-        if (g_cache_ok && (g_cache_page != g_page || memcmp(&st, &g_cache_st, sizeof(st)))) {
+        if (g_cache_ok && (g_cache_page != g_page || g_cache_scroll != g_scroll || memcmp(&st, &g_cache_st, sizeof(st)))) {
             g_cache_ok = 0;            /* painted from another state */
             if (r->left > 0 || r->top > 0 || r->right < cr.right || r->bottom < cr.bottom)
                 InvalidateRect(g_wnd, NULL, FALSE);   /* the rest of the window shows that state too */
@@ -3149,6 +3490,7 @@ static void page_blit(HDC dc, const RECT *r) {
         if (!g_cache_ok) {
             g_cache_st = st;           /* recorded first: a change during paint() only paints again */
             g_cache_page = g_page;
+            g_cache_scroll = g_scroll;
             paint(mem, cr);
             g_cache_ok = 1;
         }
@@ -3188,9 +3530,8 @@ static int toggle_state(int id) {
  * window text): glyphs a screen reader would read out literally, and the
  * notice's action, whose name also says what it acts on. */
 static void paint_label(int id, wchar_t *label, int n) {
-    if (id == ID_CHANGE) _snwprintf(label, n - 1, L"%ls", L"Değiştir ▾");
+    if (id == ID_CHANGE) _snwprintf(label, n - 1, L"%ls", ud_mode_label(g_dt_auto));   /* + chevron (K_MENU) */
     else if (id == ID_REPORT) _snwprintf(label, n - 1, L"%ls", L"Göster");
-    else if (id == ID_RESCAN) _snwprintf(label, n - 1, L"%ls", L"⟳  Yeniden tara");
     else if (id == ID_MORE && g_hout_valid) _snwprintf(label, n - 1, L"%ls", g_hout.more);
     else if (id == ID_N_ACT && g_hout_valid && g_hout.nnotice && g_hout.notice[0].action_label)
         _snwprintf(label, n - 1, L"%ls", g_hout.notice[0].action_label);
@@ -3283,19 +3624,33 @@ static void draw_item(const DRAWITEMSTRUCT *d) {
         break;
     }
     case K_TEXT: {
-        /* the footer's text buttons: "Duraklat" / "Devam et" with an icon,
-         * "Ayrıntılar" without */
+        /* text buttons: "Duraklat" / "Devam et", "Yeniden tara" and "Günlüğü
+         * aç" with a leading 16 px icon, "Ayrıntılar" without */
         int resume = c->id == ID_PAUSE && g_hout_valid && g_hout.footer == UH_FOOT_RESUME;
+        int icon = c->id == ID_PAUSE ? (resume ? GL_PLAY_O : GL_PAUSE)
+                 : c->id == ID_RESCAN ? GL_REFRESH : c->id == ID_DT_LOG ? GL_EXTERNAL : -1;
         COLORREF col = dis ? P->disabled : on_fill(hot || pressed, resume ? P->accent_text : P->text);
         RECT tr = r;
         if (pressed || hot) fill_round(mem, r, TOK_RADIUS_CONTROL, btn_fill(pressed, hot, P->bg), -1, 0);
-        if (c->id == ID_PAUSE) {
-            glyph(mem, resume ? GL_PLAY_O : GL_PAUSE, SF(16), r.bottom / 2.0f, SF(TOK_SIZE_ICON_SM), SF(1.5f), col);
+        if (icon >= 0) {
+            glyph(mem, icon, SF(16), r.bottom / 2.0f, SF(TOK_SIZE_ICON_SM), SF(1.5f), col);
             tr.left = S(32);
             text(mem, f_body, col, tr, label, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
         } else {
             text(mem, f_body, col, tr, label, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
         }
+        break;
+    }
+    case K_MENU: {
+        /* an accent text button with a chevron-down (Ayrıntılar' "Otomatik" /
+         * "Elle"): the label from 8, the 16 px chevron 4 after it */
+        COLORREF col = dis ? P->disabled : on_fill(hot || pressed, P->accent_text);
+        RECT tr = r;
+        if (pressed || hot) fill_round(mem, r, TOK_RADIUS_CONTROL, btn_fill(pressed, hot, P->bg), -1, 0);
+        tr.left = S(8);
+        tr.right = r.right - S(28);
+        text(mem, f_body, col, tr, label, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        glyph(mem, GL_CHEVRON_D, r.right - SF(16), r.bottom / 2.0f, SF(TOK_SIZE_ICON_SM), SF(1.5f), col);
         break;
     }
     case K_MORE: {
@@ -3333,7 +3688,18 @@ static void draw_item(const DRAWITEMSTRUCT *d) {
     case K_ROW_ACT: {
         /* a notice row's action on Ayrıntılar: like home's notice action */
         COLORREF col = dis ? P->disabled : on_fill(hot || pressed, P->text);
-        if (pressed || hot) fill_round(mem, r, TOK_RADIUS_CONTROL, btn_fill(pressed, hot, P->bg), -1, 0);
+        RECT hv = r;
+        if (g_hc) {
+            /* high contrast: the row's outline (paint_dn_row) runs through
+             * the button, which has the row's height - draw the row's shape
+             * here too, at the same device pixels, so the outline is not cut;
+             * the hover fill stays inside it */
+            RECT cr = ctl_rect(c), row = rc(24, c->y, 352, UD_NOTICE_H);
+            OffsetRect(&row, -cr.left, -cr.top);
+            fill_round(mem, row, TOK_RADIUS_CONTROL, under_col, (long)P->border, SF(1));
+            InflateRect(&hv, 0, -S(2));
+        }
+        if (pressed || hot) fill_round(mem, hv, TOK_RADIUS_CONTROL, btn_fill(pressed, hot, P->bg), -1, 0);
         text(mem, f_button, col, r, label, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
         if (focus) focus_ring_on(mem, r, TOK_RADIUS_CONTROL, hot);
         break;
@@ -3414,7 +3780,17 @@ static void draw_item(const DRAWITEMSTRUCT *d) {
     }
     }
 
-    BitBlt(d->hDC, d->rcItem.left, d->rcItem.top, r.right, r.bottom, mem, 0, 0, SRCCOPY);
+    if (ctl_scrolls(c) && c->clip_known && !c->clip_full) {
+        /* Ayrıntılar' content, partly or not in view: only its visible part
+         * (the window region does this on screen; PrintWindow needs it here) */
+        int sv = SaveDC(d->hDC);
+        IntersectClipRect(d->hDC, d->rcItem.left + c->clip.left, d->rcItem.top + c->clip.top,
+                          d->rcItem.left + c->clip.right, d->rcItem.top + c->clip.bottom);
+        BitBlt(d->hDC, d->rcItem.left, d->rcItem.top, r.right, r.bottom, mem, 0, 0, SRCCOPY);
+        RestoreDC(d->hDC, sv);
+    } else {
+        BitBlt(d->hDC, d->rcItem.left, d->rcItem.top, r.right, r.bottom, mem, 0, 0, SRCCOPY);
+    }
     SelectObject(mem, old);
     DeleteObject(bmp);
     DeleteDC(mem);
@@ -3584,9 +3960,9 @@ static void menu_theme(void) {
     }
 }
 
-static void popup(HMENU m, int x, int y) {
+static void popup(HMENU m, int x, int y, UINT align) {
     SetForegroundWindow(g_wnd);
-    TrackPopupMenu(m, TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RIGHTBUTTON, x, y, 0, g_wnd, NULL);
+    TrackPopupMenu(m, align | TPM_TOPALIGN | TPM_RIGHTBUTTON, x, y, 0, g_wnd, NULL);
     PostMessageW(g_wnd, WM_NULL, 0, 0);
     DestroyMenu(m);
 }
@@ -3594,14 +3970,14 @@ static void popup(HMENU m, int x, int y) {
 static void profile_menu(void) {
     HMENU m = CreatePopupMenu();
     RECT r = ctl_rect(ctl(ID_CHANGE));
-    POINT p = { r.left, r.bottom + S(4) };
+    POINT p = { r.right, r.bottom + S(4) };
     AppendMenuW(m, MF_STRING | (g_auto ? MF_CHECKED : 0), IDM_AUTO, L"Otomatik (önerilen)");
     AppendMenuW(m, MF_SEPARATOR, 0, NULL);
     for (int i = 0; i < PRESET_COUNT; i++)
         AppendMenuW(m, MF_STRING | ((!g_auto && g_preset == i) ? MF_CHECKED : 0),
                     IDM_PRESET + i, PRESETS[i].name);
     ClientToScreen(g_wnd, &p);
-    popup(m, p.x, p.y);
+    popup(m, p.x, p.y, TPM_RIGHTALIGN);
 }
 
 /* Pause and resume are explicit commands chosen from what the user sees
@@ -3834,17 +4210,59 @@ static LRESULT btn_proc_inner(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         if (m && m->message == WM_KEYDOWN && m->wParam == VK_RETURN && (m->lParam & 0x40000000)) code |= DLGC_WANTMESSAGE;
         return code;
     }
+    case WM_LBUTTONDOWN:
+    case WM_LBUTTONDBLCLK: {
+        /* the focus this press gives (WM_SETFOCUS, sent from inside the
+         * call) comes from the mouse: the button must not move away from
+         * the pointer before the button-up */
+        LRESULT r;
+        g_focus_by_mouse++;
+        r = CallWindowProcW(g_btn_proc, h, msg, wp, lp);
+        g_focus_by_mouse--;
+        return r;
+    }
+    case BM_CLICK: {
+        /* Invoke (UI Automation) / BM_CLICK on a content control scrolled out
+         * of view: into view first, then it runs. Its own button-down then
+         * counts as the mouse, which is harmless: it is in view by then. If
+         * no reveal is possible (another page, crossfade, not laid out),
+         * do_click's guard refuses it. */
+        ctl_t *c = ctl(id);
+        if (c && c->hwnd == h && g_page == PG_DETAILS && ctl_scrolls(c) && !g_xf.on &&
+            c->clip_known && !c->clip_full)
+            details_reveal(c);
+        break;
+    }
     case WM_KEYDOWN:
         /* auto-repeat of Enter / Space never activates a button (Space only
          * clicks on its key-up after a key-down the button saw) */
         if ((wp == VK_RETURN || wp == VK_SPACE) && (lp & 0x40000000)) return 0;
         if (nav_key(msg, wp)) return 0;
+        if (details_key(h, wp)) return 0;   /* Page Up / Down, Home, End in Ayrıntılar' content */
         if (wp == VK_LEFT || wp == VK_RIGHT || wp == VK_UP || wp == VK_DOWN) return 0;
         break;
     case WM_SYSKEYDOWN:
         if (nav_key(msg, wp)) return 0;
         break;
-    case WM_SETFOCUS:
+    case WM_SETFOCUS: {
+        /* A content control that gets the focus by anything but the mouse
+         * (Tab / Shift+Tab, a screen reader's SetFocus, BM_CLICK) scrolls
+         * fully into view. Focus from a mouse press never scrolls (the
+         * button would move away from the pointer before the button-up),
+         * and neither does the focus WM_ACTIVATE gives back (details_focus_fix
+         * hands that on if it is not fully in view) nor the focus
+         * details_focus_fix hands on (g_focus_noscroll). details_focus_fix also
+         * runs after every change of the offset or the content geometry and
+         * hands on a focused control that is no longer fully in view -
+         * except while it holds the mouse capture or is pushed, and never
+         * on a refresh that moved nothing. */
+        ctl_t *c = ctl(id);
+        if (!g_focus_by_mouse && !g_focus_noscroll && c && c->hwnd == h && g_page == PG_DETAILS &&
+            ctl_scrolls(c) && !g_xf.on)
+            details_reveal(c);         /* fully into view; nothing when it already is */
+        ring_invalidate(h);
+        break;
+    }
     case WM_KILLFOCUS:
     case WM_UPDATEUISTATE:
         ring_invalidate(h);            /* the ring outside the button (paint_live) */
@@ -4150,9 +4568,22 @@ static const uh_notice_t *notice_by_id(int id) {
  * Ayrıntılar' list run the same command, for the notice the button was laid
  * out for (g_laid_notice) */
 static void notice_action(int slot) {
-    const uh_notice_t *n = slot >= 0 && slot < NS_COUNT ? notice_by_id(g_laid_notice[slot]) : NULL;
+    const uh_notice_t *n = NULL;
     ui_state_t st;
-    if (!n || !n->action_label) return;
+    uh_out_t now;
+    if (slot < 0 || slot >= NS_COUNT || g_laid_notice[slot] < 0) return;
+    /* The notice is still there now, with the action its button was laid out
+     * for (an update notice changes its action - install, retry - in place;
+     * the controller may have moved on since the last layout): the notices
+     * are mapped again from a fresh snapshot (g_lock only while copying). */
+    snapshot(&st);
+    home_map(&st, &now);
+    for (int i = 0; i < now.nnotice && i < UH_MAX_NOTICES; i++)
+        if ((int)now.notice[i].id == g_laid_notice[slot]) { n = &now.notice[i]; break; }
+    if (!n || !n->action_label || n->action != g_laid_action[slot]) {
+        update_controls();             /* stale button: show what is true now, run nothing */
+        return;
+    }
     switch (n->action) {
     case UH_NA_AUTOSTART: {
         /* "Windows ile başlasın mı?" - Evet: the same as the switch, then the
@@ -4169,8 +4600,7 @@ static void notice_action(int slot) {
     case UH_NA_UPD_INSTALL:
     case UH_NA_UPD_RETRY: {
         unsigned t;
-        snapshot(&st);
-        if (st.update_state == UPD_UI_BUSY) return;
+        if (st.update_state == UPD_UI_BUSY) return;   /* st: the snapshot taken above */
         t = n->action == UH_NA_UPD_RETRY ? ui_post(CMD_UPDATE_CHECK, UPD_CHECK_RETRY) : ui_post(CMD_UPDATE, UPD_CMD_USER);
         if (t) { pend_start(&g_pend_update, st.update_state, t); update_controls(); }
         return;
@@ -4186,6 +4616,24 @@ static void notice_action(int slot) {
 }
 
 static void do_click(int id) {
+    {
+        /* A control of Ayrıntılar' scrolling content runs only while some of
+         * it is in view. Normally that already holds: its window region stops
+         * the mouse, focus from the keyboard or a screen reader and BM_CLICK
+         * (UI Automation's Invoke) scroll it into view first (btn_proc_inner).
+         * This is the last line, for when no reveal was possible (the page
+         * is not shown, the crossfade runs, the control is not laid out).
+         * Shortcuts (F5) are not the control and are not stopped. */
+        const ctl_t *k = uictl_known(id) ? ctl(id) : NULL;
+        if (k && ctl_scrolls(k) && !g_click_shortcut &&
+            (g_page != PG_DETAILS || !k->clip_known || IsRectEmpty(&k->clip))) {
+            g_clicks_blocked++;
+            g_click_last = id;
+            return;
+        }
+        g_clicks_run++;
+        g_click_last = id;
+    }
     note_end();                        /* the first click ends the one-time note's hold */
     /* navigation and menus are UI only; everything else is an action */
     switch (id) {
@@ -4276,6 +4724,7 @@ static void do_click(int id) {
     case ID_TEST:      do_site_test(); break;
     case ID_T_PAY:     command(IDM_PAYMENT); break;
     case ID_L_LOG:     command(IDM_LOG); break;
+    case ID_DT_LOG:    command(IDM_LOG); break;   /* Ayrıntılar' footer: the same log */
     case ID_L_INI:     command(IDM_INI); break;
     case ID_L_AV:      command(IDM_AVHELP); break;
     case ID_L_GH:      command(IDM_GITHUB); break;
@@ -4380,7 +4829,9 @@ static void apply_scale(float sc) {
     g_shown_valid = 0;   /* the controls are re-laid out below: apply the view again */
     fonts_create();
     load_logo();
+    if (g_tip) SendMessageW(g_tip, TTM_SETMAXTIPWIDTH, 0, S(320));
     layout();
+    update_controls();   /* text widths at the new scale: Ayrıntılar' one/two-line rows, the method control */
 }
 
 static UINT window_dpi(HWND h) {
@@ -4640,13 +5091,38 @@ static void create_controls(HWND h) {
     SetWindowPos(g_a11y[A_DN0], ctl(ID_GEAR)->hwnd, 0, 0, 0, 0, zf);
     for (int k = 1; k < UH_MAX_NOTICES; k++)
         SetWindowPos(g_a11y[A_DN0 + k], ctl(ID_DN_ACT0 + k - 1)->hwnd, 0, 0, 0, 0, zf);
-    SetWindowPos(g_a11y[A_DETAILS], ctl(ID_DN_ACT5)->hwnd, 0, 0, 0, 0, zf);
-    SetWindowPos(g_a11y[A_TARGETS], ctl(ID_RESCAN)->hwnd, 0, 0, 0, 0, zf);
+    /* then the rows: "Ağ", "Yöntem" (its control follows), "Hız", "DNS",
+     * "Öğrenilen", the heading ("Yeniden tara" follows), every site */
+    SetWindowPos(g_a11y[A_D_NET], ctl(ID_DN_ACT5)->hwnd, 0, 0, 0, 0, zf);
+    SetWindowPos(g_a11y[A_D_METHOD], g_a11y[A_D_NET], 0, 0, 0, 0, zf);
+    SetWindowPos(g_a11y[A_D_SPEED], ctl(ID_CHANGE)->hwnd, 0, 0, 0, 0, zf);
+    for (int i = A_D_DNS; i <= A_D_HEAD; i++) SetWindowPos(g_a11y[i], g_a11y[i - 1], 0, 0, 0, 0, zf);
+    SetWindowPos(g_a11y[A_D_SITE0], ctl(ID_RESCAN)->hwnd, 0, 0, 0, 0, zf);
+    for (int i = A_D_SITE1; i <= A_D_SITE7; i++) SetWindowPos(g_a11y[i], g_a11y[i - 1], 0, 0, 0, 0, zf);
     SetWindowPos(g_a11y[A_SETTINGS], ctl(ID_L_GH)->hwnd, 0, 0, 0, 0, zf);
     SetWindowPos(g_a11y[A_SITE_LABEL], ctl(ID_EXIT)->hwnd, 0, 0, 0, 0, zf);
     SetWindowPos(g_edit, g_a11y[A_SITE_LABEL], 0, 0, 0, 0, zf);
     SetWindowPos(g_a11y[A_SITE_RESULT], ctl(ID_TEST)->hwnd, 0, 0, 0, 0, zf);
     nav_zorder();
+
+    /* Ayrıntılar' two tooltips (tips_place / tip_set); system colours, also
+     * in high contrast */
+    g_tip = CreateWindowExW(WS_EX_TOPMOST, TOOLTIPS_CLASSW, NULL, WS_POPUP | TTS_NOPREFIX | TTS_ALWAYSTIP,
+                            CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, h, NULL, g_inst, NULL);
+    if (g_tip) {
+        for (UINT id = TIP_METHOD; id <= TIP_DNS; id++) {
+            TTTOOLINFOW ti;
+            ZeroMemory(&ti, sizeof(ti));
+            ti.cbSize = sizeof(ti);
+            ti.uFlags = TTF_SUBCLASS;
+            ti.hwnd = h;
+            ti.uId = id;
+            ti.hinst = g_inst;
+            ti.lpszText = g_tip_text[id - 1];
+            SendMessageW(g_tip, TTM_ADDTOOLW, 0, (LPARAM)&ti);
+        }
+        SendMessageW(g_tip, TTM_SETMAXTIPWIDTH, 0, S(320));
+    }
 }
 
 static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
@@ -4732,6 +5208,12 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_LBUTTONDOWN:
         note_end();                    /* the first click ends the one-time note's hold */
         return 0;
+    case WM_MOUSEWHEEL:                /* from a control too (its default procedure passes it up) */
+        if (g_page == PG_DETAILS) {
+            details_wheel(GET_WHEEL_DELTA_WPARAM(wp));
+            return 0;
+        }
+        break;
     case WM_DRAWITEM:
         draw_item((const DRAWITEMSTRUCT *)lp);
         return TRUE;
@@ -4772,7 +5254,10 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         } else if (!g_preview_shot) {
             HWND f = g_last_focus && IsWindowVisible(g_last_focus) && IsWindowEnabled(g_last_focus)
                          ? g_last_focus : page_safe(g_page);
+            g_focus_noscroll++;           /* a restored focus never scrolls the content */
             SetFocus(f);
+            g_focus_noscroll--;
+            details_focus_fix(1);        /* ... and does not stay on a control not fully in view */
         }
         return 0;
     }
@@ -4955,7 +5440,7 @@ void ui_set_unattended(int on) {
 int ui_init(HINSTANCE inst) {
     WNDCLASSEXW wc;
     GpStartupInput gi = { 1, NULL, FALSE, TRUE };
-    INITCOMMONCONTROLSEX icc = { sizeof(icc), ICC_STANDARD_CLASSES };
+    INITCOMMONCONTROLSEX icc = { sizeof(icc), ICC_STANDARD_CLASSES | ICC_WIN95_CLASSES };   /* + tooltips */
 
     g_inst = inst;
     InitCommonControlsEx(&icc);
@@ -5113,8 +5598,11 @@ void ui_restore_after_update(int show) {
  *     --sim-hc prefix      capture normal, then high contrast switched on live,
  *                          then off again: prefix-0/-1/-2.bmp (with --hc colours)
  *     --sim-keys K,K out.txt  key presses through IsDialogMessage (TAB STAB SPACE
- *                          ENTER ESC LEFT RIGHT UP DOWN BACK CTRLK CTRLCOMMA F5,
- *                          P0-P3 page jumps), focus log
+ *                          ENTER ESC LEFT RIGHT UP DOWN BACK CTRLK CTRLCOMMA F5
+ *                          PGUP PGDN HOME END, WHEELUP WHEELDN: a wheel notch,
+ *                          WHEELHR: a quarter notch down (high-resolution
+ *                          wheel), P0-P3 page jumps), focus log (on Ayrıntılar
+ *                          with its scroll offset)
  *     --sim-pend out.txt   the pending feedback against the mock controller:
  *                          never answered, answered, failed, two clicks, repeat,
  *                          dropped, merged rescan
@@ -5148,9 +5636,18 @@ void ui_restore_after_update(int show) {
  *     --layout-report      print every text that does not fit its rectangle and
  *                          every pair of overlapping controls on the shown page
  *                          (stdout); exit code 2 if there is any, 0 if none
+ *     --scroll N|end       Ayrıntılar: scroll its content to N px (clamped) or to
+ *                          the end once the page is shown (shots, layout report,
+ *                          --from, --race, sims)
  * Sim outputs are UTF-8.
  * Nothing but --shot and the sims exits by itself; the other windows run until
  * closed. The real app never reads any of this. */
+/* --scroll: the offset asked for, on Ayrıntılar (after its content is laid out) */
+static void pv_scroll_apply(void) {
+    if (g_pv_scroll == -1 || g_page != PG_DETAILS) return;
+    details_scroll(g_pv_scroll == -2 ? ud_max_offset(g_dl.height, UD_VIEW_H) : g_pv_scroll);
+}
+
 static void preview_action(const wchar_t *what) {
     EnterCriticalSection(&g_lock);
     _snwprintf(g_ui.site_result, 159, L"Önizleme: \"%ls\" çalıştırılmadı.", what);
@@ -5229,6 +5726,12 @@ static int preview_fill(const char *name) {
     static const int ok8[] = { 1, 1, 1, 1, 0, 1, 1, -1 };
     static const int ms8[] = { 148, 162, 139, 201, -1, 187, 1234, -1 };
     static const int unk[] = { -1, -1, -1 }, none[] = { 0, 0, 0 };
+    static const wchar_t *tmany[] = { L"discord.com", L"www.roblox.com", L"www.wattpad.com",
+                                      L"pastebin.com", L"imgur.com",
+                                      L"cok-uzun-bir-alt-alan-adi.bir-baska-uzun-alan.ornek-site.com.tr",
+                                      L"cdn.discordapp.com", L"www.example.org" };
+    static const int okmany[] = { 1, 1, 0, 1, 0, 1, -1, -1 };
+    static const int msmany[] = { 148, 162, -1, 201, -1, 1234, -1, -1 };
 
     ZeroMemory(&g_ui, sizeof(g_ui));
     g_ui.preset = 4;
@@ -5503,6 +6006,44 @@ static int preview_fill(const char *name) {
         pv_state(ST_STARTING, L"Çakışan hizmet bulundu", L"Açılan soruyu yanıtlayın; koruma ondan sonra başlar");
     } else if (!strcmp(name, "autostart-unknown")) {
         g_ui.autostart = -1;   /* the controller has not asked Task Scheduler yet */
+    } else if (!strcmp(name, "details-many") || !strcmp(name, "details-notices-many")) {
+        /* Ayrıntılar' scrolling content: the most test sites the app keeps
+         * (PROBE_MAX_HOSTS = 8: three built-in, five of the user's), blocked,
+         * untried and a very long name among them; -notices-many: and all
+         * six notices above them */
+        pv_targets(8, tmany, okmany, msmany);
+        g_ui.nreq = 3;
+        if (!strcmp(name, "details-notices-many")) {
+            g_payment_shown = 0;
+            g_ui.proxy_broken = 1;
+            wcscpy(g_ui.rival, L"zapret");
+            wcscpy(g_ui.update_tag, L"v3.0.1");
+            g_ui.update_state = UPD_UI_STAGED;
+            g_ui.update_checked = 1796220000;
+            wcscpy(g_ui.updated_from, L"2.1.0");
+            g_ui.learned = 1;
+            g_ui.autostart = 0;
+            g_fr_scan_seen = 1;
+        }
+    } else if (!strcmp(name, "details-long-net")) {
+        /* a network name that needs two lines (g_ui.network holds 63
+         * characters; past two lines the middle is shortened, uidetails_test) */
+        _snwprintf(g_ui.network, 63, L"%ls", L"Çok Uzun Kablosuz Ağ Adı (5 GHz) – Misafir Bağlantısı Kat İki");
+        g_ui.network[63] = 0;
+        g_ui.preset = 7; g_preset = 7;
+    } else if (!strcmp(name, "details-unknown")) {
+        /* nothing known yet: every value is "—" (smart.c's placeholder name,
+         * no method, no time, no DNS, untried sites) */
+        wcscpy(g_ui.network, L"Ağ");
+        pv_targets(3, t3, unk, NULL);
+        g_ui.preset = -1;
+        g_ui.dns = -1;
+        g_ui.dns_ms = 0;
+        g_ui.learned = 0;
+        g_ui.st_packets = 0;
+        g_ui.scan_total = 0;
+        g_ui.phase = PH_CHECK;
+        pv_state(ST_SCANNING, L"Hazırlanıyor…", L"");
     } else {
         return 0;
     }
@@ -5840,10 +6381,17 @@ static void sim_focus_line(FILE *f, const char *key) {
     t[0] = cls[0] = 0;
     if (fh) { GetWindowTextW(fh, t, 200); GetClassNameW(fh, cls, 32); }
     if (fh == g_edit) wcscpy(t, L"(site box)");
-    fprintf(f, "%-6s page=%d focus id=%-4d %-7s visible=%d check=%d '%s'\n", key, g_page, id,
+    fprintf(f, "%-6s page=%d focus id=%-4d %-7s visible=%d check=%d '%s'", key, g_page, id,
             cls[0] == L'B' ? "button" : cls[0] == L'E' ? "edit" : cls[0] ? "other" : "none",
             fh ? IsWindowVisible(fh) != 0 : 0, fh && cls[0] == L'B' ? (int)SendMessageW(fh, BM_GETCHECK, 0, 0) : -1,
             u8(t, a, 600));
+    if (g_page == PG_DETAILS) {        /* the content's offset, and whether the focused control is in view */
+        ctl_t *c = uictl_known(id) ? ctl(id) : NULL;
+        fprintf(f, " scroll=%d/%d%s", g_scroll, ud_max_offset(g_dl.height, UD_VIEW_H),
+                c && ctl_scrolls(c) ? (c->clip_full ? " in-view" : IsRectEmpty(&c->clip) ? " OUT-OF-VIEW" : " PARTLY")
+                                    : "");
+    }
+    fputc('\n', f);
 }
 
 /* --sim-keys K1,K2,... out.txt: presses keys in the window the way the user
@@ -5851,7 +6399,15 @@ static void sim_focus_line(FILE *f, const char *key) {
  * IsDialogMessage; Shift via the thread's keyboard state) and logs where the
  * focus is after each. Keys: TAB STAB SPACE ENTER ESC LEFT RIGHT UP DOWN,
  * BACK (Alt+Left), CTRLK, CTRLCOMMA (Ctrl+,), F5, or a page jump P0..P3
- * (home, Ayrıntılar, Ayarlar, Site kontrolü; no key: show_page). */
+ * (home, Ayrıntılar, Ayarlar, Site kontrolü; no key: show_page); PGUP PGDN
+ * HOME END, WHEELUP WHEELDN (a notch) WHEELHR (a quarter notch down);
+ * DEACT / ACT (the window loses / regains activation); CLICK<id> (BM_CLICK to
+ * that control, as UI Automation's Invoke: a content control out of view
+ * scrolls into view first, then runs); FOCUS<id> (SetFocus without the mouse,
+ * as UI Automation's SetFocus: scrolls it into view); MOUSE<id> (a mouse click
+ * on its visible part, with a view refresh while the button is down: it keeps
+ * the focus, does not scroll, and runs). After a key that ran do_click a line
+ * "click: ran id=N" or "click: BLOCKED id=N (out of view)" follows. */
 static int preview_sim_keys(const char *keys, const char *out) {
     FILE *f = fopen(out, "wb");
     char list[1000], *k, *next;
@@ -5860,11 +6416,13 @@ static int preview_sim_keys(const char *keys, const char *out) {
     pump_dlg();
     SetFocus(page_first(g_page));
     pump_dlg();
+    pv_scroll_apply();
     sim_focus_line(f, "start");
     _snprintf(list, 999, "%s", keys);
     list[999] = 0;
     for (k = list; k && *k; k = next) {
         UINT vk = 0;
+        unsigned run0, blocked0;
         int shift = 0, rep = 0, ctrl = 0, alt = 0;
         BYTE ks[256];
         HWND to;
@@ -5881,6 +6439,68 @@ static int preview_sim_keys(const char *keys, const char *out) {
             }
             UpdateWindow(g_wnd);
             fprintf(f, "%-6s parent paints %lu, control draws %lu\n", k, g_cnt_paint - p0, g_cnt_item - i0);
+            continue;
+        }
+        if (!strncmp(k, "CLICK", 5) && k[5] >= '0' && k[5] <= '9') {
+            /* BM_CLICK to control id N (what UI Automation's Invoke does),
+             * wherever the focus and the pointer are */
+            int cid = atoi(k + 5);
+            unsigned r0 = g_clicks_run, b0 = g_clicks_blocked;
+            ctl_t *cc = uictl_known(cid) ? ctl(cid) : NULL;
+            if (cc && cc->hwnd) SendMessageW(cc->hwnd, BM_CLICK, 0, 0);
+            pump_dlg();
+            sim_focus_line(f, k);
+            if (g_clicks_run != r0) fprintf(f, "       click: ran id=%d\n", g_click_last);
+            if (g_clicks_blocked != b0) fprintf(f, "       click: BLOCKED id=%d (out of view)\n", g_click_last);
+            continue;
+        }
+        if (!strncmp(k, "FOCUS", 5) && k[5] >= '0' && k[5] <= '9') {
+            /* SetFocus on control id N without the mouse (what UI
+             * Automation's SetFocus does for a screen reader) */
+            int cid = atoi(k + 5);
+            ctl_t *cc = uictl_known(cid) ? ctl(cid) : NULL;
+            if (cc && cc->hwnd) SetFocus(cc->hwnd);
+            pump_dlg();
+            sim_focus_line(f, k);
+            continue;
+        }
+        if (!strncmp(k, "MOUSE", 5) && k[5] >= '0' && k[5] <= '9') {
+            /* a mouse click in the middle of the visible part of control id N;
+             * while the button is down the view is refreshed (details_place,
+             * which moves nothing) and the focus rule is forced: neither may
+             * take the focus away and cancel the click */
+            int cid = atoi(k + 5);
+            unsigned r0 = g_clicks_run, b0 = g_clicks_blocked;
+            ctl_t *cc = uictl_known(cid) ? ctl(cid) : NULL;
+            if (cc && cc->hwnd && (!ctl_scrolls(cc) || (cc->clip_known && !IsRectEmpty(&cc->clip)))) {
+                RECT cr;
+                LPARAM at;
+                if (ctl_scrolls(cc) && !cc->clip_full) cr = cc->clip;
+                else GetClientRect(cc->hwnd, &cr);
+                at = MAKELPARAM((cr.left + cr.right) / 2, (cr.top + cr.bottom) / 2);
+                SendMessageW(cc->hwnd, WM_LBUTTONDOWN, MK_LBUTTON, at);
+                if (g_page == PG_DETAILS) { details_place(); details_focus_fix(1); }
+                SendMessageW(cc->hwnd, WM_LBUTTONUP, 0, at);
+                pump_dlg();
+            } else {
+                fprintf(f, "%-6s nothing visible to click\n", k);
+            }
+            sim_focus_line(f, k);
+            if (g_clicks_run != r0) fprintf(f, "       click: ran id=%d\n", g_click_last);
+            if (g_clicks_blocked != b0) fprintf(f, "       click: BLOCKED id=%d (out of view)\n", g_click_last);
+            continue;
+        }
+        if (!strcmp(k, "DEACT") || !strcmp(k, "ACT")) {
+            /* the window loses / regains activation (Alt+Tab away and back):
+             * WM_ACTIVATE as the system sends it, the focus gone in between */
+            if (k[0] == 'D') {
+                SendMessageW(g_wnd, WM_ACTIVATE, WA_INACTIVE, 0);
+                SetFocus(NULL);
+            } else {
+                SendMessageW(g_wnd, WM_ACTIVATE, WA_ACTIVE, 0);
+            }
+            pump_dlg();
+            sim_focus_line(f, k);
             continue;
         }
         if (k[0] == 'P' && k[1] >= '0' && k[1] <= '3' && !k[2]) {
@@ -5905,6 +6525,22 @@ static int preview_sim_keys(const char *keys, const char *out) {
         else if (!strcmp(k, "CTRLK")) { vk = 'K'; ctrl = 1; }
         else if (!strcmp(k, "CTRLCOMMA")) { vk = VK_OEM_COMMA; ctrl = 1; }
         else if (!strcmp(k, "F5")) vk = VK_F5;
+        else if (!strcmp(k, "PGUP")) vk = VK_PRIOR;
+        else if (!strcmp(k, "PGDN")) vk = VK_NEXT;
+        else if (!strcmp(k, "HOME")) vk = VK_HOME;
+        else if (!strcmp(k, "END")) vk = VK_END;
+        else if (!strcmp(k, "WHEELUP") || !strcmp(k, "WHEELDN") || !strcmp(k, "WHEELHR")) {
+            /* to the focused control, as the system sends it; it passes it up */
+            int delta = !strcmp(k, "WHEELUP") ? WHEEL_DELTA : !strcmp(k, "WHEELDN") ? -WHEEL_DELTA : -WHEEL_DELTA / 4;
+            HWND fc = GetFocus() ? GetFocus() : g_wnd;
+            RECT wr;
+            GetWindowRect(g_wnd, &wr);
+            PostMessageW(fc, WM_MOUSEWHEEL, MAKEWPARAM(0, (WORD)(short)delta),
+                         MAKELPARAM((wr.left + wr.right) / 2, (wr.top + wr.bottom) / 2));
+            pump_dlg();
+            sim_focus_line(f, k);
+            continue;
+        }
         else { fclose(f); return 2; }
         GetKeyboardState(ks);
         ks[VK_SHIFT] = shift ? 0x80 : 0;
@@ -5916,6 +6552,8 @@ static int preview_sim_keys(const char *keys, const char *out) {
         _snwprintf(before, 159, L"%ls", g_ui.site_result);
         LeaveCriticalSection(&g_lock);
         before[159] = 0;
+        run0 = g_clicks_run;
+        blocked0 = g_clicks_blocked;
         if (rep) {
             /* three repeats (lParam bit 30 set), then the key-up */
             for (int r = 0; r < 3; r++) {
@@ -5936,6 +6574,9 @@ static int preview_sim_keys(const char *keys, const char *out) {
         SetKeyboardState(ks);
         if (!IsWindow(g_wnd) || !IsWindowVisible(g_wnd)) { fprintf(f, "%-6s window closed\n", k); break; }
         sim_focus_line(f, k);
+        /* do_click: a control's action ran, or was refused (out of view) */
+        if (g_clicks_run != run0) fprintf(f, "       click: ran id=%d\n", g_click_last);
+        if (g_clicks_blocked != blocked0) fprintf(f, "       click: BLOCKED id=%d (out of view)\n", g_click_last);
         EnterCriticalSection(&g_lock);
         if (wcscmp(before, g_ui.site_result)) {   /* preview_action: a control was activated */
             char a[600];
@@ -6544,24 +7185,41 @@ static const char *ctl_name(int id) {
  * scale). Returns the number of findings. */
 static int lr_report(FILE *f, const char *scenario, const char *theme) {
     static const char *pages[] = { "home", "details", "settings", "site" };
-    HWND w[NCTL + 1];
+    RECT w[NCTL + 1];
     int id[NCTL + 1], n = 0, found = 0;
     RECT cr;
     char a[600];
 #define LX(v) ((double)(v) / g_scale)
     GetClientRect(g_wnd, &cr);
-    for (int i = 0; i < NCTL; i++)
-        if (g_ctl[i].hwnd && IsWindowVisible(g_ctl[i].hwnd)) { w[n] = g_ctl[i].hwnd; id[n++] = g_ctl[i].id; }
-    if (g_edit && IsWindowVisible(g_edit)) { w[n] = g_edit; id[n++] = 100; }
+    for (int i = 0; i < NCTL; i++) {
+        ctl_t *c = &g_ctl[i];
+        RECT r;
+        if (!c->hwnd || !IsWindowVisible(c->hwnd)) continue;
+        GetWindowRect(c->hwnd, &r);
+        MapWindowPoints(NULL, g_wnd, (POINT *)&r, 2);
+        if (ctl_scrolls(c) && c->clip_known && !c->clip_full) {
+            /* Ayrıntılar' content: only the part in view is on screen (its region) */
+            if (IsRectEmpty(&c->clip)) continue;
+            r.right = r.left + c->clip.right;
+            r.bottom = r.top + c->clip.bottom;
+            r.left += c->clip.left;
+            r.top += c->clip.top;
+        }
+        w[n] = r;
+        id[n++] = c->id;
+    }
+    if (g_edit && IsWindowVisible(g_edit)) {
+        GetWindowRect(g_edit, &w[n]);
+        MapWindowPoints(NULL, g_wnd, (POINT *)&w[n], 2);
+        id[n++] = 100;
+    }
     for (int i = 0; i < g_lr_n; i++, found++)
         fprintf(f, "%s %s %s %.2f text %-12s at %.0f,%.0f %.0fx%.0f needs %.0fx%.0f: \"%s\"\n", scenario, pages[g_page],
                 theme, g_scale, ctl_name(g_lr[i].ctl), LX(g_lr[i].r.left), LX(g_lr[i].r.top),
                 LX(g_lr[i].r.right - g_lr[i].r.left), LX(g_lr[i].r.bottom - g_lr[i].r.top), LX(g_lr[i].need_w),
                 LX(g_lr[i].need_h), u8(g_lr[i].s, a, 600));
     for (int i = 0; i < n; i++) {
-        RECT ri, rj, x;
-        GetWindowRect(w[i], &ri);
-        MapWindowPoints(NULL, g_wnd, (POINT *)&ri, 2);
+        RECT ri = w[i], rj, x;
         if (ri.left < 0 || ri.top < 0 || ri.right > cr.right || ri.bottom > cr.bottom) {
             fprintf(f, "%s %s %s %.2f outside %s at %.0f,%.0f %.0fx%.0f (client %.0fx%.0f)\n", scenario, pages[g_page],
                     theme, g_scale, ctl_name(id[i]), LX(ri.left), LX(ri.top), LX(ri.right - ri.left),
@@ -6569,8 +7227,7 @@ static int lr_report(FILE *f, const char *scenario, const char *theme) {
             found++;
         }
         for (int j = i + 1; j < n; j++) {
-            GetWindowRect(w[j], &rj);
-            MapWindowPoints(NULL, g_wnd, (POINT *)&rj, 2);
+            rj = w[j];
             if (IntersectRect(&x, &ri, &rj)) {
                 fprintf(f, "%s %s %s %.2f overlap %s and %s: %.0f,%.0f %.0fx%.0f\n", scenario, pages[g_page], theme,
                         g_scale, ctl_name(id[i]), ctl_name(id[j]), LX(x.left), LX(x.top), LX(x.right - x.left),
@@ -6717,6 +7374,16 @@ int ui_preview_main(int argc, char **argv) {
             race = argv[++i];
         } else if (!strcmp(argv[i], "--layout-report")) {
             layout_report = 1;
+        } else if (!strcmp(argv[i], "--scroll") && i + 1 < argc) {
+            const char *v = argv[++i];
+            if (!strcmp(v, "end")) {
+                g_pv_scroll = -2;
+            } else {
+                char *e = NULL;
+                long sv = strtol(v, &e, 10);
+                if (!e || *e || e == v || sv < 0 || sv > 100000) return 2;
+                g_pv_scroll = (int)sv;
+            }
         } else {
             return 2;
         }
@@ -6756,6 +7423,7 @@ int ui_preview_main(int argc, char **argv) {
         show_page(page);
         ui_refresh();
         pump();
+        pv_scroll_apply();
         UpdateWindow(g_wnd);
         return preview_capture(g_wnd, shot) ? 0 : 4;
     }
@@ -6778,6 +7446,7 @@ int ui_preview_main(int argc, char **argv) {
             freopen("CONOUT$", "w", stdout);
         ShowWindow(g_wnd, SW_SHOWNOACTIVATE);
         update_controls();
+        pv_scroll_apply();
         g_lr_on = 1;
         g_lr_n = 0;
         cache_drop();
@@ -6819,6 +7488,7 @@ int ui_preview_main(int argc, char **argv) {
     if (shot && race) {
         ShowWindow(g_wnd, SW_SHOWNOACTIVATE);
         update_controls();
+        pv_scroll_apply();
         UpdateWindow(g_wnd);
         if (!preview_capture(g_wnd, NULL)) return 4;   /* layer and view: the scenario */
         EnterCriticalSection(&g_lock);
@@ -6839,6 +7509,7 @@ int ui_preview_main(int argc, char **argv) {
     if (shot) {
         ShowWindow(g_wnd, SW_SHOWNOACTIVATE);
         update_controls();
+        pv_scroll_apply();
         UpdateWindow(g_wnd);
         return preview_capture(g_wnd, shot) ? 0 : 4;
     }

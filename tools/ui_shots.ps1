@@ -15,6 +15,11 @@
   on Windows 7 Classic / High Contrast) and "-unthemed" to every name; the pictures
   must equal the themed ones.
 
+  -Scroll N|end adds "--scroll N|end" (the details page scrolled; ignored by the
+  other pages) and "-scroll-<N|end>" to every name:
+
+    powershell -ExecutionPolicy Bypass -File tools\ui_shots.ps1 -Pages details -Scroll end -Scenarios details-many
+
   -ReportScenarios: for each, the "Tanı raporu" window alone ("--report --shot", a
   sample report_build text) at 100 %, named <scenario>-report[-hc-..][-unthemed]@100.png.
   -ReportScenarios "" takes none.
@@ -36,10 +41,12 @@ param(
                              "banner-update", "banner-updating", "banner-update-failed", "banner-update-staged",
                              "banner-update-rolledback", "banner-update-package", "banner-update-checking", "banner-proxy",
                              "banner-rival", "banner-multi", "manual", "payment-off", "conflict",
-                             "autostart-unknown", "updated", "autoupdate-off"),
+                             "autostart-unknown", "updated", "autoupdate-off",
+                             "details-many", "details-notices-many", "details-long-net", "details-unknown"),
     [string[]]$Pages = @("home"),
     [string[]]$FullScaleScenarios = @("active", "active-long"),
     [string[]]$ReportScenarios = @("active"),
+    [string]$Scroll = "",
     [ValidateSet("", "black", "white", "system")][string]$HighContrast = "",
     [switch]$Unthemed
 )
@@ -64,13 +71,15 @@ try {
             $sc = if ($FullScaleScenarios -contains $s) { $Scales } else { @(1) }
             foreach ($k in $sc) {
                 $pct = [int][math]::Round($k * 100)
-                $hcTag = $(if ($HighContrast) { "-hc-$HighContrast" } else { "" }) + $(if ($Unthemed) { "-unthemed" } else { "" })
+                $hcTag = $(if ($HighContrast) { "-hc-$HighContrast" } else { "" }) + $(if ($Unthemed) { "-unthemed" } else { "" }) +
+                         $(if ($Scroll) { "-scroll-$Scroll" } else { "" })
                 $name = if ($p -eq "home" -or $p -eq "status") { "$s$hcTag@$pct" } else { "$s-$p$hcTag@$pct" }
                 $bmp = Join-Path $tmp "$name.bmp"
                 $kArg = $k.ToString([Globalization.CultureInfo]::InvariantCulture)
                 $a = @("--ui-preview", $s, "--scale", $kArg, "--page", $p, "--shot", "`"$bmp`"")
                 if ($HighContrast) { $a += @("--hc", $HighContrast) }
                 if ($Unthemed) { $a += "--sim-unthemed" }
+                if ($Scroll) { $a += @("--scroll", $Scroll) }
                 $proc = Start-Process -FilePath $Exe -Wait -PassThru -NoNewWindow -ArgumentList $a
                 if ($proc.ExitCode -ne 0) { Write-Warning "$name exit $($proc.ExitCode)"; $failed++; continue }
                 & python -I tools\bmp_to_png.py $bmp (Join-Path $Out "$name.png")
