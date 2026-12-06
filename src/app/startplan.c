@@ -112,18 +112,36 @@ static int sa_minutes(const char *s) {          /* 1..STARTPLAN_PAUSE_MAX_MIN, 1
     return n && v >= 1 && v <= STARTPLAN_PAUSE_MAX_MIN;
 }
 
+/* an option: starts with '-' or '/'; anything else is a word */
+static int sa_opt(const char *s) {
+    return s[0] == '-' || s[0] == '/';
+}
+
 startargs_t startplan_args(int argc, char **argv) {
     const char *a1;
     if (argc < 2 || !argv) return STARTARGS_APP;
+    int first = 0;                 /* the first option (0: none) */
     a1 = argv[1];
     if (!a1) return STARTARGS_REFUSE;
+    /* these two hand the rest to their own parser: argv[1] proper only */
     if (sa_eq(a1, "--engine")) return STARTARGS_ENGINE;
-    if (sa_eq(a1, "--help") || sa_eq(a1, "-h") || sa_eq(a1, "/?")) return STARTARGS_HELP;
     if (sa_eq(a1, "--ui-preview")) return STARTARGS_PREVIEW;
-    if (sa_eq(a1, "--selftest")) return argc == 2 ? STARTARGS_SELFTEST : STARTARGS_REFUSE;
-    for (int i = 1; i < argc; i++) {
+    for (int i = 1; i < argc && !first; i++) {
+        if (!argv[i]) return STARTARGS_REFUSE;
+        if (sa_opt(argv[i])) first = i;
+    }
+    if (!first) return STARTARGS_APP;       /* words only: ignored, as ever */
+    a1 = argv[first];
+    if (sa_eq(a1, "--help") || sa_eq(a1, "-h") || sa_eq(a1, "/?")) return STARTARGS_HELP;
+    if (sa_eq(a1, "--selftest")) {          /* no other option with it */
+        for (int i = first + 1; i < argc; i++)
+            if (!argv[i] || sa_opt(argv[i])) return STARTARGS_REFUSE;
+        return STARTARGS_SELFTEST;
+    }
+    for (int i = first; i < argc; i++) {
         const char *s = argv[i];
         if (!s) return STARTARGS_REFUSE;
+        if (!sa_opt(s)) continue;           /* a word (e.g. an unquoted path's piece): ignored */
         if (sa_eq(s, "--tray") || sa_eq(s, "--start-paused")) continue;
         if (sa_eq(s, "--start-paused-for")) {
             /* N is optional (a plain pause without it); a following word

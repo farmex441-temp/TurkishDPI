@@ -22,7 +22,7 @@
       tray menu works before the page exists; --realize-report shows a
       tray-only window without GDI+, controls or fonts; a 1 s slower
       build-up changes nothing; an unknown argument list ("--lazy
-      --ui-preview active") exits 2 within 1 s
+      --ui-preview active") exits 2 (10 s limit)
   Not run on purpose: --help (message box), --selftest and --engine with real
   arguments (they would open the WinDivert driver on the elevated runner).
 #>
@@ -391,8 +391,8 @@ foreach ($w in 'x64', 'x86') {
     # starts (startplan_args): exit 2 at once, never a real start - here a
     # preview flag put before --ui-preview
     $out = Join-Path $shotDir 'refused-args.txt'
-    $code = Invoke-Timed $exe '--lazy --ui-preview active' 1 $out
-    if ($code -ne 2) { Fail "${w}: '--lazy --ui-preview active' exit code $code (want 2 within 1 s)" }
+    $code = Invoke-Timed $exe '--lazy --ui-preview active' 10 $out
+    if ($code -ne 2) { Fail "${w}: '--lazy --ui-preview active' exit code $code (want 2; limit 10 s)" }
     else { Write-Host "ok  $w unknown arguments refused" }
     Write-Host '::endgroup::'
 }

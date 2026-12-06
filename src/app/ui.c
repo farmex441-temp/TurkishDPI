@@ -6290,8 +6290,12 @@ static DWORD g_pv_realize_delay;
  * show the window (tray click, "Aç", "Bir siteyi kontrol et…", a second
  * start) - each one says so in a box, one box at a time (a click while it is
  * open does not open another); anything else is silent. */
-#define UI_FAIL_GDIPLUS L"TurkishDPI penceresi açılamadı: çizim kitaplığı (gdiplus.dll) yüklenemedi.\n\n" \
-                        L"Windows'u güncelleyip bilgisayarı yeniden başlatın, sonra tekrar deneyin."
+#define UI_FAIL_GDIPLUS_WHY L"çizim kitaplığı (gdiplus.dll) yüklenemedi.\n\n" \
+                            L"Windows'u güncelleyip bilgisayarı yeniden başlatın, sonra tekrar deneyin."
+/* the first show of a quiet start: the app itself keeps running */
+#define UI_FAIL_GDIPLUS L"TurkishDPI penceresi açılamadı: " UI_FAIL_GDIPLUS_WHY
+/* a start that shows its window (ui_init): the app exits */
+#define UI_FAIL_GDIPLUS_START L"TurkishDPI açılamadı: " UI_FAIL_GDIPLUS_WHY
 static int ui_realize(int say) {
     static int box_open, building;
     if (g_realized) return 1;
@@ -6367,7 +6371,10 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         if (!wp) { motion_stop_all(); note_pause(); }   /* hidden: every animation at its end, no timer */
         /* H5: shown by any other way than ui_show (which builds first): built
          * now, before the first paint; if it cannot be, hidden again at once */
-        else if (!g_realized && !ui_realize(0)) ShowWindowAsync(h, SW_HIDE);
+        else if (!g_realized) {
+            if (!ui_realize(0)) ShowWindowAsync(h, SW_HIDE);
+            else apply_view(1);        /* texts in the first frame, as ui_show does */
+        }
         break;
     case WM_ERASEBKGND:
         return 1;
@@ -6664,7 +6671,7 @@ int ui_init(HINSTANCE inst) {
 
     g_inst = inst;
     if (!g_lazy && !gdip_start())      /* lazy: ui_realize starts it (and says so if it cannot) */
-        return ui_fail(UI_FAIL_GDIPLUS);
+        return ui_fail(UI_FAIL_GDIPLUS_START);
     palette_refresh();
     menu_theme();
     reduced_refresh();

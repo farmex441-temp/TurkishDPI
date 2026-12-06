@@ -5557,8 +5557,9 @@ static void attach_console_if_any(void) {
 
 int main(int argc, char *argv[]) {
     startargs_t plan = startplan_args(argc, argv);
-    /* an argument list no caller of ours writes (startplan.h): no window, no
-     * engine, no data folder - a mistyped developer command such as
+    /* an option no caller of ours writes, or one in the wrong place
+     * (startplan.h; words are ignored): no window, no engine, no data
+     * folder, no message box - a mistyped developer command such as
      * "--lazy --ui-preview active" must never become a real, elevated start */
     if (plan == STARTARGS_REFUSE) {
         attach_console_if_any();

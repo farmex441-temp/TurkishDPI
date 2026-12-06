@@ -100,9 +100,16 @@ int startplan_restart_kept(int score, int ntargets, int auto_mode);
  *   hand-over options in any order (handover.h; 2.1.0 and later updaters,
  *   their recovery start): --tray, --start-paused, --start-paused-for [N],
  *   --updated-from X.Y.Z, --ready-event 0x<H>, --instance-mutex 0x<H>
- * Anything else - an unknown option, a stray word, a value that does not
- * parse, --ui-preview or --selftest not first - is STARTARGS_REFUSE: the app
- * must not start (no window, engine or data folder), so a mistyped developer
+ * Words (arguments that do not start with '-' or '/') are ignored, as
+ * handover_parse always did: the logon task's <Command> is an unquoted path,
+ * and if it ever arrived split ("Files\TurkishDPI\TurkishDPI.exe --tray") or
+ * a file were dropped on the exe, the app starts as before. --engine and
+ * --ui-preview count only as argv[1] proper; --help / -h / /? and --selftest
+ * only as the first option (words before them ignored), --selftest with no
+ * other option. Anything else - an unknown option (the preview's own flags
+ * included), an option whose value does not parse, a known option in a place
+ * where it is not valid - is STARTARGS_REFUSE: the app must not start (no
+ * window, engine or data folder, no message box), so a mistyped developer
  * command can never become a real, elevated start. Pure.
  */
 typedef enum {

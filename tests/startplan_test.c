@@ -215,7 +215,22 @@ int main(void) {
             { "recovery start (broken)",            { "--tray", "--updated-from", "2.1.0", "--ready-event", "0x1A4", "--instance-mutex", "0x2C8", NULL }, STARTARGS_APP },
             { "pause-for without N",                { "--start-paused-for", NULL }, STARTARGS_APP },
             { "pause-for before an option",         { "--start-paused-for", "--tray", NULL }, STARTARGS_APP },
+            /* words are ignored, as handover_parse always did (every case
+             * here is run again below behind an unquoted logon-task path) */
+            { "stray word",                         { "C:\\file.txt", NULL }, STARTARGS_APP },
+            { "empty word",                         { "", NULL }, STARTARGS_APP },
+            { "unquoted task path, split",          { "Files\\TurkishDPI\\TurkishDPI.exe", "--tray", NULL }, STARTARGS_APP },
+            { "words between options",              { "--tray", "x", "--start-paused", NULL }, STARTARGS_APP },
+            { "help after a word",                  { "x", "/?", NULL }, STARTARGS_HELP },
+            { "selftest after a word",              { "x", "--selftest", "y", NULL }, STARTARGS_SELFTEST },
             /* refused */
+            { "incident with a word",               { "--lazy", "x", "--ui-preview", "active", NULL }, STARTARGS_REFUSE },
+            { "preview after a word",               { "x", "--ui-preview", "active", NULL }, STARTARGS_REFUSE },
+            { "engine after a word",                { "x", "--engine", "--help", NULL }, STARTARGS_REFUSE },
+            { "selftest with a later option",       { "--selftest", "x", "--tray", NULL }, STARTARGS_REFUSE },
+            { "slash option",                       { "/tray", NULL }, STARTARGS_REFUSE },
+            { "bare dash",                          { "-", NULL }, STARTARGS_REFUSE },
+            { "help after an option",               { "--tray", "/?", NULL }, STARTARGS_REFUSE },
             { "preview flag first (the incident)",  { "--lazy", "--ui-preview", "active", NULL }, STARTARGS_REFUSE },
             { "preview not first",                  { "--tray", "--ui-preview", "active", NULL }, STARTARGS_REFUSE },
             { "preview flag alone",                 { "--shot", "x.bmp", NULL }, STARTARGS_REFUSE },
@@ -224,8 +239,6 @@ int main(void) {
             { "engine not first",                   { "--tray", "--engine", NULL }, STARTARGS_REFUSE },
             { "help not first",                     { "--tray", "--help", NULL }, STARTARGS_REFUSE },
             { "unknown option",                     { "--trayy", NULL }, STARTARGS_REFUSE },
-            { "stray word",                         { "C:\\file.txt", NULL }, STARTARGS_REFUSE },
-            { "empty word",                         { "", NULL }, STARTARGS_REFUSE },
             { "case differs",                       { "--TRAY", NULL }, STARTARGS_REFUSE },
             { "updated-from missing",               { "--updated-from", NULL }, STARTARGS_REFUSE },
             { "updated-from letters",               { "--updated-from", "2.1.0-rc1", NULL }, STARTARGS_REFUSE },
@@ -244,19 +257,27 @@ int main(void) {
             { "pause-for word",                     { "--start-paused-for", "x", NULL }, STARTARGS_REFUSE },
             { "valid then unknown",                 { "--tray", "--updated-from", "2.1.0", "--lazy", NULL }, STARTARGS_REFUSE },
         };
-        for (size_t c = 0; c < sizeof(cases) / sizeof(cases[0]); c++) {
-            char *argv[14];
-            int argc = 1;
-            argv[0] = (char *)"TurkishDPI.exe";
-            while (cases[c].args[argc - 1]) { argv[argc] = (char *)cases[c].args[argc - 1]; argc++; }
-            argv[argc] = NULL;
-            checks++;
-            if (startplan_args(argc, argv) != cases[c].want) {
-                printf("FAIL args \"%s\": %d want %d\n", cases[c].who, (int)startplan_args(argc, argv),
-                       (int)cases[c].want);
-                fails++;
+        for (size_t c = 0; c < sizeof(cases) / sizeof(cases[0]); c++)
+            for (int split = 0; split <= 1; split++) {
+                /* split: the logon task's unquoted <Command> "C:\Program
+                 * Files\TurkishDPI\TurkishDPI.exe" arriving as two words -
+                 * every form behaves the same, except that --engine and
+                 * --ui-preview count only as argv[1] proper */
+                char *argv[16];
+                int argc = 1, n = 0;
+                startargs_t want = cases[c].want;
+                argv[0] = (char *)"C:\\Program";
+                if (split) argv[argc++] = (char *)"Files\\TurkishDPI\\TurkishDPI.exe";
+                while (cases[c].args[n]) argv[argc++] = (char *)cases[c].args[n++];
+                argv[argc] = NULL;
+                if (split && (want == STARTARGS_ENGINE || want == STARTARGS_PREVIEW)) want = STARTARGS_REFUSE;
+                checks++;
+                if (startplan_args(argc, argv) != want) {
+                    printf("FAIL args \"%s\"%s: %d want %d\n", cases[c].who, split ? " (split path)" : "",
+                           (int)startplan_args(argc, argv), (int)want);
+                    fails++;
+                }
             }
-        }
         /* boundaries of N: 1..1440 */
         for (int n = -1; n <= 1500; n++) {
             char buf[16], *argv[4] = { (char *)"x", (char *)"--start-paused-for", buf, NULL };
