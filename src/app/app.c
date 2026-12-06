@@ -239,6 +239,7 @@ static void set_reason(why_t w);
  * run as for any state), then the values set_state cannot derive. The
  * reason in force (g_ui.why / reason, published by announce) is the one the
  * state was decided with; the pending one is set back to it. */
+static void reach_told(int empty);
 static void ui_snap_put(const ui_snap_t *s) {
     if (s->why >= 0 && s->why <= WHY_PAUSE_TIMEOUT) set_reason((why_t)s->why);
     set_state_x(s->kind, s->phase, s->flags, s->status, s->detail);
@@ -249,6 +250,10 @@ static void ui_snap_put(const ui_snap_t *s) {
     if (g_ui.phase == PH_SCAN) { g_ui.scan_pos = s->scan_pos; g_ui.scan_total = s->scan_total; }
     if (s->kind == ST_SCANNING && (g_ui.phase == PH_SCAN || g_ui.phase == PH_CHECK)) g_ui.first_run = s->first_run;
     LeaveCriticalSection(&g_lock);
+    /* L2: the "nothing to verify" condition may have ended meanwhile (its
+     * "active" forgotten, no announce since): the check an announce runs,
+     * once - a balloon only if "active" was not told; none while unverified */
+    if (s->kind == ST_ACTIVE) reach_told(g_ui.reach_empty);
     ui_refresh();
 }
 
@@ -4379,7 +4384,9 @@ static void report_fill(report_in_t *in) {
     in->reason = (int)g_reason_why;
     in->mode = g_auto ? REPORT_MODE_AUTO : REPORT_MODE_MANUAL;
     in->paused = g_paused != 0;
-    in->unverified = ui.reach_empty ? REPORT_TRI_YES : REPORT_TRI_NO;   /* L2: nothing verifies the method */
+    /* L2: nothing verifies the method; unknown until this network's reach
+     * state is loaded */
+    in->unverified = g_reach_n <= 0 ? REPORT_TRI_UNKNOWN : ui.reach_empty ? REPORT_TRI_YES : REPORT_TRI_NO;
 
     if (g_nk_last.valid) {
         const netkind_facts_t *f = &g_nk_last.f;
