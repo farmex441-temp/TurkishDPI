@@ -186,6 +186,9 @@ typedef struct {
     int first_run;              /* the scan in progress began with nothing learned on this network:
                                  * latched when its search begins, kept until that scan ends */
     int autostart_offered;      /* ini AutostartOffered: the first-run offer was answered once */
+    int st_known;               /* 3.0.0: the running engine's first STATS line has arrived (st_* are real) */
+    int update_current;         /* 3.0.0: the last completed update check said "up to date"; cleared when a
+                                 * check starts or a newer release is known (update.c) */
 } ui_state_t;
 
 /* g_ui.phase: what a busy state is doing (home shows "k / n" only in PH_SCAN) */

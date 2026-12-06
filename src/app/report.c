@@ -395,7 +395,6 @@ static void build_body(sb_t *b, const report_in_t *in) {
     line(b, "https", in->counters_known ? traffic_bucket(in->cnt_https) : "bilinmiyor");
     line(b, "http", in->counters_known ? traffic_bucket(in->cnt_http) : "bilinmiyor");
     line(b, "dns", in->counters_known ? traffic_bucket(in->cnt_dns) : "bilinmiyor");
-    line(b, "ödeme (dokunulmadı)", in->counters_known ? traffic_bucket(in->cnt_excluded) : "bilinmiyor");
 
     heading(b, "Ayarlar");
     line(b, "ödeme koruması", yes_no(in->payment_protection));

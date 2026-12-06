@@ -51,8 +51,7 @@ static us_in_t base(void) {
     in.autostart = 1;
     in.autoupd = 1;
     in.upd = UH_UPD_NONE;
-    in.upd_pct = -1;
-    in.checked = 1;
+    in.current = 1;
     in.version = TURKISHDPI_VERSION_W;
     in.tag = L"";
     in.why = L"";
@@ -124,10 +123,9 @@ static void test_rows(void) {
             in.version = versions[v];
             in.tag = tags[t];
             for (int upd = UH_UPD_NONE; upd <= UH_UPD_STAGED; upd++)
-                for (int pct = -1; pct <= 100; pct += 101) {
+                for (int cur = 0; cur <= 1; cur++) {
                     in.upd = upd;
-                    in.upd_pct = pct;
-                    in.checked = pct < 0;
+                    in.current = cur;
                     us_map(&in, &o);
                     limits(&o);
                 }
@@ -138,42 +136,64 @@ static void test_rows(void) {
     us_map(&in, &o);
     SAME(o.ver_label, L"Sürüm 3.0.0 · güncel");
     SAME(o.ver_name, L"Sürüm 3.0.0 · güncel: Denetle");
-    CHECK(o.ver_act == US_VA_CHECK && o.ver_btn_enabled, "idle: Denetle");
-    in.checked = 0;
+    CHECK(o.ver_act == US_VA_CHECK && !o.ver_busy, "idle: Denetle");
+    /* "· güncel" only when the last completed check said so (g_ui.update_current):
+     * not after a check that found a newer release whose tag went away since */
+    in.current = 0;
     us_map(&in, &o);
     SAME(o.ver_label, L"Sürüm 3.0.0");
     in.upd = UH_UPD_CHECKING;
+    in.current = 1;                    /* never shown while busy */
     us_map(&in, &o);
     SAME(o.ver_label, L"Güncellemeler denetleniyor…");
-    CHECK(!o.ver_btn_enabled, "checking: Denetle disabled");
-    in.upd = UH_UPD_BUSY;
+    SAME(o.ver_name, L"Güncellemeler denetleniyor…: Denetle, bekleniyor");
+    CHECK(o.ver_busy && o.ver_act == US_VA_NONE, "checking: inert, still a button");
+    in.upd = UH_UPD_BUSY;              /* downloading, installing or re-checking: as home says it */
     in.tag = L"v3.0.1";
     us_map(&in, &o);
-    SAME(o.ver_label, L"Sürüm v3.0.1 indiriliyor…");
-    CHECK(!o.ver_btn_enabled, "downloading: disabled");
-    in.upd_pct = 42;
+    SAME(o.ver_label, L"Güncelleniyor: v3.0.1…");
+    SAME(o.ver_name, L"Güncelleniyor: v3.0.1…: Denetle, bekleniyor");
+    CHECK(o.ver_busy && o.ver_act == US_VA_NONE, "busy: inert");
+    in.tag = L"v12.10.11";
     us_map(&in, &o);
-    SAME(o.ver_label, L"v3.0.1 indiriliyor… %42");
-    in.upd_pct = 101;                  /* out of range: as not known */
-    us_map(&in, &o);
-    SAME(o.ver_label, L"Sürüm v3.0.1 indiriliyor…");
+    SAME(o.ver_label, L"Güncelleniyor: v12.10.11…");
+    MAXLEN(o.ver_label, LIM_LABEL);
+    in.tag = L"v3.0.1";
     in.upd = UH_UPD_OFFER;
     us_map(&in, &o);
     SAME(o.ver_label, L"Yeni sürüm hazır: v3.0.1");
     SAME(o.ver_name, L"Yeni sürüm hazır: v3.0.1: Güncelle");
-    CHECK(o.ver_act == US_VA_INSTALL && o.ver_btn_enabled, "offer: Güncelle");
+    CHECK(o.ver_act == US_VA_INSTALL && !o.ver_busy, "offer: Güncelle");
     in.upd = UH_UPD_STAGED;
     us_map(&in, &o);
     SAME(o.ver_label, L"v3.0.1 kurulmaya hazır");
     SAME(o.ver_btn, L"Şimdi kur");
     CHECK(o.ver_act == US_VA_INSTALL, "staged: install");
     in.upd = UH_UPD_FAILED;
-    in.why = L"İndirme zaman aşımına uğradı.";
+    in.why = L"Güncellemeler denetlenemedi";   /* a failed check says what failed */
     us_map(&in, &o);
-    SAME(o.ver_label, L"Güncelleme yapılamadı");
+    SAME(o.ver_label, L"Güncellemeler denetlenemedi");
     SAME(o.ver_btn, L"Yeniden dene");
-    SAME(o.ver_mirror, L"Güncelleme yapılamadı. İndirme zaman aşımına uğradı.");
-    CHECK(o.ver_act == US_VA_RETRY && o.ver_btn_enabled, "failed: retry");
+    SAME(o.ver_mirror, L"Güncellemeler denetlenemedi");
+    CHECK(o.ver_act == US_VA_RETRY && !o.ver_busy, "failed: retry");
+    {
+        /* every reason update.c publishes, with the longest tag: the label
+         * is the reason when it fits, else the general text (the reason in
+         * the mirror) */
+        static const wchar_t *why[] = { L"Güncellemeler denetlenemedi", L"Güncelleme indirilemedi",
+                                        L"Güncelleme kaydedilemedi", L"Güncelleme doğrulanamadı",
+                                        L"Güncelleme kurulamadı", L"v12.10.11 dosyası eksik",
+                                        L"v12.10.11 kurulamadı",
+                                        L"v12.10.11 açılamadı; sonraki açılışta denenecek", L"" };
+        for (size_t k = 0; k < sizeof(why) / sizeof(why[0]); k++) {
+            in.why = why[k];
+            us_map(&in, &o);
+            limits(&o);
+            if (us_len(why[k]) > 0 && us_len(why[k]) <= LIM_LABEL) SAME(o.ver_label, why[k]);
+            else SAME(o.ver_label, L"Güncelleme yapılamadı");
+            if (us_len(why[k]) > LIM_LABEL) CHECK(wcsstr(o.ver_mirror, why[k]) != NULL, "long reason in the mirror");
+        }
+    }
 
     MAXLEN(US_T_MYSITES, LIM_LABEL);
     MAXLEN(US_T_REPORT, LIM_LABEL);
@@ -249,6 +269,15 @@ static void test_mysites(void) {
     CHECK(!us_click_armed(1499, 1000, 500), "just before: ignored");
     CHECK(us_click_armed(1500, 1000, 500), "one double-click time later: armed");
     CHECK(us_click_armed(900, 1000, 500), "clock behind: armed (never stuck)");
+    /* the focus fix-up moved the focus to another trash button (the pressed
+     * one is being removed): that button is stamped like a moved row, so a
+     * second Enter / Space pressed at once removes nothing */
+    {
+        unsigned long long moved = 5000;   /* when the focus was handed on */
+        CHECK(!us_click_armed(moved, moved, 500), "focus handed on: the same moment ignored");
+        CHECK(!us_click_armed(moved + 120, moved, 500), "second press 120 ms later: ignored");
+        CHECK(us_click_armed(moved + 500, moved, 500), "a deliberate press later: armed");
+    }
 }
 
 static void test_uninstall(void) {

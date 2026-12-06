@@ -186,9 +186,11 @@ typedef struct {
     int netkind_runs;          /* diagnosis runs that agreed: 0, 1, 2+      */
 
     /* 3.0.0 (U3d): the engine's counters since it started (its STATS line),
-       printed as word buckets only, never as numbers */
-    int counters_known;        /* 1 = the engine reported counters          */
-    unsigned long cnt_packets, cnt_https, cnt_http, cnt_dns, cnt_excluded;
+       printed as word buckets only, never as numbers. No payment
+       pass-through counter: even as a bucket it would tell the reader that
+       bank / payment sites were used. */
+    int counters_known;        /* 1 = the engine's first STATS line arrived */
+    unsigned long cnt_packets, cnt_https, cnt_http, cnt_dns;
 } report_in_t;
 
 /*

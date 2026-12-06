@@ -534,6 +534,12 @@ static LRESULT CALLBACK a11y_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
 #define TIMER_PV 4        /* --ui-preview mock controller */
 typedef struct { int on, want; DWORD since; unsigned ticket; } pend_t;
 static pend_t g_pend_update, g_pend_start, g_pend_upd;
+/* U3d review: "Denetle" (Ayarlar' version row) until the controller has taken
+ * the check: shown as "Güncellemeler denetleniyor…", repeated presses queue
+ * nothing (each CMD_UPDATE_CHECK would interrupt a running scan) */
+static pend_t g_pend_check;
+static int g_ver_laid_act = -1;       /* US_VA_* the version button was laid out with */
+static unsigned g_ver_stale;          /* version-button presses refused as stale or busy (sim) */
 static unsigned g_done0;           /* cmd_done when the window was created */
 static int g_done0_set, g_cmd_moved;
 
@@ -585,6 +591,14 @@ static void snapshot(ui_state_t *st) {
             g_pend_update.on = 0;
         else
             st->update_state = UPD_UI_BUSY;
+    }
+    if (g_pend_check.on) {    /* "Denetle": checking until the controller has taken it */
+        if (pend_over(&g_pend_check)) {
+            g_pend_check.on = 0;
+        } else if (!st->update_tag[0]) {
+            wcscpy(st->update_tag, L"-");
+            st->update_state = UPD_UI_BUSY;
+        }
     }
 }
 
@@ -1413,6 +1427,7 @@ static int g_dt_auto = 1;             /* g_auto as this layout pass read it (vie
                                          control's label, its width and the method tooltip agree */
 static int g_click_shortcut;          /* do_click from a shortcut (F5), not from the control itself */
 static unsigned g_clicks_run, g_clicks_blocked;   /* do_click (sim-keys reports them) */
+static const char *g_click_why = "";  /* why the last refused click was refused */
 static int g_click_last;
 #define DTL_EDGE 384                   /* the right edge of the method control and "Yeniden tara" */
 #define DTL_VALUE_X 136                /* the info rows' values */
@@ -1786,8 +1801,7 @@ static void settings_map(const ui_state_t *st) {
     in.autostart = ui_autostart();
     in.autoupd = ui_autoupd();
     in.upd = upd_step(st);
-    in.upd_pct = -1;                   /* the controller reports no download progress (yet) */
-    in.checked = st->update_checked > 0;
+    in.current = st->update_current != 0;   /* the last completed check said "up to date" */
     in.version = TURKISHDPI_VERSION_W;
     in.tag = shown_tag(st);
     in.why = st->update_why;
@@ -2221,7 +2235,10 @@ typedef struct {
 } xfade_t;
 static xfade_t g_xf;
 
+static unsigned long long g_page_at, g_xf_done_at;   /* page switched / crossfade ended (GetTickCount64) */
+
 static void xf_free(void) {
+    if (g_xf.on) g_xf_done_at = GetTickCount64();
     if (g_xf.ov) DestroyWindow(g_xf.ov);
     g_xf.ov = NULL;
     for (int i = 0; i < 3; i++) {
@@ -3076,7 +3093,10 @@ static void apply_view(int hidden_ok) {
              * says what it acts on ("Sürüm 3.0.0 · güncel: Denetle") */
             int w = text_w(f_body, g_us.ver_btn) + 16;
             _snwprintf(buf, 199, L"%ls", g_us.ver_name);
-            enable = g_us.ver_btn_enabled && !g_pend_update.on;
+            /* busy: inert but enabled, so the focus stays on it (a disabled
+             * focused button would hand the focus to back, and the next
+             * Enter would leave the page); drawn as disabled */
+            g_ver_laid_act = g_us.ver_act;
             ctl_geom(c, US_EDGE - w, US_Y_VER + 4, w, 32);
             break;
         }
@@ -3136,6 +3156,11 @@ static void apply_view(int hidden_ok) {
         for (int j = ms_focus_k - 1; j >= 0 && !to; j--)
             if (j < ms_n && ctl_up(ctl(ID_MS_DEL0 + j)->hwnd)) to = ctl(ID_MS_DEL0 + j)->hwnd;
         if (!to) to = ctl(ID_MS_ADD)->hwnd;
+        /* handed on to another site's button: it ignores presses for one
+         * double-click time, as a row that moved under the pointer does, so
+         * a second quick Enter / Space never removes a second site */
+        for (int j = 0; j < ms_n; j++)
+            if (to == ctl(ID_MS_DEL0 + j)->hwnd && _wcsicmp(g_ms_laid[j], ms_focus)) g_ms_laid_at[j] = GetTickCount64();
         if (to != GetFocus() && GetForegroundWindow() == g_wnd) SetFocus(to);
         focus = to;
     }
@@ -3314,6 +3339,7 @@ static void page_switch(int p, HWND focus_to, int fade) {
     }
     if (p == PG_MYSITES && g_page != PG_MYSITES)     /* U3d: rows that were there before it opened */
         for (int k = 0; k < US_MS_MAX; k++) g_ms_laid_at[k] = 0;
+    if (p != g_page) g_page_at = GetTickCount64();
     g_page = p;
     g_hot = 0;
     nav_zorder();
@@ -3337,6 +3363,15 @@ static void page_switch(int p, HWND focus_to, int fade) {
     g_xf.on = 1;
     InvalidateRect(g_xf.ov, NULL, FALSE);
     motion_kick();
+}
+
+/* U3d review: the uninstall confirmation's "Kaldır" runs only once the page
+ * has been fully shown (its crossfade over) for one double-click time: the
+ * double click that opened "Kaldır…", or an Enter meant for the page below,
+ * cannot confirm it */
+static int un_ok_armed(void) {
+    unsigned long long now = GetTickCount64(), at = g_page_at > g_xf_done_at ? g_page_at : g_xf_done_at;
+    return g_page == PG_UNINSTALL && !g_xf.on && at && now >= at && now - at >= GetDoubleClickTime();
 }
 
 /* the control on the page below that opened this one */
@@ -3400,7 +3435,7 @@ static void show_page(int p) {
  * "Yeniden tara" (V3-SPEC section 7); 1 = handled. Esc arrives as IDCANCEL.
  * U3d: Backspace is back too on a pushed page, except in the site field
  * (where it deletes a character). */
-static int nav_key(UINT msg, WPARAM wp) {
+static int nav_key(UINT msg, WPARAM wp, LPARAM lp) {
     int ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0, alt = (GetKeyState(VK_MENU) & 0x8000) != 0;
     if (msg == WM_SYSKEYDOWN && wp == VK_LEFT && alt && !ctrl) {
         nav_back();
@@ -3408,13 +3443,10 @@ static int nav_key(UINT msg, WPARAM wp) {
     }
     if (msg != WM_KEYDOWN || alt) return 0;
     if (!ctrl && wp == VK_BACK && g_page != PG_HOME && (!g_edit || GetFocus() != g_edit)) {
-        /* a held key repeats: only the first press goes back (each repeat
-         * within 400 ms of the last one is swallowed), never page after page */
-        static DWORD last;
-        DWORD now = GetTickCount();
-        int repeat = last && now - last < 400;
-        last = now;
-        if (!repeat) nav_back();
+        /* a held key repeats: only the first press goes back, never page
+         * after page (lParam bit 30: the key was already down, as the Enter /
+         * Space code checks it) */
+        if (!(lp & 0x40000000)) nav_back();
         return 1;
     }
     if (ctrl && wp == 'K') {
@@ -3850,6 +3882,7 @@ static void draw_item(const DRAWITEMSTRUCT *d) {
         MapWindowPoints(d->hwndItem, g_wnd, &g_lr_org, 1);
     }
     dis = (d->itemState & ODS_DISABLED) != 0;
+    if (c->id == ID_VER_CHECK && g_us.ver_busy) dis = 1;   /* busy: looks disabled, keeps the focus */
     hot = g_hot == c->id && !dis;
     pressed = ((d->itemState & ODS_SELECTED) != 0 || c->id == g_preview_press) && !dis;
     focus = ((d->itemState & ODS_FOCUS) && !(d->itemState & ODS_NOFOCUSRECT)) ||
@@ -4391,7 +4424,7 @@ static LRESULT CALLBACK edit_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     }
     if (msg == WM_CHAR && (wp == L'\r' || wp == L'\n')) return 0;
-    if ((msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) && nav_key(msg, wp)) return 0;
+    if ((msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) && nav_key(msg, wp, lp)) return 0;
     if (msg == WM_SETFOCUS || msg == WM_KILLFOCUS) page_invalidate(NULL);  /* focus border */
     return CallWindowProcW(g_edit_proc, h, msg, wp, lp);
 }
@@ -4565,12 +4598,12 @@ static LRESULT btn_proc_inner(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         /* auto-repeat of Enter / Space never activates a button (Space only
          * clicks on its key-up after a key-down the button saw) */
         if ((wp == VK_RETURN || wp == VK_SPACE) && (lp & 0x40000000)) return 0;
-        if (nav_key(msg, wp)) return 0;
+        if (nav_key(msg, wp, lp)) return 0;
         if (details_key(h, wp)) return 0;   /* Page Up / Down, Home, End in Ayrıntılar' content */
         if (wp == VK_LEFT || wp == VK_RIGHT || wp == VK_UP || wp == VK_DOWN) return 0;
         break;
     case WM_SYSKEYDOWN:
-        if (nav_key(msg, wp)) return 0;
+        if (nav_key(msg, wp, lp)) return 0;
         break;
     case WM_SETFOCUS: {
         /* A content control that gets the focus by anything but the mouse
@@ -4953,10 +4986,26 @@ static void do_click(int id) {
          * is not shown, the crossfade runs, the control is not laid out).
          * Shortcuts (F5) are not the control and are not stopped. */
         const ctl_t *k = uictl_known(id) ? ctl(id) : NULL;
-        if (k && ctl_scrolls(k) && !g_click_shortcut &&
-            (g_page != PG_DETAILS || !k->clip_known || IsRectEmpty(&k->clip))) {
+        const char *why = NULL;
+        if (!g_click_shortcut) {
+            if (k && ctl_scrolls(k) && (g_page != PG_DETAILS || !k->clip_known || IsRectEmpty(&k->clip)))
+                why = "out of view";
+            /* U3d review: every control - a control of another page, a hidden
+             * or a disabled one runs nothing, whatever reached it (BM_CLICK,
+             * UI Automation's Invoke, a queued WM_UI_CLICK, Enter). Shortcuts
+             * (F5) are not the control and are not stopped. */
+            else if (!k || !uictl_on_page(k->page, g_page) || !ctl_up(k->hwnd))
+                why = "not on this page, hidden or disabled";
+            else if (id == ID_UN_OK && !un_ok_armed())
+                why = "not armed yet";
+        }
+        if (why) {
             g_clicks_blocked++;
             g_click_last = id;
+            g_click_why = why;
+            /* a BM_CLICK on a hidden button also gave it the focus: never
+             * leave the focus where nothing can be seen */
+            if (k && GetFocus() == k->hwnd && !ctl_up(k->hwnd)) SetFocus(page_safe(g_page));
             return;
         }
         g_clicks_run++;
@@ -5012,11 +5061,18 @@ static void do_click(int id) {
         ui_state_t st;
         unsigned t;
         snapshot(&st);
-        settings_map(&st);
-        if (!g_us.ver_btn_enabled || g_pend_update.on) return;
+        settings_map(&st);             /* what is true now */
+        if (g_us.ver_act != g_ver_laid_act || g_us.ver_act == US_VA_NONE) {
+            /* busy, or the state moved on since the button was laid out
+             * ("Denetle" pressed just as an offer arrived must not install):
+             * show what is true now, run nothing */
+            g_ver_stale++;
+            update_controls();
+            return;
+        }
         if (g_us.ver_act == US_VA_CHECK) {
-            if (!g_ui_preview) { command(IDM_CHECK_UPDATE); return; }
-            t = ui_post(CMD_UPDATE_CHECK, UPD_CHECK_USER);
+            t = ui_post(CMD_UPDATE_CHECK, UPD_CHECK_USER);   /* the tray's "Güncellemeleri denetle" */
+            if (t) pend_start(&g_pend_check, 0, t);
         } else {
             t = g_us.ver_act == US_VA_RETRY ? ui_post(CMD_UPDATE_CHECK, UPD_CHECK_RETRY) : ui_post(CMD_UPDATE, UPD_CMD_USER);
             if (t) pend_start(&g_pend_update, st.update_state, t);
@@ -5051,7 +5107,7 @@ static void do_click(int id) {
              * payment protection off (command IDM_PAYMENT), so the sim can see
              * the switch while a modal loop runs */
             if (g_pv_paygate && g_payment_shown &&
-                MessageBoxW(g_wnd, L"Önizleme: ödeme koruması kapatılsın mı?", L"TurkishDPI",
+                MessageBoxW(g_wnd, L"Önizleme: \"Banka sitelerine dokunma\" kapatılsın mı?", L"TurkishDPI",
                             MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES) {
                 update_controls();
                 return;
@@ -5135,8 +5191,8 @@ static void command(int id) {
     }
     case IDM_PAYMENT:
         if (g_payment_shown &&
-            MessageBoxW(g_wnd, L"Ödeme koruması kapatılırsa banka ve ödeme sitelerinin trafiği de "
-                               L"değiştirilir. Bu, 3D Secure ve ödeme hatalarına yol açabilir.\n\n"
+            MessageBoxW(g_wnd, L"\"Banka sitelerine dokunma\" kapatılırsa banka ve ödeme sitelerinin "
+                               L"trafiği de değiştirilir. Bu, 3D Secure ve ödeme hatalarına yol açabilir.\n\n"
                                L"Yine de kapatılsın mı?", L"TurkishDPI",
                         MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES)
             break;
@@ -5590,7 +5646,7 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         break;
     case WM_KEYDOWN:
     case WM_SYSKEYDOWN:                /* no control has the focus */
-        if (nav_key(msg, wp)) return 0;
+        if (nav_key(msg, wp, lp)) return 0;
         break;
     case WM_LBUTTONDOWN:
         note_end();                    /* the first click ends the one-time note's hold */
@@ -5723,7 +5779,8 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             view_t v;
             view_make(&v);   /* lets answered or expired clicks drop out */
             update_controls();
-            if (!g_pend_update.on && !g_pend_start.on && !g_pend_upd.on && !ms_any_pending()) KillTimer(h, TIMER_PEND);
+            if (!g_pend_update.on && !g_pend_start.on && !g_pend_upd.on && !g_pend_check.on && !ms_any_pending())
+                KillTimer(h, TIMER_PEND);
             return 0;
         }
         if (wp == TIMER_MOTION) motion_tick();
@@ -6448,6 +6505,7 @@ static int preview_fill(const char *name) {
         g_payment_shown = 0;
     } else if (!strcmp(name, "settings-upd-current")) {
         g_ui.update_checked = 1796220000;   /* asked, nothing newer: "· güncel" */
+        g_ui.update_current = 1;
     } else if (!strcmp(name, "settings-upd-checking")) {
         wcscpy(g_ui.update_tag, L"-");
         g_ui.update_state = UPD_UI_BUSY;
@@ -6465,6 +6523,11 @@ static int preview_fill(const char *name) {
         wcscpy(g_ui.update_tag, L"v12.10.11");
         g_ui.update_state = UPD_UI_FAILED;
         wcscpy(g_ui.update_why, L"v12.10.11 dosyası eksik");
+    } else if (!strcmp(name, "settings-upd-checkfail")) {   /* review round 1: a failed check says so */
+        wcscpy(g_ui.update_tag, L"-");
+        g_ui.update_state = UPD_UI_FAILED;
+        wcscpy(g_ui.update_why, L"Güncellemeler denetlenemedi");
+        g_ui.update_checked = 1796220000;
     } else if (!strncmp(name, "mysites-", 8)) {
         static const wchar_t *ms_names[] = { L"discord.com", L"www.roblox.com", L"www.wattpad.com",
                                              L"pastebin.com",
@@ -6862,6 +6925,8 @@ static void sim_focus_line(FILE *f, const char *key) {
                 c && ctl_scrolls(c) ? (c->clip_full ? " in-view" : IsRectEmpty(&c->clip) ? " OUT-OF-VIEW" : " PARTLY")
                                     : "");
     }
+    if (g_page == PG_SETTINGS)         /* U3d: version-button presses that ran nothing (stale / busy) */
+        fprintf(f, " ver_stale=%u", g_ver_stale);
     if (g_page == PG_MYSITES) {        /* U3d: the rows, which are being removed, clicks ignored */
         ui_state_t st;
         int idx[US_MS_MAX], n;
@@ -6941,7 +7006,7 @@ static int preview_sim_keys(const char *keys, const char *out) {
             pump_dlg();
             sim_focus_line(f, k);
             if (g_clicks_run != r0) fprintf(f, "       click: ran id=%d\n", g_click_last);
-            if (g_clicks_blocked != b0) fprintf(f, "       click: BLOCKED id=%d (out of view)\n", g_click_last);
+            if (g_clicks_blocked != b0) fprintf(f, "       click: BLOCKED id=%d (%s)\n", g_click_last, g_click_why);
             continue;
         }
         if (!strncmp(k, "FOCUS", 5) && k[5] >= '0' && k[5] <= '9') {
@@ -6988,7 +7053,7 @@ static int preview_sim_keys(const char *keys, const char *out) {
             }
             sim_focus_line(f, k);
             if (g_clicks_run != r0) fprintf(f, "       click: ran id=%d\n", g_click_last);
-            if (g_clicks_blocked != b0) fprintf(f, "       click: BLOCKED id=%d (out of view)\n", g_click_last);
+            if (g_clicks_blocked != b0) fprintf(f, "       click: BLOCKED id=%d (%s)\n", g_click_last, g_click_why);
             continue;
         }
         if (!strcmp(k, "DEACT") || !strcmp(k, "ACT")) {
@@ -7031,6 +7096,7 @@ static int preview_sim_keys(const char *keys, const char *out) {
         else if (!strcmp(k, "RSPACE")) { vk = VK_SPACE; rep = 1; }    /* down in another program */
         else if (!strcmp(k, "BACK")) { vk = VK_LEFT; alt = 1; }
         else if (!strcmp(k, "BKSP")) vk = VK_BACK;
+        else if (!strcmp(k, "RBKSP")) { vk = VK_BACK; rep = 1; }     /* held: repeats only */
         else if (!strcmp(k, "CTRLK")) { vk = 'K'; ctrl = 1; }
         else if (!strcmp(k, "CTRLCOMMA")) { vk = VK_OEM_COMMA; ctrl = 1; }
         else if (!strcmp(k, "F5")) vk = VK_F5;
@@ -7067,7 +7133,7 @@ static int preview_sim_keys(const char *keys, const char *out) {
             /* three repeats (lParam bit 30 set), then the key-up */
             for (int r = 0; r < 3; r++) {
                 PostMessageW(to, WM_KEYDOWN, vk, 0x40000001);
-                PostMessageW(to, WM_CHAR, vk == VK_SPACE ? L' ' : L'\r', 0x40000001);
+                PostMessageW(to, WM_CHAR, vk == VK_SPACE ? L' ' : vk == VK_BACK ? L'\b' : L'\r', 0x40000001);
             }
         } else if (alt) {
             PostMessageW(to, WM_SYSKEYDOWN, vk, 0x20000001);   /* bit 29: Alt is down */
@@ -7085,7 +7151,7 @@ static int preview_sim_keys(const char *keys, const char *out) {
         sim_focus_line(f, k);
         /* do_click: a control's action ran, or was refused (out of view) */
         if (g_clicks_run != run0) fprintf(f, "       click: ran id=%d\n", g_click_last);
-        if (g_clicks_blocked != blocked0) fprintf(f, "       click: BLOCKED id=%d (out of view)\n", g_click_last);
+        if (g_clicks_blocked != blocked0) fprintf(f, "       click: BLOCKED id=%d (%s)\n", g_click_last, g_click_why);
         EnterCriticalSection(&g_lock);
         if (wcscmp(before, g_ui.site_result)) {   /* preview_action: a control was activated */
             char a[600];
@@ -7117,6 +7183,7 @@ static int preview_sim_pend(const char *out) {
     unsigned t1, t2;
     if (!f) return 4;
     SetTimer(g_wnd, TIMER_PV, 100, NULL);
+    show_page(PG_SETTINGS);            /* the switches are there; a click from another page runs nothing */
     ui_show();
     sim_wait(200);
     sim_pend_line(f, "start");
@@ -7663,12 +7730,11 @@ static wchar_t *preview_report_text(void) {
     in.rescans_1h = 1;
     /* U3d: the engine's counters, as the preview's g_ui has them (buckets) */
     EnterCriticalSection(&g_lock);
-    in.counters_known = 1;
+    in.counters_known = g_ui.st_known;
     in.cnt_packets = g_ui.st_packets;
     in.cnt_https = g_ui.st_https;
     in.cnt_http = g_ui.st_http;
     in.cnt_dns = g_ui.st_dns;
-    in.cnt_excluded = g_ui.st_excluded;
     LeaveCriticalSection(&g_lock);
     n = report_build(&in, u8, REPORT_MAX);
     wn = n > 0 ? MultiByteToWideChar(CP_UTF8, 0, u8, n, NULL, 0) : 0;

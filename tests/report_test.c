@@ -74,7 +74,7 @@ static void fill_realistic(report_in_t *in) {
     in->rivals = 1; in->ipv6 = REPORT_TRI_NO; in->proxy_repaired = REPORT_TRI_NO;
     in->rescans_1h = 1; in->managed_override = REPORT_TRI_NO; in->netkind_runs = 2;
     in->counters_known = 1;
-    in->cnt_packets = 18432; in->cnt_https = 812; in->cnt_http = 37; in->cnt_dns = 655; in->cnt_excluded = 6;
+    in->cnt_packets = 18432; in->cnt_https = 812; in->cnt_http = 37; in->cnt_dns = 655;
 }
 
 static const char GOLDEN[] =
@@ -159,7 +159,6 @@ static const char GOLDEN[] =
     "https: 100-999\r\n"
     "http: 1-99\r\n"
     "dns: 100-999\r\n"
-    "\xC3\xB6""deme (dokunulmad\xC4\xB1): 1-99\r\n"
     "\r\n"
     "== Ayarlar ==\r\n"
     "\xC3\xB6""deme korumas\xC4\xB1: evet\r\n"
@@ -313,6 +312,16 @@ static void test_basic(void) {
         }
         in.counters_known = 0;
         in.cnt_packets = 0;
+    }
+    {
+        /* no payment pass-through counter in any form: even a bucket would
+         * tell the reader that bank / payment sites were used */
+        report_in_t r;
+        memset(&r, 0, sizeof(r));
+        fill_realistic(&r);
+        n = report_build(&r, out, sizeof(out));
+        CHECK(n > 0 && strstr(out, "dokunulmad") == NULL && strstr(out, "Saya\xC3\xA7lar") != NULL);
+        CHECK(strstr(out, "dns: 100-999\r\n\r\n== Ayarlar ==") != NULL);   /* dns is the section's last line */
     }
     /* driver codes: listed ones print, others diger */
     in.driver_error = 1920; n = report_build(&in, out, sizeof(out));

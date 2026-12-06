@@ -42,7 +42,12 @@ enum { K_ICON, K_PRIMARY, K_SECONDARY, K_SMALL, K_LINK, K_TOGGLE, K_DANGER, K_TE
  * (section 7: field -> Kontrol et -> back there). */
 enum { ID_BACK = 200, ID_ACTION, ID_ACTION2, ID_N_ACT, ID_N_CLOSE, ID_MORE, ID_PAUSE, ID_DETAILS, ID_GEAR,
        ID_CHANGE, ID_RESCAN,
-       ID_T_START, ID_T_PAY, ID_T_UPD, ID_L_AV,
+       /* U3d: four rows left Ayarlar; their numbers stay taken (retired, no
+        * control, never dispatched) so every id after them keeps its number
+        * (--focus / --press offsets, the smoke cases' CLICK<id>) */
+       ID_RETIRED_211 /* was ID_T_AUTO */, ID_T_START, ID_T_PAY, ID_T_UPD,
+       ID_RETIRED_215 /* was ID_L_LOG */, ID_RETIRED_216 /* was ID_L_INI */, ID_L_AV,
+       ID_RETIRED_218 /* was ID_L_GH */,
        ID_REPORT, ID_UNINSTALL, ID_EXIT, ID_TEST,
        /* appended (3.0.0 U3b round 1) so the offsets of the ids above stay */
        ID_DN_ACT0, ID_DN_ACT1, ID_DN_ACT2, ID_DN_ACT3, ID_DN_ACT4, ID_DN_ACT5, ID_SITE_ROW,
@@ -126,6 +131,11 @@ static inline int uictl_known(int id) {
     default:
         return 0;
     }
+}
+
+/* 1 for a retired id: a number that stays taken but has no control */
+static inline int uictl_retired(int id) {
+    return id == ID_RETIRED_211 || id == ID_RETIRED_215 || id == ID_RETIRED_216 || id == ID_RETIRED_218;
 }
 
 /* 1 if a control of page `cp` (a PG_* value or PG_ALL / PG_PUSHED) is on

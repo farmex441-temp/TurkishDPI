@@ -7,6 +7,7 @@
  * Copyright 2026 TurkishDPI contributors. Apache License 2.0.
  */
 #include <string.h>
+#include <wchar.h>
 #include "uisettings.h"
 #include "uidetails.h"
 
@@ -73,23 +74,16 @@ static void map_version(const us_in_t *in, us_out_t *o) {
     sb_init(&s, o->ver_label, (int)(sizeof(o->ver_label) / sizeof(o->ver_label[0])));
     o->ver_act = US_VA_CHECK;
     o->ver_btn = L"Denetle";
-    o->ver_btn_enabled = 1;
     switch (in->upd) {
     case UH_UPD_CHECKING:
         sb_add(&s, L"Güncellemeler denetleniyor…");   /* as home's notice says it */
-        o->ver_btn_enabled = 0;
+        o->ver_busy = 1;
         break;
-    case UH_UPD_BUSY:                  /* downloading / installing {tag} */
-        if (in->upd_pct >= 0 && in->upd_pct <= 100) {
-            sb_add(&s, tag);
-            sb_add(&s, L" indiriliyor… %");
-            sb_int(&s, in->upd_pct);
-        } else {
-            sb_add(&s, L"Sürüm ");
-            sb_add(&s, tag);
-            sb_add(&s, L" indiriliyor…");
-        }
-        o->ver_btn_enabled = 0;
+    case UH_UPD_BUSY:                  /* downloading, installing, re-checking {tag}: as home says it */
+        sb_add(&s, L"Güncelleniyor: ");
+        sb_add(&s, tag);
+        sb_add(&s, L"…");
+        o->ver_busy = 1;
         break;
     case UH_UPD_OFFER:
         sb_add(&s, L"Yeni sürüm hazır: ");
@@ -104,23 +98,30 @@ static void map_version(const us_in_t *in, us_out_t *o) {
         o->ver_btn = L"Şimdi kur";
         break;
     case UH_UPD_FAILED:
-        sb_add(&s, L"Güncelleme yapılamadı");
+        /* what failed, as home's notice says it ("Güncellemeler denetlenemedi",
+         * "v3.0.1 dosyası eksik"); a reason too long for the row stays in
+         * the mirror only */
+        sb_add(&s, has(in->why) && us_len(in->why) <= US_LABEL_MAX ? in->why : L"Güncelleme yapılamadı");
         o->ver_act = US_VA_RETRY;
         o->ver_btn = L"Yeniden dene";
         break;
     default:
         sb_add(&s, L"Sürüm ");
         sb_add(&s, in->version);
-        if (in->checked) sb_add(&s, L" · güncel");
+        if (in->current) sb_add(&s, L" · güncel");
         break;
     }
     sb_init(&s, o->ver_name, (int)(sizeof(o->ver_name) / sizeof(o->ver_name[0])));
     sb_add(&s, o->ver_label);
     sb_add(&s, L": ");
     sb_add(&s, o->ver_btn);
+    if (o->ver_busy) {
+        o->ver_act = US_VA_NONE;
+        sb_add(&s, L", bekleniyor");
+    }
     sb_init(&s, o->ver_mirror, (int)(sizeof(o->ver_mirror) / sizeof(o->ver_mirror[0])));
     sb_add(&s, o->ver_label);
-    if (in->upd == UH_UPD_FAILED && has(in->why)) {
+    if (in->upd == UH_UPD_FAILED && has(in->why) && wcscmp(in->why, o->ver_label)) {
         sb_add(&s, L". ");
         sb_add(&s, in->why);
     }

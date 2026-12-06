@@ -30,14 +30,18 @@ static int overlap(const desc_t *a, const desc_t *b) {
 
 int main(void) {
     static const int toggles[] = { ID_T_START, ID_T_PAY, ID_T_UPD };
-    CHECK(N == (ID_CTL_END - ID_BACK) + (ID_U3D_END - ID_U3D_FIRST), "list has %d controls, ids span %d", N,
-          (ID_CTL_END - ID_BACK) + (ID_U3D_END - ID_U3D_FIRST));
-    CHECK(ID_CTL_END <= ID_U3D_FIRST && ID_U3D_END <= 450, "the U3d block is not 400..449 above the first");
+    CHECK(N == (ID_CTL_END - ID_BACK) - 4 + (ID_U3D_END - ID_U3D_FIRST), "list has %d controls, ids span %d", N,
+          (ID_CTL_END - ID_BACK) - 4 + (ID_U3D_END - ID_U3D_FIRST));
+    /* the retired numbers keep every later id where it was (U3c's smoke
+     * cases click 223 = the first notice row action on Ayrıntılar) */
+    CHECK(ID_RETIRED_211 == 211 && ID_RETIRED_215 == 215 && ID_RETIRED_216 == 216 && ID_RETIRED_218 == 218 &&
+          ID_DN_ACT0 == 223 && ID_DN_ACT5 == 228 && ID_DT_LOG == 230, "ids moved");
+    CHECK((int)ID_CTL_END <= (int)ID_U3D_FIRST && ID_U3D_END <= 450, "the U3d block is not 400..449 above the first");
     CHECK(ID_MS_DEL7 - ID_MS_DEL0 + 1 == UICTL_MS_ROWS, "one trash button per Sitelerim row");
     for (int id = ID_BACK - 50; id < ID_U3D_END + 50; id++) {
         int n = 0;
         for (int i = 0; i < N; i++) n += D[i].id == id;
-        if ((id >= ID_BACK && id < ID_CTL_END) || (id >= ID_U3D_FIRST && id < ID_U3D_END)) {
+        if (((id >= ID_BACK && id < ID_CTL_END) || (id >= ID_U3D_FIRST && id < ID_U3D_END)) && !uictl_retired(id)) {
             CHECK(n == 1, "id %d appears %d times", id, n);
             CHECK(uictl_known(id), "id %d not dispatched", id);
         } else {

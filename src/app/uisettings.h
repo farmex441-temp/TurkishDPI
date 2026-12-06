@@ -56,7 +56,9 @@ enum { US_SW_PAY, US_SW_START, US_SW_UPD, US_SW_COUNT };
 enum { US_OFF, US_ON, US_CHECKING };
 /* what the version row's text button does */
 enum { US_VA_CHECK /* "Denetle": ask GitHub now */, US_VA_INSTALL /* "Güncelle" / "Şimdi kur" */,
-       US_VA_RETRY /* "Yeniden dene" */ };
+       US_VA_RETRY /* "Yeniden dene" */, US_VA_NONE /* busy: the button stays focusable, does nothing */ };
+/* a failed update's own reason is the row's label when it fits (section 10) */
+#define US_LABEL_MAX 28
 
 /* Ayarlar' fixed texts (section 10) */
 #define US_T_MYSITES L"Sitelerim"
@@ -73,8 +75,7 @@ typedef struct {
     int autostart;              /* -1 not known yet, 0 off, 1 on */
     int autoupd;                /* automatic update on */
     int upd;                    /* UH_UPD_* (as home maps g_ui.update_*) */
-    int upd_pct;                /* download progress 0..100, -1 not known */
-    int checked;                /* GitHub was asked at least once (g_ui.update_checked > 0) */
+    int current;                /* the last completed check said "up to date" (g_ui.update_current) */
     const wchar_t *version;     /* the running version, "3.0.0" */
     const wchar_t *tag;         /* the update's tag ("" none) */
     const wchar_t *why;         /* why an update failed ("" not known) */
@@ -89,8 +90,9 @@ typedef struct {
     wchar_t ver_label[48];      /* "Sürüm 3.0.0 · güncel" */
     int ver_act;                /* US_VA_* */
     const wchar_t *ver_btn;     /* "Denetle", "Güncelle", "Şimdi kur", "Yeniden dene" */
-    int ver_btn_enabled;        /* 0 while a check or a download runs */
-    wchar_t ver_name[96];       /* "Sürüm 3.0.0 · güncel: Denetle" */
+    int ver_busy;               /* a check, download or install runs: the button is inert (ver_act
+                                 * US_VA_NONE) but keeps its focus, drawn as disabled */
+    wchar_t ver_name[96];       /* "Sürüm 3.0.0 · güncel: Denetle"; busy: "...: Denetle, bekleniyor" */
     wchar_t ver_mirror[200];    /* the label, and why an update failed */
 } us_out_t;
 

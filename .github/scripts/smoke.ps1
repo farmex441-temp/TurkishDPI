@@ -249,6 +249,32 @@ foreach ($w in 'x64', 'x86') {
         if ($bad) { Fail "${w}: --sim-keys $($k[1]): focus or action not as V3-SPEC section 7 says"; $lines | Write-Host }
         else { Write-Host "ok  $w sim-keys $($k[1])" }
     }
+
+    # Ayarlar, Sitelerim, the Kaldir confirmation (U3d, V3-SPEC 4-4.2, 7): a
+    # control of another page (hidden) runs nothing; a second quick Enter on
+    # Sitelerim removes no second site; "Kaldir" is armed only after its page
+    # has been shown for one double-click time; a held Backspace goes back one
+    # page; a busy version button keeps the focus and runs nothing. Per case:
+    # scenario, keys, lines that must appear, lines that must not.
+    foreach ($k in @(@('mysites-5', 'P2,CLICK412', @('click: BLOCKED id=412'), @('click: ran')),
+                     @('mysites-5', 'P0,CLICK412', @('click: BLOCKED id=412'), @('click: ran')),
+                     @('mysites-5', 'P4,TAB,ENTER,ENTER,ENTER,WAIT1500',
+                       @('^WAIT1500 .* rows=4 ', 'ignored=2'), @()),
+                     @('mysites-5', 'P2,CLICK220,CLICK412,WAIT800,CLICK412',
+                       @('click: BLOCKED id=412 \(not armed yet\)', 'click: ran id=412'), @()),
+                     @('mysites-5', 'P4,BKSP,RBKSP', @('^RBKSP +page=2 '), @('^RBKSP +page=0 ')),
+                     @('settings-upd-current', 'P2,FOCUS401,ENTER,ENTER',
+                       @('^ENTER .*focus id=401 .*bekleniyor.* ver_stale=1'), @('^ENTER +page=0 ')))) {
+        $out = Join-Path $shotDir ("keys-u3d-" + ($k[1] -replace '[^A-Z0-9]', '') + ".txt")
+        $code = Invoke-Timed $exe "--ui-preview $($k[0]) --sim-keys $($k[1]) `"$out`"" 60 $null
+        if ($code -ne 0 -or -not (Test-Path $out)) { Fail "${w}: --sim-keys $($k[1]) exit code $code"; continue }
+        $lines = @(Get-Content $out -Encoding UTF8)
+        $bad = 0
+        foreach ($m in $k[2]) { if (-not ($lines -match $m)) { $bad++; Write-Host "missing: $m" } }
+        foreach ($m in $k[3]) { if ($lines -match $m) { $bad++; Write-Host "unexpected: $m" } }
+        if ($bad) { Fail "${w}: --sim-keys $($k[1]): not as V3-SPEC sections 4 and 7 say"; $lines | Write-Host }
+        else { Write-Host "ok  $w sim-keys $($k[1])" }
+    }
     Write-Host '::endgroup::'
 }
 

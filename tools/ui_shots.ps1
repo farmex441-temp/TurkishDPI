@@ -50,7 +50,7 @@ param(
                              # U3d: Ayarlar, Sitelerim, the uninstall confirmation
                              "autostart-on", "autostart-off", "settings-all-off",
                              "settings-upd-current", "settings-upd-checking", "settings-upd-downloading",
-                             "settings-upd-offer", "settings-upd-staged", "settings-upd-failed",
+                             "settings-upd-offer", "settings-upd-staged", "settings-upd-failed", "settings-upd-checkfail",
                              "mysites-0", "mysites-1", "mysites-5", "mysites-removing", "mysites-untried",
                              "mysites-max", "uninstall"),
     [string[]]$Pages = @("home"),
