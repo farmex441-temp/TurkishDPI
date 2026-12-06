@@ -72,7 +72,7 @@ static const wchar_t *verdict_code(int v) {
 }
 
 /* the look of a kind (section 5) */
-static void look(us_out_t *o, int kind) {
+static void look(usite_out_t *o, int kind) {
     o->kind = kind;
     switch (kind) {
     case US_K_OK:
@@ -83,7 +83,7 @@ static void look(us_out_t *o, int kind) {
     }
 }
 
-void us_map(const us_in_t *in, us_out_t *o) {
+void usite_map(const usite_in_t *in, usite_out_t *o) {
     int max = in->site_max > 0 ? in->site_max : US_SITE_MAX;
     const wchar_t *site = in->site;
     const wchar_t *vc = verdict_code(in->verdict);

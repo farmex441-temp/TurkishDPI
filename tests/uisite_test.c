@@ -52,21 +52,21 @@ static int banned(const wchar_t *s) {
     return 0;
 }
 
-static void map(int code, int verdict, int pos, int total, const wchar_t *site, us_out_t *o) {
-    us_in_t in;
+static void map(int code, int verdict, int pos, int total, const wchar_t *site, usite_out_t *o) {
+    usite_in_t in;
     memset(&in, 0, sizeof(in));
     in.code = code;
     in.verdict = verdict;
     in.pos = pos;
     in.total = total;
     in.site = site;
-    us_map(&in, o);
+    usite_map(&in, o);
 }
 
 /* one outcome: kind, look, title, sentence, buttons */
 static void row(int code, int kind, int glyph, int tone, const wchar_t *title, const wchar_t *text, int cancel,
                 int next) {
-    us_out_t o;
+    usite_out_t o;
     map(code, 0, 0, 0, L"discord.com", &o);
     CHECK(o.kind == kind, "code %d: kind %d, want %d", code, o.kind, kind);
     if (kind != US_K_NONE) {
@@ -134,7 +134,7 @@ static void test_rows(void) {
     row(SR_CONFLICT, US_K_NOT_FOUND, US_GL_BANG, US_TONE_WARN, L"Kontrol yapılamadı",
         L"Önce çakışan program sorusunu yanıtlayın.", 0, 0);
     {
-        us_out_t o;
+        usite_out_t o;
         map(SR_INVALID, 0, 0, 0, L"x", &o);
         CHECK(o.kind == US_K_NONE && o.field_error == 1, "invalid: the field's error line, no card");
         map(SR_COUNT + 5, 3, 0, 0, L"x", &o);
@@ -146,7 +146,7 @@ static void test_rows(void) {
 
 /* the search: pos / total and the bar */
 static void test_progress(void) {
-    us_out_t o;
+    usite_out_t o;
     map(SR_SEARCHING, 3, 1, 10, L"discord.com", &o);
     CHECK_W(o.text, L"Uygun yöntem aranıyor… 1 / 10", "1 of 10");
     CHECK(o.progress && o.pos == 1 && o.total == 10, "bar 1/10");
@@ -164,7 +164,7 @@ static void test_progress(void) {
     CHECK(!o.progress && o.pos == 0 && o.total == 0, "negative numbers: no bar");
     /* a new step keeps the card's identity (no replace motion) */
     {
-        us_out_t a, b;
+        usite_out_t a, b;
         map(SR_SEARCHING, 3, 1, 10, L"discord.com", &a);
         map(SR_SEARCHING, 3, 2, 10, L"discord.com", &b);
         CHECK(a.id == b.id, "a step keeps the id");
@@ -183,7 +183,7 @@ static void test_verdict(void) {
         { 1 + US_V_IP_BLOCK, L"Teknik ayrıntı: ip_block" },
         { 1 + US_V_CERT, L"Teknik ayrıntı: cert" },
     };
-    us_out_t o;
+    usite_out_t o;
     for (size_t i = 0; i < sizeof(V) / sizeof(V[0]); i++) {
         map(SR_NOT_FOUND, V[i].v, 0, 0, L"discord.com", &o);
         CHECK_W(o.desc, V[i].d, "description");
@@ -206,7 +206,7 @@ static void test_limits(void) {
         L"çiçek.com.tr" };
     for (int code = 0; code < SR_COUNT; code++)
         for (size_t s = 0; s < sizeof(sites) / sizeof(sites[0]); s++) {
-            us_out_t o;
+            usite_out_t o;
             map(code, 1 + US_V_DNS_POISON, 3, 10, sites[s], &o);
             CHECK(wl(o.title) <= 32, "code %d: title over 32: %s", code, esc(o.title));
             CHECK(wl(o.text) <= 90, "code %d: sentence over 90 (%d): %s", code, wl(o.text), esc(o.text));
@@ -215,7 +215,7 @@ static void test_limits(void) {
             if (o.kind != US_K_NONE) CHECK(o.title[0] && o.text[0], "code %d: a card without text", code);
         }
     {
-        us_out_t o;
+        usite_out_t o;
         map(SR_OK, 0, 0, 0, L"cok-uzun-bir-alt-alan.ornek-site-adi.com.tr", &o);
         CHECK(wcsstr(o.title, L"…") != NULL, "long name shortened: %s", esc(o.title));
         CHECK(wcslen(o.title) == 17 + wcslen(L" açılıyor"), "17 characters of name: %s", esc(o.title));
@@ -226,12 +226,12 @@ static void test_limits(void) {
         CHECK_W(o.title, L"Site açılıyor", "no name");
         /* a narrower title (ui.c shrinks site_max until the title fits) */
         {
-            us_in_t in;
+            usite_in_t in;
             memset(&in, 0, sizeof(in));
             in.code = SR_FIXED;
             in.site = L"cok-uzun-bir-alt-alan.ornek-site-adi.com.tr";
             in.site_max = 9;
-            us_map(&in, &o);
+            usite_map(&in, &o);
             CHECK(wcslen(o.title) == 9 + wcslen(L" artık açılıyor"), "site_max 9: %s", esc(o.title));
         }
     }

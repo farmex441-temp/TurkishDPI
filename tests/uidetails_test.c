@@ -115,6 +115,49 @@ static void test_scroll(void) {
     CHECK(ud_thumb(10000, 738, 369, 361, 24, &y, &h) && y == 361 - 181, "beyond the end: clamped, y %d", y);
     CHECK(ud_thumb(0, 100000, 369, 361, 24, &y, &h) && h == 24, "min height %d", h);
     CHECK(ud_thumb(99631, 100000, 369, 361, 24, &y, &h) && y + h == 361, "min thumb ends at the track's end");
+    /* the page's own heights (ui.c: track UD_VIEW_H - 8, minimum 24): one
+     * content height for the offset range and the thumb, so the thumb is as
+     * tall at every offset, starts at the track's top at 0, never moves back,
+     * and ends exactly at the track's bottom at the largest offset */
+    {
+        ud_in_t in;
+        ud_layout_t l;
+        int bad = 0, cases = 0;
+        memset(&in, 0, sizeof(in));
+        for (in.nnotice = 0; in.nnotice <= 6; in.nnotice++)
+            for (in.net_two = 0; in.net_two <= 1; in.net_two++)
+                for (in.method_two = 0; in.method_two <= 1; in.method_two++)
+                    for (in.nsites = 0; in.nsites <= 8; in.nsites++) {
+                        int max, h0 = -1, prev = -1, off;
+                        ud_layout(&in, &l);
+                        max = ud_max_offset(l.height, UD_VIEW_H);
+                        if (!max) continue;
+                        cases++;
+                        for (off = 0; off <= max; off++) {
+                            if (!ud_thumb(off, l.height, UD_VIEW_H, UD_VIEW_H - 8, 24, &y, &h)) { bad++; break; }
+                            if (h0 < 0) h0 = h;
+                            if (h != h0 || y < prev || (off == 0 && y != 0) ||
+                                (off == max && y + h != UD_VIEW_H - 8) || (off < max && y + h > UD_VIEW_H - 8)) {
+                                bad++;
+                                printf("  thumb: notices %d two %d/%d sites %d off %d/%d: y %d h %d (h0 %d)\n",
+                                       in.nnotice, in.net_two, in.method_two, in.nsites, off, max, y, h, h0);
+                                break;
+                            }
+                            prev = y;
+                        }
+                    }
+        CHECK(!bad && cases > 0, "thumb vs offset: %d bad of %d layouts", bad, cases);
+        /* --ui-preview details-many (8 sites, one value on two lines): content
+         * 257 + 16 + 8 x 32 = 529 with no padding under the last site row,
+         * offsets 0..160, thumb 252 high at y 0 and at y 109 (ends at 361) */
+        memset(&in, 0, sizeof(in));
+        in.method_two = 1;
+        in.nsites = 8;
+        ud_layout(&in, &l);
+        CHECK(l.height == 529 && ud_max_offset(l.height, UD_VIEW_H) == 160, "details-many: height %d", l.height);
+        CHECK(ud_thumb(0, l.height, UD_VIEW_H, UD_VIEW_H - 8, 24, &y, &h) && y == 0 && h == 252, "details-many at 0: y %d h %d", y, h);
+        CHECK(ud_thumb(160, l.height, UD_VIEW_H, UD_VIEW_H - 8, 24, &y, &h) && y == 109 && h == 252, "details-many at the end: y %d h %d", y, h);
+    }
     /* wheel: 120 per notch, 3 lines of 20 px */
     acc = 0;
     CHECK(ud_wheel(&acc, 120, 3, 20, 337) == 60 && acc == 0, "one notch");

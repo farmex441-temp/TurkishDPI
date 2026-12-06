@@ -186,17 +186,25 @@ Content y 0 is window y 52 when nothing is scrolled; a content item at content y
 
 Every test site gets a row (at most `PROBE_MAX_HOSTS` = 8: the 3 built-in
 targets plus up to 5 of Sitelerim); there is no "… ve {k} site daha" and no
-"Test siteleri ({n})" any more. With no notices and one-line values the content
-is 257 + 32 n high; three sites end at 353 (window 405), so the default page does
-not scroll; a two-line method value with three sites fills the viewport exactly.
+"Test siteleri ({n})" any more. The content ends at the last site row's bottom:
+there is no padding under it (0 px; the 32 px row already leaves 6 px below its
+text). So with no notices and one-line values the content is 257 + 32 n high
+(n >= 1; no sites: one row), plus 16 per two-line value and 36 per notice; three
+sites end at 353 (window 405), so the default page does not scroll; a two-line
+method value with three sites fills the viewport exactly. The offset range and
+the position indicator use this one height (8 sites with one two-line value: 529,
+offsets 0..160, thumb 252 px at 56..307 and at 165..416).
 
 **Scrolling** (content taller than 369 px):
-- Offset 0 .. content - 369. It is reset to 0 when the page is entered, kept
+- Offset 0 .. content - 369. It is reset to 0 when the page is entered, unless
+  the focus returns to a content control, which is brought into view (e.g. back
+  from a page opened from "Yeniden tara"); it is kept
   across repaints and state changes, and clamped when the content shrinks.
 - Input: the mouse wheel anywhere on the page (the system's lines per notch, a
   line = `type.body.line` 20 px, high-resolution wheels accumulate; "one page
-  per notch" scrolls 337 px); Tab / Shift+Tab bring a content control fully into
-  view with its focus ring (4 px around it); Page Up / Page Down (337 px), Home and
+  per notch" scrolls 337 px); focus that does not come from the mouse (Tab /
+  Shift+Tab, UI Automation SetFocus, BM_CLICK / Invoke) brings a content control
+  fully into view with its focus ring (4 px around it; section 7); Page Up / Page Down (337 px), Home and
   End while a content control has the focus (section 7). The offset jumps; there
   is no scroll animation (nothing to reduce for reduced motion).
 - Clipping: everything in the content is painted clipped to the viewport; a
@@ -237,9 +245,9 @@ line, end ellipsis), switch at 336, y+18.
 | 213 | Otomatik güncelle | switch, 56; caption "Yeni sürümü kendisi indirir, uygun anda kurar." | |
 | 273 | divider | | |
 | 278 | Tanı raporu | nav, 40 | "Göster" + chevron -> diagnostic report window (copy is done there) |
-| 318 | Antivirüs yardımı | external, 40 | opens the help page in the non-elevated browser |
+| 318 | Antivirüs yardımı | external, 40 | shows the 2.x help box (what to restore, which folder to exclude), then opens Windows Güvenliği's protection history (`windowsdefender://threat`); no browser page |
 | 362 | divider | | |
-| 367 | "Sürüm 3.0.0 · güncel" | action, 40 | text button "Denetle"; while downloading the label reads "İndiriliyor… %40", staged: "Yeniden başlatınca 3.0.1" |
+| 367 | "Sürüm 3.0.0 · güncel" | action, 40 | text button, right-aligned to 384, its label by update state (decision 16.24): "Denetle" / "Güncelle" / "Şimdi kur" / "Yeniden dene" |
 | 407 | Kaldır… | nav, 40 | chevron -> confirmation page; last row |
 | 463 | footer divider 0, 463, 400, 1 | | |
 | 476 | "Çıkış" right-aligned to 384; nothing on the left | | |
@@ -251,13 +259,75 @@ a UI for the user's own list does not exist in 3.0.0 (the `--exclude` file stays
 "Gelişmiş: ayar dosyasını aç" (ini in Notepad) is left out of v3 on purpose; it can
 return under Yardım if the owner wants it.
 
-Sitelerim page: intro 24, 60, 352, 40 (`type.body`, `text.secondary`) "Site
-kontrolünde açılan siteler buraya eklenir ve düzenli olarak denenir."; rows at y 112
-+ 41 i: name 24, y+10 (`text.primary`), remove icon button (trash; accessible name
-"Kaldır: {site}" - no suffix glued to the variable) at 340, y, 40, 40, divider under
-each row; secondary button "Site ekle…" at 24, last + 16, 352, 40
-(opens Site kontrolü). Empty: "Henüz site yok. Site kontrolünde açılan siteler
-buraya eklenir."
+As built (U3d): the version row's label and button follow the update state
+(`us_map` in `uisettings.c`, unit tested; the same states as home's update notice):
+
+| State | Label (24, 377, up to the button) | Button |
+|---|---|---|
+| idle | "Sürüm {x.y.z}" (+ " · güncel" only when the last completed check said "up to date": `g_ui.update_current`, set by update.c, cleared when a check starts or a newer release is known) | "Denetle" |
+| checking (also from the press until the controller has taken the check) | "Güncellemeler denetleniyor…" | "Denetle", busy |
+| busy (downloading, installing, re-checking with a known tag) | "Güncelleniyor: {tag}…" (as home's notice) | "Denetle", busy |
+| offered | "Yeni sürüm hazır: {tag}" | "Güncelle" (installs, like home's notice) |
+| staged | "{tag} kurulmaya hazır" | "Şimdi kur" |
+| failed | the controller's reason when it fits 28 characters ("Güncellemeler denetlenemedi", "{tag} dosyası eksik", "Güncelleme indirilemedi", ...), else "Güncelleme yapılamadı" | "Yeniden dene" |
+
+Its accessible name is "{label}: {button}" (busy: "{label}: {button}, bekleniyor");
+the mirror adds a reason that did not fit, the last check, the licence line and the
+stop line. Busy, the button stays enabled and focusable (a disabled focused button
+would hand the focus to back, and a second Enter would leave the page), is drawn
+as disabled and does nothing. A press runs only the action the button showed: the
+row is mapped again from a fresh snapshot and a different action (e.g. "Denetle"
+pressed just as an offer arrived) runs nothing and refreshes the row. "Denetle"
+stays "checking" from the press until the controller has taken the command, so
+repeated presses queue nothing. There is no download percentage in `g_ui`, so none
+is shown.
+
+### 4.1 Sitelerim (pushed from Ayarlar)
+
+Intro 24, 60, 352, 40 (`type.body`, `text.secondary`) "Site kontrolünde açılan
+siteler buraya eklenir ve düzenli olarak denenir."; rows at y 112 + 41 i (at most 8:
+the controller keeps at most 8 hosts in all, `PROBE_MAX_HOSTS`, so the page never
+scrolls; asserted in `uisettings_test`): a status icon column centred on x 32 (as on
+Ayrıntılar; a dash for a site never tried; the column is left out while no site has
+been tried, the name then starts at 24), name at 48, y+10 (`text.primary`, middle ellipsis),
+value right-aligned to 332 ("{ms} ms" / "engelli" / "açık"; empty when never tried),
+remove icon button (trash, `GL_TRASH`; accessible name "Kaldır: {site}" - no suffix
+glued to the variable) at 340, y, 40, 40, divider under each row; secondary button
+"Site ekle…" at 24, last + 16, 352, 40 (opens Site kontrolü). Empty: "Henüz site
+yok. Site kontrolünde açılan siteler buraya eklenir." with "Site ekle…" at 116.
+
+Removal (decision 16.24): one click removes, no confirmation (the site can be added
+again in seconds through Site kontrolü). The row does not vanish while the
+controller works: its trash is disabled and its value reads "kaldırılıyor…" until
+the site is gone from the state (or the controller goes silent, the usual pending
+timeout). A row whose site changed while the page was shown (the list moved up
+under the pointer) ignores clicks for one double-click time, so a fast second click
+never removes the next site. The focus follows its site when the list moves; if the
+focused site was removed it goes to the next trash, else the previous one, else
+"Site ekle…". A trash button that gets the focus that way (from the pressed one,
+now disabled) is stamped like a moved row: a second Enter / Space within one
+double-click time removes nothing. A refused or failed removal leaves the row as it
+was; the controller's log says why ("site remove: refused (built-in)" / "not
+watched, nothing changed" / "not saved" in `site_remove_command`, "site remove:
+dropped, N removals already waiting" in `post_site_remove`, "command N dropped:
+queue full" in `post_cmd`).
+
+### 4.2 Kaldır confirmation (pushed from Ayarlar, decision 16.24)
+
+Title "TurkishDPI'ı kaldır". Lead 24, 64, 352 (`type.body`, `text.primary`)
+"TurkishDPI kapanır ve bu bilgisayardan şunlar silinir:"; four dot items from y 112,
+pitch 28 (`text.secondary`): "Ayarlar, öğrenilen bilgiler ve günlük", "Windows
+açılışında başlatma görevi", "Program Files'taki kopya (varsa)", "WinDivert sürücü
+hizmeti"; note 24, 236, 352, 80 (`type.caption`, `text.tertiary`) "İndirdiğiniz
+TurkishDPI klasörü silinmez; onu sonra kendiniz silebilirsiniz. Başka bir WinDivert
+aracı kullanıyorsanız onu yeniden başlatmanız gerekebilir." Buttons at y 456:
+"Vazgeç" (secondary, 24, 172 wide) and "Kaldır" (danger, 204, 172 wide; tokens
+`button.danger.*`). The focus starts on "Vazgeç"; Esc, Alt+Left, Backspace and back
+return to Ayarlar with the focus on "Kaldır…". "Kaldır" runs the uninstall at once:
+this page is the only confirmation (the 2.x message box is gone). It is armed only
+once the page has been fully shown (crossfade over) for one double-click time; before
+that a click, Enter or UI Automation Invoke does nothing (the double click that
+opened "Kaldır…" cannot confirm). `app_uninstall` runs at most once.
 
 ## 5. Site kontrolü (pushed page)
 
@@ -266,7 +336,7 @@ buraya eklenir."
 | Prompt | 24, 64 | "Açılmayan sitenin adresini yazın." `type.body`, `text.secondary` |
 | Field (EDIT) | 24, 92, 352, 40 | focused on entry; cue banner "örnek: discord.com"; name "Site adresi" |
 | Field error line | 24, 136, 352, 16 (reserved, empty unless invalid) | `type.caption`, `status.error`: "Bir site adresi yazın, örnek: discord.com" |
-| "Kontrol et" | 24, 160, 352, 40 | primary (the page's required action); disabled while searching; Enter triggers it |
+| "Kontrol et" | 24, 160, 352, 40 | primary (the page's required action); looks disabled and does nothing while searching (stays focusable, section 7); Enter triggers it |
 | Hint (empty state) | 24, 216, 352, auto | `type.caption`, `text.tertiary`: "TurkishDPI siteyi dener; açılmıyorsa uygun yöntemi arar." |
 | Result card | 24, 216, 352, auto | ResultCard, one at a time |
 | Next hint (blocked only) | 24, card bottom + 12, 352, 20 | `type.body`, `text.secondary`: "Başka bir siteyi deneyebilirsiniz."; the field gets focus with its text selected |
@@ -402,14 +472,33 @@ a scaled GDI bitmap blurs ClearType text).
 | Home | action slot (one button; "Soruyu göster" in conflict) -> notice action -> notice close -> "n bildirim daha" -> pause toggle (skipped when hidden) -> Ayrıntılar -> Ayarlar (gear). With an empty action slot the pause toggle gets the first focus (Ayrıntılar when it is hidden). The action slot is always reachable in <= 1 Tab. When the window is shown (tray, second start) the focus goes to "Ayrıntılar", never to an action (decision 16.22). |
 | Ayrıntılar | back -> each notice row's action, top to bottom (rows without an action are skipped; their text is read before the next control) -> the method control ("Otomatik" / "Elle") -> "Yeniden tara" -> "Site kontrolü" -> "Günlüğü aç" (value rows are not focusable; their text is in STATIC mirrors). A content control (notice action, method control, "Yeniden tara") that gets the focus from the keyboard scrolls fully into view with its ring. |
 | Ayarlar | back -> Sitelerim -> Banka sitelerine dokunma -> Windows açılışında başlat -> Otomatik güncelle -> Tanı raporu -> Antivirüs yardımı -> Denetle -> Kaldır… -> Çıkış |
-| Sitelerim | back -> remove buttons top to bottom -> Site ekle… |
-| Site kontrolü | field (focused on entry) -> Kontrol et (skipped while disabled) -> card action ("İptal", only while busy) -> back. After a "Bu engel aşılamıyor" or "Güvenli bağlantı kurulamıyor" result the field gets the focus with its text selected, once per result, only while the window is in the foreground on this page, and never when the field's text changed after the check was posted (the user is typing the next name). An invalid entry keeps the focus in the field; the error line is the field's accessible description. The card's mirror reads "title. sentence" (description: "Teknik ayrıntı: {verdict}") and a new card is announced once (keyed on outcome + title, so the "i / n" steps are not read out). |
+| Sitelerim | back (focused on entry) -> remove buttons top to bottom (a disabled one, "kaldırılıyor…", is skipped) -> Site ekle… |
+| Kaldır confirmation | "Vazgeç" (focused on entry) -> "Kaldır" -> back. Neither Enter nor Space on entry can remove anything. |
+| Site kontrolü | field (focused on entry) -> Kontrol et (while a check runs: drawn disabled but still focusable and inert, as Ayarlar' busy version button, so a focused button never hands the focus to back) -> card action ("İptal", only while busy; when it goes, the focus it held moves to the field) -> back. Backspace inside the field edits the text and never goes back. After a "Bu engel aşılamıyor" or "Güvenli bağlantı kurulamıyor" result the field gets the focus with its text selected, once per result, only while the window is in the foreground on this page, and never when the field's text changed after the check was posted (the user is typing the next name). An invalid entry keeps the focus in the field; the error line is the field's accessible description. The card's mirror reads "title. sentence" (description: "Teknik ayrıntı: {verdict}") and a new card is announced once (keyed on outcome + title, so the "i / n" steps are not read out). |
 
 Shortcuts: **Esc** and **Alt+Left** = back on every pushed page (Esc while a search
 runs cancels it first, a second Esc goes back); **Ctrl+,** = Ayarlar; **Ctrl+K** =
 Site kontrolü; **F5** = "Yeniden tara" on Ayrıntılar; **Enter** in the field =
 Kontrol et; **Space** toggles the focused switch row. Esc on home does nothing (the
-window closes to the tray with the caption's close button, as today).
+window closes to the tray with the caption's close button, as today). **Backspace**
+= back on every pushed page except while the Site kontrolü field has the focus (it
+edits the text there); a held Backspace goes back one page only (its auto-repeats,
+lParam bit 30 set, are swallowed - as for Enter and Space). Back from Sitelerim or the Kaldır confirmation puts the focus
+on the Ayarlar row that opened it ("Sitelerim", "Kaldır…").
+
+Every control runs only on the page that shows it, visible and enabled: a click on a
+control of another page, a hidden or a disabled one (BM_CLICK, UI Automation's
+Invoke, a queued switch click, Enter) does nothing (`do_click`). Shortcuts (F5,
+Esc, Alt+Left, Backspace, Ctrl+, Ctrl+K) are not controls and keep working on the
+pages section 7 names.
+
+`--sim-keys` (U3d) also accepts BKSP, RBKSP (Backspace held: repeats only), P4 / P5
+(jump to Sitelerim / the Kaldır confirmation) and WAIT<ms> (time passes; the
+preview's mock controller answers the queued commands, e.g. a site removal); on
+Sitelerim each line lists the rows, which are "(removing)" and how many clicks were
+ignored (`ignored=N`); on Ayarlar `ver_stale=N` counts version-button presses that
+ran nothing. A refused click prints "click: BLOCKED id=N (reason)": out of view, not
+on this page, hidden or disabled, not armed yet.
 
 Scrolling on Ayrıntılar (section 3), while a content control (notice action, method
 control, "Yeniden tara") has the focus: **Page Up / Page Down** move the content by
@@ -417,20 +506,39 @@ the viewport less 32 px (337 px), **Home / End** to the top / bottom. With the
 focus on back, "Site kontrolü" or "Günlüğü aç" these keys do nothing (the mouse
 wheel still scrolls). Wheel and page keys are ignored while the page crossfade runs.
 
-Focus rule: only focus moved by Tab / Shift+Tab scrolls the content (into view);
-a mouse click and the focus given back when the window is activated never scroll.
-Whenever the offset changes (wheel, page key, the content shrinking) or the focus
-is given back on activation, a focused content control that is not fully in view
-hands the focus on: to the first control fully in view if it left at the top, the
-last one if it left at the bottom, else to "Site kontrolü" (top) or back
-(bottom). A content control that gets the focus while wholly out of view (UI
-Automation, BM_CLICK) hands it on the same way. A content control whose visible
-part is empty never runs its action, whatever activates it (Space, Enter,
-BM_CLICK / Invoke); F5 is a shortcut, not the control, and still rescans.
+Focus rule:
+- A content control that gets the focus by anything but the mouse (Tab /
+  Shift+Tab, a screen reader's UI Automation SetFocus, BM_CLICK) scrolls fully
+  into view, with its focus ring. Invoke / BM_CLICK on a control out of view
+  brings it into view first, then it runs. So every control stays usable with a
+  screen reader wherever the content is scrolled.
+- Focus from a mouse press never scrolls (the control would move away from the
+  pointer before the button-up). Neither does the focus given back when the
+  window is activated, nor the hand-on below.
+- Whenever the offset or the content's geometry changes (wheel, page key, the
+  content shrinking or growing) and when the focus is given back on activation,
+  a focused content control that is not fully in view hands the focus on: to
+  the first control fully in view if it left at the top, the last one if it left
+  at the bottom, else to "Site kontrolü" (top) or back (bottom). The offset is not
+  touched. Two exceptions keep a mouse click whole: the focus never moves while
+  the control holds the mouse capture or is pushed, and a refresh that moves
+  nothing leaves a partly visible, mouse-focused control alone.
+- So after a wheel step, a page key, a shrink or a re-activation the focus is
+  never on a control that is not fully in view, and Space / Enter never run a
+  control that is not on screen. The last line: a content control whose visible
+  part is empty never runs its action, whatever activates it, for the cases where
+  no reveal is possible (the page is not shown, the crossfade runs, the control is
+  not laid out). F5 is a shortcut, not the control, and still rescans.
 
 `--ui-preview ... --sim-keys` accepts PGUP, PGDN, HOME, END, the wheel steps
 WHEELUP, WHEELDN (one notch) and WHEELHR (a quarter notch down), DEACT / ACT (the
-window loses / regains activation) and CLICK<id> (BM_CLICK to a control); it prints
+window loses / regains activation), CLICK<id> (BM_CLICK to a control, as UI
+Automation's Invoke), FOCUS<id> (SetFocus without the mouse, as UI Automation's
+SetFocus) and MOUSE<id> (a mouse click on the control's visible part, with a view
+refresh and a forced focus check while the button is down) and MOUSEWHEEL<id> (the
+same with three wheel notches while the button is down: the hand-on waits for the
+button-up). The preview's wheel is 3 lines per notch, never the machine's setting;
+`--wheel-lines N|page` picks another. It prints
 `scroll=offset/max` with in-view / PARTLY / OUT-OF-VIEW for the focused control on
 Ayrıntılar, and "click: ran id=N" or "click: BLOCKED id=N (out of view)" after a
 key that reached a control's action. On Site kontrolü it also accepts `T=text`
@@ -613,6 +721,21 @@ cannot be met on one line; the limit here is tighter on purpose.
 | mysites.intro | Site kontrolünde açılan siteler buraya eklenir ve düzenli olarak denenir. | 73 | 90 | 2 | Sitelerim |
 | mysites.add | Site ekle… | 10 | 28 | 1 | Sitelerim |
 | mysites.remove.name | Kaldır: {site} | - | - | - | accessible name |
+| mysites.empty | Henüz site yok. Site kontrolünde açılan siteler buraya eklenir. | 63 | 90 | 2 | Sitelerim, no sites |
+| mysites.removing | kaldırılıyor… | 13 | - | 1 | Sitelerim row value while the removal waits |
+| settings.ver.checking | Güncellemeler denetleniyor… | 27 | 28 | 1 | Ayarlar version row |
+| settings.ver.busy | Güncelleniyor: {tag}… | 16+{tag} | 28 | 1 | Ayarlar version row, as home's notice (25 with "v12.10.11") |
+| settings.ver.offer | Yeni sürüm hazır: {tag} | 18+{tag} | 28 | 1 | Ayarlar version row; button "Güncelle" |
+| settings.ver.staged | {tag} kurulmaya hazır | 16+{tag} | 28 | 1 | Ayarlar version row; button "Şimdi kur" |
+| settings.ver.failed | {why} when it is <= 28 (e.g. Güncellemeler denetlenemedi, 27), else Güncelleme yapılamadı (21) | - | 28 | 1 | Ayarlar version row; button "Yeniden dene"; a longer reason is in the mirror |
+| settings.ver.name | {label}: {button} / {label}: {button}, bekleniyor (busy) | - | - | - | accessible name of the version button |
+| settings.payment.confirm | "Banka sitelerine dokunma" kapatılırsa banka ve ödeme sitelerinin trafiği de değiştirilir. … Yine de kapatılsın mı? | - | - | - | message box before the switch turns off (names the switch) |
+| settings.report.name | Tanı raporu, göster | - | - | - | accessible name |
+| uninstall.title | TurkishDPI'ı kaldır | 19 | 22 | 1 | page title |
+| uninstall.lead | TurkishDPI kapanır ve bu bilgisayardan şunlar silinir: | 54 | 90 | 2 | Kaldır confirmation |
+| uninstall.items | Ayarlar, öğrenilen bilgiler ve günlük / Windows açılışında başlatma görevi / Program Files'taki kopya (varsa) / WinDivert sürücü hizmeti | <= 37 each | 44 | 1 | Kaldır confirmation, dot list |
+| uninstall.note | İndirdiğiniz TurkishDPI klasörü silinmez; onu sonra kendiniz silebilirsiniz. Başka bir WinDivert aracı kullanıyorsanız onu yeniden başlatmanız gerekebilir. | 155 | 4 caption lines | 4 | Kaldır confirmation |
+| uninstall.cancel / ok | Vazgeç / Kaldır | 6 / 6 | 16 | 1 | Kaldır confirmation (secondary / danger) |
 | tray.tooltip | TurkishDPI · {durum} · {ağ} | - | 127 | 1 | tray; {durum} = home's headline; in a timed pause {ağ} is replaced by "Saat {ss:dd} olunca devam eder"; without a known network the last part is left out (decision 16.25) |
 | tray.open / pause / pause1h / check / exit | Aç / Duraklat (Devam et) / 1 saat duraklat / Bir siteyi kontrol et… / Çıkış | - | - | 1 | tray menu: Aç (default, bold) / separator / [grayed "Saat {ss:dd} olunca devam eder" in a timed pause] / Duraklat or Devam et / 1 saat duraklat (only with Duraklat) / Bir siteyi kontrol et… / separator / Çıkış. The pause items follow home's footer: hidden where home hides "Duraklat" (decision 16.1) |
 
@@ -712,9 +835,17 @@ taskbar + tooltip), tray menus 14:309 (protecting/dark, paused/light), motion sh
 ## 13. Not done / known gaps
 
 - High-contrast frames are not drawn in Figma (mapping in section 9 only).
-- No 125 % / 200 % scale frames; no uninstall confirmation page; no "Yine de
-  çalıştır" confirmation; no diagnostic report window; no settings update-progress
-  variants (strings only); light theme only for the frames listed in section 12.
+- No 125 % / 200 % scale frames; no "Yine de çalıştır" confirmation; no diagnostic
+  report window; light theme only for the frames listed in section 12.
+- Ayarlar, Sitelerim and the Kaldır confirmation (U3d, sections 4-4.2) are not drawn
+  in Figma; the `--ui-preview` shots are the reference (scenarios autostart-on,
+  autostart-off, settings-all-off, settings-upd-current / -checking / -downloading /
+  -offer / -staged / -failed / -checkfail, mysites-0 / -1 / -5 / -removing / -untried / -max,
+  uninstall; `--page settings|mysites|uninstall`). Checked only through
+  `--ui-preview` (layout report, cached vs uncached frames, `--sim-keys`): the real
+  uninstall from the new page, a real site removal through the controller, the
+  version button against a real update check and Narrator / NVDA on the new pages
+  were not tried on the running app. No download percentage (no field in `g_ui`).
 - Ayrıntılar (U3c, section 3): the scrolling page is not drawn in Figma; the
   `--ui-preview` shots are the reference (scenarios details-many,
   details-notices-many, details-long-net, details-unknown; `--scroll N|end`).
@@ -746,7 +877,9 @@ taskbar + tooltip), tray menus 14:309 (protecting/dark, paused/light), motion sh
   written to that.
 - **Ayrıntılar:** clean. The method chooser "Otomatik" got a 16 px chevron-down
   (accent) after a first review showed no menu affordance; the technical counters
-  moved into the diagnostic report (decision 16.11). Built in U3c (decision 16.23)
+  left the page (decision 16.11): they are currently only in the `--selftest` log
+  lines, and adding them to the diagnostic report is planned for the next package
+  (see 16.23). Built in U3c (decision 16.23)
   as one scrolling page; the chevron numbers of the first draft (button to 368,
   chevron at 362) did not add up and were replaced by one control right-aligned to
   384 (8 + label + 4 + 16 + 8).
@@ -819,7 +952,9 @@ defaults.
     the notice slot is anchored just above the footer. Window stays 400 x 520.
 11. **Targets:** "{n} bildirim daha ›" is 14 px text with a 40 px target; the
     notice close button is 32 x 32. The counters line in Ayrıntılar (it said
-    "paket" and "HTTPS") moves into the diagnostic report.
+    "paket" and "HTTPS") leaves the page; the counters are currently only in the
+    `--selftest` log lines, and adding them to the diagnostic report is planned
+    for the next package (see 16.23).
 12. **Brand mark:** neutral cut (the notched shield of 2.1), no white tick, so it
     never reads as "ok" beside an error ring.
 13. **Kept:** standby headline "Engel görünmüyor".
@@ -881,9 +1016,8 @@ defaults.
     "… ve {k} site daha" and "Test siteleri ({n})" are gone, and so are the "Mod"
     row (the method control in the Yöntem row says "Otomatik" / "Elle") and the
     counters line (decision 16.11). Note (U3c review): the diagnostic report
-    does not carry the engine counters yet (report.c has no field for them);
-    only `--selftest` writes them to the log. Adding them to the report is an
-    open item for a later package.
+    did not carry the engine counters; closed in U3d (decision 24): the report
+    has a "Sayaçlar" section.
     Ağ shows the network's name as Windows names the interface (`g_ui.network`,
     e.g. "Wi-Fi"), two lines then a middle ellipsis, "—" when unknown; no new state
     field. Hız gets a word (iyi < 250 ms, orta 250-600, yavaş > 600); DNS shows the
@@ -895,6 +1029,42 @@ defaults.
     hidden part takes no clicks. Notice rows keep their pitch of 36 (the page
     scrolls, nothing is squeezed); their icon is centred on x 40 and their text
     starts at 56, as built in U3b (the earlier "icon at 40" meant the centre).
+24. **Ayarlar, Sitelerim and the Kaldır confirmation (U3d).**
+    - Ayarlar is section 4's table. Left out of the 2.x page on purpose: the
+      "Otomatik yöntem seçimi" switch (the method control on Ayrıntılar does it),
+      "Günlüğü aç" (on Ayrıntılar), "Gelişmiş: ayar dosyasını aç" (section 4),
+      "GitHub sayfası" (not in this spec; the licence line and the last check are
+      in the version row's mirror).
+    - The version row's button follows the update state (section 4 table) and
+      runs the same command as home's update notice: "Denetle" asks for a check,
+      "Güncelle" / "Şimdi kur" install, "Yeniden dene" checks again. Busy, it
+      is inert but keeps its focus; a press runs only the action it showed
+      (review round 1).
+    - Sitelerim removes on one click with no confirmation, through
+      `post_site_remove`; the row stays (disabled, "kaldırılıyor…") until the
+      controller has removed it; a row whose site moved under the pointer
+      ignores clicks for one double-click time; the focus follows its site
+      (section 4.1). The page never scrolls (8 rows at most fit).
+    - Uninstall is a page, not a message box: honest about what is deleted and
+      what stays, "Vazgeç" (focused on entry) and a destructive "Kaldır" (new
+      `button.danger.*` tokens, both themes; high contrast uses ButtonFace /
+      Highlight / ButtonText). It is the only confirmation; "Kaldır" runs the
+      uninstall at once, armed only after the page has been fully shown for one
+      double-click time. The 2.x box (which still named GoodbyeDPI) is gone.
+    - Backspace is back on pushed pages (section 7).
+    - A control acts only on its own page, visible and enabled (section 7).
+    - The four removed rows keep their control numbers as retired ids
+      (`ID_RETIRED_211/215/216/218` in uictl.h, never dispatched), so every
+      later id keeps its number (`--focus` / `--press` offsets, smoke's
+      CLICK<id> cases). The new controls are 400-412.
+    - The diagnostic report gets a "Sayaçlar" section after "Motor": paket,
+      https, http, dns, each as a bucket ("0", "1-99", "100-999", "1 bin-10
+      bin", "10 bin-100 bin", "100 bin-1 milyon", ">1 milyon"), "bilinmiyor"
+      while the engine is not running or has not sent its first STATS line yet
+      (`g_ui.st_known`) - never an exact count (privacy rule of the report: no
+      number with 5 or more digits). No payment pass-through counter: even as a
+      bucket it would tell whoever receives the report that bank or payment
+      sites were used.
 
 25. **Site kontrolü and the tray (U3e).** The page is built as section 5 says,
     with these additions. Every controller outcome is an `SR_*` code in

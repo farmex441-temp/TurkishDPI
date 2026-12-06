@@ -166,6 +166,9 @@ foreach ($w in 'x64', 'x86') {
     $jobs.Add([pscustomobject]@{ Scenario = 'notices-several'; Page = 'settings'; Report = $false })
     $jobs.Add([pscustomobject]@{ Scenario = 'active'; Page = 'site'; Report = $false })
     $jobs.Add([pscustomobject]@{ Scenario = 'active-long'; Page = 'site'; Report = $false })       # a long result
+    $jobs.Add([pscustomobject]@{ Scenario = 'site-step1'; Page = 'site'; Report = $false })        # U3e: searching card, bar, "Iptal"
+    $jobs.Add([pscustomobject]@{ Scenario = 'site-blocked'; Page = 'site'; Report = $false })      # U3e: blocked card + next hint
+    $jobs.Add([pscustomobject]@{ Scenario = 'site-invalid'; Page = 'site'; Report = $false })      # U3e: the field's error line
     $jobs.Add([pscustomobject]@{ Scenario = 'active'; Page = 'settings'; Report = $false })
     $jobs.Add([pscustomobject]@{ Scenario = 'updated'; Page = 'settings'; Report = $false })          # four switches + the update line
     $jobs.Add([pscustomobject]@{ Scenario = 'autoupdate-off'; Page = 'settings'; Report = $false })
@@ -205,27 +208,121 @@ foreach ($w in 'x64', 'x86') {
         else { Write-Host "ok  $w ${name}: same picture with and without visual styles" }
     }
 
-    # Ayrintilar' scrolling content: after a wheel step, a page key or a new
-    # activation the focus is never on a content control that is not fully in
-    # view, and a control out of view never runs its action (V3-SPEC section 7)
-    foreach ($k in @(@('details-notices-many', 'TAB,TAB,STAB,WHEELDN,WHEELHR,WHEELHR,ENTER', ''),
-                     @('details-notices-many', 'TAB,PGDN,PGDN,PGUP,PGUP,END,HOME', ''),
-                     @('details-notices-many', 'TAB,DEACT,WHEELDN,WHEELDN,WHEELDN,ACT,ENTER', ''),
-                     @('details-notices-many', 'CLICK223', ' --scroll end'))) {
+    # Ayrintilar' scrolling content (V3-SPEC section 7): after a wheel step, a
+    # page key or a new activation the focus is never on a content control that
+    # is not fully in view, and a key never runs a control that is not fully in
+    # view. Focus without the mouse (FOCUS: UI Automation's SetFocus) and
+    # Invoke (CLICK: BM_CLICK) on a hidden control scroll it into view first;
+    # a mouse click on a partly visible one (MOUSE, with a view refresh while
+    # pressed) keeps the focus and runs; a wheel scroll while pressed
+    # (MOUSEWHEEL) hands the focus on only after the button-up; Invoke while
+    # the page is not shown is refused. The preview wheel is 3 lines per notch
+    # whatever the machine says; --wheel-lines page covers one page per notch.
+    # Per case: scenario, keys, extra arguments, lines that must appear, lines
+    # that must not.
+    foreach ($k in @(@('details-notices-many', 'TAB,TAB,STAB,WHEELDN,WHEELHR,WHEELHR,ENTER', '', @(), @()),
+                     @('details-notices-many', 'TAB,PGDN,PGDN,PGUP,PGUP,END,HOME', '', @(), @()),
+                     @('details-notices-many', 'TAB,DEACT,WHEELDN,WHEELDN,WHEELDN,ACT,ENTER', '',
+                       @('^ACT .*focus id=228 .*scroll=180/.* in-view'), @()),
+                     @('details-notices-many', 'CLICK223', ' --scroll end',
+                       @('^CLICK223 .* scroll=0/', 'click: ran id=223'), @('click: BLOCKED')),
+                     @('details-notices-many', 'FOCUS223,ENTER', ' --scroll end',
+                       @('^FOCUS223 .*focus id=223 .* in-view', 'click: ran id=223'), @('click: BLOCKED')),
+                     @('details-notices-many', 'MOUSE224', ' --scroll 60',
+                       @('^MOUSE224 .*focus id=224 .* scroll=60/.* PARTLY', 'click: ran id=224'), @()),
+                     @('details-notices-many', 'P0,CLICK223', ' --scroll end',
+                       @('click: BLOCKED id=223'), @('click: ran')),
+                     @('details-notices-many', 'MOUSEWHEEL223', '',
+                       @('pressed, after the wheel: focus id=223 scroll=180', '^MOUSEWHEEL223 .*focus id=228 .*scroll=180/.* in-view'), @('click: ran')),
+                     @('details-notices-many', 'TAB,WHEELDN,WHEELDN', ' --wheel-lines page',
+                       @('^WHEELDN .*focus id=210 .*scroll=337/.* in-view', '^WHEELDN .*scroll=376/'), @()))) {
         $out = Join-Path $shotDir ("keys-" + ($k[1] -replace '[^A-Z0-9]', '') + ".txt")
         $code = Invoke-Timed $exe "--ui-preview $($k[0]) --page details$($k[2]) --sim-keys $($k[1]) `"$out`"" 60 $null
         if ($code -ne 0 -or -not (Test-Path $out)) { Fail "${w}: --sim-keys $($k[1]) exit code $code"; continue }
-        $lines = Get-Content $out
+        $lines = @(Get-Content $out)
         $prev = ''
         $bad = 0
         foreach ($l in $lines) {
-            if ($l -match '^(WHEEL|PGUP|PGDN|HOME|END|ACT|DEACT|CLICK)\S*\s' -and $l -match 'PARTLY|OUT-OF-VIEW') { $bad++ }
-            if ($l -match 'click: ran' -and $prev -match 'PARTLY|OUT-OF-VIEW') { $bad++ }
+            if ($l -match '^(WHEEL|PGUP|PGDN|HOME|END|ACT|DEACT|CLICK|FOCUS)\S*\s' -and $l -match 'PARTLY|OUT-OF-VIEW') { $bad++ }
+            if ($l -match 'click: ran' -and $prev -notmatch '^MOUSE' -and $prev -match 'PARTLY|OUT-OF-VIEW') { $bad++ }
             $prev = $l
         }
-        if ($k[1] -like 'CLICK*' -and -not ($lines -match 'click: BLOCKED')) { $bad++ }
-        if ($bad) { Fail "${w}: --sim-keys $($k[1]): focus out of view or an action ran out of view"; $lines | Write-Host }
+        foreach ($m in $k[3]) { if (-not ($lines -match $m)) { $bad++; Write-Host "missing: $m" } }
+        foreach ($m in $k[4]) { if ($lines -match $m) { $bad++; Write-Host "unexpected: $m" } }
+        if ($bad) { Fail "${w}: --sim-keys $($k[1]): focus or action not as V3-SPEC section 7 says"; $lines | Write-Host }
         else { Write-Host "ok  $w sim-keys $($k[1])" }
+    }
+
+    # Ayarlar, Sitelerim, the Kaldir confirmation (U3d, V3-SPEC 4-4.2, 7): a
+    # control of another page (hidden) runs nothing; a second quick Enter on
+    # Sitelerim removes no second site; "Kaldir" is armed only after its page
+    # has been shown for one double-click time; a held Backspace goes back one
+    # page; a busy version button keeps the focus and runs nothing. Per case:
+    # scenario, keys, lines that must appear, lines that must not.
+    foreach ($k in @(@('mysites-5', 'P2,CLICK412', @('click: BLOCKED id=412'), @('click: ran')),
+                     @('mysites-5', 'P0,CLICK412', @('click: BLOCKED id=412'), @('click: ran')),
+                     @('mysites-5', 'P4,TAB,ENTER,ENTER,ENTER,WAIT1500',
+                       @('^WAIT1500 .* rows=4 ', 'ignored=2'), @()),
+                     @('mysites-5', 'P2,CLICK220,CLICK412,WAIT800,CLICK412',
+                       @('click: BLOCKED id=412 \(not armed yet\)', 'click: ran id=412'), @()),
+                     @('mysites-5', 'P4,BKSP,RBKSP', @('^RBKSP +page=2 '), @('^RBKSP +page=0 ')),
+                     @('settings-upd-current', 'P2,FOCUS401,ENTER,ENTER',
+                       @('^ENTER .*focus id=401 .*bekleniyor.* ver_stale=1'), @('^ENTER +page=0 ')))) {
+        $out = Join-Path $shotDir ("keys-u3d-" + ($k[1] -replace '[^A-Z0-9]', '') + ".txt")
+        $code = Invoke-Timed $exe "--ui-preview $($k[0]) --sim-keys $($k[1]) `"$out`"" 60 $null
+        if ($code -ne 0 -or -not (Test-Path $out)) { Fail "${w}: --sim-keys $($k[1]) exit code $code"; continue }
+        $lines = @(Get-Content $out -Encoding UTF8)
+        $bad = 0
+        foreach ($m in $k[2]) { if (-not ($lines -match $m)) { $bad++; Write-Host "missing: $m" } }
+        foreach ($m in $k[3]) { if ($lines -match $m) { $bad++; Write-Host "unexpected: $m" } }
+        if ($bad) { Fail "${w}: --sim-keys $($k[1]): not as V3-SPEC sections 4 and 7 say"; $lines | Write-Host }
+        else { Write-Host "ok  $w sim-keys $($k[1])" }
+    }
+
+    # Site kontrolu (U3e, V3-SPEC 5 and 7): Esc cancels a running check, a
+    # second Esc goes back; a blocked / certificate result selects an untouched
+    # field and leaves a field being typed in alone; a refused name keeps the
+    # focus in the field with its error line; Backspace in the field never
+    # leaves the page; a busy "Kontrol et" keeps the focus and Enter on it
+    # stays on the page; "Iptal" hands its focus to the field; Sitelerim's
+    # "Site ekle..." opens the page with the field focused and back returns.
+    # Per case: scenario, page argument, keys, lines that must appear, lines
+    # that must not.
+    foreach ($k in @(@('site-empty', ' --page site', 'T=discord.com,ENTER,ESC,ESC',
+                       @('^ENTER .*busy=1 .*checkbtn=inert', '^ESC +page=3 .*card=none busy=0', '^ESC +page=0 '), @()),
+                     @('site-empty', ' --page site', 'T=discord.com,ENTER,WAIT,TAB,ENDB',
+                       @('^ENDB .*focus id=100 .*sel=0-11 '), @()),
+                     @('site-empty', ' --page site', 'T=discord.com,ENTER,WAIT,T=rob,ENDC',
+                       @("^ENDC .*field='rob' sel=0-0 "), @()),
+                     @('site-empty', ' --page site', 'T=discord,ENTER',
+                       @("^ENTER .*focus id=100 .*card=none .*err='Bu bir site adresi"), @()),
+                     @('site-empty', ' --page site', 'T=ab,BKSP,RBKSP', @('^RBKSP +page=3 focus id=100 '), @('^R?BKSP +page=0 ')),
+                     @('site-empty', ' --page site', 'T=discord.com,TAB,ENTER,ENTER',
+                       @('^ENTER +page=3 focus id=222 .*checkbtn=inert'), @('^ENTER +page=0 ')),
+                     @('site-step1', ' --page site', 'CLICK231', @('^CLICK231 +page=3 focus id=100 .*card=none'), @()),
+                     @('mysites-5', '', 'P4,CLICK410,ESC',
+                       @('^CLICK410 +page=3 focus id=100 ', '^ESC +page=4 '), @()))) {
+        $out = Join-Path $shotDir ("keys-u3e-" + ($k[2] -replace '[^A-Z0-9]', '') + ".txt")
+        $code = Invoke-Timed $exe "--ui-preview $($k[0])$($k[1]) --sim-keys $($k[2]) `"$out`"" 60 $null
+        if ($code -ne 0 -or -not (Test-Path $out)) { Fail "${w}: --sim-keys $($k[2]) exit code $code"; continue }
+        $lines = @(Get-Content $out -Encoding UTF8)
+        $bad = 0
+        foreach ($m in $k[3]) { if (-not ($lines -match $m)) { $bad++; Write-Host "missing: $m" } }
+        foreach ($m in $k[4]) { if ($lines -match $m) { $bad++; Write-Host "unexpected: $m" } }
+        if ($bad) { Fail "${w}: --sim-keys $($k[2]): not as V3-SPEC sections 5 and 7 say"; $lines | Write-Host }
+        else { Write-Host "ok  $w sim-keys $($k[2])" }
+    }
+    # the tray menu (U3e): its items for a running and a timed-pause state
+    foreach ($t in @(@('active', @('Duraklat +id=1008', '1 saat duraklat +id=1015', 'id=1007 +default', 'id=1016')),
+                     @('paused-1h', @('olunca devam eder id=0 +grayed', 'Devam et +id=1008', 'resume item: Devam et')))) {
+        $out = Join-Path $shotDir "tray-$($t[0]).txt"
+        $code = Invoke-Timed $exe "--ui-preview $($t[0]) --sim-tray `"$out`"" 60 $null
+        if ($code -ne 0 -or -not (Test-Path $out)) { Fail "${w}: --sim-tray $($t[0]) exit code $code"; continue }
+        $lines = @(Get-Content $out -Encoding UTF8)
+        $bad = 0
+        foreach ($m in $t[1]) { if (-not ($lines -match $m)) { $bad++; Write-Host "missing: $m" } }
+        if ($bad) { Fail "${w}: --sim-tray $($t[0]): menu not as V3-SPEC section 10 says"; $lines | Write-Host }
+        else { Write-Host "ok  $w sim-tray $($t[0])" }
     }
     Write-Host '::endgroup::'
 }

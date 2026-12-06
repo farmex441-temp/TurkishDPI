@@ -25,6 +25,10 @@
 #define TOK_COLOR_DARK_BORDER_SUBTLE                     0x2A2E36U  /* color.dark.border.subtle */
 #define TOK_COLOR_DARK_BRAND_ON                          0xFFFFFFU  /* color.dark.brand.on */
 #define TOK_COLOR_DARK_BRAND_RED                         0xE5293AU  /* color.dark.brand.red */
+#define TOK_COLOR_DARK_BUTTON_DANGER_BG                  0xFF7A70U  /* color.dark.button.danger.bg */
+#define TOK_COLOR_DARK_BUTTON_DANGER_FG                  0x101114U  /* color.dark.button.danger.fg */
+#define TOK_COLOR_DARK_BUTTON_DANGER_HOVER               0xFF948BU  /* color.dark.button.danger.hover */
+#define TOK_COLOR_DARK_BUTTON_DANGER_PRESSED             0xE8675EU  /* color.dark.button.danger.pressed */
 #define TOK_COLOR_DARK_BUTTON_PRIMARY_BG                 0xEDEEF0U  /* color.dark.button.primary.bg */
 #define TOK_COLOR_DARK_BUTTON_PRIMARY_FG                 0x101114U  /* color.dark.button.primary.fg */
 #define TOK_COLOR_DARK_BUTTON_PRIMARY_HOVER              0xFFFFFFU  /* color.dark.button.primary.hover */
@@ -56,6 +60,10 @@
 #define TOK_COLOR_LIGHT_BORDER_SUBTLE                    0xE1E4E8U  /* color.light.border.subtle */
 #define TOK_COLOR_LIGHT_BRAND_ON                         0xFFFFFFU  /* color.light.brand.on */
 #define TOK_COLOR_LIGHT_BRAND_RED                        0xE5293AU  /* color.light.brand.red */
+#define TOK_COLOR_LIGHT_BUTTON_DANGER_BG                 0xC42B1CU  /* color.light.button.danger.bg */
+#define TOK_COLOR_LIGHT_BUTTON_DANGER_FG                 0xFFFFFFU  /* color.light.button.danger.fg */
+#define TOK_COLOR_LIGHT_BUTTON_DANGER_HOVER              0xA8241AU  /* color.light.button.danger.hover */
+#define TOK_COLOR_LIGHT_BUTTON_DANGER_PRESSED            0x8E1E15U  /* color.light.button.danger.pressed */
 #define TOK_COLOR_LIGHT_BUTTON_PRIMARY_BG                0x16181DU  /* color.light.button.primary.bg */
 #define TOK_COLOR_LIGHT_BUTTON_PRIMARY_FG                0xFFFFFFU  /* color.light.button.primary.fg */
 #define TOK_COLOR_LIGHT_BUTTON_PRIMARY_HOVER             0x2C3038U  /* color.light.button.primary.hover */

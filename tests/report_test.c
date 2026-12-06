@@ -73,6 +73,8 @@ static void fill_realistic(report_in_t *in) {
     in->engine_running = REPORT_TRI_YES; in->filter_open = REPORT_TRI_YES;
     in->rivals = 1; in->ipv6 = REPORT_TRI_NO; in->proxy_repaired = REPORT_TRI_NO;
     in->rescans_1h = 1; in->managed_override = REPORT_TRI_NO; in->netkind_runs = 2;
+    in->counters_known = 1;
+    in->cnt_packets = 18432; in->cnt_https = 812; in->cnt_http = 37; in->cnt_dns = 655;
 }
 
 static const char GOLDEN[] =
@@ -151,6 +153,12 @@ static const char GOLDEN[] =
     "sunucu biliniyor: evet\r\n"
     "gecikme (motorlu): 100-300\r\n"
     "gecikme (motorsuz): <100\r\n"
+    "\r\n"
+    "== Saya\xC3\xA7lar ==\r\n"
+    "paket: 10 bin-100 bin\r\n"
+    "https: 100-999\r\n"
+    "http: 1-99\r\n"
+    "dns: 100-999\r\n"
     "\r\n"
     "== Ayarlar ==\r\n"
     "\xC3\xB6""deme korumas\xC4\xB1: evet\r\n"
@@ -285,6 +293,36 @@ static void test_basic(void) {
     n = report_build(&in, out, sizeof(out));
     CHECK(n > 0 && strstr(out, "site 1: bilinmiyor\r\nsite 2: bilinmiyor\r\n") != NULL);
     CHECK(strstr(out, "site 3") == NULL && strstr(out, "site 4") == NULL && strstr(out, "reset") == NULL);
+    /* engine counters: "bilinmiyor" until the engine reported, then word
+     * buckets only (never five digits) */
+    CHECK(strstr(out, "paket: bilinmiyor\r\n") != NULL && strstr(out, "dns: bilinmiyor\r\n") != NULL);
+    {
+        static const struct { unsigned long n; const char *want; } B[] = {
+            { 0, "paket: 0\r\n" }, { 1, "paket: 1-99\r\n" }, { 99, "paket: 1-99\r\n" },
+            { 100, "paket: 100-999\r\n" }, { 999, "paket: 100-999\r\n" }, { 1000, "paket: 1 bin-10 bin\r\n" },
+            { 9999, "paket: 1 bin-10 bin\r\n" }, { 10000, "paket: 10 bin-100 bin\r\n" },
+            { 99999, "paket: 10 bin-100 bin\r\n" }, { 100000, "paket: 100 bin-1 milyon\r\n" },
+            { 999999, "paket: 100 bin-1 milyon\r\n" }, { 1000000, "paket: >1 milyon\r\n" },
+            { 4294967295ul, "paket: >1 milyon\r\n" } };
+        in.counters_known = 1;
+        for (size_t k = 0; k < sizeof(B) / sizeof(B[0]); k++) {
+            in.cnt_packets = B[k].n;
+            n = report_build(&in, out, sizeof(out));
+            CHECK(n > 0 && strstr(out, B[k].want) != NULL && report_selfcheck(out) == 0);
+        }
+        in.counters_known = 0;
+        in.cnt_packets = 0;
+    }
+    {
+        /* no payment pass-through counter in any form: even a bucket would
+         * tell the reader that bank / payment sites were used */
+        report_in_t r;
+        memset(&r, 0, sizeof(r));
+        fill_realistic(&r);
+        n = report_build(&r, out, sizeof(out));
+        CHECK(n > 0 && strstr(out, "dokunulmad") == NULL && strstr(out, "Saya\xC3\xA7lar") != NULL);
+        CHECK(strstr(out, "dns: 100-999\r\n\r\n== Ayarlar ==") != NULL);   /* dns is the section's last line */
+    }
     /* driver codes: listed ones print, others diger */
     in.driver_error = 1920; n = report_build(&in, out, sizeof(out));
     CHECK(strstr(out, "hata kodu: 1920\r\n") != NULL);

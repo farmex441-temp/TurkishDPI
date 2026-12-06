@@ -6,7 +6,7 @@
  * user typed before anything is sent to the controller.
  *
  * Pure C, no Win32 (tests/uisite_test.c: one case per code). ui.c copies the
- * g_ui fields into us_in_t, calls us_map() and draws what comes out; it never
+ * g_ui fields into usite_in_t, calls usite_map() and draws what comes out; it never
  * reads the controller's result text (g_ui.site_result) to find the state.
  * Strings are wide literals built without the C library's wide printf.
  *
@@ -80,7 +80,7 @@ typedef struct {
     int pos, total;           /* SR_SEARCHING: method pos of total (0 = not known) */
     const wchar_t *site;      /* the name as the controller shows it (NULL / "" none) */
     int site_max;             /* {site} at most this many characters in a title (0: US_SITE_MAX) */
-} us_in_t;
+} usite_in_t;
 
 typedef struct {
     int kind;                 /* US_K_*; US_K_NONE: no card (the hint shows) */
@@ -97,10 +97,10 @@ typedef struct {
                                  gets the focus with its text selected */
     int field_error;          /* no card: the field's error line (the controller refused the name) */
     wchar_t desc[US_TEXT];    /* accessible description: the technical verdict ("" none) */
-} us_out_t;
+} usite_out_t;
 
 /* The card for one outcome (V3-SPEC section 5, decision 16.25). */
-void us_map(const us_in_t *in, us_out_t *out);
+void usite_map(const usite_in_t *in, usite_out_t *out);
 
 /* What the user typed (us_check_input). */
 enum { US_IN_OK,      /* host: the lower-case ASCII name - send it                          */
