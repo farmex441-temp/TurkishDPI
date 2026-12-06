@@ -33,6 +33,8 @@
 #include "netkind.h"
 #include "diag.h"
 #include "learn.h"
+#include "motion.h"
+#include "ui_tokens.h"
 
 /* ---------- minimal GDI+ flat API ---------- */
 typedef struct { UINT32 ver; void *cb; BOOL no_thread; BOOL no_codecs; } GpStartupInput;
@@ -144,7 +146,7 @@ static int gdiplus_load(void) {
 }
 
 
-/* ---------- palette (docs/design/DESIGN-SYSTEM.md §4) ---------- */
+/* ---------- palette (docs/design/tokens.json via the generated ui_tokens.h) ---------- */
 typedef struct {
     COLORREF bg, surface, hover, sunken, border, text, text2, text3, focus;
     COLORREF accent, accent_hover, on_accent, toggle_on;
@@ -153,19 +155,83 @@ typedef struct {
     COLORREF on_hover;   /* text and marks on a "hover" fill (high contrast: HighlightText) */
     COLORREF knob_on;    /* the knob of a switch that is on */
     COLORREF disabled;   /* text of a control that cannot be used now */
+    COLORREF control;    /* border of a control: secondary button, site box, switch-off track, busy track */
+    COLORREF knob_off;   /* the knob of a switch that is off */
+    COLORREF tint_busy, tint_warn;   /* notice fills */
 } palette_t;
 
-static const palette_t PAL_DARK = {
-    RGB(0x11, 0x13, 0x1A), RGB(0x1A, 0x1E, 0x29), RGB(0x23, 0x28, 0x36), RGB(0x15, 0x18, 0x21),
-    RGB(0x2A, 0x30, 0x40), RGB(0xEC, 0xEE, 0xF3), RGB(0x9A, 0xA3, 0xB5), RGB(0x83, 0x8B, 0x9D),
-    RGB(0x60, 0xA5, 0xFA),
-    RGB(0xC8, 0x1E, 0x2E), RGB(0xD9, 0x2B, 0x3B), RGB(0xFF, 0xFF, 0xFF), RGB(0x3B, 0x82, 0xF6),
-    RGB(0x22, 0xC5, 0x5E), RGB(0xF5, 0xB0, 0x14), RGB(0x60, 0xA5, 0xFA), RGB(0x94, 0xA3, 0xB8),
-    RGB(0xF8, 0x71, 0x71),
-    RGB(0x60, 0xA5, 0xFA), RGB(0xEC, 0xEE, 0xF3), RGB(0xFF, 0xFF, 0xFF), RGB(0x83, 0x8B, 0x9D),
-};
-static palette_t g_pal;               /* the colours in use: PAL_DARK or built from system colours */
+/*
+ * The two themes, both from the tokens (token pasting: a token missing in one
+ * theme is a compile error). Roles (docs/design/V3-SPEC.md sections 1, 6):
+ * the primary button is the neutral inverse button (button.primary.*, red is
+ * for the brand mark and the tray only), the site box and the secondary
+ * buttons are bg.raised with a border.control edge, the "sunken" site box is
+ * bg.raised.
+ */
+#define TC(name) ((COLORREF)TOK_COLORREF(name))
+#define PAL_FROM(T) {                                                                                         \
+    .bg = TC(TOK_COLOR_##T##_BG_BASE), .surface = TC(TOK_COLOR_##T##_BG_RAISED),                              \
+    .hover = TC(TOK_COLOR_##T##_BG_HOVER), .sunken = TC(TOK_COLOR_##T##_BG_RAISED),                           \
+    .border = TC(TOK_COLOR_##T##_BORDER_SUBTLE), .text = TC(TOK_COLOR_##T##_TEXT_PRIMARY),                    \
+    .text2 = TC(TOK_COLOR_##T##_TEXT_SECONDARY), .text3 = TC(TOK_COLOR_##T##_TEXT_TERTIARY),                  \
+    .focus = TC(TOK_COLOR_##T##_FOCUS),                                                                       \
+    .accent = TC(TOK_COLOR_##T##_BUTTON_PRIMARY_BG), .accent_hover = TC(TOK_COLOR_##T##_BUTTON_PRIMARY_HOVER), \
+    .on_accent = TC(TOK_COLOR_##T##_BUTTON_PRIMARY_FG), .toggle_on = TC(TOK_COLOR_##T##_ACCENT),              \
+    .ok = TC(TOK_COLOR_##T##_STATUS_OK), .warn = TC(TOK_COLOR_##T##_STATUS_WARN),                             \
+    .busy = TC(TOK_COLOR_##T##_STATUS_BUSY), .idle = TC(TOK_COLOR_##T##_STATUS_IDLE),                         \
+    .error = TC(TOK_COLOR_##T##_STATUS_ERROR),                                                                \
+    .link = TC(TOK_COLOR_##T##_ACCENT), .on_hover = TC(TOK_COLOR_##T##_TEXT_PRIMARY),                         \
+    .knob_on = TC(TOK_COLOR_##T##_SWITCH_KNOB), .disabled = TC(TOK_COLOR_##T##_TEXT_DISABLED),                \
+    .control = TC(TOK_COLOR_##T##_BORDER_CONTROL), .knob_off = TC(TOK_COLOR_##T##_SWITCH_KNOB_OFF),           \
+    .tint_busy = TC(TOK_COLOR_##T##_TINT_BUSY), .tint_warn = TC(TOK_COLOR_##T##_TINT_WARN),                   \
+}
+static const palette_t PAL_DARK = PAL_FROM(DARK);
+static const palette_t PAL_LIGHT = PAL_FROM(LIGHT);
+static palette_t g_pal;               /* the colours in use: a theme or built from system colours */
 static const palette_t *P = &PAL_DARK;
+
+/*
+ * Theme: Windows' "app mode" (Settings > Personalization > Colours: light or
+ * dark), HKCU AppsUseLightTheme. The process is elevated but runs as the same
+ * user, so HKCU is that user's hive; the value only picks colours. Missing
+ * value, an unreadable key or Windows before 10: dark. Re-read on
+ * WM_SETTINGCHANGE "ImmersiveColorSet". High contrast wins over both themes.
+ * --ui-preview --theme dark|light|system pins it (default dark: reproducible
+ * shots).
+ */
+static int g_light;                   /* the light theme is in use (never in high contrast) */
+static int g_force_theme;             /* 0 follow Windows, 1 dark, 2 light */
+
+static int os_version(unsigned long *major, unsigned long *build) {
+    typedef LONG (WINAPI *rtl_version_fn)(OSVERSIONINFOW *);
+    HMODULE nt = GetModuleHandleW(L"ntdll.dll");
+    rtl_version_fn ver = nt ? (rtl_version_fn)(void *)GetProcAddress(nt, "RtlGetVersion") : NULL;
+    OSVERSIONINFOW v;
+    ZeroMemory(&v, sizeof(v));
+    v.dwOSVersionInfoSize = sizeof(v);
+    if (!ver || ver(&v) != 0) return 0;
+    *major = v.dwMajorVersion;
+    *build = v.dwBuildNumber;
+    return 1;
+}
+
+static int system_light_theme(void) {
+    HKEY k;
+    DWORD v = 0, type = 0, n = sizeof(v);
+    unsigned long major = 0, build = 0;
+    LONG r;
+    if (!os_version(&major, &build) || major < 10) return 0;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize", 0,
+                      KEY_QUERY_VALUE, &k) != ERROR_SUCCESS)
+        return 0;
+    r = RegQueryValueExW(k, L"AppsUseLightTheme", NULL, &type, (BYTE *)&v, &n);
+    RegCloseKey(k);
+    return r == ERROR_SUCCESS && type == REG_DWORD && n == sizeof(v) && v != 0;
+}
+
+static int light_theme_on(void) {
+    return g_force_theme ? g_force_theme == 2 : system_light_theme();
+}
 
 /*
  * High contrast (Windows "Contrast themes"): every painted colour comes from
@@ -214,13 +280,17 @@ static int high_contrast_on(void) {
 /* Picks the palette; returns 1 if anything changed. */
 static int palette_refresh(void) {
     palette_t n;
-    int hc = high_contrast_on();
+    int hc = high_contrast_on(), light = !hc && light_theme_on();
+    memset(&n, 0, sizeof(n));         /* compared with memcmp below */
     if (!hc) {
-        n = PAL_DARK;
+        n = light ? PAL_LIGHT : PAL_DARK;
     } else {
         COLORREF win = sys_color(COLOR_WINDOW), txt = sys_color(COLOR_WINDOWTEXT);
         COLORREF hi = sys_color(COLOR_HIGHLIGHT), hitxt = sys_color(COLOR_HIGHLIGHTTEXT);
         n.bg = n.surface = n.sunken = win;
+        n.tint_busy = n.tint_warn = win;   /* no tints */
+        n.control = txt;
+        n.knob_off = txt;
         n.hover = hi;
         n.border = txt;
         n.text = n.text2 = n.text3 = txt;
@@ -235,8 +305,9 @@ static int palette_refresh(void) {
         n.knob_on = hitxt;
         n.disabled = sys_color(COLOR_GRAYTEXT);
     }
-    if (hc == g_hc && !memcmp(&n, &g_pal, sizeof(n)) && P == &g_pal) return 0;
+    if (hc == g_hc && light == g_light && !memcmp(&n, &g_pal, sizeof(n)) && P == &g_pal) return 0;
     g_hc = hc;
+    g_light = light;
     g_pal = n;
     P = &g_pal;
     return 1;
@@ -262,7 +333,7 @@ static float g_scale = 1.0f;
 static HFONT f_display, f_title, f_body, f_caption, f_label, f_button;
 static HBRUSH g_sunken_brush;
 static HICON g_logo, g_tray_icons[6];
-static int g_anim = 0, g_hot = 0, g_spinning = 0, g_layout_n = -1;
+static int g_hot = 0, g_layout_n = -1;
 static NOTIFYICONDATAW g_nid;
 static WNDPROC g_edit_proc, g_btn_proc;
 int g_payment_domains = 100;
@@ -282,7 +353,11 @@ static int g_unattended;             /* no message box when the window cannot be
 static int g_moving;                 /* between WM_ENTERSIZEMOVE and WM_EXITSIZEMOVE */
 static int g_was_min;                /* the last WM_SIZE was a minimize */
 static HWND g_last_focus;            /* control that had the focus when the window went inactive */
+static int g_no_cache;               /* --no-cache: paint the page directly (compare with the cache) */
+static int g_force_reduced;          /* 0 system; --reduced-motion 1: as if animations were off; --full-motion 2: on */
 static void preview_action(const wchar_t *what);
+static void cache_drop(void);
+static void page_invalidate(const RECT *r);
 
 static int g_page = PG_STATUS;
 
@@ -919,10 +994,49 @@ static int state_glyph(state_kind_t k) {
     }
 }
 
+/*
+ * --ui-preview --layout-report: every text drawn is measured against the
+ * rectangle it is drawn in; one that does not fit (clipped or ellipsised) is
+ * recorded with the control it belongs to (0 = the page itself) and its
+ * position in the window. Developer tool only: costs nothing when off.
+ */
+typedef struct { int ctl; RECT r; int need_w, need_h; wchar_t s[120]; } lr_item_t;
+static int g_lr_on;                   /* recording */
+static int g_lr_ctl;                  /* the control being drawn (0: the page) */
+static POINT g_lr_org;                /* its origin in the window's client area */
+static lr_item_t g_lr[96];
+static int g_lr_n;
+
+static void lr_note(HDC dc, RECT r, const wchar_t *s, UINT flags) {
+    RECT m = { 0, 0, 0, 0 };
+    int w = r.right - r.left, h = r.bottom - r.top, bad;
+    if (!s[0]) return;
+    if (flags & DT_SINGLELINE) {
+        DrawTextW(dc, s, -1, &m, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
+    } else {
+        m.right = w;
+        DrawTextW(dc, s, -1, &m, DT_CALCRECT | DT_WORDBREAK | DT_EDITCONTROL | DT_NOPREFIX);
+    }
+    bad = m.right - m.left > w || m.bottom - m.top > h;
+    if (!bad) return;
+    for (int i = 0; i < g_lr_n; i++)   /* a control is drawn more than once */
+        if (g_lr[i].ctl == g_lr_ctl && !wcsncmp(g_lr[i].s, s, 119)) return;
+    if (g_lr_n >= (int)(sizeof(g_lr) / sizeof(g_lr[0]))) return;
+    g_lr[g_lr_n].ctl = g_lr_ctl;
+    g_lr[g_lr_n].r = r;
+    OffsetRect(&g_lr[g_lr_n].r, g_lr_org.x, g_lr_org.y);
+    g_lr[g_lr_n].need_w = m.right - m.left;
+    g_lr[g_lr_n].need_h = m.bottom - m.top;
+    _snwprintf(g_lr[g_lr_n].s, 119, L"%ls", s);
+    g_lr[g_lr_n].s[119] = 0;
+    g_lr_n++;
+}
+
 static void text(HDC dc, HFONT f, COLORREF c, RECT r, const wchar_t *s, UINT flags) {
     SelectObject(dc, f);
     SetTextColor(dc, c);
     SetBkMode(dc, TRANSPARENT);
+    if (g_lr_on) lr_note(dc, r, s, flags);
     DrawTextW(dc, s, -1, &r, flags | DT_NOPREFIX);
 }
 
@@ -1320,7 +1434,12 @@ static void layout(void) {
         RECT r = rc(36, sy + 24, 236, 32);
         int fh = S(20);
         MoveWindow(g_edit, r.left, r.top + (r.bottom - r.top - fh) / 2, r.right - r.left, fh, FALSE);
+        /* margins from the font, now that the box has its size: an edit
+         * shrinks font margins that do not fit, and it was 10x10 px when the
+         * font was set (and keeps the old scale's margins after a DPI change) */
+        SendMessageW(g_edit, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, MAKELONG(EC_USEFONTINFO, EC_USEFONTINFO));
     }
+    cache_drop();
     RedrawWindow(g_wnd, NULL, NULL, RDW_INVALIDATE | RDW_ALLCHILDREN);
 }
 
@@ -1363,6 +1482,185 @@ static int view_visible(void) {
     return g_wnd && IsWindowVisible(g_wnd) && !IsIconic(g_wnd);
 }
 
+/* ---------- motion (docs/design/V3-SPEC.md section 8; src/app/motion.c) ----------
+ * One clock: TIMER_MOTION ticks every TOK_MOTION_DURATION_TICK ms, and only
+ * while something moves; progress comes from QueryPerformanceCounter, never
+ * from counting ticks. The window hidden or minimised: every animation jumps
+ * to its end state and the timer is killed; nothing starts while hidden, in
+ * --ui-preview --shot (reproducible pictures) or with reduced motion
+ * (SPI_GETCLIENTAREAANIMATION FALSE, re-read on WM_SETTINGCHANGE). Each
+ * animation invalidates only its own rectangle.
+ *
+ * Wired so far (U3a): the switch knob (switch 150 ms, out) and the busy
+ * ring's indeterminate spinner (spin-turn 1200 ms per turn, linear, at most
+ * fps.spin-cap frames a second; after spin-max, or with reduced motion, a
+ * still 3/4 arc). UI thread only. */
+#define TIMER_MOTION 5
+static int g_motion_timer;            /* TIMER_MOTION is set */
+static int g_reduced;                 /* reduced motion */
+static int g_spin_on;                 /* the busy ring is shown */
+static motion_ms_t g_spin_start;      /* ... since */
+static long long g_spin_frame = -1;   /* the last frame number painted (fps cap) */
+static int g_spin_still;              /* the still arc after spin-max is drawn */
+#define NKNOB 4                       /* ID_T_AUTO .. ID_T_UPD */
+static motion_t g_knob[NKNOB];        /* knob position: 0 off, 1 on, 0.5 not known */
+static int g_knob_known[NKNOB];
+
+static motion_ms_t now_ms(void) {
+    static LARGE_INTEGER f;
+    LARGE_INTEGER c;
+    if (!f.QuadPart && !QueryPerformanceFrequency(&f)) f.QuadPart = 1000;
+    if (!QueryPerformanceCounter(&c)) return (motion_ms_t)GetTickCount64();
+    return (motion_ms_t)(c.QuadPart / f.QuadPart) * 1000 + (motion_ms_t)((c.QuadPart % f.QuadPart) * 1000 / f.QuadPart);
+}
+
+/* may anything move now? */
+static int motion_allowed(void) {
+    return view_visible() && !g_reduced && !g_preview_shot;
+}
+
+static int knob_index(int id) {
+    return id >= ID_T_AUTO && id <= ID_T_UPD ? id - ID_T_AUTO : -1;
+}
+
+/* the switch track (and its knob) inside the switch control's own rectangle;
+ * draw_item draws it there, the motion clock invalidates it (+4) */
+static RECT knob_track(RECT r) {
+    RECT t = { r.right - S(48), (r.bottom - S(24)) / 2, r.right - S(4), (r.bottom - S(24)) / 2 + S(24) };
+    return t;
+}
+
+/* the busy ring's circle inside the K_RING control (draw_ring) */
+static RECT spin_rect(void) {
+    ctl_t *c = ctl(ID_POWER);
+    int half = c->w / 2;
+    RECT r = { S(half - 64), S(c->h / 2 - 64), S(half + 64), S(c->h / 2 + 64) };
+    return r;
+}
+
+static int spin_moving(motion_ms_t now) {
+    return g_spin_on && !g_reduced && now - g_spin_start < TOK_MOTION_DURATION_SPIN_MAX;
+}
+
+static void motion_kick(void) {
+    int need = g_spin_on && spin_moving(now_ms());
+    for (int i = 0; i < NKNOB; i++) need = need || g_knob[i].running;
+    if (need && !g_motion_timer && motion_allowed() && SetTimer(g_wnd, TIMER_MOTION, TOK_MOTION_DURATION_TICK, NULL))
+        g_motion_timer = 1;
+}
+
+/* hidden, minimised or reduced motion: everything at its end, no timer */
+static void motion_stop_all(void) {
+    for (int i = 0; i < NKNOB; i++) {
+        if (g_knob[i].running) {
+            ctl_t *c = ctl(ID_T_AUTO + i);
+            motion_finish(&g_knob[i]);
+            if (c->hwnd) InvalidateRect(c->hwnd, NULL, FALSE);
+        }
+    }
+    if (g_motion_timer) KillTimer(g_wnd, TIMER_MOTION);
+    g_motion_timer = 0;
+}
+
+static void motion_tick(void) {
+    motion_ms_t now = now_ms();
+    int any = 0;
+    if (!motion_allowed()) {
+        motion_stop_all();
+        return;
+    }
+    for (int i = 0; i < NKNOB; i++) {
+        ctl_t *c = ctl(ID_T_AUTO + i);
+        RECT cr, t;
+        if (!g_knob[i].running) continue;
+        GetClientRect(c->hwnd, &cr);
+        t = knob_track(cr);
+        InflateRect(&t, S(4), S(4));
+        InvalidateRect(c->hwnd, &t, FALSE);    /* the last frame too: it snaps to the end */
+        if (motion_settle(&g_knob[i], now)) any = 1;
+    }
+    if (g_spin_on) {
+        HWND ring = ctl(ID_POWER)->hwnd;
+        RECT sr = spin_rect();
+        if (spin_moving(now)) {
+            long long fr = motion_frame(g_spin_start, now, TOK_MOTION_FPS_SPIN_CAP);
+            if (fr != g_spin_frame) {
+                g_spin_frame = fr;
+                InvalidateRect(ring, &sr, FALSE);
+            }
+            any = 1;
+        } else if (!g_spin_still) {
+            g_spin_still = 1;                  /* spin-max reached: the still arc, once */
+            InvalidateRect(ring, &sr, FALSE);
+        }
+    }
+    if (!any) {
+        KillTimer(g_wnd, TIMER_MOTION);
+        g_motion_timer = 0;
+    }
+}
+
+/* SPI_GETCLIENTAREAANIMATION (Windows: "Show animations in Windows") */
+static void reduced_refresh(void) {
+    BOOL anim = TRUE;
+    int was = g_reduced;
+    if (!SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &anim, 0)) anim = TRUE;
+    g_reduced = g_force_reduced == 1 || (g_force_reduced != 2 && !anim);
+    if (g_reduced && !was && g_wnd) {
+        motion_stop_all();
+        if (g_spin_on) InvalidateRect(ctl(ID_POWER)->hwnd, NULL, FALSE);   /* the still arc */
+    } else if (!g_reduced && was) {
+        motion_kick();
+    }
+}
+
+/* The switch's shown state (1 on, 0 off, -1 not known): its knob slides there
+ * when the switch is on screen and motion is allowed, otherwise it is there
+ * at once. */
+static void knob_set(int id, int state, int shown) {
+    int i = knob_index(id);
+    double to = state < 0 ? 0.5 : state ? 1.0 : 0.0;
+    motion_ms_t now = now_ms();
+    if (i < 0) return;
+    if (!g_knob_known[i]) {
+        motion_set(&g_knob[i], to);
+        g_knob_known[i] = 1;
+        return;
+    }
+    if (g_knob[i].to == to) return;    /* there, or on its way */
+    motion_start(&g_knob[i], now, TOK_MOTION_DURATION_SWITCH, MOTION_OUT, motion_value(&g_knob[i], now), to,
+                 !shown || !motion_allowed());
+    if (g_knob[i].running) motion_kick();
+}
+
+/* ---------- the page's static layer ----------
+ * The page (everything the parent window paints: texts, cards, rows) is
+ * painted once into g_cache and blitted from there; the controls are child
+ * windows (WS_CLIPCHILDREN) and an animation frame repaints only its own
+ * rectangle of its own control, so the page is not painted again for it. The
+ * cache is dropped on anything that changes the page: a view change
+ * (apply_view), the counters line, the page, the layout (scale, DPI, target
+ * rows), the theme, the size, the site box's focus border. --no-cache paints
+ * directly every time (to compare). */
+static HBITMAP g_cache;
+static int g_cache_w, g_cache_h, g_cache_ok;
+
+static void cache_drop(void) {
+    g_cache_ok = 0;
+}
+
+/* the page changed in r (NULL: everywhere) */
+static void page_invalidate(const RECT *r) {
+    cache_drop();
+    if (g_wnd) InvalidateRect(g_wnd, r, FALSE);
+}
+
+static void cache_free(void) {
+    if (g_cache) DeleteObject(g_cache);
+    g_cache = NULL;
+    g_cache_ok = 0;
+}
+
 /* Texts, visibility and positions that depend on the state. Does nothing
  * while the window is not visible (unless hidden_ok) or when the view is the
  * same as the last one applied. */
@@ -1370,10 +1668,11 @@ static void apply_view(int hidden_ok) {
     view_t cur;
     ui_state_t st;
     wchar_t buf[200], cur_txt[200];
-    int others, bk, act;
+    int others, bk, act, vis;
     HWND focus;
 
     if (!g_wnd || (!hidden_ok && !view_visible())) return;
+    vis = view_visible();
     view_make(&cur);
     if (g_shown_valid && !memcmp(&cur, &g_shown, VIEW_CORE)) {
         if (!memcmp(cur.cnt, g_shown.cnt, sizeof(cur.cnt))) return;   /* nothing new */
@@ -1382,7 +1681,7 @@ static void apply_view(int hidden_ok) {
             RECT sr = rc(24, 496, 352, 18);
             snapshot(&st);
             a11y_update(&st);
-            InvalidateRect(g_wnd, &sr, FALSE);
+            page_invalidate(&sr);
         }
         return;
     }
@@ -1439,6 +1738,7 @@ static void apply_view(int hidden_ok) {
         case ID_T_AUTO:
             wcscpy(buf, toggle_title(c->id));
             check = cur.auto_shown ? BST_CHECKED : BST_UNCHECKED;
+            knob_set(c->id, cur.auto_shown, show && vis);
             break;
         case ID_T_START:
             if (cur.autostart_shown < 0) {          /* not known yet: indeterminate, no click */
@@ -1449,14 +1749,17 @@ static void apply_view(int hidden_ok) {
                 wcscpy(buf, toggle_title(c->id));
                 check = cur.autostart_shown ? BST_CHECKED : BST_UNCHECKED;
             }
+            knob_set(c->id, cur.autostart_shown, show && vis);
             break;
         case ID_T_PAY:
             wcscpy(buf, toggle_title(c->id));
             check = g_payment_shown ? BST_CHECKED : BST_UNCHECKED;
+            knob_set(c->id, cur.pay_shown, show && vis);
             break;
         case ID_T_UPD:
             wcscpy(buf, toggle_title(c->id));
             check = cur.upd_shown ? BST_CHECKED : BST_UNCHECKED;
+            knob_set(c->id, cur.upd_shown, show && vis);
             break;
         case ID_L_LOG:     wcscpy(buf, L"Günlüğü aç"); break;
         case ID_L_INI:     wcscpy(buf, L"Gelişmiş ayarlar"); break;
@@ -1498,12 +1801,12 @@ static void apply_view(int hidden_ok) {
         /* said once when it appears or changes while the window is open */
         static wchar_t said_banner[200], said_site[160];
         static int known_banner, known_site;
-        int vis = view_visible();
         banner_text(&st, bk, buf, 200);
         announce_change(said_banner, 200, &known_banner, buf, vis);
         announce_change(said_site, 160, &known_site, st.site_result, vis && g_page == PG_DETAILS);
     }
     if (!focus && GetForegroundWindow() == g_wnd) SetFocus(ctl(ID_TAB0 + g_page)->hwnd);
+    cache_drop();
     RedrawWindow(g_wnd, NULL, NULL, RDW_INVALIDATE | RDW_ALLCHILDREN);
 }
 
@@ -1511,22 +1814,26 @@ static void update_controls(void) {
     apply_view(0);
 }
 
+/* The busy ring is on screen (status page, window visible, a busy state):
+ * its spinner runs from when it appeared - after spin-max it stands still as
+ * a 3/4 arc; it starts again only when the ring disappears and comes back
+ * (another state, page, hidden). Reduced motion: still at once (draw_ring). */
 static void spinner_update(void) {
-    BOOL anim = TRUE;
     ui_state_t st;
     int want;
-    want = g_wnd && !g_preview_shot && IsWindowVisible(g_wnd) && !IsIconic(g_wnd) && g_page == PG_STATUS;
+    want = view_visible() && !g_preview_shot && g_page == PG_STATUS;
     if (want) {
         snapshot(&st);
         want = st.kind == ST_SCANNING || st.kind == ST_STARTING;
     }
-    if (want) {
-        SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &anim, 0);
-        want = anim;
+    if (want && !g_spin_on) {
+        g_spin_on = 1;
+        g_spin_start = now_ms();
+        g_spin_frame = -1;
+        g_spin_still = 0;
+        motion_kick();
     }
-    if (want && !g_spinning) SetTimer(g_wnd, 1, 50, NULL);
-    if (!want && g_spinning) KillTimer(g_wnd, 1);
-    g_spinning = want;
+    if (!want) g_spin_on = 0;   /* the timer stops itself when nothing else moves */
 }
 
 static void show_page(int p) {
@@ -1683,7 +1990,7 @@ static void paint_details(HDC dc, const ui_state_t *st) {
     hline(dc, 24, sy - 6, 352);
     text(dc, f_label, P->text3, rc(24, sy, 352, 20), L"Site kontrolü", DT_LEFT | DT_VCENTER | DT_SINGLELINE);
     fill_round(dc, rc(24, sy + 24, 256, 32), 8, P->sunken,
-               (long)(GetFocus() == g_edit ? P->focus : P->border), SF(1));
+               (long)(GetFocus() == g_edit ? P->focus : P->control), SF(1));
     text(dc, f_caption, P->text2, rc(24, sy + 62, 352, 34),
          st->site_result[0] ? st->site_result : site_hint(st),
          DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS | DT_EDITCONTROL);
@@ -1726,6 +2033,50 @@ static void paint(HDC dc, RECT client) {
     else paint_settings(dc, &st);
 }
 
+/* Puts the page's area r on dc: from the static layer (painted first if it
+ * was dropped or the size changed), or painted directly with --no-cache. */
+static void page_blit(HDC dc, const RECT *r) {
+    RECT cr;
+    HDC mem;
+    HBITMAP old;
+    GetClientRect(g_wnd, &cr);
+    if (cr.right <= 0 || cr.bottom <= 0) return;
+    mem = CreateCompatibleDC(dc);
+    if (!mem) return;
+    if (g_no_cache) {
+        HBITMAP bmp = CreateCompatibleBitmap(dc, cr.right, cr.bottom);
+        if (bmp) {
+            old = (HBITMAP)SelectObject(mem, bmp);
+            paint(mem, cr);
+            BitBlt(dc, r->left, r->top, r->right - r->left, r->bottom - r->top, mem, r->left, r->top, SRCCOPY);
+            SelectObject(mem, old);
+            DeleteObject(bmp);
+        }
+        DeleteDC(mem);
+        return;
+    }
+    if (g_cache && (g_cache_w != cr.right || g_cache_h != cr.bottom)) cache_free();
+    if (!g_cache) {
+        g_cache = CreateCompatibleBitmap(dc, cr.right, cr.bottom);
+        g_cache_w = cr.right;
+        g_cache_h = cr.bottom;
+        g_cache_ok = 0;
+    }
+    if (!g_cache) {                    /* out of GDI memory: paint without the layer */
+        DeleteDC(mem);
+        paint(dc, cr);
+        return;
+    }
+    old = (HBITMAP)SelectObject(mem, g_cache);
+    if (!g_cache_ok) {
+        paint(mem, cr);
+        g_cache_ok = 1;
+    }
+    BitBlt(dc, r->left, r->top, r->right - r->left, r->bottom - r->top, mem, r->left, r->top, SRCCOPY);
+    SelectObject(mem, old);
+    DeleteDC(mem);
+}
+
 /* ---------- painting: owner-drawn buttons ---------- */
 static const wchar_t *toggle_title(int id) {
     return id == ID_T_AUTO ? L"Otomatik yöntem seçimi"
@@ -1753,10 +2104,10 @@ static void draw_banner(HDC mem, RECT r, const ui_state_t *st, int hot) {
     int others, bk = banner_kind(st, &others);
     wchar_t label[200];
     RECT tr = r;
-    COLORREF col = bk == 1 ? P->busy : P->warn;
+    COLORREF col = bk == 1 ? P->busy : P->warn, tint = bk == 1 ? P->tint_busy : P->tint_warn;
     banner_text(st, bk, label, 200);
     if (g_hc) fill_round(mem, r, 8, hot ? P->hover : P->bg, (long)P->border, SF(1));
-    else fill_round(mem, r, 8, mix(P->bg, col, hot ? 24 : 16), (long)mix(P->bg, col, 40), SF(1));
+    else fill_round(mem, r, 8, hot ? mix(tint, col, 8) : tint, (long)mix(P->bg, col, 40), SF(1));
     glyph(mem, bk == 1 ? GL_UP : GL_BANG, SF(20), r.bottom / 2.0f, SF(14), SF(1.5f), on_fill(hot, col));
     tr.left = S(36);
     int noact = bk != 1 && !banner_enabled(st, bk);   /* rival, or a proxy notice without repair */
@@ -1807,10 +2158,32 @@ static void draw_ring(HDC dc, RECT r, const ui_state_t *st, int hot, int focus, 
     GdipSetPenStartCap(pen, 2);
     GdipSetPenEndCap(pen, 2);
     if (spin) {
-        GdipDrawArc(g, pen, cx - rad + SF(2), cy - rad + SF(2), (rad - SF(2)) * 2, (rad - SF(2)) * 2,
-                    (float)g_anim, 100);
-        GdipDrawArc(g, pen, cx - rad + SF(2), cy - rad + SF(2), (rad - SF(2)) * 2, (rad - SF(2)) * 2,
-                    (float)g_anim + 180, 100);
+        /* indeterminate: two arcs turning once per spin-turn on a track in
+         * border.control (decision 16.8; none in high contrast, where it would
+         * have the arcs' colour); still as one 3/4 arc after spin-max or with
+         * reduced motion. --shot: a fixed angle (reproducible pictures). */
+        float d = (rad - SF(2)) * 2, ang;
+        int moving;
+        if (g_preview_shot) {
+            moving = !g_reduced;
+            ang = 40.0f;
+        } else {
+            motion_ms_t now = now_ms();
+            moving = spin_moving(now);
+            ang = (float)(360.0 * motion_cycle(g_spin_start, now, TOK_MOTION_DURATION_SPIN_TURN));
+        }
+        if (!g_hc) {
+            GpPen *track;
+            GdipCreatePen1(AR(P->control, 255), SF(4), 2, &track);
+            GdipDrawEllipse(g, track, cx - rad + SF(2), cy - rad + SF(2), d, d);
+            GdipDeletePen(track);
+        }
+        if (moving) {
+            GdipDrawArc(g, pen, cx - rad + SF(2), cy - rad + SF(2), d, d, ang, 100);
+            GdipDrawArc(g, pen, cx - rad + SF(2), cy - rad + SF(2), d, d, ang + 180, 100);
+        } else {
+            GdipDrawArc(g, pen, cx - rad + SF(2), cy - rad + SF(2), d, d, 315, 270);   /* the gap at the top */
+        }
     } else {
         GdipDrawEllipse(g, pen, cx - rad + SF(2), cy - rad + SF(2), (rad - SF(2)) * 2, (rad - SF(2)) * 2);
     }
@@ -1847,6 +2220,11 @@ static void draw_item(const DRAWITEMSTRUCT *d) {
 
     if (!c) return;
     CNT(g_cnt_item);
+    if (g_lr_on) {
+        g_lr_ctl = c->id;
+        g_lr_org.x = g_lr_org.y = 0;
+        MapWindowPoints(d->hwndItem, g_wnd, &g_lr_org, 1);
+    }
     hot = g_hot == c->id && IsWindowEnabled(d->hwndItem);
     pressed = (d->itemState & ODS_SELECTED) != 0 || c->id == g_preview_press;
     focus = ((d->itemState & ODS_FOCUS) && !(d->itemState & ODS_NOFOCUSRECT)) ||
@@ -1903,7 +2281,7 @@ static void draw_item(const DRAWITEMSTRUCT *d) {
     case K_SECONDARY:
     case K_SMALL:
     case K_DANGER:
-        fill_round(mem, v, c->kind == K_SMALL ? 6.0f : 8.0f, hot ? P->hover : P->surface, (long)P->border, SF(1));
+        fill_round(mem, v, c->kind == K_SMALL ? 6.0f : 8.0f, hot ? P->hover : P->surface, (long)P->control, SF(1));
         text(mem, c->kind == K_SMALL ? f_caption : f_body, on_fill(hot, c->kind == K_DANGER ? P->error : P->text),
              v, label, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
         if (focus) focus_ring_on(mem, v, c->kind == K_SMALL ? 6.0f : 8.0f, hot);
@@ -1926,27 +2304,42 @@ static void draw_item(const DRAWITEMSTRUCT *d) {
     }
     case K_TOGGLE: {
         int state = toggle_state(c->id);   /* 1 on, 0 off, -1 not known yet */
-        int on = state == 1;
-        RECT tr = { S(0), S(8), r.right - S(64), S(30) };
-        RECT dr = { S(0), S(30), r.right - S(64), r.bottom - S(4) };
-        RECT track = { r.right - S(48), (r.bottom - S(24)) / 2, r.right - S(4), (r.bottom - S(24)) / 2 + S(24) };
+        int ki = knob_index(c->id);
+        /* the knob's position 0 (off) .. 1 (on): the motion slot (knob_set,
+         * set by apply_view) - the colours follow it, so a sliding knob takes
+         * the track's colour along (a fade: lerp, no alpha) */
+        double kp = ki >= 0 && g_knob_known[ki] ? motion_value(&g_knob[ki], now_ms()) : state < 0 ? 0.5 : state;
+        RECT tr = { S(0), S(8), r.right - S(56), S(30) };
+        RECT dr = { S(0), S(30), r.right - S(56), r.bottom - S(4) };
+        RECT track = knob_track(r);
         float kx, ky = (track.top + track.bottom) / 2.0f, kr = SF(8);
+        COLORREF kc;
         GpGraphics *g;
         GpBrush *b;
-        if (hot) fill_round(mem, r, 8, g_hc ? P->hover : mix(P->bg, P->surface, 60), -1, 0);
+        if (hot) fill_round(mem, r, 8, P->hover, -1, 0);
         tr.left = dr.left = S(8);
         text(mem, f_body, on_fill(hot, P->text), tr, toggle_title(c->id), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
         text(mem, f_caption, on_fill(hot, P->text2), dr, state < 0 ? L"Durumu denetleniyor…" : toggle_desc(c->id),
              DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS);
-        if (state < 0)          /* unknown: an empty track, the knob in the middle, both dimmed */
+        if (kp < 0) kp = 0;
+        if (kp > 1) kp = 1;
+        if (state < 0) {        /* unknown: an empty track, the knob in the middle, both dimmed */
             fill_round(mem, track, 12, P->bg, (long)P->disabled, SF(1.5f));
-        else if (on)
+            kc = P->disabled;
+        } else if (kp >= 1.0) {
             fill_round(mem, track, 12, P->toggle_on, g_hc && hot ? (long)P->on_hover : -1, g_hc && hot ? SF(1.5f) : 0);
-        else
-            fill_round(mem, track, 12, P->bg, (long)P->text3, SF(1.5f));
-        kx = state < 0 ? (track.left + track.right) / 2.0f : on ? track.right - SF(12) : track.left + SF(12);
+            kc = P->knob_on;
+        } else if (kp <= 0.0) {
+            fill_round(mem, track, 12, P->bg, (long)P->control, SF(1.5f));
+            kc = P->knob_off;
+        } else {                /* moving */
+            fill_round(mem, track, 12, (COLORREF)motion_lerp_rgb(P->bg, P->toggle_on, kp),
+                       (long)motion_lerp_rgb(P->control, P->toggle_on, kp), SF(1.5f));
+            kc = (COLORREF)motion_lerp_rgb(P->knob_off, P->knob_on, kp);
+        }
+        kx = track.left + SF(12) + (float)kp * ((track.right - track.left) - SF(24));
         g = gp(mem);
-        GdipCreateSolidFill(AR(state < 0 ? P->disabled : on ? P->knob_on : P->text2, 255), &b);
+        GdipCreateSolidFill(AR(kc, 255), &b);
         GdipFillEllipse(g, b, kx - kr, ky - kr, kr * 2, kr * 2);
         GdipDeleteBrush(b);
         GdipDeleteGraphics(g);
@@ -1976,6 +2369,8 @@ static void draw_item(const DRAWITEMSTRUCT *d) {
     SelectObject(mem, old);
     DeleteObject(bmp);
     DeleteDC(mem);
+    g_lr_ctl = 0;
+    g_lr_org.x = g_lr_org.y = 0;
 }
 
 /* ---------- tray ---------- */
@@ -2114,22 +2509,29 @@ static int dark_menu_supported(unsigned long major, unsigned long build) {
 }
 /* --- end pure helper --- */
 
-static void dark_menus(void) {
-    /* Undocumented but stable since Win10 1903: uxtheme #135 SetPreferredAppMode.
-     * Anywhere else the menus stay the standard (light) ones. */
+/* The menus (tray, "Değiştir ▾") in the window's theme: dark menus in the
+ * dark theme, the standard light ones in the light theme and in high
+ * contrast. Undocumented but stable since Win10 1903: uxtheme #135
+ * SetPreferredAppMode (2 ForceDark, 3 ForceLight), #136 FlushMenuThemes makes
+ * a change apply to menus opened afterwards. Anywhere else the menus stay
+ * the standard (light) ones. Called at start and on every theme change. */
+static void menu_theme(void) {
     typedef int (WINAPI *set_mode_fn)(int);
-    typedef LONG (WINAPI *rtl_version_fn)(OSVERSIONINFOW *);
-    HMODULE nt = GetModuleHandleW(L"ntdll.dll");
-    rtl_version_fn ver = nt ? (rtl_version_fn)(void *)GetProcAddress(nt, "RtlGetVersion") : NULL;
-    OSVERSIONINFOW v;
+    typedef void (WINAPI *flush_fn)(void);
+    static int applied = -1;           /* the mode last set */
+    unsigned long major = 0, build = 0;
+    int mode = !g_hc && !g_light ? 2 : 3;
     HMODULE ux;
-    ZeroMemory(&v, sizeof(v));
-    v.dwOSVersionInfoSize = sizeof(v);
-    if (!ver || ver(&v) != 0 || !dark_menu_supported(v.dwMajorVersion, v.dwBuildNumber)) return;
+    if (mode == applied || !os_version(&major, &build) || !dark_menu_supported(major, build)) return;
     ux = load_system_dll(L"uxtheme.dll");
     if (ux) {
         set_mode_fn f = (set_mode_fn)(void *)GetProcAddress(ux, MAKEINTRESOURCEA(135));
-        if (f) f(2);
+        flush_fn fl = (flush_fn)(void *)GetProcAddress(ux, MAKEINTRESOURCEA(136));
+        if (f) {
+            f(mode);
+            if (fl && applied >= 0) fl();
+            applied = mode;
+        }
     }
 }
 
@@ -2245,7 +2647,7 @@ static LRESULT CALLBACK edit_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     }
     if (msg == WM_CHAR && (wp == L'\r' || wp == L'\n')) return 0;
-    if (msg == WM_SETFOCUS || msg == WM_KILLFOCUS) InvalidateRect(g_wnd, NULL, FALSE);  /* focus border */
+    if (msg == WM_SETFOCUS || msg == WM_KILLFOCUS) page_invalidate(NULL);  /* focus border */
     return CallWindowProcW(g_edit_proc, h, msg, wp, lp);
 }
 
@@ -3011,32 +3413,39 @@ static void refit_window(int center, UINT dpi, int user_move) {
         SetWindowPos(g_wnd, NULL, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
 }
 
-static void dark_titlebar(HWND h) {
+/* The caption in the window's theme: dark only in the dark theme, its colour
+ * bg.base of the theme (Windows 11); high contrast: the system's own. */
+static void caption_theme(HWND h) {
     typedef HRESULT (WINAPI *dwm_fn)(HWND, DWORD, LPCVOID, DWORD);
     HMODULE m = load_system_dll(L"dwmapi.dll");
     if (m) {
         dwm_fn f = (dwm_fn)(void *)GetProcAddress(m, "DwmSetWindowAttribute");
-        BOOL on = !g_hc;                    /* high contrast: the system's own caption */
+        BOOL dark = !g_hc && !g_light;
         COLORREF cap = g_hc ? (COLORREF)0xFFFFFFFF /* DWMWA_COLOR_DEFAULT */ : P->bg;
         if (f) {
-            f(h, 20, &on, sizeof(on));      /* DWMWA_USE_IMMERSIVE_DARK_MODE */
+            f(h, 20, &dark, sizeof(dark));  /* DWMWA_USE_IMMERSIVE_DARK_MODE */
             f(h, 35, &cap, sizeof(cap));    /* DWMWA_CAPTION_COLOR (Win11)   */
         }
     }
 }
 
-/* High contrast switched on or off, or system colours changed: new palette,
- * brushes, caption; everything redrawn and the view applied again. */
+/* High contrast switched on or off, system colours changed or the Windows
+ * app mode (light / dark) changed: new palette, brushes, caption, menus; the
+ * static layer dropped, everything redrawn (also the report window, which
+ * keeps the system colours) and the view applied again. */
 static void theme_changed(void) {
     if (!palette_refresh()) return;
     if (g_sunken_brush) DeleteObject(g_sunken_brush);
     g_sunken_brush = CreateSolidBrush(P->sunken);
+    menu_theme();
+    cache_drop();
     if (g_wnd) {
-        dark_titlebar(g_wnd);
+        caption_theme(g_wnd);
         g_shown_valid = 0;
         apply_view(1);
         RedrawWindow(g_wnd, NULL, NULL, RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN);
     }
+    if (g_rpt_wnd) RedrawWindow(g_rpt_wnd, NULL, NULL, RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN);
 }
 
 /*
@@ -3128,7 +3537,7 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         } else {
             refit_window(0, HIWORD(wp), 0);   /* scale for the new DPI, inside the new work area */
         }
-        InvalidateRect(h, NULL, FALSE);
+        page_invalidate(NULL);
         return 0;
     }
     case WM_ENTERSIZEMOVE:
@@ -3144,31 +3553,29 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_SETTINGCHANGE:
         if (wp == SPI_SETWORKAREA && IsWindowVisible(h) && !g_moving) refit_window(0, 0, 0);
         if (wp == SPI_SETHIGHCONTRAST) theme_changed();
+        if (wp == SPI_SETCLIENTAREAANIMATION) reduced_refresh();
+        /* Settings > Personalization > Colours: the app mode changed (the
+         * string is the system's; anything else in lParam is ignored) */
+        if (lp && !wcscmp((const wchar_t *)lp, L"ImmersiveColorSet")) theme_changed();
+        break;
+    case WM_SHOWWINDOW:
+        if (!wp) motion_stop_all();       /* hidden: every animation at its end, no timer */
         break;
     case WM_ERASEBKGND:
         return 1;
     case WM_PAINT: {
         PAINTSTRUCT ps;
-        RECT cr;
-        HDC dc = BeginPaint(h, &ps), mem;
-        HBITMAP bmp, old;
+        HDC dc = BeginPaint(h, &ps);
         CNT(g_cnt_paint);
-        GetClientRect(h, &cr);
-        mem = CreateCompatibleDC(dc);
-        bmp = CreateCompatibleBitmap(dc, cr.right, cr.bottom);
-        old = SelectObject(mem, bmp);
-        paint(mem, cr);
-        BitBlt(dc, 0, 0, cr.right, cr.bottom, mem, 0, 0, SRCCOPY);
-        SelectObject(mem, old);
-        DeleteObject(bmp);
-        DeleteDC(mem);
+        page_blit(dc, &ps.rcPaint);
         EndPaint(h, &ps);
         return 0;
     }
     case WM_PRINTCLIENT: {             /* PrintWindow (preview screenshots) */
         RECT cr;
         GetClientRect(h, &cr);
-        paint((HDC)wp, cr);
+        if (g_no_cache) paint((HDC)wp, cr);
+        else page_blit((HDC)wp, &cr);
         return 0;
     }
     case WM_DRAWITEM:
@@ -3260,7 +3667,14 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     }
     case WM_SIZE:            /* minimize/restore: start or stop the spinner, catch up */
         spinner_update();
-        if (wp == SIZE_MINIMIZED) { g_was_min = 1; g_last_focus = NULL; return 0; }
+        if (wp == SIZE_MINIMIZED) {
+            g_was_min = 1;
+            g_last_focus = NULL;
+            motion_stop_all();   /* every animation at its end, no timer */
+            cache_free();        /* nothing to show: the static layer costs nothing while minimised */
+            return 0;
+        }
+        cache_drop();            /* a new size (or back from minimised) */
         if (g_was_min && !g_moving) {
             /* the DPI or the work area may have changed while minimized (refit
              * returns at once for an iconic window): refit if they differ from
@@ -3280,8 +3694,7 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             if (!g_pend_update.on && !g_pend_start.on && !g_pend_auto.on && !g_pend_upd.on) KillTimer(h, TIMER_PEND);
             return 0;
         }
-        g_anim = (g_anim + 9) % 360;
-        InvalidateRect(ctl(ID_POWER)->hwnd, NULL, FALSE);
+        if (wp == TIMER_MOTION) motion_tick();
         return 0;
     case WM_TRAY: {
         /* WM_TRAY is let through UIPI, so any program could post it: what it
@@ -3328,6 +3741,8 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         ShowWindow(h, SW_HIDE);
         g_last_focus = NULL;    /* shown again: starts on the selected tab */
         spinner_update();
+        motion_stop_all();
+        cache_free();           /* the hidden window keeps no page bitmap */
         SetProcessWorkingSetSize(GetCurrentProcess(), (SIZE_T)-1, (SIZE_T)-1);
         return 0;
     case WM_POWERBROADCAST:
@@ -3365,8 +3780,9 @@ int ui_init(HINSTANCE inst) {
     if (!gdiplus_load() || GdiplusStartup(&g_gdip, &gi, NULL) != 0)
         return ui_fail(L"TurkishDPI açılamadı: çizim kitaplığı (gdiplus.dll) yüklenemedi.\n\n"
                        L"Windows'u güncelleyip bilgisayarı yeniden başlatın, sonra tekrar deneyin.");
-    dark_menus();
     palette_refresh();
+    menu_theme();
+    reduced_refresh();
     g_sunken_brush = CreateSolidBrush(P->sunken);
     for (int i = 0; i < 6; i++)
         g_tray_icons[i] = (HICON)LoadImageW(inst, MAKEINTRESOURCEW(i == 0 ? 1 : 10 + i), IMAGE_ICON,
@@ -3390,7 +3806,7 @@ int ui_init(HINSTANCE inst) {
                             WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN,
                             CW_USEDEFAULT, CW_USEDEFAULT, 100, 100, NULL, NULL, inst, NULL);
     if (!g_wnd) return ui_fail(UI_FAIL_WINDOW);
-    dark_titlebar(g_wnd);
+    caption_theme(g_wnd);
     refit_window(1, 0, 0);   /* size for the DPI, centred in the work area, inside it */
     if (g_preview_shot)
         SetWindowPos(g_wnd, NULL, -32000, -32000, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
@@ -3509,6 +3925,8 @@ void ui_restore_after_update(int show) {
  *     --sim-pend out.txt   the pending feedback against the mock controller:
  *                          never answered, answered, failed, two clicks, repeat,
  *                          dropped, merged rescan
+ *     --sim-motion out.txt the motion clock: switch knob, hidden mid-slide, reduced
+ *                          motion, spinner repaints per second, spin-max, minimise
  *     --sim-paygate out.txt  the payment switch clicked (mouse, BM_CLICK) with a modal
  *                          confirmation box open: region, hit test, repaint
  *     --sim-menu out.txt   the tray menu opened from the preview, keys typed into
@@ -3517,6 +3935,20 @@ void ui_restore_after_update(int show) {
  *                          common controls draw as on Windows 7 Classic / HC)
  *     --pv-drop            the mock controller drops every post (ticket 0)
  *     --pv-ticket0 N       first ticket N+1, cmd_done N (try 4294967294: wrap)
+ *     --theme dark|light|system  the colour theme (default dark, so shots are
+ *                          reproducible; system = Windows' app mode, as the app)
+ *     --reduced-motion     as if Windows' animations were off (still spinner arc)
+ *     --full-motion        as if Windows' animations were on (whatever the system says)
+ *     --no-cache           paint the page directly instead of through its static
+ *                          layer (a shot must be byte-identical either way)
+ *     --from S[,PAGE[,THEME[,SCALE]]]  with --shot: first render scenario S (on
+ *                          that page / theme / scale) so the static layer is full,
+ *                          then switch to the target through the normal paths
+ *                          (status refresh, page, theme message, scale) and shoot:
+ *                          compared with --no-cache it proves no stale pixels
+ *     --layout-report      print every text that does not fit its rectangle and
+ *                          every pair of overlapping controls on the shown page
+ *                          (stdout); exit code 2 if there is any, 0 if none
  * Sim outputs are UTF-8.
  * Nothing but --shot and the sims exits by itself; the other windows run until
  * closed. The real app never reads any of this. */
@@ -3754,7 +4186,11 @@ static int preview_capture(HWND h, const char *path) {
         return 0;
     }
     old = SelectObject(mem, bmp);
-    if (PrintWindow(h, mem, 1 /* PW_CLIENTONLY */)) {
+    if (!PrintWindow(h, mem, 1 /* PW_CLIENTONLY */)) {
+        ok = 0;
+    } else if (!path) {
+        ok = 1;                         /* rendered, nothing written (--from, --layout-report) */
+    } else {
         GdiFlush();
         ZeroMemory(&fh, sizeof(fh));
         fh.bfType = 0x4D42;
@@ -4363,6 +4799,95 @@ static int preview_sim_paygate(const char *out) {
     return fclose(f) == 0 ? 0 : 4;
 }
 
+/* --sim-motion out.txt: the motion clock in a real (shown) window: the
+ * payment switch's knob after a click (sampled while it slides), a click
+ * then the window hidden mid-slide, a click with reduced motion, the busy
+ * spinner's repaints in one second, the spinner after spin-max, a minimise
+ * while it spins. Logs the knob value, whether it runs, the timer, repaints. */
+static void sm_line(FILE *f, const char *what, motion_ms_t t0) {
+    motion_ms_t now = now_ms();
+    int i = knob_index(ID_T_PAY);
+    fprintf(f, "%-34s t=%4d ms knob=%.4f running=%d timer=%d visible=%d\n", what, (int)(now - t0),
+            motion_value(&g_knob[i], now), g_knob[i].running, g_motion_timer, view_visible());
+}
+
+static int preview_sim_motion(const char *out) {
+    FILE *f = fopen(out, "wb");
+    motion_ms_t t0;
+    unsigned long d0;
+    int keep_force;
+    if (!f) return 4;
+    show_page(PG_SETTINGS);
+    ui_show();
+    sim_wait(200);
+    {
+        BOOL anim = TRUE;
+        SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &anim, 0);
+        fprintf(f, "system: animations %s; this run: %s\n", anim ? "on" : "off (reduced motion)",
+                g_force_reduced == 2 ? "--full-motion" : g_force_reduced == 1 ? "--reduced-motion" : "as the system");
+    }
+    t0 = now_ms();
+    sm_line(f, "1 before the click", t0);
+    do_click(ID_T_PAY);                       /* the preview flips the setting at once */
+    sm_line(f, "1 click (protection off)", t0);
+    for (int i = 0; i < 14; i++) {
+        sim_wait(15);
+        sm_line(f, "1 ... sliding", t0);
+    }
+    sim_wait(100);
+    sm_line(f, "1 after 300 ms", t0);
+    t0 = now_ms();
+    do_click(ID_T_PAY);
+    sim_wait(40);
+    sm_line(f, "2 click, 40 ms later", t0);
+    ShowWindow(g_wnd, SW_HIDE);
+    sm_line(f, "2 window hidden mid-slide", t0);
+    ui_show();
+    sim_wait(100);
+    sm_line(f, "2 shown again", t0);
+    keep_force = g_force_reduced;
+    g_force_reduced = 1;
+    reduced_refresh();
+    t0 = now_ms();
+    do_click(ID_T_PAY);
+    sm_line(f, "3 reduced motion: click", t0);
+    g_force_reduced = keep_force;
+    reduced_refresh();
+    /* the busy spinner */
+    EnterCriticalSection(&g_lock);
+    preview_fill("scanning");
+    LeaveCriticalSection(&g_lock);
+    show_page(PG_STATUS);
+    ui_refresh();
+    sim_wait(100);
+    d0 = g_cnt_item;
+    t0 = now_ms();
+    sim_wait(1000);
+    fprintf(f, "4 spinner: %lu control repaints in %d ms (cap %d fps), timer=%d on=%d\n", g_cnt_item - d0,
+            (int)(now_ms() - t0), TOK_MOTION_FPS_SPIN_CAP, g_motion_timer, g_spin_on);
+    g_spin_start -= TOK_MOTION_DURATION_SPIN_MAX;   /* as if it had run for spin-max */
+    sim_wait(100);
+    d0 = g_cnt_item;
+    sim_wait(500);
+    fprintf(f, "5 after spin-max: still=%d timer=%d, %lu repaints in 500 ms\n", g_spin_still, g_motion_timer,
+            g_cnt_item - d0);
+    show_page(PG_DETAILS);                        /* the ring disappears and comes back: it spins again */
+    show_page(PG_STATUS);
+    sim_wait(100);
+    fprintf(f, "6 page away and back: on=%d moving=%d timer=%d\n", g_spin_on, spin_moving(now_ms()), g_motion_timer);
+    ShowWindow(g_wnd, SW_MINIMIZE);
+    sim_wait(100);
+    fprintf(f, "7 minimised: on=%d timer=%d\n", g_spin_on, g_motion_timer);
+    ShowWindow(g_wnd, SW_RESTORE);
+    sim_wait(100);
+    fprintf(f, "8 restored: on=%d timer=%d\n", g_spin_on, g_motion_timer);
+    g_force_reduced = 1;
+    reduced_refresh();
+    sim_wait(100);
+    fprintf(f, "9 reduced motion while spinning: moving=%d timer=%d\n", spin_moving(now_ms()), g_motion_timer);
+    return fclose(f) == 0 ? 0 : 4;
+}
+
 /* --sim-hc prefix: normal -> high contrast switched on (WM_SYSCOLORCHANGE)
  * -> off (WM_THEMECHANGED), one capture each: <prefix>-0.bmp, -1, -2. Uses
  * the --hc colours given (default black) for the "on" step. */
@@ -4472,11 +4997,104 @@ static void preview_report(void) {
     HeapFree(GetProcessHeap(), 0, t);
 }
 
-/* Exit codes: 0 ok, 2 bad arguments/scenario, 3 window failed, 4 capture failed. */
+#define UICTL_NAME_(id, page, kind, x, y, w, h) case id: return #id;
+static const char *ctl_name(int id) {
+    switch (id) {
+    UICTL_LIST(UICTL_NAME_)
+    case 0: return "page";
+    case 100: return "site box";
+    default: return "?";
+    }
+}
+
+/* --layout-report: what lr_note recorded while the page and its visible
+ * controls were drawn, plus every pair of visible controls that overlap and
+ * every control reaching outside the client area. Logical px (device px /
+ * scale). Returns the number of findings. */
+static int lr_report(FILE *f, const char *scenario, const char *theme) {
+    static const char *pages[] = { "status", "details", "settings" };
+    HWND w[NCTL + 1];
+    int id[NCTL + 1], n = 0, found = 0;
+    RECT cr;
+    char a[600];
+#define LX(v) ((double)(v) / g_scale)
+    GetClientRect(g_wnd, &cr);
+    for (int i = 0; i < NCTL; i++)
+        if (g_ctl[i].hwnd && IsWindowVisible(g_ctl[i].hwnd)) { w[n] = g_ctl[i].hwnd; id[n++] = g_ctl[i].id; }
+    if (g_edit && IsWindowVisible(g_edit)) { w[n] = g_edit; id[n++] = 100; }
+    for (int i = 0; i < g_lr_n; i++, found++)
+        fprintf(f, "%s %s %s %.2f text %-12s at %.0f,%.0f %.0fx%.0f needs %.0fx%.0f: \"%s\"\n", scenario, pages[g_page],
+                theme, g_scale, ctl_name(g_lr[i].ctl), LX(g_lr[i].r.left), LX(g_lr[i].r.top),
+                LX(g_lr[i].r.right - g_lr[i].r.left), LX(g_lr[i].r.bottom - g_lr[i].r.top), LX(g_lr[i].need_w),
+                LX(g_lr[i].need_h), u8(g_lr[i].s, a, 600));
+    for (int i = 0; i < n; i++) {
+        RECT ri, rj, x;
+        GetWindowRect(w[i], &ri);
+        MapWindowPoints(NULL, g_wnd, (POINT *)&ri, 2);
+        if (ri.left < 0 || ri.top < 0 || ri.right > cr.right || ri.bottom > cr.bottom) {
+            fprintf(f, "%s %s %s %.2f outside %s at %.0f,%.0f %.0fx%.0f (client %.0fx%.0f)\n", scenario, pages[g_page],
+                    theme, g_scale, ctl_name(id[i]), LX(ri.left), LX(ri.top), LX(ri.right - ri.left),
+                    LX(ri.bottom - ri.top), LX(cr.right), LX(cr.bottom));
+            found++;
+        }
+        for (int j = i + 1; j < n; j++) {
+            GetWindowRect(w[j], &rj);
+            MapWindowPoints(NULL, g_wnd, (POINT *)&rj, 2);
+            if (IntersectRect(&x, &ri, &rj)) {
+                fprintf(f, "%s %s %s %.2f overlap %s and %s: %.0f,%.0f %.0fx%.0f\n", scenario, pages[g_page], theme,
+                        g_scale, ctl_name(id[i]), ctl_name(id[j]), LX(x.left), LX(x.top), LX(x.right - x.left),
+                        LX(x.bottom - x.top));
+                found++;
+            }
+        }
+    }
+#undef LX
+    return found;
+}
+
+/* "scenario[,page[,theme[,scale]]]" of --from; 0 if malformed */
+static int parse_from(const char *arg, char *scen, int n, int *page, int *theme, float *scale) {
+    char buf[200], *part[4] = { NULL, NULL, NULL, NULL }, *q;
+    int k = 0;
+    _snprintf(buf, sizeof(buf) - 1, "%s", arg);
+    buf[sizeof(buf) - 1] = 0;
+    for (q = buf; q && k < 4; k++) {
+        part[k] = q;
+        q = strchr(q, ',');
+        if (q) *q++ = 0;
+    }
+    if (q || !part[0] || !part[0][0]) return 0;
+    _snprintf(scen, n - 1, "%s", part[0]);
+    scen[n - 1] = 0;
+    if (part[1] && part[1][0]) {
+        if (!strcmp(part[1], "status")) *page = PG_STATUS;
+        else if (!strcmp(part[1], "details")) *page = PG_DETAILS;
+        else if (!strcmp(part[1], "settings")) *page = PG_SETTINGS;
+        else return 0;
+    }
+    if (part[2] && part[2][0]) {
+        if (!strcmp(part[2], "dark")) *theme = 1;
+        else if (!strcmp(part[2], "light")) *theme = 2;
+        else if (!strcmp(part[2], "system")) *theme = 0;
+        else return 0;
+    }
+    if (part[3] && part[3][0]) {
+        *scale = (float)atof(part[3]);
+        if (*scale < 0.5f || *scale > 4.0f) return 0;
+    }
+    return 1;
+}
+
+/* Exit codes: 0 ok, 2 bad arguments/scenario (--layout-report: findings), 3 window failed, 4 capture failed. */
 int ui_preview_main(int argc, char **argv) {
     const char *scenario, *shot = NULL, *churn_out = NULL, *sim_dpi = NULL, *sim_focus = NULL;
     const char *sim_keys = NULL, *sim_keys_out = NULL, *sim_pend = NULL, *sim_hc = NULL, *sim_menu = NULL, *sim_paygate = NULL;
+    const char *sim_motion = NULL;
     int page = PG_STATUS, churn = 0, churn_hidden = 0, hc_arg = 0, unthemed = 0, report = 0;
+    int theme = 1, layout_report = 0, from_page = -1, from_theme = -1;
+    float from_scale = 0.0f;
+    char from[64] = "";
+    const char *theme_name = "dark";
     MSG m;
 
     if (argc < 3 || argv[2][0] == '-') return 2;
@@ -4523,6 +5141,8 @@ int ui_preview_main(int argc, char **argv) {
             sim_menu = argv[++i];
         } else if (!strcmp(argv[i], "--sim-paygate") && i + 1 < argc) {
             sim_paygate = argv[++i];
+        } else if (!strcmp(argv[i], "--sim-motion") && i + 1 < argc) {
+            sim_motion = argv[++i];
         } else if (!strcmp(argv[i], "--sim-unthemed")) {
             unthemed = 1;
         } else if (!strcmp(argv[i], "--report")) {
@@ -4539,17 +5159,64 @@ int ui_preview_main(int argc, char **argv) {
             sim_pend = argv[++i];
         } else if (!strcmp(argv[i], "--sim-hc") && i + 1 < argc) {
             sim_hc = argv[++i];
+        } else if (!strcmp(argv[i], "--theme") && i + 1 < argc) {
+            theme_name = argv[++i];
+            theme = !strcmp(theme_name, "dark") ? 1 : !strcmp(theme_name, "light") ? 2
+                  : !strcmp(theme_name, "system") ? 0 : -1;
+            if (theme < 0) return 2;
+        } else if (!strcmp(argv[i], "--reduced-motion")) {
+            g_force_reduced = 1;
+        } else if (!strcmp(argv[i], "--full-motion")) {
+            g_force_reduced = 2;
+        } else if (!strcmp(argv[i], "--no-cache")) {
+            g_no_cache = 1;
+        } else if (!strcmp(argv[i], "--from") && i + 1 < argc) {
+            if (!parse_from(argv[++i], from, (int)sizeof(from), &from_page, &from_theme, &from_scale)) return 2;
+        } else if (!strcmp(argv[i], "--layout-report")) {
+            layout_report = 1;
         } else {
             return 2;
         }
     }
+    if (from[0] && !shot) return 2;   /* --from only makes sense for a shot */
     g_ui_preview = 1;
-    g_preview_shot = shot != NULL || sim_hc != NULL;
+    g_preview_shot = shot != NULL || sim_hc != NULL || layout_report;
     if (!sim_hc) g_force_hc = hc_arg;
+    g_force_theme = theme;
     InitializeCriticalSection(&g_lock);
     if (!preview_fill(scenario)) return 2;
+    if (from[0]) {
+        /* start from the other state; the target is applied after the first render */
+        float target_scale = g_force_scale;
+        if (!preview_fill(from)) return 2;
+        if (from_theme >= 0) g_force_theme = from_theme;
+        if (from_scale > 0) g_force_scale = from_scale;
+        g_ui.cmd_done = g_pv_ticket;
+        if (!ui_init(GetModuleHandleW(NULL))) return 3;
+        show_page(from_page >= 0 ? from_page : page);
+        ShowWindow(g_wnd, SW_SHOWNOACTIVATE);
+        update_controls();
+        UpdateWindow(g_wnd);
+        if (!preview_capture(g_wnd, NULL)) return 4;   /* the static layer now holds the "from" page */
+        EnterCriticalSection(&g_lock);
+        preview_fill(scenario);
+        g_ui.cmd_done = g_pv_ticket;
+        LeaveCriticalSection(&g_lock);
+        if (g_force_theme != theme) {
+            g_force_theme = theme;
+            SendMessageW(g_wnd, WM_SETTINGCHANGE, 0, (LPARAM)L"ImmersiveColorSet");
+        }
+        if (g_force_scale != target_scale) {
+            g_force_scale = target_scale;
+            refit_window(0, 0, 0);
+        }
+        show_page(page);
+        ui_refresh();
+        pump();
+        UpdateWindow(g_wnd);
+        return preview_capture(g_wnd, shot) ? 0 : 4;
+    }
     g_ui.cmd_done = g_pv_ticket;   /* nothing finished yet */
-    g_anim = 40;   /* fixed spinner angle: screenshots are reproducible */
     if (unthemed) {
         /* visual styles off for this process only (Windows 7 Classic / High
          * Contrast look of the common controls); no system setting changes */
@@ -4561,6 +5228,22 @@ int ui_preview_main(int argc, char **argv) {
     }
     if (!ui_init(GetModuleHandleW(NULL))) return 3;
     show_page(page);
+    if (layout_report) {
+        HANDLE out = GetStdHandle(STD_OUTPUT_HANDLE);
+        int found;
+        if ((out == NULL || out == INVALID_HANDLE_VALUE) && AttachConsole(ATTACH_PARENT_PROCESS))
+            freopen("CONOUT$", "w", stdout);
+        ShowWindow(g_wnd, SW_SHOWNOACTIVATE);
+        update_controls();
+        g_lr_on = 1;
+        g_lr_n = 0;
+        cache_drop();
+        if (!preview_capture(g_wnd, NULL)) return 4;
+        g_lr_on = 0;
+        found = lr_report(stdout, scenario, theme_name);
+        fflush(stdout);
+        return found ? 2 : 0;
+    }
     if (churn > 0) return preview_churn(churn, churn_hidden, churn_out);
     if (sim_dpi) return preview_sim_dpi(sim_dpi);
     if (sim_focus) return preview_sim_focus(sim_focus);
@@ -4569,6 +5252,7 @@ int ui_preview_main(int argc, char **argv) {
     if (sim_hc) return preview_sim_hc(sim_hc, hc_arg);
     if (sim_menu) return preview_sim_menu(sim_menu);
     if (sim_paygate) return preview_sim_paygate(sim_paygate);
+    if (sim_motion) return preview_sim_motion(sim_motion);
     if (report && shot) {
         /* the report window alone, off-screen, over the drawn main window */
         wchar_t *t = preview_report_text();
