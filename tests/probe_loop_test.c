@@ -1,4 +1,4 @@
-/* MSVC: /Isrc/app /Isrc/engine tests/probe_loop_test.c src/app/probe.c src/app/dnswire.c src/app/sysdll.c src/app/diag.c */
+/* MSVC: /Isrc/app /Isrc/engine tests/probe_loop_test.c src/app/probe.c src/app/dnswire.c src/app/sysdll.c src/app/diag.c src/app/netkind.c */
 /*
  * TurkishDPI: the I/O half of src/app/probe.c, without admin and without
  * leaving the machine: a fake DNS server on 127.0.0.1 (late answers, a second
@@ -12,6 +12,11 @@
  * the site facts - each must return PROBE_CANCELLED shortly after the signal,
  * also when the signal races with every phase and with completion (looped
  * a thousand times; run it under ASan), with every request context freed.
+ * Network kind: the captive-portal check against a loopback HTTP server
+ * (exact body, redirect not followed, other bodies and statuses, malformed
+ * and oversized Date headers, no answer, cancel), the collector's connection
+ * budget (1 + at most 4, no second attempt) and its cancellation, and the
+ * failure reason in the site facts.
  *
  * Timing: nothing here depends on a thread finishing within a small window.
  * The fake sleeps are short, the bounds are several times wider than the
@@ -23,6 +28,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <ctype.h>
 #include "probe.h"
 #include "sysdll.h"
 
@@ -1102,6 +1108,364 @@ static void test_facts_cancel(void) {
     CHECK(live_requests_drain());
 }
 
+/* ------------------------- captive check and network kind ------------------------- */
+
+/*
+ * A loopback HTTP server for the captive-portal check: it reads one request
+ * (up to the blank line) and answers according to its mode. It records the
+ * request line and whether a Cookie or Authorization header was sent.
+ */
+enum { H_EXACT, H_REDIRECT, H_WRONG, H_LONG, H_NEWLINE, H_HOLD, H_OLD_DATE, H_BAD_DATE, H_HUGE_DATE,
+       H_NO_DATE, H_404, H_DRIP };
+
+typedef struct {
+    SOCKET ls;
+    unsigned short port;
+    int mode;
+    volatile LONG accepted, stop;
+    char req[1024];
+    int got_cookie_or_auth;
+} httpsrv_t;
+
+static void http_date_now(char *out, size_t cap) {
+    static const char *const D[] = { "Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat" };
+    static const char *const M[] = { "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+                                     "Jul", "Aug", "Sep", "Oct", "Nov", "Dec" };
+    SYSTEMTIME t;
+    GetSystemTime(&t);
+    snprintf(out, cap, "%s, %02u %s %04u %02u:%02u:%02u GMT", D[t.wDayOfWeek], t.wDay, M[t.wMonth - 1], t.wYear,
+             t.wHour, t.wMinute, t.wSecond);
+}
+
+static void http_answer(httpsrv_t *v, SOCKET c) {
+    char resp[4096], date[64], big[1200];
+    const char *body = "Microsoft Connect Test";
+    int n = 0;
+    http_date_now(date, sizeof(date));
+    switch (v->mode) {
+    case H_EXACT:
+        n = snprintf(resp, sizeof(resp), "HTTP/1.1 200 OK\r\nDate: %s\r\nContent-Length: 22\r\n"
+                     "Connection: close\r\n\r\n%s", date, body);
+        break;
+    case H_REDIRECT:
+        n = snprintf(resp, sizeof(resp), "HTTP/1.1 302 Found\r\nDate: %s\r\nLocation: http://portal.example/login\r\n"
+                     "Content-Length: 0\r\nConnection: close\r\n\r\n", date);
+        break;
+    case H_WRONG:
+        n = snprintf(resp, sizeof(resp), "HTTP/1.1 200 OK\r\nDate: %s\r\nContent-Length: 22\r\n"
+                     "Connection: close\r\n\r\nMicrosoft Connect Tesx", date);
+        break;
+    case H_LONG:
+        memset(big, 'x', sizeof(big));
+        memcpy(big, body, 22);
+        n = snprintf(resp, sizeof(resp), "HTTP/1.1 200 OK\r\nDate: %s\r\nContent-Length: %u\r\n"
+                     "Connection: close\r\n\r\n%.*s", date, (unsigned)sizeof(big), (int)sizeof(big), big);
+        break;
+    case H_NEWLINE:
+        n = snprintf(resp, sizeof(resp), "HTTP/1.1 200 OK\r\nDate: %s\r\nContent-Length: 23\r\n"
+                     "Connection: close\r\n\r\n%s\n", date, body);
+        break;
+    case H_OLD_DATE:
+        n = snprintf(resp, sizeof(resp), "HTTP/1.1 200 OK\r\nDate: Sun, 06 Nov 1994 08:49:37 GMT\r\n"
+                     "Content-Length: 22\r\nConnection: close\r\n\r\n%s", body);
+        break;
+    case H_BAD_DATE:
+        n = snprintf(resp, sizeof(resp), "HTTP/1.1 200 OK\r\nDate: Sun, 99 Foo 1994 8:9:7 \xc3\xbc\xff\r\n"
+                     "Content-Length: 22\r\nConnection: close\r\n\r\n%s", body);
+        break;
+    case H_HUGE_DATE:
+        memset(big, 'A', 1000);
+        big[1000] = 0;
+        n = snprintf(resp, sizeof(resp), "HTTP/1.1 200 OK\r\nDate: %s\r\n"
+                     "Content-Length: 22\r\nConnection: close\r\n\r\n%s", big, body);
+        break;
+    case H_NO_DATE:
+        n = snprintf(resp, sizeof(resp), "HTTP/1.1 200 OK\r\nContent-Length: 22\r\nConnection: close\r\n\r\n%s", body);
+        break;
+    case H_404:
+        n = snprintf(resp, sizeof(resp), "HTTP/1.1 404 Not Found\r\nDate: %s\r\nContent-Length: 22\r\n"
+                     "Connection: close\r\n\r\n%s", date, body);
+        break;
+    case H_DRIP:      /* the right body, one byte per write */
+        n = snprintf(resp, sizeof(resp), "HTTP/1.1 200 OK\r\nDate: %s\r\nContent-Length: 22\r\n"
+                     "Connection: close\r\n\r\n", date);
+        send(c, resp, n, 0);
+        for (int i = 0; i < 22; i++) { send(c, body + i, 1, 0); Sleep(2); }
+        return;
+    default:
+        return;
+    }
+    if (n > 0) send(c, resp, n, 0);
+}
+
+static DWORD WINAPI http_server(LPVOID p) {
+    httpsrv_t *v = (httpsrv_t *)p;
+    SOCKET held[256];
+    int nheld = 0;
+    while (!v->stop) {
+        fd_set r;
+        struct timeval tv = { 0, 20000 };
+        SOCKET c;
+        int got = 0;
+        FD_ZERO(&r); FD_SET(v->ls, &r);
+        if (select(0, &r, NULL, NULL, &tv) != 1) continue;
+        c = accept(v->ls, NULL, NULL);
+        if (c == INVALID_SOCKET) continue;
+        InterlockedIncrement(&v->accepted);
+        if (v->mode == H_HOLD) {                        /* never answered */
+            if (nheld < 256) held[nheld++] = c; else closesocket(c);
+            continue;
+        }
+        /* the request, up to the blank line (2 s at most) */
+        for (int k = 0; k < 100 && got < (int)sizeof(v->req) - 1; k++) {
+            fd_set rr;
+            struct timeval t2 = { 0, 20000 };
+            int n;
+            FD_ZERO(&rr); FD_SET(c, &rr);
+            if (select(0, &rr, NULL, NULL, &t2) != 1) continue;
+            n = recv(c, v->req + got, (int)sizeof(v->req) - 1 - got, 0);
+            if (n <= 0) break;
+            got += n;
+            v->req[got] = 0;
+            if (strstr(v->req, "\r\n\r\n")) break;
+        }
+        v->req[got] = 0;
+        for (char *q = v->req; *q; q++) *q = (char)tolower((unsigned char)*q);
+        if (strstr(v->req, "\ncookie:") || strstr(v->req, "\nauthorization:") || strstr(v->req, "\nproxy-"))
+            v->got_cookie_or_auth = 1;
+        http_answer(v, c);
+        shutdown(c, SD_SEND);
+        Sleep(20);
+        closesocket(c);
+    }
+    for (int i = 0; i < nheld; i++) closesocket(held[i]);
+    return 0;
+}
+
+static HANDLE http_start(httpsrv_t *v, int mode) {
+    struct sockaddr_in a;
+    int l = (int)sizeof(a);
+    memset(v, 0, sizeof(*v));
+    v->mode = mode;
+    v->ls = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    memset(&a, 0, sizeof(a));
+    a.sin_family = AF_INET;
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    bind(v->ls, (struct sockaddr *)&a, sizeof(a));
+    listen(v->ls, SOMAXCONN);
+    getsockname(v->ls, (struct sockaddr *)&a, &l);
+    v->port = ntohs(a.sin_port);
+    return CreateThread(NULL, 0, http_server, v, 0, NULL);
+}
+
+static void http_stop(httpsrv_t *v, HANDLE th) {
+    InterlockedExchange(&v->stop, 1);
+    WaitForSingleObject(th, 5000);
+    CloseHandle(th);
+    closesocket(v->ls);
+}
+
+static void test_captive(void) {
+    static const struct { int mode; int verdict; int status; int has_date; const char *what; } T[] = {
+        { H_EXACT,     NK_CAPTIVE_OPEN,    200, 1, "200, exact body" },
+        { H_DRIP,      NK_CAPTIVE_OPEN,    200, 1, "200, exact body one byte at a time" },
+        { H_REDIRECT,  NK_CAPTIVE_PORTAL,  302, 1, "302 redirect (not followed)" },
+        { H_WRONG,     NK_CAPTIVE_PORTAL,  200, 1, "200, other body" },
+        { H_LONG,      NK_CAPTIVE_PORTAL,  200, 1, "200, body starts right but is long" },
+        { H_NEWLINE,   NK_CAPTIVE_PORTAL,  200, 1, "200, body + newline (exact means exact)" },
+        { H_404,       NK_CAPTIVE_PORTAL,  404, 1, "404 with the right body" },
+        { H_OLD_DATE,  NK_CAPTIVE_OPEN,    200, 1, "1994 Date header" },
+        { H_BAD_DATE,  NK_CAPTIVE_OPEN,    200, 0, "malformed Date header" },
+        { H_HUGE_DATE, NK_CAPTIVE_OPEN,    200, 0, "1000-byte Date header" },
+        { H_NO_DATE,   NK_CAPTIVE_OPEN,    200, 0, "no Date header" },
+        { H_HOLD,      NK_CAPTIVE_UNKNOWN, 0,   0, "never answers (600 ms)" },
+    };
+    for (size_t i = 0; i < sizeof(T) / sizeof(T[0]); i++) {
+        httpsrv_t v;
+        HANDLE th = http_start(&v, T[i].mode);
+        probe_captive_t c;
+        LONGLONG t0 = qpc();
+        int r = probe_captive(L"127.0.0.1", v.port, L"/connecttest.txt", T[i].mode == H_HOLD ? 600 : 4000, &c);
+        double took = qms(t0, qpc());
+        printf("  captive, %s: r %d verdict %d status %d date %d, %.0f ms\n", T[i].what, r, c.verdict, c.status,
+               c.has_date, took);
+        CHECK(r == 0 && c.verdict == T[i].verdict && c.status == T[i].status && c.has_date == T[i].has_date);
+        CHECK(v.accepted == 1);                          /* one connection, the redirect is not followed */
+        CHECK(v.got_cookie_or_auth == 0);
+        if (T[i].mode != H_HOLD) CHECK(strncmp(v.req, "get /connecttest.txt http/1.1", 29) == 0);
+        if (T[i].mode == H_EXACT) {
+            long long d = c.server_unix - c.local_unix;
+            CHECK(d > -120 && d < 120);
+        }
+        if (T[i].mode == H_OLD_DATE) CHECK(c.server_unix == 784111777LL);
+        if (T[i].mode == H_HOLD) CHECK(took >= 500 && took < 2500);
+        http_stop(&v, th);
+    }
+    /* nothing listens: refused, no answer */
+    {
+        httpsrv_t v;
+        HANDLE th = http_start(&v, H_EXACT);
+        unsigned short port = v.port;
+        probe_captive_t c;
+        int r;
+        http_stop(&v, th);
+        r = probe_captive(L"127.0.0.1", port, L"/connecttest.txt", 3000, &c);
+        CHECK(r == 0 && c.verdict == NK_CAPTIVE_UNKNOWN && c.status == 0);
+    }
+    /* cancel: already set, and while waiting for a server that never answers */
+    {
+        httpsrv_t v;
+        HANDLE th = http_start(&v, H_HOLD), ct;
+        canceller_t cc;
+        probe_captive_t c;
+        LONGLONG t0;
+        int r;
+        probe_cancel();
+        CHECK(probe_captive(L"127.0.0.1", v.port, L"/connecttest.txt", 3000, &c) == PROBE_CANCELLED);
+        probe_cancel_reset();
+        ct = cancel_after(&cc, 200000);
+        t0 = qpc();
+        r = probe_captive(L"127.0.0.1", v.port, L"/connecttest.txt", 5000, &c);
+        {
+            double after = qms(cc.at, qpc());
+            cancel_join(ct);
+            printf("  captive cancelled after %.0f ms: returned %.1f ms after the signal\n", qms(t0, cc.at), after);
+            CHECK(r == PROBE_CANCELLED && after < RACE_LATE_MS);
+        }
+        probe_cancel_reset();
+        {
+            race_t rc = { 0, 0, 0, 0.0 };
+            for (int i = 0; i < 200; i++) {
+                ct = cancel_after(&cc, (LONG)((i * 7919u) % 20000u));
+                r = probe_captive(L"127.0.0.1", v.port, L"/connecttest.txt", 5000, &c);
+                {
+                    LONGLONG tr = qpc();
+                    cancel_join(ct);
+                    race_count(&rc, r, qms(cc.at, tr));
+                }
+                probe_cancel_reset();
+            }
+            printf("  captive cancel race: 200 rounds, %d cancelled, %d ended by themselves, %d late, "
+                   "worst %.1f ms after the signal\n", rc.cancelled, rc.self_ended, rc.bad, rc.worst);
+            CHECK(rc.bad == 0 && rc.cancelled > 0 && rc.worst < RACE_LATE_MS);
+        }
+        http_stop(&v, th);
+    }
+    CHECK(live_requests_drain());
+}
+
+/* the whole collector against loopback fakes: captive server + control
+ * "sites" on a TCP server that resets or never answers (no TLS: the
+ * certificate paths need real servers, see tests/probe_test.c) */
+static void test_netkind_collect(void) {
+    const wchar_t *ctl[6] = { L"127.0.0.1", L"127.0.0.1", L"127.0.0.1", L"127.0.0.1", L"127.0.0.1", L"127.0.0.1" };
+    httpsrv_t hv;
+    tcpsrv_t tv;
+    HANDLE hth, tth;
+    netkind_facts_t f;
+    LONGLONG t0;
+    int r;
+
+    /* control sites reset, captive answers exactly: 1 + 4 connections even
+     * for 6 control sites asked (clamped), no second attempt after a reset */
+    hth = http_start(&hv, H_EXACT);
+    tth = tcp_start(&tv, TCP_RESET);
+    probe_test_captive_target(L"127.0.0.1", hv.port, L"/connecttest.txt");
+    t0 = qpc();
+    r = probe_collect_netkind(ctl, 6, NULL, 0, 4000, &f);
+    printf("  netkind, resets: r %d -> %s, captive %d clock %d nctl %d, %ld+%ld connections, %.0f ms\n", r,
+           netkind_code(netkind_classify(&f)), f.captive, f.clock, f.nctl, (long)hv.accepted, (long)tv.accepted,
+           qms(t0, qpc()));
+    CHECK(r == 0 && f.nctl == NETKIND_MAX_CTL && f.captive == NK_CAPTIVE_OPEN && f.clock == NK_CLOCK_OK);
+    CHECK(hv.accepted == 1 && tv.accepted == NETKIND_MAX_CTL);       /* at most 5 connections */
+    for (int i = 0; i < f.nctl; i++) {
+        CHECK(f.ctl[i].https == DIAG_HTTPS_RESET || f.ctl[i].https == DIAG_HTTPS_OTHER);
+        CHECK(f.ctl[i].root == NK_ROOT_NONE && f.ctl[i].cert_flags == 0);
+    }
+    CHECK(netkind_classify(&f) == NET_UNKNOWN);       /* all reset, no proxy: never "managed" */
+    tcp_stop(&tv, tth);
+    http_stop(&hv, hth);
+
+    /* captive portal redirect + control sites that never answer: one deadline */
+    hth = http_start(&hv, H_REDIRECT);
+    tth = tcp_start(&tv, TCP_HOLD);
+    probe_test_captive_target(L"127.0.0.1", hv.port, L"/connecttest.txt");
+    t0 = qpc();
+    r = probe_collect_netkind(ctl, 2, NULL, 0, 800, &f);
+    {
+        double took = qms(t0, qpc());
+        printf("  netkind, portal + silent sites (800 ms): r %d -> %s, %.0f ms\n", r,
+               netkind_code(netkind_classify(&f)), took);
+        CHECK(r == 0 && f.captive == NK_CAPTIVE_PORTAL && netkind_classify(&f) == NET_CAPTIVE);
+        CHECK(f.ctl[0].https == DIAG_HTTPS_TIMEOUT && f.ctl[1].https == DIAG_HTTPS_TIMEOUT);
+        CHECK(took >= 700 && took < 3000);
+    }
+    http_stop(&hv, hth);
+
+    /* the clock: a 1994 Date header on an otherwise open check */
+    hth = http_start(&hv, H_OLD_DATE);
+    probe_test_captive_target(L"127.0.0.1", hv.port, L"/connecttest.txt");
+    r = probe_collect_netkind(ctl, 0, NULL, 0, 2000, &f);
+    CHECK(r == 0 && f.captive == NK_CAPTIVE_OPEN && f.clock == NK_CLOCK_OFF && f.nctl == 0);
+    http_stop(&hv, hth);
+
+    /* cancellation: set before, and racing with every phase */
+    hth = http_start(&hv, H_HOLD);
+    probe_test_captive_target(L"127.0.0.1", hv.port, L"/connecttest.txt");
+    probe_cancel();
+    CHECK(probe_collect_netkind(ctl, 2, NULL, 0, 4000, &f) == PROBE_CANCELLED && f.nctl == 0);
+    probe_cancel_reset();
+    {
+        race_t rc = { 0, 0, 0, 0.0 };
+        canceller_t cc;
+        HANDLE ct;
+        for (int i = 0; i < 150; i++) {
+            ct = cancel_after(&cc, (LONG)(((i * 7919u) % 60u) * 1000u));
+            r = probe_collect_netkind(ctl, 1 + i % 4, NULL, 0, 4000, &f);
+            {
+                LONGLONG tr = qpc();
+                cancel_join(ct);
+                race_count(&rc, r, qms(cc.at, tr));
+            }
+            if (r == PROBE_CANCELLED) CHECK(f.nctl == 0 && f.captive == 0);
+            probe_cancel_reset();
+        }
+        printf("  netkind cancel race: 150 rounds, %d cancelled, %d ended by themselves, %d late, "
+               "worst %.1f ms after the signal\n", rc.cancelled, rc.self_ended, rc.bad, rc.worst);
+        CHECK(rc.bad == 0 && rc.cancelled > 0 && rc.worst < RACE_LATE_MS);
+    }
+    tcp_stop(&tv, tth);
+    http_stop(&hv, hth);
+    probe_test_captive_target(NULL, 0, NULL);
+    CHECK(live_requests_drain());
+}
+
+/* site facts now say how the HTTPS request failed */
+static void test_facts_reason(void) {
+    srv_t v;
+    tcpsrv_t t;
+    HANDLE th, tt;
+    diag_facts_t f;
+    int r;
+    /* the clean resolver stays silent: no address outside this machine is
+     * ever tried (127.0.0.1 itself is a bogon, never a TCP target; the
+     * verdict is therefore dns_poison - only the reason is checked here) */
+    th = srv_start(&v, M_SILENT);
+    tt = tcp_start(&t, TCP_RESET);
+    r = probe_collect_facts(L"127.0.0.1", "127.0.0.1", v.port, NULL, 0, 1000, &f);
+    printf("  facts, reset: r %d https %d fail %s cert 0x%x -> %s\n", r, f.https_ok,
+           diag_https_code((diag_https_t)f.https_fail), f.cert_flags, diag_code(diag_classify(&f)));
+    CHECK(r == 0 && !f.https_ok && f.https_fail != DIAG_HTTPS_OK && f.https_fail != DIAG_HTTPS_CERT);
+    CHECK(f.https_fail == DIAG_HTTPS_RESET && f.cert_flags == 0 && f.tcp_tried == 0);
+    tcp_stop(&t, tt);
+    tt = tcp_start(&t, TCP_HOLD);
+    r = probe_collect_facts(L"127.0.0.1", "127.0.0.1", v.port, NULL, 0, 600, &f);
+    CHECK(r == 0 && !f.https_ok && f.https_fail == DIAG_HTTPS_TIMEOUT);
+    tcp_stop(&t, tt);
+    srv_stop(&v, th);
+    CHECK(live_requests_drain());
+}
+
 int main(void) {
     WSADATA w;
     if (!sysdll_init()) { printf("sysdll_init failed\n"); return 2; }
@@ -1113,6 +1477,9 @@ int main(void) {
     test_dns_cancel();
     test_learn_cancel();
     test_facts_cancel();
+    test_facts_reason();
+    test_captive();
+    test_netkind_collect();
     test_dns();
     test_ids();
     test_learn();
