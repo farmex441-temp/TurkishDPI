@@ -94,6 +94,7 @@ glued to it; the following word "ağında" is a separate word).
 | active | ok | Koruma açık | {ağ} ağında engelli siteler açılıyor. | secondary "Bir site açılmıyor mu?" (opens Site kontrolü) | - | Duraklat |
 | active-new-method (`g_ui.new_method`: a rescan ended on another method than the one that ran before it, on the same network; cleared at the next decision, so a re-check that ends on the same method is plain active) | ok | Koruma açık | Sağlayıcı engelleme yöntemini değiştirdi; yeni yöntem bulundu. | secondary "Bir site açılmıyor mu?" | - | Duraklat |
 | (active, learned: `g_ui.why` = WHY_KNOWN_NET) | ok | Koruma açık | Bu ağ için öğrenilen yöntem kullanıldı. | secondary | - | Duraklat (string only, no frame) |
+| active-unverified (`g_ui.reach_empty`, 3.0.0 L2: every built-in test site is unreachable on this network, so nothing verifies the method; it keeps running; wins over the other active sub-lines; no balloon - an "active" told before is forgotten, so the next verified active state is told again; tray: warn icon, tooltip "TurkishDPI · Doğrulanamıyor · {ağ}", menu as active; no first-run autostart offer while it lasts; report line "doğrulanamıyor: evet") | warn | Doğrulanamıyor | Test siteleri bu ağda açılmıyor; yöntemin çalıştığı denetlenemiyor. | secondary "Bir site açılmıyor mu?" | - | Duraklat |
 | partial | warn | Kısmen çalışıyor | {ağ} ağında bazı engelli siteler hâlâ açılmıyor. | primary "Yeniden dene" | - | Duraklat |
 | scanning (determinate: only during a scan trial, `g_ui.phase` = PH_SCAN with a known step) | busy (arc = fraction) | Yöntem aranıyor | {ağ} ağı için uygun yöntem deneniyor: {i} / {n}. | empty | - | Duraklat |
 | scanning-indeterminate (every other busy phase: check, restart, site search, start; a step left over from a scan is never shown) | busy-indeterminate | Bağlantı denetleniyor | Birkaç saniye sürer. | empty | - | Duraklat |
@@ -627,6 +628,8 @@ cannot be met on one line; the limit here is tighter on purpose.
 | home.active.sub | {ağ} ağında engelli siteler açılıyor. | 31+{ağ} | 90 | 2 | home |
 | home.active.sub.learned | Bu ağ için öğrenilen yöntem kullanıldı. | 39 | 90 | 2 | home |
 | home.active.sub.newmethod | Sağlayıcı engelleme yöntemini değiştirdi; yeni yöntem bulundu. | 62 | 90 | 2 | home |
+| home.unverified.head | Doğrulanamıyor | 14 | 22 | 1 | home |
+| home.unverified.sub | Test siteleri bu ağda açılmıyor; yöntemin çalıştığı denetlenemiyor. | 67 | 90 | 2 | home |
 | home.partial.head | Kısmen çalışıyor | 16 | 22 | 1 | home |
 | home.partial.sub | {ağ} ağında bazı engelli siteler hâlâ açılmıyor. | 42+{ağ} | 90 | 2 | home |
 | home.scan.head | Yöntem aranıyor | 15 | 22 | 1 | home |

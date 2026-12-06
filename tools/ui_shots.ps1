@@ -38,7 +38,7 @@ param(
     [string]$Exe = "build\x86_64\TurkishDPI.exe",
     [string]$Out = "docs\design\screenshots\after",
     [double[]]$Scales = @(1, 1.25, 1.5, 2),
-    [string[]]$Scenarios = @("active", "active-long", "active-new-method", "active-learned", "partial",
+    [string[]]$Scenarios = @("active", "active-long", "active-new-method", "active-learned", "active-unverified", "partial",
                              "scanning", "scanning-indeterminate", "scanning-long", "starting",
                              "restarting", "site-search",
                              "first-run", "first-run-later", "first-run-done", "first-run-offered", "standby",

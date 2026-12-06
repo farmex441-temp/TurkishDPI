@@ -301,6 +301,28 @@ int main(void) {
             }
     }
 
+    /* ---- L2: "Doğrulanamıyor" (the method runs, nothing verifies it) ---- */
+    {
+        wchar_t t[128];
+        tray_item_t it[TRAY_MENU_MAX];
+        int n;
+        CHECK(tray_icon_pick(TRAY_ICON_OK, 1) == TRAY_ICON_WARN, "unverified: the warn icon, not ok");
+        CHECK(tray_icon_pick(TRAY_ICON_OK, 0) == TRAY_ICON_OK, "verified: ok");
+        for (int b = TRAY_ICON_APP; b <= TRAY_ICON_WARN; b++)
+            if (b != TRAY_ICON_OK) CHECK(tray_icon_pick(b, 1) == b && tray_icon_pick(b, 0) == b, "other icons stay");
+        /* the tooltip carries home's headline for it, never "Koruma açık" */
+        tray_tooltip(L"Doğrulanamıyor", L"Ev Wi-Fi", NULL, t, 128);
+        CHECK(!wcscmp(t, L"TurkishDPI · Doğrulanamıyor · Ev Wi-Fi"), "unverified tooltip");
+        CHECK(!wcsstr(t, L"Koruma açık") && !wcsstr(t, L"aktif"), "unverified tooltip: no success words");
+        /* the menu: the method runs, so home's footer offers pause - the same
+         * items as active, none of them claims success */
+        n = tray_menu_items(TRAY_FOOT_PAUSE, NULL, it, TRAY_MENU_MAX);
+        CHECK(n == 7 && it[0].what == TRAY_IT_OPEN && it[2].what == TRAY_IT_PAUSE && it[3].what == TRAY_IT_PAUSE_1H &&
+              it[4].what == TRAY_IT_SITE && it[6].what == TRAY_IT_EXIT, "unverified menu: Aç, Duraklat, 1 saat, site, Çıkış");
+        for (int i = 0; i < n; i++)
+            CHECK(!wcsstr(it[i].label, L"Koruma") && !wcsstr(it[i].label, L"aktif"), "unverified menu: no success words");
+    }
+
     /* ---- the tooltip ---- */
     {
         wchar_t t[128];

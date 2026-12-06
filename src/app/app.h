@@ -67,6 +67,19 @@ enum { NOTE_NONE = 0, NOTE_CAPTIVE = 1, NOTE_CLOCK = 2 };
  * type=pause    a timed pause (3.0.0): act=start min=<minutes> (set, or set
  *               again while paused), or act=timeout late=<s after the
  *               deadline> held=<1 the conflict question still holds the start>
+ * type=reach    (3.0.0, reach.h) a built-in target's reachability changed:
+ *               act=<pending|out|recheck|back|cleared|clock> t=<target index>
+ *               v=<ip|name|open|none: the verdict, or "none" when a probe
+ *               round decided> k=<ip|name|none: the kind it has now>
+ *               src=<learn|scan|round> (learn: with block-page learning, scan:
+ *               before a scan's first trial, round: a probe round);
+ *               act=empty when every built-in target became unreachable
+ *               ("nothing to verify": no result is recorded), act=verify
+ *               when one counts again
+ * type=method   (3.0.0) "the provider changed its method" (ctl_method_changed):
+ *               act=reduce m=<the method that stopped working> new=<the one
+ *               that opened its failed targets> f=<failed target indexes>
+ *               d=<their diag_t values> w=<t100 before>/<after>
  */
 
 /* CMD_PAUSE / CMD_RESUME are explicit, chosen by the UI from its state
@@ -200,7 +213,19 @@ typedef struct {
     int st_known;               /* 3.0.0: the running engine's first STATS line has arrived (st_* are real) */
     int update_current;         /* 3.0.0: the last completed update check said "up to date"; cleared when a
                                  * check starts or a newer release is known (update.c) */
+    /* 3.0.0 L2 (reach.h; not painted yet): per built-in row (i < nreq)
+     * REACH_UI_*: 0 counts, 1 unreachable - no TCP connection to any address
+     * (IP-level block or server down), 2 unreachable - the name does not
+     * exist; reach_since[i]: Unix seconds when it was marked (0 none).
+     * Rows i >= nreq (the user's sites) are always 0. reach_empty: every
+     * built-in target is unreachable - "nothing to verify", no method's
+     * result is recorded. Written by the controller under g_lock. */
+    int reach[PROBE_MAX_HOSTS];
+    long long reach_since[PROBE_MAX_HOSTS];
+    int reach_empty;
 } ui_state_t;
+
+enum { REACH_UI_COUNTS = 0, REACH_UI_IP = 1, REACH_UI_NAME = 2 };
 
 /* g_ui.phase: what a busy state is doing (home shows "k / n" only in PH_SCAN) */
 enum { PH_NONE = 0,
