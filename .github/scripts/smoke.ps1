@@ -359,7 +359,7 @@ foreach ($w in 'x64', 'x86') {
     # a slow first show (1 s longer build-up): what counts from the page's
     # first show ("Kaldır" armed a double-click time later) counts from the
     # end of the build-up, so the picture is still the one built at once
-    $n = Join-Path $shotDir 'lazy-uninstall-uninstall-themelight-normal.bmp'
+    $n = Join-Path $shotDir 'lazy-uninstall-uninstallthemelight-normal.bmp'
     $l = Join-Path $shotDir 'lazy-uninstall-slow.bmp'
     $c2 = Invoke-Timed $exe "--ui-preview uninstall --page uninstall --theme light --lazy --realize-delay 1000 --shot `"$l`"" 60 $null
     if ($c2 -ne 0 -or -not (Test-Path $n)) { Fail "${w}: lazy uninstall with a slow build-up: exit code $c2" }
