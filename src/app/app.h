@@ -158,6 +158,7 @@ const wchar_t *smart_network_name(void);
 const wchar_t *smart_network_id(void);
 void smart_order(int *order, int n);         /* best-first preset order       */
 void smart_record(int preset, int ok, int avg_ms);
+int  smart_record_fast(int preset, int avg_ms);  /* fast-start success, once a day */
 int  smart_known(int preset);                /* has history on this network   */
 int  smart_learned_count(void);
 int  smart_get_dns(int def);

@@ -4,7 +4,7 @@
  * Every network the computer joins is identified by its default gateway's
  * MAC address (fallbacks: learn.h, learn_net_id). For each network the
  * [net_<id>] section of TurkishDPI.ini keeps, per preset, a record
- * e<N> = trials,ok,ms,day,t100,o100 (format, ageing and the order: learn.c,
+ * e<N> = trials,ok,ms,day,t100,o100[,fs] (format, ageing and the order: learn.c,
  * which holds every decision; this file only finds the network and
  * reads/writes the ini). Other keys of the section: Name (adapter name), Dns
  * (chosen clean DNS), u (day the network was last used, for pruning), w (the
@@ -133,9 +133,23 @@ static int queue_if(const wchar_t *key, const wchar_t *stored, const wchar_t *va
     return n + 1;
 }
 
-/* u=<today> once a day (also rewrites a u from the future: clock set back). */
+/* A stored day as written by int_text; 0 when it is not one. */
+static int stored_day(const wchar_t *s) {
+    long long v = 0;
+    if (!*s) return 0;
+    for (; *s; s++) {
+        if (*s < L'0' || *s > L'9') return 0;
+        v = v * 10 + (*s - L'0');
+        if (v > LEARN_MAX_DAY) return 0;
+    }
+    return (int)v;
+}
+
+/* u=<today> once a day. A stored u after today (the clock is behind) stays:
+ * the last-use day never moves backwards, or a corrected clock would make
+ * this network look unused since the wrong date (pruning, learn.h). */
 static int queue_used(int day, learn_kv_t *kv, int n, wchar_t *buf) {
-    if (day == LEARN_DAY_NONE) return n;
+    if (day == LEARN_DAY_NONE || stored_day(g_stored_used) > day) return n;
     int_text(buf, day);
     return queue_if(K_USED, g_stored_used, buf, kv, n);
 }
@@ -376,10 +390,10 @@ static int load_section(const wchar_t *sec, int *parse) {
 }
 
 /* Queues every e<N> whose canonical text differs from the stored one: a
- * v2.0.x record (no day) or one dated after today gets today's day, an
- * impossible one (ok > trials, huge counts) is repaired. Values that are not
- * a record, or carry a later version's extra fields, are left as they are.
- * Happens once; afterwards the texts are equal. */
+ * v2.0.x record (no day) gets today's day, an impossible one (ok > trials,
+ * huge counts) is repaired; a day after today (the clock is behind) is kept.
+ * Values that are not a record, or carry a later version's extra fields, are
+ * left as they are. Happens once; afterwards the texts are equal. */
 static int queue_records(int day, const int *parse, learn_kv_t *kv, int n, wchar_t up[][LEARN_VALUE_CAP]) {
     for (int i = 0; i < PRESET_COUNT; i++) {
         if (parse[i] != 1) continue;
@@ -484,19 +498,16 @@ void smart_order(int *order, int n) {
     learn_order(g_stats, n, today(), g_winner, order);
 }
 
-void smart_record(int preset, int ok, int avg_ms) {
+/* Writes what changed after g_stats[preset] was updated: the record, the
+ * adapter name, the incumbent, the day of last use. The incumbent is never
+ * set here: only the controller names it (smart_set_winner), so neither an
+ * explored preset nor a manual choice that works becomes it. */
+static void store_record(int preset, int day) {
     static wchar_t val[LEARN_VALUE_CAP], used[16], win[16];
     wchar_t sec[64];
     learn_kv_t kv[4];
-    int n = 0, day = today();
+    int n = 0;
 
-    if (preset < 0 || preset >= PRESET_COUNT) return;
-    init_keys();
-    learn_update(&g_stats[preset], ok, avg_ms, day);
-    /* The incumbent is never set here: only the controller names it
-     * (smart_set_winner), so neither an explored preset nor a manual choice
-     * that works becomes it. */
-    /* what changed: the record, the adapter name, the incumbent, the day of last use */
     section(sec, 64);
     learn_format(&g_stats[preset], val, LEARN_VALUE_CAP);
     n = queue_if(g_ekey[preset], g_stored[preset], val, kv, n);
@@ -506,6 +517,26 @@ void smart_record(int preset, int ok, int avg_ms) {
     write_keys(sec, kv, n);
     stored_now(kv, n);
     set_learned();
+}
+
+void smart_record(int preset, int ok, int avg_ms) {
+    int day = today();
+    if (preset < 0 || preset >= PRESET_COUNT) return;
+    init_keys();
+    learn_update(&g_stats[preset], ok, avg_ms, day);
+    store_record(preset, day);
+}
+
+/* A verified fast start's success: at most one per day, preset and network
+ * (learn_update_fast; the day is kept in the record). Returns 1 when it
+ * counted, 0 when it was skipped (nothing written). */
+int smart_record_fast(int preset, int avg_ms) {
+    int day = today();
+    if (preset < 0 || preset >= PRESET_COUNT) return 0;
+    init_keys();
+    if (!learn_update_fast(&g_stats[preset], avg_ms, day)) return 0;
+    store_record(preset, day);
+    return 1;
 }
 
 void smart_set_winner(int preset) {
