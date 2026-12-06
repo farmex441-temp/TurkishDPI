@@ -242,7 +242,7 @@ int netkind_http_date(const char *s, long long *out) {
         skip_sp(&p);
         if (p[0] >= '0' && p[0] <= '9' && p[1] >= '0' && p[1] <= '9' && p[2] == '-') {
             /* RFC 850: 06-Nov-94 08:49:37 GMT */
-            int yy;
+            int yy = 0;
             ok = digits(&p, 2, 2, &d) && lit(&p, '-') && month(&p, &mo) && lit(&p, '-') &&
                  digits(&p, 2, 2, &yy);
             if (ok) y = yy < 70 ? 2000 + yy : 1900 + yy;
