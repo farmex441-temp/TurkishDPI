@@ -12,8 +12,12 @@
  * heldsent= xfull=; readers must ignore fields they do not know). Plain lines
  * the app logs: "Large first segment: ...", "Length field differs: captured
  * N, IP field M, port P (IPv4|IPv6)" (first 5 per run), "Translation table
- * full: new connections are not record-split" (once per run), "Engine
- * stopping: ...", "Engine stopped".
+ * full: new connections are not record-split" (once per run), "Reset
+ * distance: blocker_hops=<n|?> server_hops=<m|?>" (a dropped forged reset:
+ * estimated hops to its sender and, when known, to the server; at most 4 per
+ * run, only when the pair changes; no addresses), "Engine note: N note lines
+ * dropped (output stalled)", "Engine stopping: ...", "Engine stopped".
+ * Counters are unsigned 32-bit (%lu), counting modulo 2^32.
  *
  * --check-args: parse, build the filter, check it with WinDivert.dll
  * (compile + the synthetic packets of filtercase.c) and exit - 0 valid,
