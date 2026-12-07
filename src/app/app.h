@@ -310,6 +310,10 @@ int  ui_preview_main(int argc, char **argv); /* developer UI preview / screensho
 void smart_network_changed(void);           /* re-read network identity      */
 const wchar_t *smart_network_name(void);
 const wchar_t *smart_network_id(void);
+/* The id the network would get now (smart_network_changed's look-up), with
+ * no side effect: nothing stored, the identified id and its memo unchanged.
+ * 1 and out set (cap >= 1) when known, 0 when not ("unknown": no route). */
+int smart_network_peek(wchar_t *out, size_t cap);
 void smart_order(int *order, int n);         /* best-first preset order       */
 void smart_record(int preset, int ok, int avg_ms);
 int  smart_record_fast(int preset, int avg_ms);  /* fast-start success, once a day */

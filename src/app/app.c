@@ -618,6 +618,58 @@ static void reach_ev(int i, int ev, int v, const char *src) {
  * "active" told before it began is forgotten, so the next verified active
  * state is news again; when it ends while the method runs, that is told now. */
 static void notify_state(state_kind_t kind, const wchar_t *title, const wchar_t *text);
+
+/* ---------- a network change while a start runs (ctlrules.h, K4-A) ---------- */
+static int network_change_pending(void);
+/* Network yields of the current start sequence (ctl_net_bounded) and the
+ * bound's mark: the walk that went on past it records nothing. Both reset by
+ * the controller loop when it idles with no interrupted start. */
+static int g_net_yields, g_walk_norec;
+static int g_yield_net;   /* net_must_yield just said "give way": scan_interrupted counts it */
+
+/* ctl_net_class of a pending change: the id the network would get now
+ * compared with the identified one (no side effect). */
+static int net_class(void) {
+    wchar_t id[LEARN_ID_CAP + 8];
+    int known;
+    if (!network_change_pending()) return CTL_NET_NONE;
+    known = smart_network_peek(id, sizeof(id) / sizeof(id[0]));
+    return ctl_net_class(1, known, known && !wcscmp(id, smart_network_id()));
+}
+
+/* What a start does about the network class net at a decision point: 1 it
+ * gives way now (another network: ctl_scan_go YIELD_NET), 0 it goes on -
+ * nothing pending, the same id, or the bound reached (marked: this walk
+ * records nothing from here on, the change is handled after it). */
+static int net_must_yield(int net) {
+    if (ctl_scan_go(0, net, g_net_yields) == CTL_YIELD_NET) {
+        g_yield_net = 1;
+        return 1;
+    }
+    if (ctl_net_bounded(net, g_net_yields) && !g_walk_norec) {
+        g_walk_norec = 1;
+        log_line("network: another change after %d yield(s) in this start: it finishes without recording, "
+                 "the change is handled after it (code net_bound)", g_net_yields);
+    }
+    return 0;
+}
+
+/* A store about this network that is not a method's result (the DNS choice,
+ * block pages, reachability): 1 store, 0 go on without storing (the bound),
+ * CANCELLED give way (another network; scan_interrupted follows). */
+static int net_store_step(const char *what) {
+    int net = net_class();
+    if (net_must_yield(net)) {
+        log_line("%s: another network is pending, nothing changed or stored", what);
+        return CANCELLED;
+    }
+    if (!ctl_may_record(1, 1, net, g_walk_norec)) {
+        log_line("%s: not stored (the network keeps changing)", what);
+        return 0;
+    }
+    return 1;
+}
+
 static void reach_told(int empty) {
     if (empty) {
         if (g_notified_kind == ST_ACTIVE) g_notified_kind = ST_STARTING;
@@ -662,7 +714,7 @@ static void reach_stamp(int n) {
 static void reach_round(const int *opened, int n) {
     long long now = reach_now();
     reach_stamp(n);                           /* the connections went out whatever follows */
-    if (network_change_pending()) return;
+    if (!ctl_may_record(1, 1, net_class(), g_walk_norec)) return;   /* another network's round (K4-A) */
     if (n > g_reach_n) n = g_reach_n;
     if (!((unsigned)g_gate_allowed & NK_ALLOW_LEARN)) return;   /* this network's kind: nothing stored */
     for (int i = 0; i < n; i++) reach_ev(i, reach_seen(&g_reach[i], opened[i], now), REACH_V_NONE, "round");
@@ -758,9 +810,9 @@ static DWORD WINAPI reach_probe(LPVOID arg) {
 static int reach_apply(const reach_plan_t *p, const char *src) {
     long long now = reach_now();
     ULONGLONG tick = GetTickCount64();
-    if (p->r == CANCELLED || network_change_pending()) {
+    if (p->r == CANCELLED || !ctl_may_record(1, 1, net_class(), g_walk_norec)) {
         log_line("reach: test interrupted%s, nothing changed",
-                 p->r == CANCELLED ? "" : " (a network change is pending)");
+                 p->r == CANCELLED ? "" : " (another network is pending)");
         return CANCELLED;
     }
     if (p->r == PROBE_REACH_NOT_RUN) {   /* nothing was sent: no stamps, targets unchanged */
@@ -872,10 +924,12 @@ static int pick_dns(void) {
         if (jobs[i].ms == CANCELLED) cancelled = 1;
     if (cancelled || probe_cancelled()) return CANCELLED;
     /* the choice is stored for the network smart_network_id() names: not
-     * while a change waits to be identified (ctl_may_record) */
-    if (!ctl_may_record(1, 1, network_change_pending())) {
-        log_line("DNS measurement: a network change is pending, nothing changed or stored");
-        return CANCELLED;
+     * while another network waits to be identified (ctl_may_record; the
+     * same id goes on, the bound keeps the choice made before) */
+    switch (net_store_step("DNS measurement")) {
+    case CANCELLED: return CANCELLED;
+    case 0:         return 0;
+    default:        break;
     }
     for (int i = 0; i < DNS_SERVER_COUNT; i++)
         if (jobs[i].ms >= 0 && (best < 0 || jobs[i].ms < jobs[best].ms)) best = i;
@@ -907,9 +961,10 @@ static int learn_block_ips(void) {
     wchar_t sec[80], key[8], val[32];
     int n = probe_learn_block_ips(DNS_SERVERS[g_dns].v4, DNS_SERVERS[g_dns].port, found, 8);
     if (n == CANCELLED) return CANCELLED;
-    if (!ctl_may_record(1, 1, network_change_pending())) {   /* they would go into the previous network's section */
-        log_line("block-page learning: a network change is pending, nothing stored");
-        return CANCELLED;
+    switch (net_store_step("block-page learning")) {   /* else the previous network's section */
+    case CANCELLED: return CANCELLED;
+    case 0:         load_block_ips(); return 0;
+    default:        break;
     }
     swprintf(sec, 80, L"net_%ls", smart_network_id());
     if (n > 0) {
@@ -981,9 +1036,14 @@ static int learn_block_ips_if_stale(void) {
         CloseHandle(th);
     }
     if (g_rplan.stop) { CloseHandle(g_rplan.stop); g_rplan.stop = NULL; }
-    if (n == CANCELLED || !ctl_may_record(1, 1, network_change_pending())) {
+    if (n == CANCELLED) {
         log_line("block-page learning interrupted, nothing stored");
         return CANCELLED;
+    }
+    switch (net_store_step("block-page learning time")) {   /* "bt" untouched: learned again next start */
+    case CANCELLED: return CANCELLED;
+    case 0:         return 0;
+    default:        break;
     }
     swprintf(sec, 80, L"net_%ls", smart_network_id());
     /* Nothing found (no DNS blocking here, or a bad moment): try again in an
@@ -1228,11 +1288,11 @@ static void announce(int p, int score) {
      * proves nothing; not while a network change waits to be identified (it
      * would become the previous network's incumbent: ctl_may_record) */
     if (score >= g_ntargets && g_auto) {
-        int net = network_change_pending();
-        if (ctl_may_record(((unsigned)g_gate_allowed & NK_ALLOW_LEARN) != 0, reach_required(), net))
+        int net = net_class();
+        if (ctl_may_record(((unsigned)g_gate_allowed & NK_ALLOW_LEARN) != 0, reach_required(), net, g_walk_norec))
             smart_set_winner(p);
-        else if (net)
-            log_line("decision: preset %d not made the incumbent (a network change is pending)", p);
+        else if (net == CTL_NET_OTHER || g_walk_norec)
+            log_line("decision: preset %d not made the incumbent (another network is pending)", p);
     }
     g_preset = p;
     g_last_fatal = 0;
@@ -2056,10 +2116,14 @@ static int start_prelude(void) {
  * (finished as one), else a scan or manual start.
  */
 static void scan_interrupted(const char *where, int fast_trigger) {
-    if (!cmd_pending() && network_change_pending())   /* ctl_scan_go: YIELD_NET */
-        log_line("scan: ended for a pending network change (%s); the change starts again", where);
-    else
+    if (g_yield_net && !cmd_pending()) {   /* ctl_scan_go: YIELD_NET (net_must_yield) */
+        g_net_yields++;                    /* toward the bound (ctl_net_bounded) */
+        log_line("scan: ended for a change to another network (%s, yield %d); the change starts again", where,
+                 g_net_yields);
+    } else {
         log_line("scan: interrupted by a command (%s)", where);
+    }
+    g_yield_net = 0;
     g_abort_seq = g_in_scan || g_scan_cont;   /* home: finishing it continues the sequence */
     g_abort_why = fast_trigger;
     InterlockedExchange(&g_scan_aborted, fast_trigger >= 0 ? SCAN_ABORT_FAST : SCAN_ABORT_FULL);
@@ -2087,25 +2151,32 @@ static void show_restarting(int p) {
 static void scan_walk(int carry_valid);
 
 /* A method's result may go into this network's statistics (ctl_may_record):
- * its kind allows learning, something is to verify, no change is pending. */
+ * its kind allows learning, something is to verify, no change to another
+ * network is pending (the same id is the same data) and the walk did not go
+ * on past the bound. */
 static int may_record(void) {
-    return ctl_may_record(((unsigned)g_gate_allowed & NK_ALLOW_LEARN) != 0, reach_required(),
-                          network_change_pending());
+    return ctl_may_record(((unsigned)g_gate_allowed & NK_ALLOW_LEARN) != 0, reach_required(), net_class(),
+                          g_walk_norec);
 }
 
 /* ctl_scan_go: 1 the start goes on; 0 it was ended as an interrupted scan
- * (a queued command or a pending network change comes first). */
+ * (a queued command or a change to another network comes first; a change
+ * that keeps the id goes on, and so does one past the bound). */
 static int scan_go(const char *where, int fast_trigger) {
-    if (ctl_scan_go(cmd_pending(), network_change_pending()) == CTL_GO) return 1;
+    if (cmd_pending()) {
+        scan_interrupted(where, fast_trigger);
+        return 0;
+    }
+    if (!net_must_yield(net_class())) return 1;
     scan_interrupted(where, fast_trigger);
     return 0;
 }
 
-/* The same for a decision about to be announced: only a pending network
- * change ends it (a command waits until the decision is in force, as
+/* The same for a decision about to be announced: only a change to another
+ * network ends it (a command waits until the decision is in force, as
  * before). 1 go on. */
 static int net_go(const char *where, int fast_trigger) {
-    if (ctl_scan_go(0, network_change_pending()) == CTL_GO) return 1;
+    if (!net_must_yield(net_class())) return 1;
     scan_interrupted(where, fast_trigger);
     return 0;
 }
@@ -2335,7 +2406,7 @@ static mdiag_job_t *mdiag_new(int kind, const wchar_t *host, LONGLONG t0, const 
 static int method_diag(method_ev_t *m) {
     mdiag_job_t *job[2 * REACH_MAX + 1];
     HANDLE th[2 * REACH_MAX + 1];
-    int nj = 0, nt = 0, n = 0, done = 0, cancelled = 0, netchg = 0, failed = 0;
+    int nj = 0, nt = 0, n = 0, done = 0, cancelled = 0, netchg = 0, netsame = 0, failed = 0;
     ULONGLONG deadline = GetTickCount64() + CTL_DIAG_DEADLINE_MS;
     LONGLONG t0 = mdiag_qpc();
     char blk[8][16];
@@ -2387,7 +2458,10 @@ static int method_diag(method_ev_t *m) {
         }
         if (w == WAIT_FAILED) { failed = 1; break; }   /* unknown; never a spin */
         if (probe_cancelled()) { cancelled = 1; break; }
-        if (network_change_pending()) { netchg = 1; break; }
+        if (!netsame && network_change_pending()) {   /* peeked once: the same id waits on (K4-A) */
+            if (net_class() == CTL_NET_OTHER) { netchg = 1; break; }
+            netsame = 1;
+        }
         if (GetTickCount64() >= deadline) break;
     }
     for (int k = 0; k < nt; k++) CloseHandle(th[k]);
@@ -4809,6 +4883,9 @@ static DWORD WINAPI controller(LPVOID unused) {
         int have_eng;
 
         if (g_quitting) return 0;
+        /* no start was interrupted: the start sequence is over - its network
+         * yields and the bound's mark start from nothing (ctl_net_bounded) */
+        if (!g_scan_aborted) g_net_yields = g_walk_norec = g_yield_net = 0;
         /* deferred work only when nothing else waits: no command, no
          * network change (a change comes first; the work stays due) */
         if (g_deferred && !g_conflict_wait && !cmd_pending() && !network_change_pending()) {

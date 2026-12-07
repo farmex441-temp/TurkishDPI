@@ -339,25 +339,72 @@ static void test_netchange_during_start(void) {
     /* scenario: the address-change event fires while a scan's trial runs on
      * the old network id - the walk ends before the next trial, and the
      * trial's result is not recorded into the previous network's section */
-    CHECK(ctl_scan_go(0, 1) == CTL_YIELD_NET, "F1: change during a trial: the walk ends");
-    CHECK(!ctl_may_record(1, 3, 1), "F1: change during a trial: nothing recorded");
+    int net = ctl_net_class(1, 1, 0);   /* another id */
+    CHECK(net == CTL_NET_OTHER, "F1: another id: OTHER");
+    CHECK(ctl_scan_go(0, net, 0) == CTL_YIELD_NET, "F1: real change during a trial: the walk ends");
+    CHECK(!ctl_may_record(1, 3, net, 0), "F1: real change during a trial: nothing recorded");
     /* scenario: a click and a change together - the click first (it replaces
      * or finishes the start; its prelude identifies the new network) */
-    CHECK(ctl_scan_go(1, 1) == CTL_YIELD_CMD, "F1: command and change: the command first");
-    CHECK(ctl_scan_go(1, 0) == CTL_YIELD_CMD, "F1: command alone");
+    CHECK(ctl_scan_go(1, CTL_NET_OTHER, 0) == CTL_YIELD_CMD, "F1: command and change: the command first");
+    CHECK(ctl_scan_go(1, CTL_NET_NONE, 0) == CTL_YIELD_CMD, "F1: command alone");
     /* scenario: a quiet network - the walk goes on, results recorded */
-    CHECK(ctl_scan_go(0, 0) == CTL_GO, "F1: nothing pending: go on");
-    CHECK(ctl_may_record(1, 3, 0), "F1: nothing pending: recorded");
-    /* scenario: the fast start's verified round while the change waits -
+    CHECK(ctl_net_class(0, 0, 0) == CTL_NET_NONE && ctl_net_class(0, 1, 1) == CTL_NET_NONE, "nothing pending: NONE");
+    CHECK(ctl_scan_go(0, CTL_NET_NONE, 0) == CTL_GO, "F1: nothing pending: go on");
+    CHECK(ctl_may_record(1, 3, CTL_NET_NONE, 0), "F1: nothing pending: recorded");
+    /* scenario: the fast start's verified round while a real change waits -
      * no smart_record_fast, no incumbent (same rule) */
-    CHECK(!ctl_may_record(1, 1, 1), "F1: fast start / incumbent / block pages: not while pending");
+    CHECK(!ctl_may_record(1, 1, CTL_NET_OTHER, 0), "F1: fast start / incumbent / block pages: not for another id");
     /* the rules that held before stay */
-    CHECK(!ctl_may_record(0, 3, 0), "managed / captive network: no learning");
-    CHECK(!ctl_may_record(1, 0, 0), "nothing to verify (every target unreachable): no record");
+    CHECK(!ctl_may_record(0, 3, CTL_NET_NONE, 0), "managed / captive network: no learning");
+    CHECK(!ctl_may_record(1, 0, CTL_NET_NONE, 0), "nothing to verify (every target unreachable): no record");
     for (int l = 0; l <= 1; l++)
     for (int r = -1; r <= 2; r++)
-    for (int n = 0; n <= 1; n++)
-        CHECK(ctl_may_record(l, r, n) == (l && r > 0 && !n), "may_record %d %d %d", l, r, n);
+    for (int n = CTL_NET_NONE; n <= CTL_NET_OTHER; n++)
+    for (int b = 0; b <= 1; b++)
+        CHECK(ctl_may_record(l, r, n, b) == (l && r > 0 && n != CTL_NET_OTHER && !b), "may_record %d %d %d %d", l, r,
+              n, b);
+}
+
+/* ---------- K4-A: which changes end a start, and the bound ---------- */
+static void test_net_yield(void) {
+    int yields = 0, net, bounded = 0;
+    /* scenario: a WSL / Hyper-V / Docker / VPN adapter flaps every ~30 s -
+     * the event fires, but the id the network would get is the identified
+     * one: the walk goes on and records (same id = same data); the change
+     * stays pending for the loop */
+    net = ctl_net_class(1, 1, 1);
+    CHECK(net == CTL_NET_SAME, "A: flapping adapter, same id: SAME");
+    for (int k = 0; k < 20; k++) {   /* every trial of a scan, every flap */
+        CHECK(ctl_scan_go(0, net, yields) == CTL_GO, "A: flapping adapter: trial %d goes on", k);
+        CHECK(ctl_may_record(1, 3, net, 0), "A: flapping adapter: trial %d recorded", k);
+    }
+    CHECK(ctl_scan_go(1, net, yields) == CTL_YIELD_CMD, "A: a click still comes first");
+    /* scenario: a real network change (another gateway): the walk ends */
+    net = ctl_net_class(1, 1, 0);
+    CHECK(ctl_scan_go(0, net, 0) == CTL_YIELD_NET, "A: real change: yield");
+    /* scenario: the id cannot be determined (no route right now): as another */
+    net = ctl_net_class(1, 0, 1);
+    CHECK(net == CTL_NET_OTHER, "A: id unknown: OTHER");
+    CHECK(ctl_scan_go(0, net, 0) == CTL_YIELD_NET && !ctl_may_record(1, 3, net, 0), "A: id unknown: yield, no record");
+    /* scenario: the bound - a network that keeps really changing: two
+     * yields, then the third walk of the sequence finishes without records */
+    net = CTL_NET_OTHER;
+    for (yields = 0; ctl_scan_go(0, net, yields) == CTL_YIELD_NET; yields++) {
+        CHECK(yields < 10, "A: the bound ends the yields");
+        if (yields >= 10) break;
+    }
+    CHECK(yields == CTL_NET_YIELD_MAX && CTL_NET_YIELD_MAX == 2, "A: exactly two network yields (%d)", yields);
+    CHECK(ctl_net_bounded(net, yields), "A: bound reached");
+    bounded = ctl_net_bounded(net, yields);
+    CHECK(!ctl_may_record(1, 3, net, bounded), "A: bound: nothing recorded");
+    /* the bounded walk stays without records even when the id comes back */
+    CHECK(!ctl_may_record(1, 3, CTL_NET_SAME, bounded) && !ctl_may_record(1, 3, CTL_NET_NONE, bounded),
+          "A: bound: sticky for the walk");
+    CHECK(ctl_scan_go(0, CTL_NET_OTHER, yields) == CTL_GO && ctl_scan_go(1, CTL_NET_OTHER, yields) == CTL_YIELD_CMD,
+          "A: bound: the walk goes on, a click still yields");
+    /* SAME / NONE never count toward the bound */
+    CHECK(!ctl_net_bounded(CTL_NET_SAME, 5) && !ctl_net_bounded(CTL_NET_NONE, 5) && !ctl_net_bounded(CTL_NET_OTHER, 1),
+          "A: bound only for another id after two yields");
 }
 
 /* ---------- a state without a decision in force (3.0.0, bug hunt F4 / F5) ---------- */
@@ -1091,6 +1138,7 @@ int main(void) {
     test_crash();
     test_records();
     test_netchange_during_start();
+    test_net_yield();
     test_idle_check();
     test_managed_mismatch();
     test_slots();

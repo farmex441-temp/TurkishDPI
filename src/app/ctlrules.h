@@ -99,26 +99,46 @@ int ctl_record_confirmed_fail(int link_ok, int net_pending);
 
 /* ---------- a network change during a start (3.0.0) ---------- */
 /*
- * smart_network_id() names the previous network until app.c's
- * network_identify runs for a change the controller loop has seen (or whose
- * event is still set). Until then:
+ * smart_network_id() names the network identified last; an address-change
+ * event (any adapter: WSL, Hyper-V, Docker and VPN adapters too) only says
+ * that something changed. At a decision point app.c classifies a pending
+ * change (ctl_net_class) by peeking at the id the network would get now
+ * (smart_network_peek, no side effect):
+ *   NONE   no change pending;
+ *   SAME   a change is pending but the id is the identified one: the same
+ *          network, the same data - the start goes on and may record; the
+ *          change stays pending for the loop afterwards;
+ *   OTHER  another id, or none could be determined: results would go into
+ *          the previous network's data.
  *   ctl_scan_go - may a start go on to its next step (a scan's next trial,
- *     its winner's announcement, a fast start's verdict)? A queued command
- *     comes first (YIELD_CMD), then a pending network change (YIELD_NET).
- *     Both end the start through the one exit of an interrupted scan; the
- *     loop then handles the command or the change, and the change's own
- *     handling starts protection once on the network it identifies (an
- *     interrupted start is no decision: ctl_idle_check).
+ *     its DNS choice or block-page learning, its winner's announcement, a
+ *     fast start's verdict)? A queued command comes first (YIELD_CMD), then
+ *     OTHER (YIELD_NET). Both end the start through the one exit of an
+ *     interrupted scan; the loop then handles the command or the change, and
+ *     the change's own handling starts protection once on the network it
+ *     identifies (an interrupted start is no decision: ctl_idle_check).
+ *     The bound (ctl_net_bounded): after CTL_NET_YIELD_MAX network yields in
+ *     one start sequence (net_yields; app.c resets it when the controller is
+ *     idle with no interrupted start) OTHER no longer yields - a network that
+ *     keeps changing could otherwise keep protection from ever being decided.
+ *     That walk then records nothing (bounded, sticky for the walk), finishes
+ *     and announces; the change is handled after it.
  *   ctl_may_record - may a result go into this network's data (a trial's
  *     record, the incumbent, the fast start's success, a reduced record, the
- *     block-page addresses and their time, the DNS choice)? Only when the
- *     network's kind allows learning (learn_allowed), something is to verify
- *     (required > 0; reach.h - callers storing what is not about a method
- *     pass 1) and no network change is pending.
+ *     health record, the block-page addresses and their time, the DNS
+ *     choice)? Only when the network's kind allows learning (learn_allowed),
+ *     something is to verify (required > 0; reach.h - callers storing what is
+ *     not about a method pass 1), the network is not OTHER (NONE or SAME: the
+ *     identified id is the network the result was measured on) and the walk
+ *     is not bounded.
  */
+enum { CTL_NET_NONE = 0, CTL_NET_SAME, CTL_NET_OTHER };
+#define CTL_NET_YIELD_MAX 2
 typedef enum { CTL_GO, CTL_YIELD_CMD, CTL_YIELD_NET } ctl_go_t;
-ctl_go_t ctl_scan_go(int cmd_pending, int net_pending);
-int ctl_may_record(int learn_allowed, int required, int net_pending);
+int ctl_net_class(int pending, int peek_known, int peek_same);
+int ctl_net_bounded(int net, int net_yields);
+ctl_go_t ctl_scan_go(int cmd_pending, int net, int net_yields);
+int ctl_may_record(int learn_allowed, int required, int net, int bounded);
 
 /* ---------- a state without a decision in force (3.0.0) ---------- */
 /*
