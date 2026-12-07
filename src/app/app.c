@@ -75,6 +75,13 @@ wchar_t g_dir[MAX_PATH], g_exe[MAX_PATH];
 HANDLE g_self_exe = INVALID_HANDLE_VALUE;
 HANDLE g_mutex;                /* single-instance mutex (owned by the UI thread) */
 HANDLE g_job, g_cmd_event, g_net_event, g_resume_event, g_quit_event;
+/* 3.1.0 A4: set by app_attention (the window was shown; auto-reset), last in
+ * the controller loop's wait list; never closed (lives as long as the app) */
+static HANDLE g_attn_event;
+/* when it was last set (GetTickCount64; written by the UI thread, read by
+ * the controller, both atomic): a show older than the last probe round is
+ * a leftover (ctl_attention STALE) */
+static volatile LONGLONG g_attn_show;
 /* Small command queue: clicks are never lost or merged (UI -> controller),
  * except back-to-back rescans. Each entry carries the ticket post_cmd
  * returned for it (see app.h, cmd_done), when it was posted and what the
@@ -174,6 +181,12 @@ static int g_offline_note = NOTE_NONE;
  * defaults: a busy state is a check (PH_CHECK), an error is retried. */
 enum { SF_NO_METHOD = 1, SF_CONFLICT = 2, SF_NO_RETRY = 4 };
 static int g_next_phase, g_next_flags;
+/* 3.1.0 A4, the standby back-off (ctl_standby_backoff; controller thread):
+ * g_sb_backoff - the next standby rounds use the full WatchdogMinutes;
+ * g_sb_rescan  - the scan running now is the watchdog's rescan of a standby
+ *                state (set around that auto_scan) */
+static int g_sb_backoff, g_sb_rescan;
+static void wd_standby_entered(void);
 
 void set_state(state_kind_t k, const wchar_t *status, const wchar_t *detail) {
     int busy = k == ST_SCANNING || k == ST_STARTING, phase = g_next_phase ? g_next_phase : PH_CHECK;
@@ -182,6 +195,7 @@ void set_state(state_kind_t k, const wchar_t *status, const wchar_t *detail) {
     if (k == ST_STANDBY || k == ST_ERROR || k == ST_OFFLINE || k == ST_PAUSED || k == ST_STARTING ||
         k == ST_MANAGED)
         watch_reset();
+    if (k == ST_STANDBY) wd_standby_entered();   /* a decision: the deadline restarts (3.1.0 A4) */
     EnterCriticalSection(&g_lock);
     g_ui.kind = k;
     g_ui.net_note = k == ST_OFFLINE ? g_offline_note : NOTE_NONE;
@@ -481,8 +495,12 @@ static int control_check(int fresh) {
 
 /* The last probe round's results for the built-in targets (EV lines). */
 static int g_rnd_ok[PROBE_MAX_HOSTS], g_rnd_ms[PROBE_MAX_HOSTS], g_rnd_n;
+/* when that round ended (GetTickCount64, 0 none yet): the attention check's
+ * "last probe round" (3.1.0 A4); controller thread only */
+static ULONGLONG g_round_tick;
 
 static void round_keep(const int *ok, const int *ms, int n) {
+    g_round_tick = GetTickCount64();
     g_rnd_n = n < 0 ? 0 : n > PROBE_MAX_HOSTS ? PROBE_MAX_HOSTS : n;
     for (int i = 0; i < g_rnd_n; i++) {
         g_rnd_ok[i] = ok[i] != 0;
@@ -3124,20 +3142,39 @@ static int watchdog_act(int act, const ctl_watch_t *w, int score, int phase) {
  * interval kept the watchdog from ever running); restarted, or kept in
  * phase, when the watchdog runs (wd_ran); dropped while paused, offline or
  * in the managed state. A network event (same id or not) does not move it.
- * g_wd_next: the seam for a round run outside the schedule (3.1.0 A4, no
- * caller yet): set to the due whose phase the next round keeps; wd_ran then
- * makes the next due ctl_wd_next(g_wd_next, now, interval) instead of now +
- * interval. Cleared after use, by a restart and by wd_drop. */
-static ULONGLONG g_wd_due, g_wd_next;
+ * g_wd_next: the seam for a round run outside the schedule (3.1.0 A4, the
+ * attention check): set to the due whose phase the next round keeps; wd_ran
+ * then makes the next due ctl_wd_next(g_wd_next, now, interval) instead of
+ * now + interval, and marks that due kept (g_wd_kept + the interval it was
+ * set with, g_wd_kept_iv): only a kept due may lie more than one interval
+ * away (ctl_wd_arm); the first wait after that round moves it by the
+ * round's length (g_wd_ran_at, ctl_wd_kept_shift), as a scheduled round's
+ * next due counts from its end. Cleared after use, by a restart and by
+ * wd_drop. */
+static ULONGLONG g_wd_due, g_wd_next, g_wd_kept;
+static unsigned long g_wd_kept_iv;
+/* when the pulled-forward round began (wd_ran with g_wd_next), until the
+ * first wait after it moves the kept due by the round's length
+ * (ctl_wd_kept_shift); 0 none */
+static ULONGLONG g_wd_ran_at;
 
+/* WatchdogMinutes; in standby at most 3 min (ctl_watch_interval_ms). The
+ * controller thread's own state (it is the only writer of g_ui.kind). */
 static unsigned long wd_interval(void) {
-    return (unsigned long)g_watchdog_min * 60000ul;
+    return ctl_watch_interval_ms(g_ui.kind == ST_STANDBY, g_sb_backoff, g_watchdog_min);
 }
 
 /* The loop's wait while a decision is watched: ms until the deadline. */
 static DWORD wd_arm(void) {
     ULONGLONG now = GetTickCount64();
-    g_wd_due = ctl_wd_arm(g_wd_due, now, wd_interval());
+    unsigned long iv = wd_interval();
+    int kept = ctl_wd_is_kept(g_wd_due, g_wd_kept, g_wd_kept_iv, iv);
+    if (kept && g_wd_ran_at) {   /* the first wait after the pulled-forward round: add its length */
+        g_wd_due = g_wd_kept = ctl_wd_kept_shift(g_wd_due, g_wd_ran_at, now, iv);
+        g_wd_ran_at = 0;
+    }
+    g_wd_due = ctl_wd_arm(g_wd_due, kept, now, iv);
+    if (g_wd_due != g_wd_kept) g_wd_kept = 0;   /* moved: no longer the kept due */
     return (DWORD)ctl_wd_left(g_wd_due, now);
 }
 
@@ -3145,12 +3182,29 @@ static DWORD wd_arm(void) {
 static void wd_restart(void) {
     g_wd_due = 0;
     g_wd_next = 0;
+    g_wd_kept = 0;
+    g_wd_ran_at = 0;
+    g_sb_backoff = ctl_standby_backoff(g_sb_backoff, CTL_SB_RESTART, 0);   /* the short standby interval again */
+}
+
+/* set_state's entry into ST_STANDBY (the one way in: the scan's "targets
+ * open without the engine", and ui_snap_put after a command): the decision
+ * restarts the deadline like an announce, and the back-off flag is set when
+ * the scan was the watchdog's rescan of a standby state (g_sb_rescan) */
+static void wd_standby_entered(void) {
+    wd_restart();
+    g_sb_backoff = ctl_standby_backoff(g_sb_backoff, CTL_SB_STANDBY, g_sb_rescan);
 }
 
 /* the watchdog runs now: the next run one interval later, or in the phase
- * g_wd_next asks for */
+ * g_wd_next asks for (that due is marked kept) */
 static void wd_ran(void) {
-    g_wd_due = g_wd_next ? ctl_wd_next(g_wd_next, GetTickCount64(), wd_interval()) : 0;
+    unsigned long iv = wd_interval();
+    ULONGLONG now = GetTickCount64();
+    g_wd_due = g_wd_next ? ctl_wd_next(g_wd_next, now, iv) : 0;
+    g_wd_ran_at = g_wd_next ? now : 0;
+    g_wd_kept = g_wd_due;
+    g_wd_kept_iv = iv;
     g_wd_next = 0;
 }
 
@@ -3158,6 +3212,8 @@ static void wd_ran(void) {
 static void wd_drop(void) {
     g_wd_due = 0;
     g_wd_next = 0;
+    g_wd_kept = 0;
+    g_wd_ran_at = 0;
 }
 
 static int watchdog_check(void) {
@@ -5047,6 +5103,47 @@ static void report_make(void) {
     if (h) PostMessageW(h, WM_REPORT, 0, 0);
 }
 
+/* ---------- the attention check (3.1.0 A4) ----------
+ * The loop woke for g_attn_event (the window was shown). Gathers
+ * ctl_attention's inputs; on acceptance the round the deadline would run
+ * runs now: g_wd_next = the old due, so wd_ran makes the next one old due +
+ * interval (ctl_wd_next, marked kept) - the same rounds per hour. Returns 1
+ * when the caller goes on into the watchdog as at the deadline, 0 refused
+ * (nothing changed, nothing logged). Controller thread only. */
+static ULONGLONG g_attn_last;   /* the end of the last pulled-forward round, 0 never */
+static int g_attn_pulled;       /* that round is running: g_attn_last is stamped at the loop top */
+
+static int attention_take(void) {
+    ctl_attn_t in;
+    int kind;
+    memset(&in, 0, sizeof(in));
+    EnterCriticalSection(&g_lock);   /* a copy only: nothing waits under it */
+    kind = (int)g_ui.kind;
+    LeaveCriticalSection(&g_lock);
+    in.now = GetTickCount64();
+    in.wd_due = g_wd_due;
+    in.interval_ms = wd_interval();
+    in.round_tick = g_round_tick;
+    in.attn_last = g_attn_last;
+    in.show_tick = (unsigned long long)InterlockedCompareExchange64(&g_attn_show, 0, 0);   /* atomic read */
+    in.decided = kind == ST_ACTIVE || kind == ST_PARTIAL || kind == ST_STANDBY;
+    in.paused = g_paused != 0;
+    in.conflict = g_conflict_wait != 0;
+    in.net_pending = network_change_pending();
+    in.start_due = g_start_due != NULL;
+    in.aborted = g_scan_aborted != 0;
+    in.managed = netgate_managed(&g_gate) != 0;
+    /* reach_required reads the ini on a network switch: only when the
+     * cheaper gates passed (it never changes a decision taken above) */
+    in.required = in.decided && !in.paused && !in.conflict && !in.net_pending && !in.start_due && !in.aborted &&
+                  !in.managed ? reach_required() : 0;
+    if (ctl_attention(&in) != CTL_ATTN_ACCEPT) return 0;
+    g_attn_last = in.now;   /* moved to the round's end at the loop top (g_attn_pulled) */
+    g_attn_pulled = 1;
+    g_wd_next = g_wd_due;   /* the round of this due runs now; the next keeps its phase */
+    return 1;
+}
+
 static DWORD WINAPI controller(LPVOID unused) {
     OVERLAPPED ov;
     HANDLE notify_h = NULL;
@@ -5104,12 +5201,18 @@ static DWORD WINAPI controller(LPVOID unused) {
     if (g_selftest) selftest_finish();
 
     for (;;) {
-        HANDLE w[4], eng;
-        DWORD nw = 0, r, timeout, pause_wait;
+        HANDLE w[5], eng;
+        DWORD nw = 0, r, timeout, pause_wait, attn_i = MAXDWORD;
         LONG cmd, arg = 0;
         int have_eng;
 
         if (g_quitting) return 0;
+        /* 3.1.0 A4: "one per interval" counts from the END of the pulled
+         * round, as a scheduled round's next due does (ctl_attention) */
+        if (g_attn_pulled) {
+            g_attn_pulled = 0;
+            g_attn_last = GetTickCount64();
+        }
         /* no start was interrupted: the start sequence is over - its network
          * yields and the bound's mark start from nothing (ctl_net_bounded) */
         if (ctl_net_yields_reset(g_scan_aborted != 0)) g_net_yields = g_walk_norec = g_yield_net = 0;
@@ -5187,6 +5290,12 @@ static DWORD WINAPI controller(LPVOID unused) {
             wd_drop();
         } else {
             timeout = wd_arm();                              /* the watchdog's absolute deadline */
+            /* 3.1.0 A4: the window was shown - last, commands, network,
+             * resume and the engine win. Only here: the timeouts above are
+             * relative (the offline poll, the managed re-check), so a wake
+             * there would push them back; a show meanwhile stays set and is
+             * judged (STALE once a round ran since) when this branch waits */
+            if (g_attn_event) { attn_i = nw; w[nw++] = g_attn_event; }
         }
         if (!g_paused && !g_conflict_wait && g_net_pending) timeout = 0;   /* a change is still due */
         if (!g_paused && !g_conflict_wait && g_start_due) timeout = 0;     /* a start is due */
@@ -5405,6 +5514,7 @@ static DWORD WINAPI controller(LPVOID unused) {
         if (g_net_pending) {
             cancel_reset_if_idle();
             set_activity("network check");
+            g_sb_backoff = ctl_standby_backoff(g_sb_backoff, CTL_SB_RESTART, 0);   /* 3.1.0 A4 */
             if (!network_change(&ov, &notify_h)) return 0;
             continue;
         }
@@ -5457,6 +5567,11 @@ static DWORD WINAPI controller(LPVOID unused) {
             }
             continue;
         }
+        /* the window was shown (3.1.0 A4): the next scheduled watchdog round
+         * may run now instead (ctl_attention). A refusal changes nothing;
+         * on acceptance the loop goes on into the watchdog below exactly
+         * as at the deadline, and wd_ran keeps the old phase (g_wd_next). */
+        if (attn_i != MAXDWORD && r == WAIT_OBJECT_0 + attn_i && !attention_take()) continue;
         /* the managed state: no watchdog, no rescan - only its re-check
          * (every NETGATE_RECHECK_*_MS, netgate.h) */
         if (netgate_managed(&g_gate)) {
@@ -5506,6 +5621,7 @@ static DWORD WINAPI controller(LPVOID unused) {
             g_wd_failed = -1;
             h = watchdog_check();
             if (h < 0) continue;              /* a command, exit or network change came first */
+            if (h == 1) g_sb_backoff = ctl_standby_backoff(g_sb_backoff, CTL_SB_ROUND_OK, 0);
             if (h == WATCHDOG_NEWNET) {       /* partial mode of another network: start here */
                 set_reason(WHY_NETWORK);
                 if (g_auto) auto_start(WHY_NETWORK); else manual_start(g_preset);
@@ -5525,8 +5641,10 @@ static DWORD WINAPI controller(LPVOID unused) {
                      * (announce / partial_entered); the watchdog's recorded
                      * failure is not counted again by the trial (trial_record) */
                     g_partial_rescan_pending = h == WATCHDOG_STALE;
+                    g_sb_rescan = g_ui.kind == ST_STANDBY;   /* standby again: back off (3.1.0 A4) */
                     if (g_auto) auto_scan(); else manual_start(g_preset);
                     g_partial_rescan_pending = 0;
+                    g_sb_rescan = 0;
                 } else {
                     engine_stop();
                     offline_show();
@@ -6042,6 +6160,7 @@ static int app_main(int quiet) {
     g_cmd_event = CreateEventW(NULL, FALSE, FALSE, NULL);
     g_net_event = CreateEventW(NULL, TRUE, FALSE, NULL);
     g_resume_event = CreateEventW(NULL, FALSE, FALSE, NULL);
+    g_attn_event = CreateEventW(NULL, FALSE, FALSE, NULL);   /* 3.1.0 A4: the window was shown */
     g_quit_event = CreateEventW(NULL, TRUE, FALSE, NULL);
     g_engine_active = CreateEventW(NULL, TRUE, FALSE, NULL);
     /* every engine start gives way to a command or exit like every probe
@@ -6132,6 +6251,17 @@ void app_open_file(const wchar_t *path) {
 void app_network_event(void) {
     /* separate event: never touch the pending NotifyAddrChange request */
     SetEvent(g_resume_event);
+}
+
+/* UI thread (ui_show_as): the window was shown. Only the event - no lock,
+ * no wait, no command (a command would restart the watchdog's deadline);
+ * the controller decides (attention_take, ctl_attention). Nothing in
+ * --ui-preview (no controller, the event does not exist). */
+void app_attention(void) {
+    HANDLE e = g_attn_event;
+    if (g_ui_preview || !e) return;
+    InterlockedExchange64(&g_attn_show, (LONGLONG)GetTickCount64());   /* before the event */
+    SetEvent(e);
 }
 
 /* ---------- entry ---------- */

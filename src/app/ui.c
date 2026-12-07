@@ -6211,7 +6211,7 @@ static void command(int id) {
     case IDM_SHOW:      ui_show(); break;
     case IDM_PAUSE:     post_pause_or_resume(g_menu_resume); break;
     case IDM_PAUSE_1H:  ui_post(CMD_PAUSE_FOR, 60); break;   /* tray "1 saat duraklat" */
-    case IDM_SITECHECK: if (ui_show_as(1)) nav_push(PG_SITE); break; /* tray "Bir siteyi kontrol et…" */
+    case IDM_SITECHECK: if (ui_show_as(2)) nav_push(PG_SITE); break; /* tray "Bir siteyi kontrol et…" */
     case IDM_RESCAN:    ui_post(CMD_RESCAN, 0); break;
     }
 }
@@ -7088,6 +7088,7 @@ static int ui_show_as(int say) {
     SetForegroundWindow(g_wnd);
     focus_want(page_safe(g_page));       /* already active: no WM_ACTIVATE; else on the activation */
     PostMessageW(g_wnd, WM_STATUS, 0, 0);
+    if (!g_ui_preview && say != 2) app_attention();  /* 3.1.0 A4: may pull the next round forward; 2: site check */
     return 1;
 }
 

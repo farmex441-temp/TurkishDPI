@@ -290,6 +290,7 @@ void autostart_set(int on);
 void app_exit(void);
 void set_payment_protect(int on);        /* UI thread: shows it, posts CMD_PAYMENT */
 void app_network_event(void);
+void app_attention(void);                 /* UI thread: the window was shown (3.1.0 A4) */
 void app_open_url(const wchar_t *url);   /* in the user's (non-elevated) shell */
 void app_open_file(const wchar_t *path); /* Notepad from System32 */
 void app_repair_proxy(void);
