@@ -2216,20 +2216,48 @@ static int trial_link_ok(void) {
  * What the check of one started preset p found (score s) may announce, by
  * the one rule startplan_settle: a zero score asks about the link first
  * (trial_link_ok) and is never announced as partial; no link: offline (shown
- * by the check, nothing recorded); a partial score is kept only by the scan's
- * own best partial decision (scan = 1) and in manual mode. Otherwise a
- * restart runs the full scan here (in manual mode: the user's preset is
- * re-checked), as restart_checked always did. Returns 0 only for scan = 1
- * when its no-winner path must follow; 1 when settled (announced, offline,
- * a full scan run, or interrupted - scan_interrupted_restart, where).
+ * by the check, nothing recorded); a partial score is kept by the scan's own
+ * best partial decision (scan = 1), in manual mode, and when a restart puts
+ * back what ran in partial mode on this network at the same or a better
+ * score (pb = partial_before: partial mode only rescans if it gets worse).
+ * Otherwise a restart runs the full scan here (in manual mode: the user's
+ * preset is re-checked), as restart_checked always did. Returns 0 only for
+ * scan = 1 when its no-winner path must follow; 1 when settled (announced,
+ * offline, a full scan run, or interrupted - scan_interrupted_restart,
+ * where).
  */
 static void auto_scan(void);
-static int settle_check(int p, int s, int scan, const char *where) {
+
+/* startplan_settle's partial_before: the score of the partial state shown
+ * (kind, score) when it belongs to the network identified now, else 0. */
+static int partial_before(int kind, int score) {
+    if (kind != ST_PARTIAL || score <= 0) return 0;
+    if (wcsncmp(g_watch.net, smart_network_id(), CTL_NET_LEN - 1) != 0) return 0;   /* another network's */
+    return score;
+}
+
+static int settle_check(int p, int s, int scan, int pb, const char *where) {
     int link = -1;
     for (;;) {
-        switch (startplan_settle(s, g_ntargets, scan || !g_auto, link)) {
+        switch (startplan_settle(s, g_ntargets, scan || !g_auto, pb, link)) {
         case SETTLE_ANNOUNCE:
             if (scan) g_scan_announce = 1;   /* the scan's own decision (home's codes) */
+            else if (g_auto && s < g_ntargets)
+                log_line("restart: preset %d opened %d/%d, partial mode was %d/%d: not worse, kept (no full scan)", p,
+                         s, g_ntargets, pb, g_ntargets);
+            if (!scan && g_auto && pb > 0 && s == pb) {
+                /* the same partial state again: its age, streak and rescan
+                 * count go on (a site check or a toggle must not postpone
+                 * the stale rescan); a better score starts them anew */
+                ctl_watch_t keep = g_watch;
+                ULONGLONG since = g_partial_since;
+                announce(p, s);
+                if (g_ui.kind == ST_PARTIAL) {
+                    g_watch = keep;
+                    g_partial_since = since;
+                }
+                return 1;
+            }
             announce(p, s);
             return 1;
         case SETTLE_CHECK_LINK:
@@ -2803,7 +2831,7 @@ static void scan_walk(int carry_valid) {
             if (!net_go("before announcing the best partial preset", -1)) return;
             /* startplan_settle: never announced at 0 (the link is asked;
              * working, the no-winner way below decides) */
-            if (settle_check(best, s, 1, "link check of the best partial preset")) return;
+            if (settle_check(best, s, 1, 0, "link check of the best partial preset")) return;
         }
     }
     engine_stop();
@@ -3569,7 +3597,7 @@ static void finish_interrupted_scan_ex(int report_first) {
  * preset that ran after an engine crash in automatic mode (ctl_crash_action).
  */
 static void restart_checked(int p, int crash) {
-    int es, s;
+    int es, s, pb = partial_before(g_ui.kind, g_last_score);   /* e.g. a crash in partial mode */
     InterlockedExchange(&g_scan_aborted, 0);
     show_restarting(p);
     es = ENGINE_TRY(p);
@@ -3589,7 +3617,7 @@ static void restart_checked(int p, int crash) {
         return;
     }
     /* startplan_settle (startplan_restart_kept, and a zero score asks about the link) */
-    settle_check(p, s, 0, crash ? "link check after a crash restart" : "link check after the restart (finishing)");
+    settle_check(p, s, 0, pb, crash ? "link check after a crash restart" : "link check after the restart (finishing)");
 }
 
 static void restart_redo(int p) {
@@ -3608,9 +3636,14 @@ static void restart_redo(int p) {
 static site_end_t site_test(const wchar_t *raw) {
     site_end_t end;
     int prev = g_running_preset, es = ENGINE_START_FAILED;
+    wchar_t before_net[LEARN_ID_CAP];
     ui_snap_t before;
+    int before_pb;
 
     ui_snap_take(&before);   /* what the window showed before the test, with its codes */
+    before_pb = partial_before(before.kind, g_last_score);   /* partial mode on this network, its score */
+    wcsncpy(before_net, smart_network_id(), LEARN_ID_CAP - 1);
+    before_net[LEARN_ID_CAP - 1] = 0;
 
     switch ((end = site_test_run(raw, prev))) {
     case SITE_UNTOUCHED:
@@ -3670,8 +3703,10 @@ static site_end_t site_test(const wchar_t *raw) {
             manual_start(g_preset);                /* a manual choice stays the user's */
         else if (prev >= 0 && (es = ENGINE_TRY(prev)) == ENGINE_START_OK) {
             int s = targets_score(NULL);           /* the real score, not an assumed one */
+            /* partial mode before the test, on this network: kept unless worse */
+            int pb = wcscmp(before_net, smart_network_id()) ? 0 : before_pb;
             if (s == CANCELLED) scan_interrupted_restart("check of the restored preset", prev);
-            else settle_check(prev, s, 0, "link check of the restored preset");   /* startplan_settle */
+            else settle_check(prev, s, 0, pb, "link check of the restored preset");   /* startplan_settle */
         } else if (es == ENGINE_START_CANCELLED)
             scan_interrupted_restart("engine start of the restored preset", prev);
         else
@@ -3704,15 +3739,16 @@ static void restart_running(int interrupted) {
     }
     /* mid-scan the running preset is only a candidate */
     if (g_running_preset >= 0 && !interrupted) {
-        int p = g_running_preset, es;
+        int p = g_running_preset, es, pb;
         identify_if_changed("restart for the setting");   /* announce marks the incumbent */
+        pb = partial_before(g_ui.kind, g_last_score);      /* partial mode on this network: kept unless worse */
         show_restarting(p);
         es = ENGINE_TRY(p);
         if (es == ENGINE_START_OK) {
             int s = targets_score(NULL);
             /* unverified: finished by restarting it again */
             if (s == CANCELLED) scan_interrupted_restart("check after the restart", p);
-            else settle_check(p, s, 0, "link check after the restart");   /* startplan_settle */
+            else settle_check(p, s, 0, pb, "link check after the restart");   /* startplan_settle */
         } else if (es == ENGINE_START_CANCELLED) {
             /* the engine is stopped: the queued command finishes the restart */
             scan_interrupted_restart("engine restart for the setting", p);

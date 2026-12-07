@@ -194,38 +194,54 @@ int main(void) {
     /* scenario: the payment toggle restarts the running preset while the line
      * is down - 0 of 3 opened. Before: "Kısmen aktif" + a balloon while
      * offline, g_last_score 0 and no watchdog failure for ~30 min. */
-    SETTLE(startplan_settle(0, 3, 0, -1) == SETTLE_CHECK_LINK, "F3: payment restart at 0/3: the link is asked first");
-    SETTLE(startplan_settle(0, 3, 0, 0) == SETTLE_OFFLINE, "F3: payment restart at 0/3, link down: offline");
-    SETTLE(startplan_settle(0, 3, 0, 1) == SETTLE_FALLBACK, "F3: payment restart at 0/3, link up: full scan");
-    /* scenario: a site test found nothing and the restored preset now opens
-     * 1 of 3 in automatic mode: the full scan, as restart_checked does */
-    SETTLE(startplan_settle(1, 3, 0, -1) == SETTLE_FALLBACK, "F3: site test restore, partial, auto: full scan");
-    SETTLE(startplan_settle(3, 3, 0, -1) == SETTLE_ANNOUNCE, "F3: site test restore, full: announced");
+    SETTLE(startplan_settle(0, 3, 0, 0, -1) == SETTLE_CHECK_LINK, "F3: payment restart at 0/3: the link is asked first");
+    SETTLE(startplan_settle(0, 3, 0, 0, 0) == SETTLE_OFFLINE, "F3: payment restart at 0/3, link down: offline");
+    SETTLE(startplan_settle(0, 3, 0, 0, 1) == SETTLE_FALLBACK, "F3: payment restart at 0/3, link up: full scan");
+    /* scenario: a site test found nothing and the restored preset (active
+     * before) now opens 1 of 3 in automatic mode: the full scan, as
+     * restart_checked does */
+    SETTLE(startplan_settle(1, 3, 0, 0, -1) == SETTLE_FALLBACK, "F3: site test restore, was active, now partial: scan");
+    SETTLE(startplan_settle(3, 3, 0, 0, -1) == SETTLE_ANNOUNCE, "F3: site test restore, full: announced");
+    /* K4-B scenario: partial mode at 2/3 on this network; a site check finds
+     * nothing (or the payment toggle restarts the preset) and the preset
+     * opens 2/3 again: kept, no full scan - partial mode only rescans if it
+     * gets worse */
+    SETTLE(startplan_settle(2, 3, 0, 2, -1) == SETTLE_ANNOUNCE, "B: partial 2/3 restored at 2/3: kept");
+    SETTLE(startplan_settle(3, 3, 0, 2, -1) == SETTLE_ANNOUNCE, "B: partial 2/3 restored at 3/3: announced");
+    SETTLE(startplan_settle(2, 4, 0, 1, -1) == SETTLE_ANNOUNCE, "B: partial 1/4 restored better at 2/4: kept");
+    SETTLE(startplan_settle(1, 3, 0, 2, -1) == SETTLE_FALLBACK, "B: partial 2/3 restored worse at 1/3: full scan");
+    /* ... and a zero is still never announced, also after partial mode */
+    SETTLE(startplan_settle(0, 3, 0, 2, -1) == SETTLE_CHECK_LINK, "B: partial before, 0 now: the link is asked");
+    SETTLE(startplan_settle(0, 3, 0, 2, 1) == SETTLE_FALLBACK, "B: partial before, 0 now, link up: full scan");
+    SETTLE(startplan_settle(0, 3, 1, 1, 1) == SETTLE_FALLBACK, "B: zero with everything kept: still fallback");
     /* scenario: the scan's best partial preset opens nothing at its own
      * check: never announced as partial; link down -> offline, link up ->
      * the no-winner path (stand-by check, fallback) */
-    SETTLE(startplan_settle(0, 3, 1, -1) == SETTLE_CHECK_LINK, "F3: best partial at 0: link asked");
-    SETTLE(startplan_settle(0, 3, 1, 1) == SETTLE_FALLBACK, "F3: best partial at 0, link up: no-winner path");
-    SETTLE(startplan_settle(0, 3, 1, 0) == SETTLE_OFFLINE, "F3: best partial at 0, link down: offline");
-    SETTLE(startplan_settle(2, 3, 1, -1) == SETTLE_ANNOUNCE, "F3: best partial at 2/3: announced as partial");
+    SETTLE(startplan_settle(0, 3, 1, 0, -1) == SETTLE_CHECK_LINK, "F3: best partial at 0: link asked");
+    SETTLE(startplan_settle(0, 3, 1, 0, 1) == SETTLE_FALLBACK, "F3: best partial at 0, link up: no-winner path");
+    SETTLE(startplan_settle(0, 3, 1, 0, 0) == SETTLE_OFFLINE, "F3: best partial at 0, link down: offline");
+    SETTLE(startplan_settle(2, 3, 1, 0, -1) == SETTLE_ANNOUNCE, "F3: best partial at 2/3: announced as partial");
     /* manual mode keeps the user's partial preset (keep_partial = !auto) */
-    SETTLE(startplan_settle(1, 3, 1, -1) == SETTLE_ANNOUNCE, "manual: partial kept");
+    SETTLE(startplan_settle(1, 3, 1, 0, -1) == SETTLE_ANNOUNCE, "manual: partial kept");
     /* every combination: zero is never announced; the link is asked only at
-     * zero; for score > 0 with keep_partial = !auto it is restart_kept */
+     * zero; a partial score not below partial_before is kept; for score > 0,
+     * no partial before and keep_partial = !auto it is restart_kept */
     for (int kp = 0; kp <= 1; kp++)
-        for (int nt = 0; nt <= 4; nt++)
-            for (int s = -3; s <= 5; s++)
-                for (int l = -1; l <= 1; l++) {
-                    settle_t g = startplan_settle(s, nt, kp, l), want;
-                    if (s < 0) want = SETTLE_FALLBACK;
-                    else if (s == 0) want = l < 0 ? SETTLE_CHECK_LINK : l == 0 ? SETTLE_OFFLINE : SETTLE_FALLBACK;
-                    else want = (nt > 0 && s >= nt) || kp ? SETTLE_ANNOUNCE : SETTLE_FALLBACK;
-                    SETTLE(g == want, "score %d of %d keep %d link %d: %d want %d", s, nt, kp, l, g, want);
-                    if (s > 0)
-                        SETTLE((g == SETTLE_ANNOUNCE) == startplan_restart_kept(s, nt, !kp),
-                               "agrees with restart_kept: score %d of %d auto %d", s, nt, !kp);
-                    if (s == 0) SETTLE(g != SETTLE_ANNOUNCE, "zero never announced");
-                }
+        for (int pb = 0; pb <= 4; pb++)
+            for (int nt = 0; nt <= 4; nt++)
+                for (int s = -3; s <= 5; s++)
+                    for (int l = -1; l <= 1; l++) {
+                        settle_t g = startplan_settle(s, nt, kp, pb, l), want;
+                        if (s < 0) want = SETTLE_FALLBACK;
+                        else if (s == 0) want = l < 0 ? SETTLE_CHECK_LINK : l == 0 ? SETTLE_OFFLINE : SETTLE_FALLBACK;
+                        else want = (nt > 0 && s >= nt) || kp || (pb > 0 && s >= pb) ? SETTLE_ANNOUNCE : SETTLE_FALLBACK;
+                        SETTLE(g == want, "score %d of %d keep %d before %d link %d: %d want %d", s, nt, kp, pb, l, g,
+                               want);
+                        if (s > 0 && pb == 0)
+                            SETTLE((g == SETTLE_ANNOUNCE) == startplan_restart_kept(s, nt, !kp),
+                                   "agrees with restart_kept: score %d of %d auto %d", s, nt, !kp);
+                        if (s == 0) SETTLE(g != SETTLE_ANNOUNCE, "zero never announced");
+                    }
 #undef SETTLE
 
     /* --- the command line: every form a caller of ours passes starts, the

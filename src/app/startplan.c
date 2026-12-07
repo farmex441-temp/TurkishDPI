@@ -76,13 +76,15 @@ int startplan_restart_kept(int score, int ntargets, int auto_mode) {
     return ntargets > 0 && score >= ntargets;
 }
 
-settle_t startplan_settle(int score, int ntargets, int keep_partial, int link) {
+settle_t startplan_settle(int score, int ntargets, int keep_partial, int partial_before, int link) {
     if (score < 0) return SETTLE_FALLBACK;
     if (score == 0) {                       /* nothing opened: the preset, or the link? */
         if (link < 0) return SETTLE_CHECK_LINK;
         return link == 0 ? SETTLE_OFFLINE : SETTLE_FALLBACK;
     }
     if (ntargets > 0 && score >= ntargets) return SETTLE_ANNOUNCE;
+    /* partial mode only rescans if it gets worse */
+    if (partial_before > 0 && score >= partial_before) return SETTLE_ANNOUNCE;
     return keep_partial ? SETTLE_ANNOUNCE : SETTLE_FALLBACK;
 }
 
