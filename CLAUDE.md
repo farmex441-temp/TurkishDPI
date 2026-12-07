@@ -1031,6 +1031,82 @@ app.c: 1 = the user chose "Yine de çalıştır" on this network).
     announced again, and the first-run autostart offer waits for a check
     that verified something (`uh_firstrun_offer`). The control check still
     catches a dead line. Preview scenario `active-unverified`.
+- **Controller rules from the whole-branch bug hunt** (3.0.0 K4 on dev/v30, not
+  released; pure rules in ctlrules.c / startplan.c / netgate.c / learn.c with
+  scenario tests, glue in app.c and smart.c; none of it run on a real line):
+  - *Network change during a start:* a yield point peeks at the id the network
+    would get now (`smart_network_peek`: the identify look-up, nothing stored)
+    and gives way only for another network or one it cannot determine
+    (`ctl_net_class` OTHER); the same id goes on and may record, the change
+    stays pending. After two such yields in one start sequence
+    (`CTL_NET_YIELD_MAX`, `g_net_yields`) the walk no longer yields, records
+    nothing (`g_walk_norec`, log code `net_bound`) and announces; the change is
+    handled after it, so a flapping adapter cannot leave the user unprotected.
+    The yields survive while an interrupted start waits to be finished and
+    reset when the loop idles (`ctl_net_yields_reset`). Nothing is recorded
+    into the previous network while a change to another one is pending
+    (`ctl_may_record`, `ctl_scan_go`): trials, failed starts, the incumbent,
+    block-page addresses, the reachability test, the DNS choice and the health
+    check's record. The peek is cached (`learn_peek_cache_t`) so the blocking
+    neighbour resolution (ResolveIpNetEntry2, seconds when the gateway does not
+    answer) does not run at every yield point: the key is the route tuple
+    (interface, next hop, source address and its CreationTimeStamp) plus the
+    gateway's MAC from the non-blocking neighbour-table read (Reachable or
+    Permanent only); only MAC-based answers are stored, for 30 s at most
+    (`LEARN_PEEK_TTL_MS`); the cache is dropped when the address event is
+    consumed, on resume and whenever the network is identified. Accepted
+    limits: A->B->A within one probe round records a score partly measured on
+    B into A; the bounded walk on B uses A's block-page list and DNS choice
+    until `network_change` identifies B.
+  - *Idle check and click-only errors:* `ctl_idle_check` (START / HEALTH /
+    HOLD from `shown_class()`): only a decision in force (active, partial,
+    standby) gets the health check; offline, a retried error, a leftover busy
+    state or an interrupted start starts once; an error with no automatic
+    retry is held by both the watchdog and a network change. Click-only errors
+    ("Başlatılamadı" after three refused announces, "Motor sürekli kapanıyor")
+    are told by one balloon per entry (`notify_hold`), even when the last
+    state told was already an error; the next `announce` clears that.
+  - *Settling a checked preset:* `startplan_settle` (ANNOUNCE / CHECK_LINK /
+    OFFLINE / FALLBACK, through `settle_check`) is the one rule for
+    restart_running, restart_checked, the restore after a site test and the
+    scan's best partial preset. A zero score asks about the link first
+    (`trial_link_ok`): link down means offline and nothing is recorded; link
+    up means it is never announced in automatic mode. Manual mode keeps the
+    user's preset at its score (shown as "Kısmen çalışıyor" even at 0). A
+    partial score is kept in manual mode, by the scan's own best-partial
+    decision, or when it is not worse than the partial score shown before on
+    this network (`partial_before`); an interrupted restart keeps that score
+    in `g_abort_pb`, so finishing it does not fall back to a full scan.
+  - *Unreachable targets:* a "no such name" (NAME) verdict never takes a
+    built-in target out (the clean resolver's NXDOMAIN can be forged on-path);
+    only IP verdicts start or complete a pair, a NAME verdict is logged and
+    drops a pending pair, stored NAME entries are rejected on load (`sane`).
+  - *Managed-network confirmation gap:* a first managed verdict stops the
+    engine for the 20 s confirmation. Only a conclusive non-managed result
+    (NET_OPEN, NET_INTERCEPT_LOCAL_AV) opens a 10-min gap per network
+    (`netgate_confirmed`, `NETGATE_CONFIRM_GAP_MS`) during which a new first
+    verdict is only noted (`NG_ACT_DEFERRED`) while the engine keeps running;
+    ENTER clears the gap, any other result leaves it as it was.
+  - *Site tests:* a newer site test replaces a still-queued older one; a site
+    test on a managed network finishes the start it interrupted through
+    `finish_interrupted_scan`, which re-checks the managed state
+    (`ctl_managed_mismatch`); a restored state keeps its driver or start
+    error (`ui_snap_t`).
+  - *Report:* `rescans_1h` counts only watchdog, network-change and user
+    rescans (`report_rescan_counts`).
+  - *Watchdog deadline:* the watchdog keeps an absolute deadline (`g_wd_due`;
+    `wd_arm` / `wd_restart` / `wd_drop` / `wd_ran`, pure `ctl_wd_arm`,
+    `ctl_wd_left`), so events arriving more often than the interval cannot
+    starve it and a same-id network event does not move it. Every announced
+    decision (`announce`) and every command restarts it; a watchdog run
+    restarts it or keeps it in phase through `g_wd_next` / `ctl_wd_next` (the
+    seam for 3.1.0's attention check; no caller yet); it is dropped while
+    paused, in the conflict wait, offline or in the managed state. A watchdog
+    round, its confirmed-fail record and its 20 s re-check are thrown away
+    only for a change to another network; after a same-id wake the re-check
+    waits out the remaining time (`ctl_wait_left`) without watching the net
+    event, so a later change to another network in that window is noticed up
+    to 20 s late (it is re-peeked before anything is recorded).
 - **Site kontrolü** (3.0.0 U3e on dev/v30, not released; V3-SPEC 5, decision
   16.25): a pushed page (home's action slot / Ayrıntılar' "Site kontrolü" row,
   Sitelerim's "Site ekle…", Ctrl+K, tray "Bir siteyi kontrol et…"). The field
