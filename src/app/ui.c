@@ -5215,7 +5215,7 @@ static int tray_icons_fit(HICON old[6]) {
     for (int i = 0; i < 6; i++)
         nw[i] = (HICON)LoadImageW(g_inst, MAKEINTRESOURCEW(i == 0 ? 1 : 10 + i), IMAGE_ICON, px, px, 0);
     if (!nw[5]) nw[5] = nw[2];
-    if (g_tray_icons[0] && (!nw[0] || !nw[2])) {   /* keep the frames that work */
+    if (g_tray_icons[0] && (!nw[0] || !nw[1] || !nw[2] || !nw[3] || !nw[4])) {   /* keep the set that works */
         for (int i = 0; i < 6; i++)
             if (nw[i] && (i != 5 || nw[5] != nw[2])) DestroyIcon(nw[i]);
         g_tray_px = px;                /* not asked again until the size changes once more */
@@ -6205,6 +6205,9 @@ static HWND rpt_open(const wchar_t *text) {
 static int rpt_front(void) {
     if (!g_rpt_wnd) return 0;
     g_rpt_fronted++;
+    /* hidden for an update hand-over that was rolled back: its loop still
+     * runs and the main window is still disabled, so it must come back */
+    if (!IsWindowVisible(g_rpt_wnd)) ShowWindow(g_rpt_wnd, SW_SHOW);
     SetForegroundWindow(g_rpt_wnd);
     return 1;
 }
