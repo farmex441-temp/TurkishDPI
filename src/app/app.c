@@ -5098,6 +5098,7 @@ static DWORD WINAPI controller(LPVOID unused) {
             control_forget();
         }
         if (r == WAIT_OBJECT_0 + 2) {     /* resumed from sleep */
+            smart_network_peek_drop();    /* the router may have changed while asleep */
             g_net_pending = 1;
             g_net_wake = 1;
             control_forget();

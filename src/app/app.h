@@ -315,7 +315,8 @@ const wchar_t *smart_network_id(void);
  * 1 and out set (cap >= 1) when known, 0 when not ("unknown": no route). */
 int smart_network_peek(wchar_t *out, size_t cap);
 /* Forgets the peek's cached answer (learn_peek_cache_t): when the controller
- * consumes the address-change event; identification drops it itself. */
+ * consumes the address-change event and on resume; identification drops it
+ * itself. Only MAC-based answers are cached, for 30 s at most (learn.h). */
 void smart_network_peek_drop(void);
 void smart_order(int *order, int n);         /* best-first preset order       */
 void smart_record(int preset, int ok, int avg_ms);
