@@ -123,6 +123,19 @@ Bölüm 3.2'de düzeltilen olgu:
 
 ### 0.3 Yapılan: A4, iki denetleyici kuralı (uygulayıcı özeti)
 
+> **Durum (2026-12-07):** A4 yazıldı, iki turda bağımsız incelendi ve `dev/v31` dalına birleştirildi; gerçek hatta
+> ya da gerçek uygulamada çalıştırılmadı. Aşağıdaki özet uygulamadan **önce** yazıldı; arada nöbetçi K4 paketiyle
+> sabit son tarihe (`g_wd_due`) geçti, bu yüzden uygulama şu noktalarda özetten ayrılır (geçerli anlatım
+> `CLAUDE.md`, "Attention check and standby interval"):
+> - `g_wd_keep` yok; öne çekme `g_wd_next` / `ctl_wd_next` / `wd_ran` üzerinden yapılır, sonraki vade öne çekilen
+>   turun süresi kadar kaydırılır.
+> - Pencere olayı yalnız döngü nöbetçinin son tarihini beklerken dinlenir (çevrimdışı yoklamasını ve kurum ağı
+>   yeniden denetimini ertelemesin diye); geride kalmış bir gösterim "bayat" sayılıp reddedilir.
+> - Ek ret koşulları: yarıda kalmış bir başlangıç bekliyor; kurulu son tarih yok.
+> - Tepsideki "Bir siteyi kontrol et…" öne çekme tetiklemez (site testi turu iptal ederdi).
+> - Bekleme kipine giriş son tarihi yeniden kurar; bekleme kipinde başlayan bir yeniden tarama yine bekleme kipinde
+>   biterse sonraki turlar tam aralığı kullanır (3 dakikada bir tam tarama döngüsü olmasın diye).
+
 Bugünkü durum (`dd4b77c`):
 - Nöbetçi, denetleyici döngüsünün beklemesi zaman aşımına uğrayınca çalışır (`app.c:4697`, nöbetçi bloğu `:4976-5040`).
 - Zaman aşımı her döngü turunda yeniden kurulur. Yani bir komut, ağ olayı ya da başka bir uyanış aralığı baştan
