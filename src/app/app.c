@@ -1620,6 +1620,14 @@ static DWORD engine_pid(void) {
  * address-change event is consumed when it is seen). Controller only. */
 static int g_net_pending, g_net_wake;
 
+/* The pending network change has been handled (identified, and the link
+ * looked at or the managed state re-checked): both flags go together, so a
+ * later ordinary change is never explained as a wake (WHY_WAKE). */
+static void net_handled(void) {
+    g_net_pending = 0;
+    g_net_wake = 0;
+}
+
 static void gate_identify(void);
 
 /* smart_network_changed with its log lines: how the network was identified
@@ -1965,7 +1973,7 @@ static int prelude_head(void) {
     if (netgate_managed(&g_gate)) {
         int r = managed_recheck("recheck");
         if (r == CANCELLED) return CANCELLED;
-        g_net_pending = 0;                /* looked at */
+        net_handled();                    /* looked at */
         if (!r) return 0;
         set_reason(WHY_NETGATE_LEFT);
     }
@@ -1989,12 +1997,12 @@ static int prelude_link(int keep) {
             if (c == CANCELLED) return CANCELLED;
         }
         if (!c) {
-            g_net_pending = 0;              /* this network was just looked at */
+            net_handled();                  /* this network was just looked at */
             link_down_offline("prelude");   /* offline, then the network-kind diagnosis */
             return 0;
         }
     }
-    g_net_pending = 0;                      /* identified and the link checked: handled */
+    net_handled();                          /* identified and the link checked: handled */
     return 1;
 }
 
@@ -3688,7 +3696,7 @@ static void fast_start_run(why_t trigger) {
             break;
         }
     } else if (!route_up()) {
-        g_net_pending = 0;              /* this network was just looked at */
+        net_handled();                  /* this network was just looked at */
         engine_stop();
         offline_show();
         log_line("fast start: no route out, offline at once (no probe)");
@@ -3780,7 +3788,7 @@ static void fast_start_run(why_t trigger) {
                 return;
             }
         } else {
-            g_net_pending = 0;          /* identified and the link answered: handled */
+            net_handled();              /* identified and the link answered: handled */
             if (g_gate.note != NET_UNKNOWN) {   /* as control_check: past the portal / clock fixed */
                 netgate_link_ok(&g_gate);
                 gate_sync();
@@ -4338,7 +4346,7 @@ static int network_change(OVERLAPPED *ov, HANDLE *notify_h) {
          * network event re-checks the managed state (netgate.h) */
         int m = managed_recheck("network");
         if (m == CANCELLED) { log_line("network change: check interrupted by a command, still pending"); return 1; }
-        g_net_pending = g_net_wake = 0;
+        net_handled();
         if (m == 1) {
             set_reason(WHY_NETGATE_LEFT);
             if (g_auto) auto_start(WHY_NETGATE_LEFT); else manual_start(g_preset);
@@ -4348,7 +4356,7 @@ static int network_change(OVERLAPPED *ov, HANDLE *notify_h) {
     c = control_ok();
     if (c == CANCELLED) { log_line("network change: check interrupted by a command, still pending"); return 1; }
     if (!c) {
-        g_net_pending = g_net_wake = 0;
+        net_handled();
         engine_stop();
         link_down_offline("network");   /* offline, then the network-kind diagnosis */
         return 1;
@@ -4372,7 +4380,7 @@ static int network_change(OVERLAPPED *ov, HANDLE *notify_h) {
         h = health_ok(1);
     }
     if (h == CANCELLED) { log_line("network change: check interrupted by a command, still pending"); return 1; }
-    g_net_pending = g_net_wake = 0;
+    net_handled();
     if (!h) { if (g_auto) auto_start(wake ? WHY_WAKE : WHY_NETWORK); else manual_start(g_preset); }
     return 1;
 }
@@ -4905,7 +4913,7 @@ static DWORD WINAPI controller(LPVOID unused) {
          * watchdog handling (nothing runs; a resume or the answer starts
          * with a start prelude, which identifies the network anyway) */
         if (g_paused || g_conflict_wait) {
-            g_net_pending = g_net_wake = 0;
+            net_handled();
             g_start_due = NULL;            /* a resume or the answer starts anyway */
             continue;
         }
