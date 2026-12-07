@@ -1255,6 +1255,27 @@ defaults.
       hold the mouse only in the simulation (no real capture of the
       desktop's mouse); DROP / UNMENU deliver the capture's end themselves.
       Preview scenario `mysites-4` (`mysites-5` without pastebin.com).
+28. **DPI changes and the report window's modal loop (U3h).** Where the spec
+    was silent the build follows these:
+    - **Tray icon frame.** The icon's frame is the small-icon size of the
+      notification area's DPI (the taskbar's), asked on every tray update and
+      on the main window's WM_DPICHANGED / WM_DISPLAYCHANGE, and the icon is
+      replaced (NIM_MODIFY) when it changes: 16 px at 100 %, 24 at 150 %, 32
+      at 200 %. Before Windows 10 1607 the system small-icon size stays.
+    - **"Tanı raporu" follows its own DPI.** It opens at the main window's
+      scale; on its own WM_DPICHANGED its fonts, controls and size are made
+      again for the new DPI (no drift back and forth).
+    - **While the report is open** (its loop runs everything that arrives):
+      a tray click, the tray menu's "Aç" or "Bir siteyi kontrol et…" and a
+      second start bring the report to the front - no page opens behind it
+      and the disabled main window is never left in front; after the tray
+      menu closes the report gets the foreground back. A second report only
+      replaces the text (never two windows). An exit request closes the
+      report first and then exits.
+    - **`--sim-keys DPI<percent>`** sends WM_DPICHANGED through the real
+      handler and logs scale, client size and tray frame; **`--sim-report`**
+      runs the report's DPI changes and the requests above inside its modal
+      loop.
 
 Open questions 1-5 of section 15 are answered by decisions 4, 3, 12, 13 and 10/17.
 Not reviewed by the critic (Figma rate limit): tray icons and menus, the motion
