@@ -145,4 +145,19 @@ int uh_wrap(const wchar_t *s, int maxw, uh_measure_fn measure, void *ctx, int *b
  * it was shortened. out has n characters (with the terminator). */
 int uh_fit_words(const wchar_t *s, int maxw, uh_measure_fn measure, void *ctx, int maxbrk, wchar_t *out, int n);
 
+/*
+ * A notice's text (home's notice, Ayrıntılar' notice rows; decision 16.26).
+ * uh_notice_maxw: the device px a text gets in the logical column x..x+w at
+ * scale - the rectangle ui.c's rc() makes (each edge rounded on its own),
+ * less 2 px so DrawText's own rounding never clips the line; at least 1.
+ * uh_notice_fit: s on one line of maxw when it fits; otherwise on two lines
+ * broken at the space nearest the middle (uh_wrap); a text that does not fit
+ * two lines ends at a word with "…" (uh_fit_words) - never shortened
+ * otherwise, never cut inside a word. Returns the number of lines (1 or 2);
+ * *brk = the space where line 2 begins after it (0 with one line). out has n
+ * characters (with the terminator).
+ */
+int uh_notice_maxw(int x, int w, float scale);
+int uh_notice_fit(const wchar_t *s, int maxw, uh_measure_fn measure, void *ctx, wchar_t *out, int n, int *brk);
+
 #endif

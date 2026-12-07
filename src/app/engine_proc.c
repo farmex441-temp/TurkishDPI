@@ -53,14 +53,16 @@ static void build_args(int preset, int dns, char *out, size_t cap) {
     const char *tag = strstr(src, "{DNS}");
     char dnsargs[512];
     const dns_server_t *d = &DNS_SERVERS[dns];
+    char blk[8][16];
+    int nblk = g_dns_hybrid ? block_ips_get(blk, NULL) : 0;   /* this network's only */
     size_t n;
 
     snprintf(dnsargs, sizeof(dnsargs),
-             "--dns-addr %s --dns-port %u --dnsv6-addr %s --dnsv6-port %u%s",
+             "--resolver %s --resolver-port %u --resolver6 %s --resolver6-port %u%s",
              d->v4, d->port, d->v6, d->port, g_dns_hybrid ? " --dns-hybrid" : "");
-    for (int i = 0; g_dns_hybrid && i < g_n_block_ips; i++) {
+    for (int i = 0; i < nblk; i++) {
         size_t l = strlen(dnsargs);
-        snprintf(dnsargs + l, sizeof(dnsargs) - l, " --dns-block-ip %s", g_block_ips[i]);
+        snprintf(dnsargs + l, sizeof(dnsargs) - l, " --dns-block-ip %s", blk[i]);
     }
     if (tag)
         snprintf(out, cap, "%.*s%s%s", (int)(tag - src), src, dnsargs, tag + 5);

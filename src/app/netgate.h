@@ -35,6 +35,18 @@
  *    (netgate_link_ok) or an OPEN / LOCAL_AV verdict.
  *  - The user's override ("Yine de çalıştır", per network): every managed
  *    verdict is OVERRIDDEN - logged, no confirmation, no state.
+ *  - Confirmation gap (S5, netgate_gap / netgate_confirmed): a confirmation
+ *    stops the running engine for 20 s. After a COMPLETED confirmation that
+ *    came out conclusively not managed (OPEN or LOCAL_AV; an UNKNOWN or the
+ *    other managed kind opens no gap, so a borderline real managed network
+ *    is not held off), a new first managed verdict within
+ *    NETGATE_CONFIRM_GAP_MS on the same network is DEFERRED - noted (EV line),
+ *    no stop, the engine keeps running - but only while an engine runs (with
+ *    none running a confirmation costs nothing and is never deferred). A
+ *    cancelled confirmation (a click, a network change) and an ENTER do not
+ *    open the gap: on a real school network a click during the 20 s wait must
+ *    not leave protection running for 10 minutes. Re-checks of the managed
+ *    state and confirmation runs are never deferred.
  * A different network id resets everything (netgate_net).
  */
 #ifndef TURKISHDPI_NETGATE_H
@@ -48,6 +60,7 @@
 #define NETGATE_RECHECK_INTERCEPT_MS (30ul * 60ul * 1000ul)
 #define NETGATE_RECHECK_PROXY_MS (2ul * 60ul * 1000ul)
 #define NETGATE_LEAVE_MIN_OK 2
+#define NETGATE_CONFIRM_GAP_MS 600000ull                  /* 10 min between confirmation stops */
 
 enum { NG_IDLE = 0, NG_PENDING, NG_MANAGED };
 
@@ -58,6 +71,8 @@ typedef struct {
     int note;                       /* NET_CAPTIVE / NET_CLOCK shown, else NET_UNKNOWN */
     int override_on;                /* the user's "Yine de çalıştır" on this network   */
     int run;                        /* verdicts on this network so far (log only)     */
+    int stop_valid;                 /* stop_at holds a completed confirmation          */
+    unsigned long long stop_at;     /* its time (ms, monotonic): netgate_gap           */
 } netgate_t;
 
 typedef enum {
@@ -68,7 +83,9 @@ typedef enum {
     NG_ACT_LEAVE,          /* managed state left: a normal start follows               */
     NG_ACT_LEAVE_OFFLINE,  /* managed state left: the normal offline path              */
     NG_ACT_NOTE,           /* captive / clock: show g->note                            */
-    NG_ACT_OVERRIDDEN      /* a managed verdict, but the user's override is on         */
+    NG_ACT_OVERRIDDEN,     /* a managed verdict, but the user's override is on         */
+    NG_ACT_DEFERRED        /* a first managed verdict inside the confirmation gap:
+                            * noted, the engine keeps running (netgate_gap)          */
 } netgate_act_t;
 
 void netgate_reset(netgate_t *g);
@@ -81,6 +98,19 @@ int netgate_net(netgate_t *g, const wchar_t *net, int override_on);
 /* One verdict (cancelled runs are never passed in). confirming: this is the
  * confirmation run after NG_ACT_CONFIRM. n_ok: control sites that answered. */
 netgate_act_t netgate_result(netgate_t *g, int kind, int n_ok, int confirming);
+/* The confirmation gap, applied to netgate_result's action for a run that is
+ * not a confirmation: NG_ACT_CONFIRM becomes NG_ACT_DEFERRED (the pending
+ * verdict is dropped, phase idle) when an engine runs and the last completed
+ * confirmation on this network was less than NETGATE_CONFIRM_GAP_MS ago (a
+ * clock behind the stamp counts as inside). Any other action is returned
+ * unchanged. now_ms: a monotonic clock. */
+netgate_act_t netgate_gap(netgate_t *g, netgate_act_t a, int engine_running, unsigned long long now_ms);
+/* A confirmation run completed with action a and verdict kind (never for a
+ * cancelled one): a conclusive non-managed verdict (NET_OPEN,
+ * NET_INTERCEPT_LOCAL_AV) starts the gap at now_ms; NG_ACT_ENTER clears it;
+ * anything else (UNKNOWN, the other managed kind, captive / clock) leaves it
+ * as it was. */
+void netgate_confirmed(netgate_t *g, netgate_act_t a, int kind, unsigned long long now_ms);
 /* What the controller may do now (NK_ALLOW_* bits). */
 unsigned netgate_allowed(const netgate_t *g);
 /* 1 while the managed state holds (and no override). */

@@ -88,6 +88,72 @@ int ctl_record_confirmed_fail(int link_ok, int net_pending) {
     return link_ok > 0 && !net_pending;
 }
 
+int ctl_net_class(int pending, int peek_known, int peek_same) {
+    if (!pending) return CTL_NET_NONE;
+    return peek_known && peek_same ? CTL_NET_SAME : CTL_NET_OTHER;   /* unknown counts as another */
+}
+
+int ctl_net_bounded(int net, int net_yields) {
+    return net == CTL_NET_OTHER && net_yields >= CTL_NET_YIELD_MAX;
+}
+
+ctl_go_t ctl_scan_go(int cmd_pending, int net, int net_yields) {
+    if (cmd_pending) return CTL_YIELD_CMD;   /* a click first: it replaces or finishes the start */
+    if (net == CTL_NET_OTHER && !ctl_net_bounded(net, net_yields)) return CTL_YIELD_NET;
+    return CTL_GO;                            /* nothing, the same network, or the bound reached */
+}
+
+int ctl_may_record(int learn_allowed, int required, int net, int bounded) {
+    return learn_allowed && required > 0 && net != CTL_NET_OTHER && !bounded;
+}
+
+int ctl_net_yields_reset(int aborted) {
+    return !aborted;
+}
+
+unsigned long long ctl_wd_arm(unsigned long long due, unsigned long long now, unsigned long interval_ms) {
+    if (!due) return now + interval_ms;                  /* unarmed */
+    if (due > now + 2ull * interval_ms) return now + interval_ms;   /* a shorter interval was set meanwhile */
+    return due;   /* up to two intervals: a round run early keeps the regular phase (ctl_wd_next) */
+}
+
+unsigned long long ctl_wd_next(unsigned long long old_due, unsigned long long now, unsigned long interval_ms) {
+    unsigned long long base, next;
+    if (!interval_ms) return 0;                          /* nothing to keep: armed afresh */
+    if (!old_due) return now + interval_ms;              /* no phase: one interval from now */
+    base = old_due > now + interval_ms ? now + interval_ms : old_due;   /* interval shortened */
+    next = base + interval_ms;
+    return next <= now ? now + interval_ms : next;       /* the old due long past: from now */
+}
+
+unsigned long ctl_wd_left(unsigned long long due, unsigned long long now) {
+    unsigned long long d;
+    if (now >= due) return 0;
+    d = due - now;
+    return d > 0xFFFFFFFEull ? 0xFFFFFFFEul : (unsigned long)d;   /* never INFINITE */
+}
+
+unsigned long ctl_wait_left(unsigned long long start, unsigned long total_ms, unsigned long long now) {
+    unsigned long long end = start + total_ms;
+    if (now < start) return total_ms;          /* a clock that went back: the whole wait, never more */
+    return now >= end ? 0 : (unsigned long)(end - now);
+}
+
+ctl_chk_t ctl_idle_check(int shown, int retry_due, int aborted) {
+    if (aborted) return CTL_CHK_START;                   /* a start nothing finished */
+    switch (shown) {
+    case CTL_SHOWN_DECIDED: return CTL_CHK_HEALTH;
+    case CTL_SHOWN_ERROR:   return retry_due ? CTL_CHK_START : CTL_CHK_HOLD;   /* only a click retries */
+    default:                return CTL_CHK_START;        /* offline, leftovers: no decision */
+    }
+}
+
+int ctl_managed_mismatch(int view, int gm, int idle) {
+    if (view == CTL_VIEW_MANAGED) return !gm;
+    if (!gm) return 0;
+    return view == CTL_VIEW_PROTECTED || (view == CTL_VIEW_BUSY && idle);
+}
+
 ctl_trial_t ctl_zero_trial(int ctl_on, int ctl_off) {
     if (ctl_on > 0) return CTL_TRIAL_RECORD;          /* the link works with the engine */
     if (ctl_off < 0) return CTL_TRIAL_CHECK_OFF;      /* engine or link: ask without it */

@@ -6,6 +6,7 @@
  */
 #include "learn.h"
 #include <string.h>
+#include <wchar.h>
 
 /* ---- ageing weight ---------------------------------------------------------
  * 0.5^(age / LEARN_HALF_LIFE) in units of 1/65536: a table for one half-life,
@@ -582,6 +583,56 @@ int learn_net_id(const learn_net_t *n, learn_net_memo_t *memo, wchar_t *out) {
 unknown:
     memcpy(out, L"unknown", sizeof(L"unknown"));
     return LEARN_SRC_UNKNOWN;
+}
+
+static size_t fam_len(int family) {
+    return family == 4 ? 4u : family == 6 ? 16u : 0u;
+}
+
+int learn_route_key_eq(const learn_route_key_t *a, const learn_route_key_t *b) {
+    return a->has_route == b->has_route && a->family == b->family && a->if_index == b->if_index &&
+           !memcmp(a->next_hop, b->next_hop, fam_len(a->family)) && a->src_family == b->src_family &&
+           !memcmp(a->src, b->src, fam_len(a->src_family)) && a->stamp == b->stamp &&
+           a->has_mac == b->has_mac && (!a->has_mac || !memcmp(a->mac, b->mac, 6));
+}
+
+/* no creation time: a reconnect could not be told; no MAC from the table:
+ * two routers with one address could not be told */
+int learn_route_key_cacheable(const learn_route_key_t *k) {
+    return k->has_route && k->stamp != 0 && k->has_mac;
+}
+
+int learn_peek_get(const learn_peek_cache_t *c, const learn_route_key_t *k, unsigned long long now, wchar_t *out,
+                   size_t cap) {
+    if (!c->valid || !learn_route_key_cacheable(k) || !learn_route_key_eq(&c->key, k)) return -1;
+    if (now < c->at || now - c->at >= LEARN_PEEK_TTL_MS) return -1;   /* old, or the clock went back */
+    if (out && cap) {
+        size_t n = wcslen(c->id);
+        if (n >= cap) n = cap - 1;
+        memcpy(out, c->id, n * sizeof(wchar_t));
+        out[n] = 0;
+    }
+    return 1;
+}
+
+void learn_peek_put(learn_peek_cache_t *c, const learn_route_key_t *k, int src, const wchar_t *id,
+                    unsigned long long now) {
+    size_t n;
+    if (!learn_route_key_cacheable(k) || src != LEARN_SRC_MAC || !id || !id[0]) {
+        learn_peek_drop(c);   /* a fall-back answer is asked again next time */
+        return;
+    }
+    c->key = *k;
+    c->at = now;
+    n = wcslen(id);
+    if (n >= LEARN_ID_CAP) n = LEARN_ID_CAP - 1;
+    memcpy(c->id, id, n * sizeof(wchar_t));
+    c->id[n] = 0;
+    c->valid = 1;
+}
+
+void learn_peek_drop(learn_peek_cache_t *c) {
+    memset(c, 0, sizeof(*c));
 }
 
 /* ---- helpers ---------------------------------------------------------------- */

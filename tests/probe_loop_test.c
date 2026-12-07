@@ -242,9 +242,14 @@ static void test_dns(void) {
     int n = -1, ms;
     DWORD took;
 
-    ms = run(M_NORMAL, &v, a, &n, 1000, &took);
-    printf("  normal: %d ms, %d addr(s)\n", ms, n);
-    CHECK(ms >= 1 && ms < 800 && n == 1);
+    /* Where the fake answers at once, the timeout is generous (3000 ms): it
+     * costs nothing when the answer comes, and on a loaded machine the fake's
+     * thread or the probe's may wait a second for the CPU - that must not turn
+     * the answer into a second attempt (the checks count the queries). */
+    ms = run(M_NORMAL, &v, a, &n, 3000, &took);
+    printf("  normal: %d ms, took %lu ms, %d addr(s), queries %ld\n", ms, took, n, (long)v.nq);
+    /* answered in the first attempt, timed within the call (+ GetTickCount's 16 ms) */
+    CHECK(ms >= 1 && (DWORD)ms <= took + 16 && n == 1 && v.nq == 1);
     CHECK(n == 1 && ((unsigned char *)&a[0])[0] == 93 && ((unsigned char *)&a[0])[3] == 34);
 
     /* the answer to attempt 1 arrives after attempt 2 was sent: it is timed
@@ -282,7 +287,7 @@ static void test_dns(void) {
     CHECK(ms == -1 && n == 0);
 
     /* junk and wrong ids first, then the real answer in the same attempt */
-    ms = run(M_JUNK_FIRST, &v, a, &n, 1000, &took);
+    ms = run(M_JUNK_FIRST, &v, a, &n, 3000, &took);
     CHECK(ms >= 1 && n == 1);
 
     /* a late error reply to attempt 1 must not end attempt 2 (it is the answer to a
@@ -294,7 +299,7 @@ static void test_dns(void) {
 
     /* a datagram larger than the buffer is junk, not the end of the attempt:
      * no second query, the real answer that follows is used */
-    ms = run(M_BIG_FIRST, &v, a, &n, 1500, &took);
+    ms = run(M_BIG_FIRST, &v, a, &n, 3000, &took);
     printf("  oversized datagram first: %d ms (queries %ld)\n", ms, (long)v.nq);
     CHECK(ms >= 1 && n == 1 && v.nq == 1);
 
@@ -322,8 +327,10 @@ static void test_ids(void) {
     CHECK(probe_test_id_source(0) == 1);               /* RtlGenRandom resolved, also in this exe */
     probe_test_id_source(1);                           /* force the fallback */
     th = srv_start(&v, M_NORMAL);
+    /* 3000 ms: the fake answers at once, but one stall of a second in 600
+     * rounds on a loaded machine would otherwise send a second query (601) */
     for (int i = 0; i < 600; i++)
-        if (probe_dns_ms("127.0.0.1", v.port, "example.com", 1000, NULL, NULL) < 0) distinct = 0;
+        if (probe_dns_ms("127.0.0.1", v.port, "example.com", 3000, NULL, NULL) < 0) distinct = 0;
     srv_stop(&v, th);
     CHECK(distinct && v.nq == 600);
     for (int i = 0; i < 600; i++) ids[i] = v.ids[i];
@@ -333,7 +340,7 @@ static void test_ids(void) {
     CHECK(distinct);                                   /* a counter, not luck: all 600 differ */
     probe_test_id_source(0);
     th = srv_start(&v, M_NORMAL);
-    for (int i = 0; i < 50; i++) probe_dns_ms("127.0.0.1", v.port, "example.com", 1000, NULL, NULL);
+    for (int i = 0; i < 50; i++) probe_dns_ms("127.0.0.1", v.port, "example.com", 3000, NULL, NULL);
     srv_stop(&v, th);
     for (int i = 1; i < 50; i++) CHECK(v.ids[i] != v.ids[i - 1]);   /* 2^-16 per pair: effectively never */
 }
@@ -361,9 +368,26 @@ static int idx_of(const char *name) {
     return -1;
 }
 
+/* "All queries at once", checked without a clock: while g_barrier is set,
+ * every call waits (up to 5 s) until all 5 calls are inside the resolver at
+ * the same time. Concurrent workers all get there; one after the other, the
+ * first waits the 5 s alone and the peak stays 1. (The old check, "faster
+ * than 5 x 300 ms", failed once at 1718 ms on a heavily loaded machine.) */
+static volatile LONG g_barrier, g_inside, g_peak;
+
 static int fake_sys(const char *name, unsigned long *ips, int max) {
     int i = idx_of(name);
     (void)max;
+    if (g_barrier) {
+        LONG now = InterlockedIncrement(&g_inside);
+        DWORD t0 = GetTickCount();
+        for (;;) {                                     /* record the peak */
+            LONG p = g_peak;
+            if (now <= p || InterlockedCompareExchange(&g_peak, now, p) == p) break;
+        }
+        while (g_peak < 5 && GetTickCount() - t0 < 5000) Sleep(1);
+        InterlockedDecrement(&g_inside);
+    }
     Sleep(SYS_MS);
     if (i >= 0 && i == g_fake.hang) Sleep(4000);        /* the network's resolver is stuck */
     if (i < 0) return -1;
@@ -454,23 +478,31 @@ static void test_learn(void) {
     g_fake.hang = -1;
     r.system_a = fake_sys; r.clean_a = fake_clean;
 
-    /* one at a time this takes 5 x (SYS + CLEAN) = 1500 ms, all at once about 300 */
+    /* one at a time this takes 5 x (SYS + CLEAN) = 1500 ms, all at once about
+     * 300; whether they really run at once is what the barrier sees */
+    InterlockedExchange(&g_inside, 0);
+    InterlockedExchange(&g_peak, 0);
+    InterlockedExchange(&g_barrier, 1);
     t0 = GetTickCount();
     n = probe_learn_block_ips_ex(&r, "9.9.9.9", 5353, names, 5, 8000, out, 8);
     took = GetTickCount() - t0;
-    printf("  learn, all at once: %d address, %lu ms (one after the other: %d)\n", n, took, 5 * (SYS_MS + CLEAN_MS));
+    InterlockedExchange(&g_barrier, 0);
+    printf("  learn, all at once: %d address, %lu ms, %ld queries in the resolver at once (one after the other: "
+           "1, %d ms)\n", n, took, (long)g_peak, 5 * (SYS_MS + CLEAN_MS));
     CHECK(n == 1 && !strcmp(out[0], "195.175.254.2"));
-    CHECK(took < 5 * (SYS_MS + CLEAN_MS));          /* one after the other can never be faster */
+    CHECK(g_peak == 5);                             /* all five queries at the same time */
     CHECK(!g_bad_clean);
 
-    /* one resolver query hangs (4 s): the deadline ends the wait, the others count */
+    /* one resolver query hangs (4 s): the deadline ends the wait, the others
+     * count (they need 300 ms; the deadline leaves a loaded machine 1.2 s
+     * more and still ends the call well before the hang would) */
     g_fake.hang = 2;
     t0 = GetTickCount();
-    n = probe_learn_block_ips_ex(&r, "9.9.9.9", 5353, names, 5, 1200, out, 8);
+    n = probe_learn_block_ips_ex(&r, "9.9.9.9", 5353, names, 5, 1500, out, 8);
     took = GetTickCount() - t0;
-    printf("  learn, one hangs (deadline 1200): %d address, %lu ms\n", n, took);
+    printf("  learn, one hangs (deadline 1500): %d address, %lu ms\n", n, took);
     CHECK(n == 1 && !strcmp(out[0], "195.175.254.2"));      /* still two sites carry it */
-    CHECK(took >= 1000 && took < 3500);                      /* the deadline, not the 4 s hang */
+    CHECK(took >= 1400 && took < 3500);                      /* the deadline, not the 4.15 s hang */
     g_fake.hang = -1;
 
     /* only one site carries it: no block page */
@@ -620,6 +652,7 @@ typedef struct {
     unsigned short port;
     int mode;
     volatile LONG accepted, hellos, stop;
+    volatile LONG idle;   /* passes that found no connection waiting (see srv_drained) */
     SOCKET held[256];
     char hello[256];      /* held[i] sent a TLS handshake record */
     int nheld;
@@ -658,7 +691,10 @@ static DWORD WINAPI tcp_server(LPVOID p) {
                 i--;
             }
         }
-        if (select(0, &r, NULL, NULL, &tv) != 1) continue;
+        if (select(0, &r, NULL, NULL, &tv) != 1) {
+            InterlockedIncrement(&v->idle);
+            continue;
+        }
         c = accept(v->ls, NULL, NULL);
         if (c == INVALID_SOCKET) continue;
         InterlockedIncrement(&v->accepted);
@@ -673,6 +709,25 @@ static DWORD WINAPI tcp_server(LPVOID p) {
     }
     for (int i = 0; i < v->nheld; i++) closesocket(v->held[i]);
     v->nheld = 0;
+    return 0;
+}
+
+/*
+ * Waits until a fake server has accepted every connection queued so far: two
+ * of its passes that found nothing waiting, both counted after this call
+ * began (the first could be one that was already under way). Call it after
+ * the probe returned and before checking `accepted`: the kernel completes a
+ * loopback connect without the server thread, so a server that never answers
+ * (TCP_HOLD, H_HOLD) may not have run accept() yet when the probe gives up -
+ * on a loaded machine its thread can wait longer than the whole probe round.
+ * A pass takes 20 ms; 0 when the thread did not get there within 10 s.
+ */
+static int srv_drained(volatile LONG *idle) {
+    LONG start = *idle;
+    for (int i = 0; i < 1000; i++) {
+        if (*idle - start >= 2) return 1;
+        Sleep(10);
+    }
     return 0;
 }
 
@@ -743,7 +798,15 @@ static void cancel_join(HANDLE th) {
  * connections, a port in TIME_WAIT); a failure only when it returned
  * something else long after the signal was set.
  */
-#define RACE_LATE_MS 1000.0
+/*
+ * 2000 ms: far below what a cancel that does not work costs - every round
+ * here then runs to its own deadline or hang, at least 2.85 s after the
+ * signal (https 5 s, facts/netkind 4 s, captive 5 s, dns 2 x 3 s, learning
+ * hang 3 s) - and above what a loaded machine adds: with 1000 ms the worst of
+ * 150 netkind rounds was 1141 ms once (48 busy threads on 16 cores, three
+ * copies of this test); unloaded it is about 100 ms (printed as "worst").
+ */
+#define RACE_LATE_MS 2000.0
 typedef struct { int cancelled, self_ended, bad; double worst; } race_t;
 
 static void race_count(race_t *rc, int r, double after) {
@@ -782,14 +845,24 @@ static void test_https_deadline(void) {
     LONGLONG t0;
     double took;
 
-    /* a site that never answers: ONE attempt, ends at the round's deadline */
+    /* Warm-up: the first WinHTTP request of the process loads the DLL and
+     * starts its threads. On a loaded machine that took a whole 800 ms round
+     * once (2433 ms, no connection made at all), so the timed rounds below
+     * must not be the first. */
+    th = tcp_start(&v, TCP_RESET);
+    probe_https_many(h, 1, 5000, ok, ms);
+    tcp_stop(&v, th);
+
+    /* a site that never answers: ONE attempt, ends at the round's deadline
+     * (1500 ms, was 800: room for the connect itself on a loaded machine) */
     th = tcp_start(&v, TCP_HOLD);
     t0 = qpc();
-    r = probe_https_many(h, 1, 800, ok, ms);
+    r = probe_https_many(h, 1, 1500, ok, ms);
     took = qms(t0, qpc());
-    printf("  https, never answers (800 ms round): %d, %.0f ms, %ld connection(s)\n", r, took, (long)v.accepted);
+    CHECK(srv_drained(&v.idle));
+    printf("  https, never answers (1500 ms round): %d, %.0f ms, %ld connection(s)\n", r, took, (long)v.accepted);
     CHECK(r == 0 && ok[0] == 0 && ms[0] == -1);
-    CHECK(took >= 700 && took < 2500);               /* the deadline, not twice it */
+    CHECK(took >= 1400 && took < 2900);              /* the deadline, not twice it */
     CHECK(v.accepted == 1);                           /* no retry after a time-out */
     tcp_stop(&v, th);
 
@@ -798,6 +871,7 @@ static void test_https_deadline(void) {
     t0 = qpc();
     r = probe_https_many(h, 1, 5000, ok, ms);
     took = qms(t0, qpc());
+    CHECK(srv_drained(&v.idle));
     printf("  https, reset at once: %d, %.0f ms, %ld connection(s)\n", r, took, (long)v.accepted);
     CHECK(r == 0 && took < 4000);
     CHECK(v.accepted == 2);
@@ -1017,9 +1091,11 @@ static void test_dns_cancel(void) {
 
 static volatile LONG g_hang_done;
 
+/* 3 s: longer than RACE_LATE_MS after the cancel at 150 ms, so a wait that
+ * ignored the signal (and returned when the workers end) is caught */
 static int hang_sys(const char *name, unsigned long *ips, int max) {
     (void)name; (void)max;
-    Sleep(1500);
+    Sleep(3000);
     ips[0] = ipn(1, 2, 3, 4);
     InterlockedIncrement(&g_hang_done);
     return 1;
@@ -1044,7 +1120,7 @@ static void test_learn_cancel(void) {
     probe_cancel();
     t0 = qpc();
     n = probe_learn_block_ips_ex(&r, "9.9.9.9", 5353, names, 5, 6000, out, 8);
-    CHECK(n == PROBE_CANCELLED && qms(t0, qpc()) < RACE_LATE_MS);   /* not the 1.5 s hang */
+    CHECK(n == PROBE_CANCELLED && qms(t0, qpc()) < RACE_LATE_MS);   /* not the 3 s hang */
     probe_cancel_reset();
     InterlockedExchange(&g_hang_done, 0);
 
@@ -1054,11 +1130,11 @@ static void test_learn_cancel(void) {
         double after = qms(c.at, qpc());
         cancel_join(ct);
         printf("  learning cancelled: %d, returned %.1f ms after the signal\n", n, after);
-        CHECK(n == PROBE_CANCELLED && after < RACE_LATE_MS);   /* not the 1.5 s hang */
+        CHECK(n == PROBE_CANCELLED && after < RACE_LATE_MS);   /* not the 3 s hang */
     }
     probe_cancel_reset();
     scribble();
-    /* the abandoned workers finish on their own copies (about 1.5 s; longer when loaded) */
+    /* the abandoned workers finish on their own copies (about 3 s; longer when loaded) */
     for (int i = 0; i < 1000 && g_hang_done < 5; i++) Sleep(10);
     CHECK(g_hang_done == 5);
 }
@@ -1123,6 +1199,7 @@ typedef struct {
     unsigned short port;
     int mode;
     volatile LONG accepted, stop;
+    volatile LONG idle;   /* passes that found no connection waiting (see srv_drained) */
     char req[1024];
     int got_cookie_or_auth;
 } httpsrv_t;
@@ -1208,7 +1285,10 @@ static DWORD WINAPI http_server(LPVOID p) {
         SOCKET c;
         int got = 0;
         FD_ZERO(&r); FD_SET(v->ls, &r);
-        if (select(0, &r, NULL, NULL, &tv) != 1) continue;
+        if (select(0, &r, NULL, NULL, &tv) != 1) {
+            InterlockedIncrement(&v->idle);
+            continue;
+        }
         c = accept(v->ls, NULL, NULL);
         if (c == INVALID_SOCKET) continue;
         InterlockedIncrement(&v->accepted);
@@ -1278,15 +1358,18 @@ static void test_captive(void) {
         { H_BAD_DATE,  NK_CAPTIVE_OPEN,    200, 0, "malformed Date header" },
         { H_HUGE_DATE, NK_CAPTIVE_OPEN,    200, 0, "1000-byte Date header" },
         { H_NO_DATE,   NK_CAPTIVE_OPEN,    200, 0, "no Date header" },
-        { H_HOLD,      NK_CAPTIVE_UNKNOWN, 0,   0, "never answers (600 ms)" },
+        { H_HOLD,      NK_CAPTIVE_UNKNOWN, 0,   0, "never answers (1500 ms)" },
     };
     for (size_t i = 0; i < sizeof(T) / sizeof(T[0]); i++) {
         httpsrv_t v;
         HANDLE th = http_start(&v, T[i].mode);
         probe_captive_t c;
         LONGLONG t0 = qpc();
-        int r = probe_captive(L"127.0.0.1", v.port, L"/connecttest.txt", T[i].mode == H_HOLD ? 600 : 4000, &c);
+        /* H_HOLD: 1500 ms, room for the connect itself on a loaded machine
+         * (`accepted == 1` below needs it) */
+        int r = probe_captive(L"127.0.0.1", v.port, L"/connecttest.txt", T[i].mode == H_HOLD ? 1500 : 4000, &c);
         double took = qms(t0, qpc());
+        CHECK(srv_drained(&v.idle));
         printf("  captive, %s: r %d verdict %d status %d date %d, %.0f ms\n", T[i].what, r, c.verdict, c.status,
                c.has_date, took);
         CHECK(r == 0 && c.verdict == T[i].verdict && c.status == T[i].status && c.has_date == T[i].has_date);
@@ -1298,7 +1381,7 @@ static void test_captive(void) {
             CHECK(d > -120 && d < 120);
         }
         if (T[i].mode == H_OLD_DATE) CHECK(c.server_unix == 784111777LL);
-        if (T[i].mode == H_HOLD) CHECK(took >= 500 && took < 2500);
+        if (T[i].mode == H_HOLD) CHECK(took >= 1400 && took < 2900);
         http_stop(&v, th);
     }
     /* nothing listens: refused, no answer */
@@ -1373,6 +1456,7 @@ static void test_netkind_collect(void) {
     probe_test_captive_target(L"127.0.0.1", hv.port, L"/connecttest.txt");
     t0 = qpc();
     r = probe_collect_netkind(ctl, 6, NULL, 0, 4000, &f);
+    CHECK(srv_drained(&hv.idle) && srv_drained(&tv.idle));
     printf("  netkind, resets: r %d -> %s, captive %d clock %d nctl %d, %ld+%ld connections, %.0f ms\n", r,
            netkind_code(netkind_classify(&f)), f.captive, f.clock, f.nctl, (long)hv.accepted, (long)tv.accepted,
            qms(t0, qpc()));
@@ -1386,19 +1470,22 @@ static void test_netkind_collect(void) {
     tcp_stop(&tv, tth);
     http_stop(&hv, hth);
 
-    /* captive portal redirect + control sites that never answer: one deadline */
+    /* captive portal redirect + control sites that never answer: one
+     * deadline. 2000 ms, not 800: the fake portal must get the CPU to answer
+     * within the round (with 800 it did not once on a heavily loaded machine:
+     * captive "unknown"); the bound still tells one deadline from two. */
     hth = http_start(&hv, H_REDIRECT);
     tth = tcp_start(&tv, TCP_HOLD);
     probe_test_captive_target(L"127.0.0.1", hv.port, L"/connecttest.txt");
     t0 = qpc();
-    r = probe_collect_netkind(ctl, 2, NULL, 0, 800, &f);
+    r = probe_collect_netkind(ctl, 2, NULL, 0, 2000, &f);
     {
         double took = qms(t0, qpc());
-        printf("  netkind, portal + silent sites (800 ms): r %d -> %s, %.0f ms\n", r,
+        printf("  netkind, portal + silent sites (2000 ms): r %d -> %s, %.0f ms\n", r,
                netkind_code(netkind_classify(&f)), took);
         CHECK(r == 0 && f.captive == NK_CAPTIVE_PORTAL && netkind_classify(&f) == NET_CAPTIVE);
         CHECK(f.ctl[0].https == DIAG_HTTPS_TIMEOUT && f.ctl[1].https == DIAG_HTTPS_TIMEOUT);
-        CHECK(took >= 700 && took < 3000);
+        CHECK(took >= 1900 && took < 3900);
     }
     http_stop(&hv, hth);
 

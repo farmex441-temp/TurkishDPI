@@ -5,7 +5,8 @@
  * one-off odd verdict, disagreeing pairs, the proxy state's faster re-check
  * and early exit, leaving the interception state only on OPEN with two
  * control sites, captive / clock notes, the user's override, a network
- * change, and the proxy scrub for an over-the-shoulder elevation.
+ * change, the proxy scrub for an over-the-shoulder elevation, and the
+ * confirmation gap (S5: one engine stop per network per 10 min).
  */
 #include <stdio.h>
 #include <string.h>
@@ -184,8 +185,115 @@ static void scrub(void) {
     CHECK(netgate_ok_count(&f) <= NETKIND_MAX_CTL, "ok count bounded");
 }
 
+/* the first verdict of a run that is not a confirmation, with the gap applied
+ * as app.c's netkind_run does */
+static netgate_act_t first(netgate_t *g, int kind, int engine, unsigned long long now) {
+    return netgate_gap(g, netgate_result(g, kind, 0, 0), engine, now);
+}
+
+/* a confirmation run, recorded as app.c's netkind_run does */
+static netgate_act_t confirm(netgate_t *g, int kind, int n_ok, unsigned long long now) {
+    netgate_act_t a = netgate_result(g, kind, n_ok, 1);
+    netgate_confirmed(g, a, kind, now);
+    return a;
+}
+
+static void confirmation_gap(void) {
+    const unsigned long long T = 5000000ull, GAP = NETGATE_CONFIRM_GAP_MS;
+    netgate_t g;
+    CHECK(GAP == 600000ull, "the gap is 10 minutes");
+    /* S5: a home line whose site tests keep giving an odd interception verdict
+     * (e.g. one bank with an unusual chain): the first one stops the engine
+     * for the confirmation, which says OPEN; the next ones within 10 min are
+     * only noted and the engine keeps running */
+    g = fresh(L"home");
+    CHECK(first(&g, NET_MANAGED_INTERCEPT, 1, T) == NG_ACT_CONFIRM, "first verdict: confirm (stop)");
+    CHECK(confirm(&g, NET_OPEN, 3, T + 20000) == NG_ACT_NONE && g.stop_valid, "confirmation open: gap starts");
+    CHECK(first(&g, NET_MANAGED_INTERCEPT, 1, T + 20000 + 60000) == NG_ACT_DEFERRED, "1 min later: deferred");
+    CHECK(g.phase == NG_IDLE && !netgate_managed(&g) && netgate_allowed(&g) == NK_ALLOW_ALL,
+          "deferred: nothing pending, nothing shown");
+    CHECK(first(&g, NET_MANAGED_PROXY, 1, T + 20000 + GAP - 1) == NG_ACT_DEFERRED, "1 ms before the end: deferred");
+    CHECK(first(&g, NET_MANAGED_INTERCEPT, 1, T + 20000 + GAP) == NG_ACT_CONFIRM, "at 10 min: confirm again");
+    /* K4-D: an inconclusive confirmation (UNKNOWN) opens no gap: the next
+     * first verdict is confirmed at once */
+    CHECK(confirm(&g, NET_UNKNOWN, 0, T + 20000 + GAP + 20000) == NG_ACT_NONE, "confirmation unknown: nothing");
+    CHECK(first(&g, NET_MANAGED_INTERCEPT, 1, T + 20000 + GAP + 30000) == NG_ACT_CONFIRM, "D: unknown: no gap");
+    /* a confirmation that says OPEN again opens it again */
+    CHECK(confirm(&g, NET_OPEN, 3, T + 20000 + GAP + 50000) == NG_ACT_NONE, "confirmation open");
+    CHECK(first(&g, NET_MANAGED_INTERCEPT, 1, T + 20000 + GAP + 60000) == NG_ACT_DEFERRED, "and deferred again");
+    /* with no engine running a confirmation stops nothing: never deferred */
+    CHECK(first(&g, NET_MANAGED_INTERCEPT, 0, T + 20000 + GAP + 70000) == NG_ACT_CONFIRM, "no engine: confirm");
+    CHECK(g.phase == NG_PENDING, "pending as before");
+    /* K4-D: a borderline real managed network - the confirmation disagrees
+     * (the other managed kind) or is inconclusive: no gap, so each first
+     * verdict is confirmed and the managed state can be entered */
+    g = fresh(L"borderline");
+    CHECK(first(&g, NET_MANAGED_INTERCEPT, 1, T) == NG_ACT_CONFIRM, "D: borderline first");
+    CHECK(confirm(&g, NET_MANAGED_PROXY, 0, T + 20000) == NG_ACT_NONE && !g.stop_valid, "D: disagreeing kind: no gap");
+    CHECK(first(&g, NET_MANAGED_INTERCEPT, 1, T + 30000) == NG_ACT_CONFIRM, "D: next verdict confirmed at once");
+    CHECK(confirm(&g, NET_UNKNOWN, 0, T + 50000) == NG_ACT_NONE && !g.stop_valid, "D: unknown: no gap");
+    CHECK(first(&g, NET_MANAGED_INTERCEPT, 1, T + 60000) == NG_ACT_CONFIRM, "D: confirmed again");
+    CHECK(confirm(&g, NET_MANAGED_INTERCEPT, 0, T + 80000) == NG_ACT_ENTER && netgate_managed(&g), "D: entered");
+    /* an older gap is left as it was by a confirmation with the other
+     * managed kind (neither extended nor cleared) */
+    g = fresh(L"older");
+    first(&g, NET_MANAGED_INTERCEPT, 1, T);
+    confirm(&g, NET_OPEN, 3, T + 20000);          /* gap from T + 20000 */
+    first(&g, NET_MANAGED_INTERCEPT, 0, T + 30000);   /* no engine: confirmed */
+    CHECK(confirm(&g, NET_MANAGED_PROXY, 0, T + 50000) == NG_ACT_NONE && g.stop_valid && g.stop_at == T + 20000,
+          "D: disagreeing kind: the older gap unchanged");
+    CHECK(first(&g, NET_MANAGED_INTERCEPT, 1, T + 20000 + GAP - 1) == NG_ACT_DEFERRED &&
+          first(&g, NET_MANAGED_INTERCEPT, 1, T + 20000 + GAP) == NG_ACT_CONFIRM, "D: it ends when it would have");
+    /* a local filter (LOCAL_AV) is conclusive: it opens the gap */
+    g = fresh(L"av");
+    first(&g, NET_MANAGED_INTERCEPT, 1, T);
+    CHECK(confirm(&g, NET_INTERCEPT_LOCAL_AV, 3, T + 20000) == NG_ACT_NONE && g.stop_valid, "D: local filter: gap");
+    /* captive / clock: no gap (the engine is stopped and offline shown anyway) */
+    g = fresh(L"portal");
+    first(&g, NET_MANAGED_INTERCEPT, 1, T);
+    CHECK(confirm(&g, NET_CAPTIVE, 0, T + 20000) == NG_ACT_NOTE && !g.stop_valid, "D: captive: no gap");
+    /* a clock behind the stamp counts as inside the gap */
+    g = fresh(L"home");
+    first(&g, NET_MANAGED_INTERCEPT, 1, T);
+    confirm(&g, NET_OPEN, 3, T);
+    CHECK(first(&g, NET_MANAGED_INTERCEPT, 1, T - 1) == NG_ACT_DEFERRED, "clock behind: deferred");
+    /* only CONFIRM is ever deferred: other actions pass unchanged */
+    CHECK(netgate_gap(&g, NG_ACT_NONE, 1, T) == NG_ACT_NONE && netgate_gap(&g, NG_ACT_NOTE, 1, T) == NG_ACT_NOTE &&
+          netgate_gap(&g, NG_ACT_STAY, 1, T) == NG_ACT_STAY && netgate_gap(&g, NG_ACT_ENTER, 1, T) == NG_ACT_ENTER,
+          "non-confirm actions unchanged");
+    /* a school network: a cancelled confirmation (the user clicked during the
+     * 20 s wait) opens no gap - the next first verdict stops the engine again
+     * and the pair can complete */
+    g = fresh(L"school");
+    CHECK(first(&g, NET_MANAGED_INTERCEPT, 1, T) == NG_ACT_CONFIRM, "school: confirm");
+    netgate_cancel(&g);   /* cancelled: netgate_confirmed is not called */
+    CHECK(!g.stop_valid, "cancelled: no gap");
+    CHECK(first(&g, NET_MANAGED_INTERCEPT, 1, T + 30000) == NG_ACT_CONFIRM, "the next verdict confirms at once");
+    CHECK(confirm(&g, NET_MANAGED_INTERCEPT, 0, T + 50000) == NG_ACT_ENTER && netgate_managed(&g), "entered");
+    CHECK(!g.stop_valid, "enter: no gap");
+    /* left again (OPEN with two sites); a new first verdict right after is
+     * confirmed, not deferred (the enter cleared the gap) */
+    CHECK(netgate_result(&g, NET_OPEN, 2, 0) == NG_ACT_LEAVE, "left");
+    CHECK(first(&g, NET_MANAGED_INTERCEPT, 1, T + 60000) == NG_ACT_CONFIRM, "after leaving: confirm");
+    /* the managed state's re-checks are never deferred */
+    confirm(&g, NET_MANAGED_INTERCEPT, 0, T + 80000);
+    CHECK(first(&g, NET_UNKNOWN, 1, T + 90000) == NG_ACT_STAY && netgate_managed(&g), "re-check stays");
+    /* the gap belongs to one network: another one starts without it */
+    g = fresh(L"home");
+    first(&g, NET_MANAGED_INTERCEPT, 1, T);
+    confirm(&g, NET_OPEN, 3, T);
+    CHECK(netgate_net(&g, L"cafe", 0) == 0 && !g.stop_valid, "another network: no gap");
+    CHECK(first(&g, NET_MANAGED_INTERCEPT, 1, T + 1000) == NG_ACT_CONFIRM, "another network: confirm");
+    /* the same network id again keeps it */
+    g = fresh(L"home");
+    first(&g, NET_MANAGED_INTERCEPT, 1, T);
+    confirm(&g, NET_OPEN, 3, T);
+    CHECK(netgate_net(&g, L"home", 0) == 1 && g.stop_valid, "same network: gap kept");
+}
+
 static void codes(void) {
-    for (int a = NG_ACT_NONE; a <= NG_ACT_OVERRIDDEN; a++)
+    CHECK(!strcmp(netgate_act_code(NG_ACT_DEFERRED), "deferred"), "deferred code");
+    for (int a = NG_ACT_NONE; a <= NG_ACT_DEFERRED; a++)
         CHECK(strcmp(netgate_act_code((netgate_act_t)a), "?") != 0, "code %d", a);
 }
 
@@ -289,6 +397,7 @@ int main(void) {
     notes();
     override_and_netchange();
     scrub();
+    confirmation_gap();
     codes();
     printf("netgate_test: %d checks, %d failures\n", checks, fails);
     return fails ? 1 : 0;

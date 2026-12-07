@@ -86,4 +86,76 @@ finish_t startplan_finish(int kind, int auto_mode, int restart_preset, int prese
  * does). A start that failed or a cancelled check never gets here. */
 int startplan_restart_kept(int score, int ntargets, int auto_mode);
 
+/*
+ * The one rule for what the check of ONE started preset may announce: a
+ * restart (restart_checked: finishing an interrupted restart, an engine
+ * crash), the restart for a changed setting (restart_running), the restore
+ * after a site test without a find, and the scan's best partial preset.
+ * score: the check's score (targets_score; < 0 = no usable check); link: the
+ * link check after a round that opened nothing (app.c trial_link_ok): -1 not
+ * asked yet, 0 down, 1 works. keep_partial: a partial score may be announced
+ * - a restart in manual mode (the user's preset, as startplan_restart_kept)
+ * and the scan's own best partial decision; 0 for a restart in automatic
+ * mode (as startplan_restart_kept: only a full score is kept).
+ * partial_before: a restart of what ran in partial mode on this network - the
+ * score that partial state had (> 0), else 0. Partial mode only rescans if it
+ * gets worse: the restored / restarted preset at the same or a better partial
+ * score is announced again in automatic mode too (a site check that finds
+ * nothing, a payment-protection toggle cost no full scan).
+ *   score < 0                        -> FALLBACK
+ *   score 0, link not asked          -> CHECK_LINK
+ *   score 0, link down               -> OFFLINE  (the check showed it; nothing recorded)
+ *   score 0, link works              -> FALLBACK (a zero score is never "Kısmen aktif",
+ *                                       whatever keep_partial / partial_before say)
+ *   every target (ntargets > 0)      -> ANNOUNCE
+ *   partial, >= partial_before > 0   -> ANNOUNCE (not worse than the partial state)
+ *   partial                          -> ANNOUNCE if keep_partial, else FALLBACK
+ * FALLBACK: a restart runs the full scan (in manual mode that re-checks the
+ * user's preset); the scan's best partial preset goes the no-winner way
+ * (stand-by check, then the fallback preset). For score > 0, partial_before
+ * 0 and keep_partial = !auto_mode the answer is ANNOUNCE exactly when
+ * startplan_restart_kept.
+ */
+typedef enum { SETTLE_ANNOUNCE, SETTLE_CHECK_LINK, SETTLE_OFFLINE, SETTLE_FALLBACK } settle_t;
+settle_t startplan_settle(int score, int ntargets, int keep_partial, int partial_before, int link);
+
+/*
+ * What TurkishDPI.exe does with its command line (main in app.c). The valid
+ * forms, and who passes them:
+ *   (none)                    the user (Explorer, a shortcut)
+ *   --tray                    the logon task (every version since 1.0.0), the
+ *                             one-click update of 2.0.1 / 2.0.2
+ *   --engine ...              the app's own engine child (engine_proc.c);
+ *                             the engine parses the rest
+ *   --help | -h | /?          a message box (the rest is ignored)
+ *   --ui-preview ...          developer tool; it parses the rest
+ *   --selftest                alone
+ *   hand-over options in any order (handover.h; 2.1.0 and later updaters,
+ *   their recovery start): --tray, --start-paused, --start-paused-for [N],
+ *   --updated-from X.Y.Z, --ready-event 0x<H>, --instance-mutex 0x<H>
+ * Words (arguments that do not start with '-' or '/') are ignored, as
+ * handover_parse always did: the logon task's <Command> is an unquoted path,
+ * and if it ever arrived split ("Files\TurkishDPI\TurkishDPI.exe --tray") or
+ * a file were dropped on the exe, the app starts as before. --engine and
+ * --ui-preview count only as argv[1] proper; --help / -h / /? and --selftest
+ * only as the first option (words before them ignored), --selftest with no
+ * other option. Anything else - an unknown option (the preview's own flags
+ * included), an option whose value does not parse, a known option in a place
+ * where it is not valid - is STARTARGS_REFUSE: the app must not start (no
+ * window, engine or data folder, no message box), so a mistyped developer
+ * command can never become a real, elevated start. Pure.
+ */
+typedef enum {
+    STARTARGS_APP,        /* the app; handover_parse reads the options */
+    STARTARGS_ENGINE,
+    STARTARGS_HELP,
+    STARTARGS_PREVIEW,
+    STARTARGS_SELFTEST,
+    STARTARGS_REFUSE
+} startargs_t;
+/* The longest timed pause N of --start-paused-for (app.c checks it equals
+ * HANDOVER_PAUSE_MAX_MIN). */
+#define STARTPLAN_PAUSE_MAX_MIN 1440
+startargs_t startplan_args(int argc, char **argv);
+
 #endif

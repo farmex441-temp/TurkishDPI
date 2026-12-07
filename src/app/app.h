@@ -227,8 +227,8 @@ typedef struct {
                                  * check starts or a newer release is known (update.c) */
     /* 3.0.0 L2 (reach.h; not painted yet): per built-in row (i < nreq)
      * REACH_UI_*: 0 counts, 1 unreachable - no TCP connection to any address
-     * (IP-level block or server down), 2 unreachable - the name does not
-     * exist; reach_since[i]: Unix seconds when it was marked (0 none).
+     * (IP-level block or server down), 2 (never set since S2: a "no such
+     * name" answer can be forged, it never takes a target out); reach_since[i]: Unix seconds when it was marked (0 none).
      * Rows i >= nreq (the user's sites) are always 0. reach_empty: every
      * built-in target is unreachable - "nothing to verify", no method's
      * result is recorded. Written by the controller under g_lock. */
@@ -237,6 +237,9 @@ typedef struct {
     int reach_empty;
 } ui_state_t;
 
+/* g_ui.reach[]: REACH_UI_NAME is never set since a "no such name" verdict no
+ * longer takes a target out (S2: a forged NXDOMAIN); kept so the value stays
+ * reserved */
 enum { REACH_UI_COUNTS = 0, REACH_UI_IP = 1, REACH_UI_NAME = 2 };
 
 /* g_ui.phase: what a busy state is doing (home shows "k / n" only in PH_SCAN) */
@@ -299,6 +302,7 @@ void ui_show(void);
 void ui_toggle(void);
 void ui_refresh(void);
 void ui_set_unattended(int on);   /* no message box if the window cannot be created (--selftest) */
+void ui_set_lazy(int on);         /* quiet start: the window's content is built on its first show */
 HWND ui_hwnd(void);
 /* Hides the "Tanı raporu" window if it is open (exit, uninstall, update
  * hand-over: an owned popup is not hidden with its owner). Any thread. */
@@ -318,6 +322,14 @@ int  ui_preview_main(int argc, char **argv); /* developer UI preview / screensho
 void smart_network_changed(void);           /* re-read network identity      */
 const wchar_t *smart_network_name(void);
 const wchar_t *smart_network_id(void);
+/* The id the network would get now (smart_network_changed's look-up), with
+ * no side effect: nothing stored, the identified id and its memo unchanged.
+ * 1 and out set (cap >= 1) when known, 0 when not ("unknown": no route). */
+int smart_network_peek(wchar_t *out, size_t cap);
+/* Forgets the peek's cached answer (learn_peek_cache_t): when the controller
+ * consumes the address-change event and on resume; identification drops it
+ * itself. Only MAC-based answers are cached, for 30 s at most (learn.h). */
+void smart_network_peek_drop(void);
 void smart_order(int *order, int n);         /* best-first preset order       */
 void smart_record(int preset, int ok, int avg_ms);
 int  smart_record_fast(int preset, int avg_ms);  /* fast-start success, once a day */

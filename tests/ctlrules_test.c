@@ -334,6 +334,212 @@ static void test_records(void) {
     }
 }
 
+/* ---------- a network change during a start (3.0.0, bug hunt F1) ---------- */
+static void test_netchange_during_start(void) {
+    /* scenario: the address-change event fires while a scan's trial runs on
+     * the old network id - the walk ends before the next trial, and the
+     * trial's result is not recorded into the previous network's section */
+    int net = ctl_net_class(1, 1, 0);   /* another id */
+    CHECK(net == CTL_NET_OTHER, "F1: another id: OTHER");
+    CHECK(ctl_scan_go(0, net, 0) == CTL_YIELD_NET, "F1: real change during a trial: the walk ends");
+    CHECK(!ctl_may_record(1, 3, net, 0), "F1: real change during a trial: nothing recorded");
+    /* scenario: a click and a change together - the click first (it replaces
+     * or finishes the start; its prelude identifies the new network) */
+    CHECK(ctl_scan_go(1, CTL_NET_OTHER, 0) == CTL_YIELD_CMD, "F1: command and change: the command first");
+    CHECK(ctl_scan_go(1, CTL_NET_NONE, 0) == CTL_YIELD_CMD, "F1: command alone");
+    /* scenario: a quiet network - the walk goes on, results recorded */
+    CHECK(ctl_net_class(0, 0, 0) == CTL_NET_NONE && ctl_net_class(0, 1, 1) == CTL_NET_NONE, "nothing pending: NONE");
+    CHECK(ctl_scan_go(0, CTL_NET_NONE, 0) == CTL_GO, "F1: nothing pending: go on");
+    CHECK(ctl_may_record(1, 3, CTL_NET_NONE, 0), "F1: nothing pending: recorded");
+    /* scenario: the fast start's verified round while a real change waits -
+     * no smart_record_fast, no incumbent (same rule) */
+    CHECK(!ctl_may_record(1, 1, CTL_NET_OTHER, 0), "F1: fast start / incumbent / block pages: not for another id");
+    /* the rules that held before stay */
+    CHECK(!ctl_may_record(0, 3, CTL_NET_NONE, 0), "managed / captive network: no learning");
+    CHECK(!ctl_may_record(1, 0, CTL_NET_NONE, 0), "nothing to verify (every target unreachable): no record");
+    for (int l = 0; l <= 1; l++)
+    for (int r = -1; r <= 2; r++)
+    for (int n = CTL_NET_NONE; n <= CTL_NET_OTHER; n++)
+    for (int b = 0; b <= 1; b++)
+        CHECK(ctl_may_record(l, r, n, b) == (l && r > 0 && n != CTL_NET_OTHER && !b), "may_record %d %d %d %d", l, r,
+              n, b);
+}
+
+/* ---------- K4 round 3: the watchdog's absolute deadline ---------- */
+/* The controller loop in miniature: it wakes for every event and for the
+ * deadline; the watchdog runs when the deadline is reached (then restarts
+ * it). Returns how many times the watchdog ran in span_ms. absolute = 0
+ * models the old wait that restarted the interval on every wake-up. */
+static int wd_runs(unsigned long interval, unsigned long event_every, unsigned long long span_ms, int absolute) {
+    unsigned long long now = 1000000ull, end = now + span_ms, due = 0, next_event = now + event_every;
+    int runs = 0;
+    while (now < end) {
+        unsigned long left;
+        if (!absolute) due = 0;                     /* the old wait: the full interval every time */
+        due = ctl_wd_arm(due, now, interval);
+        left = ctl_wd_left(due, now);
+        if (event_every && next_event < now + left) {   /* an event wakes the loop first */
+            now = next_event;
+            next_event += event_every;
+            continue;                               /* a same-id event: the deadline is not moved */
+        }
+        now += left;                                /* the deadline: the watchdog runs */
+        if (now > end) break;
+        runs++;
+        due = 0;                                    /* wd_restart */
+    }
+    return runs;
+}
+
+static void test_wd_deadline(void) {
+    const unsigned long I = 10ul * 60000ul;     /* the default interval, 10 min */
+    /* scenario: a WSL / Hyper-V adapter fires an address event every 30 s for
+     * an hour - the watchdog still runs every 10 minutes */
+    CHECK(wd_runs(I, 30000, 3600000ull, 1) == 6, "deadline: same-id events every 30 s, 1 h: 6 runs (%d)",
+          wd_runs(I, 30000, 3600000ull, 1));
+    CHECK(wd_runs(I, 30000, 3600000ull, 0) == 0, "the old restarting wait never ran (%d)",
+          wd_runs(I, 30000, 3600000ull, 0));
+    CHECK(wd_runs(I, 0, 3600000ull, 1) == 6, "no events: 6 runs");
+    CHECK(wd_runs(I, 7000, 3600000ull, 1) == 6, "events every 7 s: still 6 runs");
+    CHECK(wd_runs(60000ul, 30000, 3600000ull, 1) == 60, "1-min interval with 30 s events: 60 runs");
+    /* K4 round 4: a decision restarts it (announce -> wd_restart). Deadline
+     * 2 min away, an address change, a full scan of 90 s on the new network:
+     * without the restart the deadline is gone when the scan ends and a
+     * watchdog round follows the fresh announce at once; with it the next
+     * round is one interval after the announce. */
+    {
+        unsigned long long t = 1000000ull, due = ctl_wd_arm(0, t, I), announced;
+        t = due - 120000ull;                        /* 2 min before the deadline */
+        CHECK(ctl_wd_arm(due, t, I) == due, "a pending change does not move it");
+        announced = t + 30000ull + 90000ull + 5000ull;   /* settle + scan: past the deadline */
+        CHECK(ctl_wd_left(ctl_wd_arm(due, announced, I), announced) == 0, "without the restart: a round at once");
+        CHECK(ctl_wd_left(ctl_wd_arm(0, announced, I), announced) == I, "restarted at the announce: one interval");
+    }
+    /* arithmetic */
+    CHECK(ctl_wd_arm(0, 5000, I) == 5000 + I, "unarmed: now + interval");
+    CHECK(ctl_wd_arm(9000, 5000, I) == 9000, "armed: kept");
+    CHECK(ctl_wd_arm(5000 + 2 * I + 1, 5000, I) == 5000 + I, "a shortened interval brings it forward");
+    CHECK(ctl_wd_arm(5000 + 2 * I, 5000, I) == 5000 + 2 * I, "up to two intervals kept (ctl_wd_next's phase)");
+    /* K4 round 4: the seam for a round run outside the schedule (A4) */
+    {
+        const unsigned long long now = 10000000ull;
+        CHECK(ctl_wd_next(now + 4 * 60000ull, now, I) == now + 4 * 60000ull + I,
+              "run early: the next due is old due + interval (the phase is kept)");
+        CHECK(ctl_wd_arm(ctl_wd_next(now + I, now, I), now, I) == now + 2 * I, "and the loop's wait keeps it");
+        CHECK(ctl_wd_next(now - 3 * 60000ull, now, I) == now + 7 * 60000ull, "old due in the past: still in phase");
+        CHECK(ctl_wd_next(now - I, now, I) == now + I && ctl_wd_next(now - 3 * I, now, I) == now + I,
+              "old due an interval or more in the past: one interval from now");
+        CHECK(ctl_wd_next(now + 200ull * 60000ull, now, I) == now + 2 * I,
+              "interval shortened: the old due counts as one interval from now");
+        CHECK(ctl_wd_next(0, now, I) == now + I, "no old due: one interval from now");
+        CHECK(ctl_wd_next(now + 60000ull, now, 0) == 0, "zero interval: nothing kept");
+    }
+    CHECK(ctl_wd_left(9000, 5000) == 4000 && ctl_wd_left(9000, 9000) == 0 && ctl_wd_left(9000, 12000) == 0,
+          "left");
+    CHECK(ctl_wd_left(0xFFFFFFFFFFFull, 0) == 0xFFFFFFFEul, "never INFINITE");
+    /* the re-check's remaining wait after a same-id wake */
+    CHECK(ctl_wait_left(1000, 20000, 1000) == 20000 && ctl_wait_left(1000, 20000, 15000) == 6000 &&
+          ctl_wait_left(1000, 20000, 21000) == 0 && ctl_wait_left(1000, 20000, 99999) == 0, "wait_left");
+    CHECK(ctl_wait_left(1000, 20000, 500) == 20000, "clock behind: the whole wait, never more");
+}
+
+/* the yield counter's reset rule (K4 round 3) */
+static void test_yield_reset(void) {
+    CHECK(!ctl_net_yields_reset(1), "an interrupted start pending: the yields survive");
+    CHECK(ctl_net_yields_reset(0), "the loop idles with nothing interrupted: reset");
+}
+
+/* ---------- K4-A: which changes end a start, and the bound ---------- */
+static void test_net_yield(void) {
+    int yields = 0, net, bounded = 0;
+    /* scenario: a WSL / Hyper-V / Docker / VPN adapter flaps every ~30 s -
+     * the event fires, but the id the network would get is the identified
+     * one: the walk goes on and records (same id = same data); the change
+     * stays pending for the loop */
+    net = ctl_net_class(1, 1, 1);
+    CHECK(net == CTL_NET_SAME, "A: flapping adapter, same id: SAME");
+    for (int k = 0; k < 20; k++) {   /* every trial of a scan, every flap */
+        CHECK(ctl_scan_go(0, net, yields) == CTL_GO, "A: flapping adapter: trial %d goes on", k);
+        CHECK(ctl_may_record(1, 3, net, 0), "A: flapping adapter: trial %d recorded", k);
+    }
+    CHECK(ctl_scan_go(1, net, yields) == CTL_YIELD_CMD, "A: a click still comes first");
+    /* scenario: a real network change (another gateway): the walk ends */
+    net = ctl_net_class(1, 1, 0);
+    CHECK(ctl_scan_go(0, net, 0) == CTL_YIELD_NET, "A: real change: yield");
+    /* scenario: the id cannot be determined (no route right now): as another */
+    net = ctl_net_class(1, 0, 1);
+    CHECK(net == CTL_NET_OTHER, "A: id unknown: OTHER");
+    CHECK(ctl_scan_go(0, net, 0) == CTL_YIELD_NET && !ctl_may_record(1, 3, net, 0), "A: id unknown: yield, no record");
+    /* scenario: the bound - a network that keeps really changing: two
+     * yields, then the third walk of the sequence finishes without records */
+    net = CTL_NET_OTHER;
+    for (yields = 0; ctl_scan_go(0, net, yields) == CTL_YIELD_NET; yields++) {
+        CHECK(yields < 10, "A: the bound ends the yields");
+        if (yields >= 10) break;
+    }
+    CHECK(yields == CTL_NET_YIELD_MAX && CTL_NET_YIELD_MAX == 2, "A: exactly two network yields (%d)", yields);
+    CHECK(ctl_net_bounded(net, yields), "A: bound reached");
+    bounded = ctl_net_bounded(net, yields);
+    CHECK(!ctl_may_record(1, 3, net, bounded), "A: bound: nothing recorded");
+    /* the bounded walk stays without records even when the id comes back */
+    CHECK(!ctl_may_record(1, 3, CTL_NET_SAME, bounded) && !ctl_may_record(1, 3, CTL_NET_NONE, bounded),
+          "A: bound: sticky for the walk");
+    CHECK(ctl_scan_go(0, CTL_NET_OTHER, yields) == CTL_GO && ctl_scan_go(1, CTL_NET_OTHER, yields) == CTL_YIELD_CMD,
+          "A: bound: the walk goes on, a click still yields");
+    /* SAME / NONE never count toward the bound */
+    CHECK(!ctl_net_bounded(CTL_NET_SAME, 5) && !ctl_net_bounded(CTL_NET_NONE, 5) && !ctl_net_bounded(CTL_NET_OTHER, 1),
+          "A: bound only for another id after two yields");
+}
+
+/* ---------- a state without a decision in force (3.0.0, bug hunt F4 / F5) ---------- */
+static void test_idle_check(void) {
+    /* F4 scenario: offline shown, the link comes back with a network change
+     * and the unblocked targets open without the engine - before, that was
+     * "healthy" and offline stayed up to 30 s: now a start */
+    CHECK(ctl_idle_check(CTL_SHOWN_OFFLINE, 0, 0) == CTL_CHK_START, "F4: offline is never healthy");
+    /* F4 scenario: a driver error with an automatic retry (retry_due), the
+     * targets open without the engine - before, the watchdog's OK kept the
+     * error for good: now a start (the STANDBY rule decides there) */
+    CHECK(ctl_idle_check(CTL_SHOWN_ERROR, 1, 0) == CTL_CHK_START, "F4: retried error starts");
+    /* F4 scenario: "Bağlantı kontrol ediliyor…" left over while idle */
+    CHECK(ctl_idle_check(CTL_SHOWN_BUSY, 0, 0) == CTL_CHK_START, "F4: leftover busy state starts");
+    /* F1 scenario: a scan ended for the pending network change - the change
+     * starts it once (not zero: a healthy-looking round must not keep the
+     * scanning state; not two: the start clears the flag) */
+    for (int sh = CTL_SHOWN_DECIDED; sh <= CTL_SHOWN_BUSY; sh++)
+        for (int rd = 0; rd <= 1; rd++)
+            CHECK(ctl_idle_check(sh, rd, 1) == CTL_CHK_START, "F1: an interrupted start always starts (%d %d)", sh, rd);
+    /* F5 scenario: "Motor sürekli kapanıyor" / "Başlatılamadı" (retry_due 0,
+     * "only a click can"): neither the watchdog nor a network change retries */
+    CHECK(ctl_idle_check(CTL_SHOWN_ERROR, 0, 0) == CTL_CHK_HOLD, "F5: only a click retries");
+    /* a decision in force is checked as before (active / partial / standby) */
+    CHECK(ctl_idle_check(CTL_SHOWN_DECIDED, 0, 0) == CTL_CHK_HEALTH, "decided: health check");
+    CHECK(ctl_idle_check(CTL_SHOWN_DECIDED, 1, 0) == CTL_CHK_HEALTH, "decided: retry_due is an error's flag only");
+    CHECK(ctl_idle_check(CTL_SHOWN_BUSY + 1, 0, 0) == CTL_CHK_START, "an unknown class is no decision");
+}
+
+/* ---------- the managed state shown (3.0.0, bug hunt F2) ---------- */
+static void test_managed_mismatch(void) {
+    /* F2 scenario: managed -> rescan -> its re-check of the managed state is
+     * cancelled by a site test; the window says "Bağlantı kontrol ediliyor…"
+     * with no engine while the controller idles: wrong, a start follows */
+    CHECK(ctl_managed_mismatch(CTL_VIEW_BUSY, 1, 1), "F2: busy behind a managed gate while idle");
+    /* ... but not while a command or a network change is still to be handled */
+    CHECK(!ctl_managed_mismatch(CTL_VIEW_BUSY, 1, 0), "F2: busy while work is queued: not yet");
+    /* busy on an ordinary network is not this invariant's business */
+    CHECK(!ctl_managed_mismatch(CTL_VIEW_BUSY, 0, 1), "busy, no managed gate");
+    /* the rules that held before */
+    CHECK(ctl_managed_mismatch(CTL_VIEW_MANAGED, 0, 1), "managed shown without the gate");
+    CHECK(ctl_managed_mismatch(CTL_VIEW_MANAGED, 0, 0), "managed shown without the gate (queued work too)");
+    CHECK(!ctl_managed_mismatch(CTL_VIEW_MANAGED, 1, 1), "managed shown with the gate");
+    CHECK(ctl_managed_mismatch(CTL_VIEW_PROTECTED, 1, 0), "protection claimed behind a managed gate");
+    CHECK(!ctl_managed_mismatch(CTL_VIEW_PROTECTED, 0, 1), "protection on an ordinary network");
+    for (int idle = 0; idle <= 1; idle++) {
+        CHECK(!ctl_managed_mismatch(CTL_VIEW_OTHER, 1, idle), "offline / error with a managed gate: legitimate");
+        CHECK(!ctl_managed_mismatch(CTL_VIEW_OTHER, 0, idle), "offline / error, no gate");
+    }
+}
+
 /* ---------- A4 ---------- */
 static void test_slots(void) {
     for (int nreq = 0; nreq <= 8; nreq++)
@@ -1015,6 +1221,12 @@ int main(void) {
     test_watch();
     test_crash();
     test_records();
+    test_netchange_during_start();
+    test_net_yield();
+    test_wd_deadline();
+    test_yield_reset();
+    test_idle_check();
+    test_managed_mismatch();
     test_slots();
     test_split();
     test_rows();

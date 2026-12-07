@@ -256,6 +256,59 @@ typedef struct {
  * gateway address, re-creates the address. */
 int learn_net_id(const learn_net_t *n, learn_net_memo_t *memo, wchar_t *out);
 
+/* ---- the peek's cache (smart_network_peek, 3.0.0 K4) ----------------------
+ * A peek costs a neighbour look-up of the gateway, which resolves
+ * synchronously (seconds when the gateway does not answer). Its answer is
+ * kept for the cheap route tuple it was computed for: the default route
+ * (interface, next hop), the local source address and that address's
+ * creation time (a reconnect re-creates it, even to another network with the
+ * same gateway address) and the gateway's MAC as the neighbour table holds it
+ * right now without asking the network (GetIpNetEntry2, Reachable or
+ * Permanent only): two routers with the same address behind the same
+ * address object differ there, so the cache only saves the blocking
+ * resolution. A tuple without a route, with an unknown creation time (0) or
+ * without such a MAC is never cached, and only a MAC-based answer
+ * (LEARN_SRC_MAC) is stored: "unknown" and the fall-backs used when the MAC
+ * could not be read for a moment (LEARN_SRC_PREV / _GW / _IFACE) are asked
+ * again on the next peek. An entry is kept LEARN_PEEK_TTL_MS at most. app.c
+ * drops the cache whenever it consumes the address-change event, on resume
+ * and whenever the network is identified. */
+#define LEARN_PEEK_TTL_MS 30000ull
+
+typedef struct {
+    int has_route;
+    int family;                     /* of the next hop: 0 on-link, 4 or 6 */
+    unsigned int if_index;
+    unsigned char next_hop[16];     /* zero-filled past the family's length */
+    int src_family;                 /* 4 or 6, 0 unknown */
+    unsigned char src[16];
+    unsigned long long stamp;       /* source address creation time, 0 unknown */
+    int has_mac;                    /* the gateway's MAC from the neighbour table */
+    unsigned char mac[6];
+} learn_route_key_t;
+
+typedef struct {
+    int valid;
+    unsigned long long at;          /* when it was stored (ms, monotonic) */
+    learn_route_key_t key;
+    wchar_t id[LEARN_ID_CAP];
+} learn_peek_cache_t;
+
+/* 1 when the two tuples name the same route, connection and gateway MAC */
+int learn_route_key_eq(const learn_route_key_t *a, const learn_route_key_t *b);
+/* 1 when an answer for k may be cached (route, creation time and MAC known) */
+int learn_route_key_cacheable(const learn_route_key_t *k);
+/* -1 miss (look up and learn_peek_put); 1 the cached id (copied to out, cap
+ * >= 1). A miss when the key differs, the entry is older than
+ * LEARN_PEEK_TTL_MS or the clock went back. */
+int learn_peek_get(const learn_peek_cache_t *c, const learn_route_key_t *k, unsigned long long now, wchar_t *out,
+                   size_t cap);
+/* Stores the answer (src: LEARN_SRC_*) for k at now; anything but a MAC-based
+ * id for a cacheable tuple drops the cache instead. */
+void learn_peek_put(learn_peek_cache_t *c, const learn_route_key_t *k, int src, const wchar_t *id,
+                    unsigned long long now);
+void learn_peek_drop(learn_peek_cache_t *c);
+
 /* ---- helpers ------------------------------------------------------------- */
 
 /* Days since 1970-01-01 for a Unix time; values before 1970 give LEARN_DAY_NONE. */

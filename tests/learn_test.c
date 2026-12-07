@@ -1503,6 +1503,109 @@ static void test_reduce(void) {
     }
 }
 
+/* K4 rounds 3/4: the peek's cache (smart_network_peek) - key equality,
+ * invalidation, age; only a MAC-based answer for a tuple with a route, a
+ * creation time and the table's gateway MAC is ever cached */
+static learn_route_key_t rkey(int fam, unsigned char gw_last, unsigned if_index, unsigned char src_last,
+                              unsigned long long stamp) {
+    learn_route_key_t k;
+    memset(&k, 0, sizeof(k));
+    k.has_route = 1;
+    k.family = fam;
+    k.if_index = if_index;
+    k.next_hop[0] = 192; k.next_hop[1] = 168; k.next_hop[2] = 1; k.next_hop[3] = gw_last;
+    k.src_family = 4;
+    k.src[0] = 192; k.src[1] = 168; k.src[2] = 1; k.src[3] = src_last;
+    k.stamp = stamp;
+    k.has_mac = 1;
+    k.mac[0] = 0x00; k.mac[1] = 0x11; k.mac[2] = 0x22; k.mac[3] = 0xaa; k.mac[4] = 0xbb; k.mac[5] = 0xcc;
+    return k;
+}
+
+static void test_peek_cache(void) {
+    const unsigned long long T = 5000000;   /* injected clock (ms) */
+    learn_peek_cache_t c;
+    learn_route_key_t a = rkey(4, 1, 7, 20, 1000), b;
+    wchar_t out[LEARN_ID_CAP];
+    learn_peek_drop(&c);
+    CHECK(learn_peek_get(&c, &a, T, out, LEARN_ID_CAP) == -1);           /* empty: miss */
+    learn_peek_put(&c, &a, LEARN_SRC_MAC, L"001122aabbcc", T);
+    out[0] = 0;
+    CHECK(learn_peek_get(&c, &a, T, out, LEARN_ID_CAP) == 1 && !wcscmp(out, L"001122aabbcc"));   /* hit */
+    /* scenario: a WSL / Hyper-V adapter flaps - the default route, its source
+     * address, that address's creation time and the router's MAC in the
+     * table are unchanged: hit, so no resolution (it may block for seconds) */
+    b = rkey(4, 1, 7, 20, 1000);
+    b.next_hop[10] = 0x55;   /* past the family's length: not part of the tuple */
+    CHECK(learn_route_key_eq(&a, &b) && learn_peek_get(&c, &b, T + 1000, out, LEARN_ID_CAP) == 1);
+    /* every part of the tuple matters */
+    b = rkey(4, 2, 7, 20, 1000);  CHECK(!learn_route_key_eq(&a, &b) && learn_peek_get(&c, &b, T, out, LEARN_ID_CAP) == -1);
+    b = rkey(4, 1, 8, 20, 1000);  CHECK(!learn_route_key_eq(&a, &b) && learn_peek_get(&c, &b, T, out, LEARN_ID_CAP) == -1);
+    b = rkey(4, 1, 7, 21, 1000);  CHECK(!learn_route_key_eq(&a, &b) && learn_peek_get(&c, &b, T, out, LEARN_ID_CAP) == -1);
+    /* a reconnect (even to another network with the same gateway address)
+     * re-creates the local address: another creation time, a miss */
+    b = rkey(4, 1, 7, 20, 1001);  CHECK(!learn_route_key_eq(&a, &b) && learn_peek_get(&c, &b, T, out, LEARN_ID_CAP) == -1);
+    b = rkey(6, 1, 7, 20, 1000);  CHECK(!learn_route_key_eq(&a, &b));
+    b = a; b.src_family = 6;      CHECK(!learn_route_key_eq(&a, &b));
+    b = a; b.has_route = 0;       CHECK(!learn_route_key_eq(&a, &b));
+    /* round 4: two routers with one address behind one surviving address
+     * object (static IPv4, cable moved between two 192.168.1.1 routers):
+     * the table's MAC tells them apart */
+    b = a; b.mac[5] = 0xcd;       CHECK(!learn_route_key_eq(&a, &b) && learn_peek_get(&c, &b, T, out, LEARN_ID_CAP) == -1);
+    /* no usable MAC in the table (Stale / Probe / missing): a miss, so the
+     * full look-up runs */
+    b = a; b.has_mac = 0;
+    CHECK(!learn_route_key_eq(&a, &b) && !learn_route_key_cacheable(&b) &&
+          learn_peek_get(&c, &b, T, out, LEARN_ID_CAP) == -1);
+    /* age: kept LEARN_PEEK_TTL_MS at most; a clock going back is a miss */
+    CHECK(learn_peek_get(&c, &a, T + LEARN_PEEK_TTL_MS - 1, out, LEARN_ID_CAP) == 1);
+    CHECK(learn_peek_get(&c, &a, T + LEARN_PEEK_TTL_MS, out, LEARN_ID_CAP) == -1);
+    CHECK(learn_peek_get(&c, &a, T - 1, out, LEARN_ID_CAP) == -1);
+    learn_peek_put(&c, &a, LEARN_SRC_MAC, L"001122aabbcc", T + LEARN_PEEK_TTL_MS);   /* asked again: fresh */
+    CHECK(learn_peek_get(&c, &a, T + LEARN_PEEK_TTL_MS + 1, out, LEARN_ID_CAP) == 1);
+    /* invalidation: dropped (the event consumed, resume, the network identified) */
+    learn_peek_drop(&c);
+    CHECK(learn_peek_get(&c, &a, T, out, LEARN_ID_CAP) == -1);
+    /* round 4: only a MAC-based answer is cached. "unknown" and the
+     * fall-backs for a MAC that could not be read for a moment (the
+     * gateway's address, the last id, the adapter) are not: cached, a
+     * gateway-address id would read as another network (OTHER) on every
+     * later peek of the start. They drop an older entry too. */
+    {
+        static const int srcs[] = { LEARN_SRC_UNKNOWN, LEARN_SRC_PREV, LEARN_SRC_GW, LEARN_SRC_IFACE };
+        for (size_t i = 0; i < sizeof(srcs) / sizeof(srcs[0]); i++) {
+            learn_peek_put(&c, &a, LEARN_SRC_MAC, L"001122aabbcc", T);
+            learn_peek_put(&c, &a, srcs[i], srcs[i] == LEARN_SRC_UNKNOWN ? L"unknown" : L"gw-c0a80101", T);
+            CHECK(!c.valid && learn_peek_get(&c, &a, T, out, LEARN_ID_CAP) == -1);
+        }
+    }
+    learn_peek_put(&c, &a, LEARN_SRC_MAC, L"", T);    /* no id: nothing to keep */
+    CHECK(!c.valid);
+    /* never cached: no creation time (a reconnect could not be told), no
+     * route, no MAC from the table */
+    b = rkey(4, 1, 7, 20, 0);
+    learn_peek_put(&c, &b, LEARN_SRC_MAC, L"001122aabbcc", T);
+    CHECK(!c.valid && learn_peek_get(&c, &b, T, out, LEARN_ID_CAP) == -1);
+    b = a; b.has_mac = 0;
+    learn_peek_put(&c, &b, LEARN_SRC_MAC, L"001122aabbcc", T);
+    CHECK(!c.valid);
+    b = rkey(4, 1, 7, 20, 0);
+    learn_peek_put(&c, &a, LEARN_SRC_MAC, L"001122aabbcc", T);
+    CHECK(learn_peek_get(&c, &b, T, out, LEARN_ID_CAP) == -1);           /* valid cache, uncacheable key: miss */
+    b = a; b.has_route = 0;
+    CHECK(learn_peek_get(&c, &b, T, out, LEARN_ID_CAP) == -1);
+    /* a newer answer for another tuple replaces the old one */
+    b = rkey(4, 9, 3, 30, 2000);
+    learn_peek_put(&c, &b, LEARN_SRC_MAC, L"ddeeff001122", T);
+    CHECK(learn_peek_get(&c, &a, T, out, LEARN_ID_CAP) == -1 && learn_peek_get(&c, &b, T, out, LEARN_ID_CAP) == 1 &&
+          !wcscmp(out, L"ddeeff001122"));
+    /* a small buffer is terminated */
+    {
+        wchar_t small[4];
+        CHECK(learn_peek_get(&c, &b, T, small, 4) == 1 && small[3] == 0 && !wcscmp(small, L"dde"));
+    }
+}
+
 int main(void) {
     test_score_table();
     test_order_rules();
@@ -1525,6 +1628,7 @@ int main(void) {
     test_order_fuzz();
     test_prune();
     test_net_id();
+    test_peek_cache();
     test_section();
     test_day();
     test_reduce();   /* last, with its own generator: the other tests' random sequences stay as they were */

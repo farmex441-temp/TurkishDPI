@@ -33,6 +33,10 @@
   -ReportScenarios: for each, the "Tanı raporu" window alone ("--report --shot", a
   sample report_build text) at 100 %, named <scenario>-report[-hc-..][-unthemed]@100.png.
   -ReportScenarios "" takes none.
+
+  -Lazy adds "--lazy" (H5: the window built on its first show after the mock state was
+  fed, as a --tray start builds it) and "-lazy" to every page name (not to the report
+  window); the pictures must equal the ones without it.
 #>
 param(
     [string]$Exe = "build\x86_64\TurkishDPI.exe",
@@ -58,17 +62,21 @@ param(
                              "settings-upd-current", "settings-upd-checking", "settings-upd-downloading",
                              "settings-upd-offer", "settings-upd-staged", "settings-upd-failed", "settings-upd-checkfail",
                              "mysites-0", "mysites-1", "mysites-5", "mysites-removing", "mysites-untried",
-                             "mysites-max", "uninstall", "uninstall-armed"),
+                             "mysites-max", "uninstall", "uninstall-armed",
+                             # U3f: every notice text not shown above (one line, else two)
+                             "notice-upd-saved", "notice-upd-verify", "notice-upd-start", "notice-upd-install",
+                             "notice-upd-generic", "notice-proxy-managed", "notice-rival-warp", "notice-rival-winws"),
     [string[]]$Pages = @("home"),
     [string[]]$FullScaleScenarios = @("active", "active-long"),
     [string[]]$ReportScenarios = @("active"),
     [string[]]$SiteScenarios = @("site-empty", "site-checking", "site-step1", "site-step9", "site-ok", "site-fixed",
                                  "site-full", "site-blocked", "site-noaddr", "site-notfound", "site-cert",
                                  "site-held", "site-longname", "site-longname-busy", "site-invalid",
-                                 "site-empty-error", "site-paused"),
+                                 "site-empty-error", "site-paused", "site-too-long", "site-typed"),
     [string]$Scroll = "",
     [ValidateSet("", "black", "white", "system")][string]$HighContrast = "",
-    [switch]$Unthemed
+    [switch]$Unthemed,
+    [switch]$Lazy
 )
 $ErrorActionPreference = "Stop"
 # "powershell -File" passes "a,b" as one string: split lists ourselves
@@ -96,7 +104,7 @@ try {
         foreach ($k in $sc) {
             $pct = [int][math]::Round($k * 100)
             $hcTag = $(if ($HighContrast) { "-hc-$HighContrast" } else { "" }) + $(if ($Unthemed) { "-unthemed" } else { "" }) +
-                     $(if ($Scroll) { "-scroll-$Scroll" } else { "" })
+                     $(if ($Scroll) { "-scroll-$Scroll" } else { "" }) + $(if ($Lazy) { "-lazy" } else { "" })
             $name = if ($p -eq "home" -or $p -eq "status") { "$s$hcTag@$pct" } else { "$s-$p$hcTag@$pct" }
             $bmp = Join-Path $tmp "$name.bmp"
             $kArg = $k.ToString([Globalization.CultureInfo]::InvariantCulture)
@@ -104,6 +112,7 @@ try {
             if ($HighContrast) { $a += @("--hc", $HighContrast) }
             if ($Unthemed) { $a += "--sim-unthemed" }
             if ($Scroll) { $a += @("--scroll", $Scroll) }
+            if ($Lazy) { $a += "--lazy" }
             $proc = Start-Process -FilePath $Exe -Wait -PassThru -NoNewWindow -ArgumentList $a
             if ($proc.ExitCode -ne 0) { Write-Warning "$name exit $($proc.ExitCode)"; $failed++; continue }
             & python -I tools\bmp_to_png.py $bmp (Join-Path $Out "$name.png")

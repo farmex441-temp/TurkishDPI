@@ -130,4 +130,10 @@ int us_check_normalized(int r, int ok, int ascii_len, int cap);
 /* The field's error line for a us_check_input result ("" for OK / IDN). */
 const wchar_t *us_input_error(int r);
 
+/* "Kontrol et"'s accessible name (U3f): while a test runs (busy) the button
+ * stays focusable but does nothing, so its name says so - the visible text
+ * and ", bekleyin", as Ayarlar' busy version button (uisettings.c) - and
+ * never offers a verb it does not perform. */
+const wchar_t *us_check_name(int busy);
+
 #endif

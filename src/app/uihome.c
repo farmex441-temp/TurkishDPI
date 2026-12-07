@@ -553,3 +553,25 @@ int uh_fit_words(const wchar_t *s, int maxw, uh_measure_fn m, void *ctx, int max
     }
     return 1;
 }
+
+/* ---------- a notice's text (decision 16.26) ---------- */
+static int px(int v, float scale) {
+    return (int)((float)v * scale + 0.5f);
+}
+
+int uh_notice_maxw(int x, int w, float scale) {
+    int d = px(x + w, scale) - px(x, scale) - 2;
+    return d < 1 ? 1 : d;
+}
+
+int uh_notice_fit(const wchar_t *s, int maxw, uh_measure_fn measure, void *ctx, wchar_t *out, int n, int *brk) {
+    int b[2] = { 0, 0 }, lines;
+    *brk = 0;
+    if (n <= 0) return 1;
+    uh_fit_words(s, maxw, measure, ctx, 1, out, n);
+    lines = uh_wrap(out, maxw, measure, ctx, b, 1);
+    if (lines < 2) return 1;
+    if (b[0] <= 0 || b[0] >= wlen(out)) return 1;
+    *brk = b[0];
+    return 2;
+}
