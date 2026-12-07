@@ -2461,13 +2461,28 @@ static int method_check(method_ev_t *m, int p, int score) {
 
 /* The diagnostic report's ages and counts (controller thread; 0 = never). */
 static ULONGLONG g_scan_ticks[8];    /* the last 8 full scans, newest first */
+static ULONGLONG g_rescan_ticks[8];  /* the last 8 that count as rescans (report_rescan_counts) */
 static ULONGLONG g_netchange_tick;
+
+/* report.h: what started a scan, for rescans_1h */
+static int scan_origin(why_t w) {
+    switch (w) {
+    case WHY_WATCHDOG: case WHY_PARTIAL_STALE: return REPORT_SCAN_WATCHDOG;
+    case WHY_NETWORK: case WHY_WAKE:           return REPORT_SCAN_NETWORK;
+    case WHY_USER_RESCAN:                      return REPORT_SCAN_USER;
+    default:                                   return REPORT_SCAN_OTHER;
+    }
+}
 
 /* Start of a full scan (before its prelude): resets and the reason line. */
 static void scan_begin(void) {
     start_due_clear();
     memmove(g_scan_ticks + 1, g_scan_ticks, sizeof(g_scan_ticks) - sizeof(g_scan_ticks[0]));
     g_scan_ticks[0] = GetTickCount64();
+    if (report_rescan_counts(scan_origin(g_reason_why), g_scan_cont)) {
+        memmove(g_rescan_ticks + 1, g_rescan_ticks, sizeof(g_rescan_ticks) - sizeof(g_rescan_ticks[0]));
+        g_rescan_ticks[0] = g_scan_ticks[0];
+    }
     g_fast_preset = -1;              /* a scan decides from here on ...       */
     g_deferred &= ~DEF_DNS;          /* ... and measures the DNS itself       */
     InterlockedExchange(&g_scan_aborted, 0);
@@ -4677,8 +4692,8 @@ static void report_fill(report_in_t *in) {
     in->proxy_repaired = report_tri(1, g_proxy_repaired != 0);
     {
         ULONGLONG now = GetTickCount64();
-        for (int i = 0; i < 8; i++)
-            if (g_scan_ticks[i] && now - g_scan_ticks[i] < 3600000ull) in->rescans_1h++;
+        for (int i = 0; i < 8; i++)   /* watchdog, network-change and user rescans only */
+            if (g_rescan_ticks[i] && now - g_rescan_ticks[i] < 3600000ull) in->rescans_1h++;
     }
 }
 
