@@ -149,4 +149,15 @@ static inline int uictl_on_page(int cp, int p) {
     return cp == p || cp == PG_ALL || (cp == PG_PUSHED && p != PG_HOME);
 }
 
+/* 1 if page p, arrived at again (back, Esc, Alt+Left, a shortcut down the
+ * stack), may get the focus back on control id - the one that had it when p
+ * was left. Never on the uninstall confirmation (every arrival starts on
+ * "Vazgeç") and never on a destructive control: "Kaldır", or a Sitelerim
+ * trash button (its row may show another site by then); those pages start
+ * on their first control instead. */
+static inline int uictl_focus_returns(int p, int id) {
+    if (p == PG_UNINSTALL || id == ID_UN_OK) return 0;
+    return !(id >= ID_MS_DEL0 && id <= ID_MS_DEL7);
+}
+
 #endif

@@ -4154,8 +4154,11 @@ static void page_switch(int p, HWND focus_to, int fade) {
     note_hold();                       /* U3g: the note's hold pauses off home, runs on back on it */
     if (g_cue_req && moved) nav_cues(g_cue_req == CUE_HIDE);
     /* the page's first control (or the one named): at once while the window
-     * is active, else on its next activation (focus_want, U3f) */
-    focus_want(focus_to && ctl_up(focus_to) ? focus_to : page_first(p));
+     * is active, else on its next activation (focus_want, U3f); a remembered
+     * control only where uictl_focus_returns allows it ("Vazgeç" on every
+     * arrival at the uninstall confirmation, never a destructive control) */
+    focus_want(focus_to && ctl_up(focus_to) && uictl_focus_returns(p, GetDlgCtrlID(focus_to)) ? focus_to
+                                                                                              : page_first(p));
     un_ok_timer();                     /* U3d: "Kaldır" armed later; or the timer goes with the page */
     if (!can) return;
     if (!xf_capture(1, cr.right, cr.bottom) || !xf_capture(2, cr.right, cr.bottom)) {

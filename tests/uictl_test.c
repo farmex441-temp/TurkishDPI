@@ -83,6 +83,17 @@ int main(void) {
         if (D[i].kind == K_ICON)
             CHECK(D[i].w == 40 && D[i].h == 40, "%s: icon buttons have a 40 px hit area", D[i].name);
     }
+    /* B1: a page arrived at again never gets the focus back on a destructive
+     * control; the uninstall confirmation always starts on "Vazgeç" (its
+     * first control), whatever had the focus when it was left */
+    for (int id = ID_BACK; id < ID_U3D_END; id++) {
+        int destructive = id == ID_UN_OK || (id >= ID_MS_DEL0 && id <= ID_MS_DEL7);
+        CHECK(!uictl_focus_returns(PG_UNINSTALL, id), "uninstall confirmation restores id %d", id);
+        for (int p = 0; p < PG_COUNT; p++)
+            if (p != PG_UNINSTALL)
+                CHECK(uictl_focus_returns(p, id) == !destructive, "page %d, id %d: restore %d", p, id,
+                      uictl_focus_returns(p, id));
+    }
     printf("uictl_test: %d checks, %d failures\n", checks, fails);
     return fails != 0;
 }
