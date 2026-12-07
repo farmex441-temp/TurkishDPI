@@ -389,6 +389,14 @@ foreach ($w in 'x64', 'x86') {
                      @('mysites-5', 'P4,MOUSEX402=mysites-4,WAIT300',
                        @('press: STALE id=402', '^WAIT300 .* rows=4 '), @('\(removing\)')),
                      @('mysites-5', 'P4,MOUSEX403=mysites-5', @('\(removing\)'), @('press: STALE')),
+                     # the page stack: "Site ekle..." on Sitelerim always comes back to
+                     # Sitelerim (an older Site kontrolu below leaves the stack); a
+                     # shortcut (Ctrl+K) to a page below still goes back down to it
+                     @('mysites-5', 'P0,CLICK207,CLICK229,CTRLCOMMA,CLICK400,CLICK410,BACK,BACK,BACK,BACK',
+                       @('^CLICK410 +page=3 focus id=100 ', '^BACK +page=4 focus id=410 ', '^BACK +page=2 focus id=400 ',
+                         '^BACK +page=1 focus id=229 ', '^BACK +page=0 focus id=207 '), @()),
+                     @('mysites-5', 'P0,CLICK207,CLICK229,CTRLCOMMA,CLICK400,CTRLK,BACK',
+                       @('^CTRLK +page=3 ', '^BACK +page=1 focus id=229 '), @()),
                      # the "Surum x yuklendi" note's hold pauses on another page and runs
                      # on with the rest back on home (6 s hold: 2 s + 1.5 s on home)
                      @('updated', 'WAIT2000,P1,WAIT6500,P0,WAIT1500',

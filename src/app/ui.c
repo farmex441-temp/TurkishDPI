@@ -4128,13 +4128,29 @@ static int nav_opener_default(int p) {
          : p == PG_UNINSTALL ? ID_UNINSTALL : ID_ACTION;
 }
 
-static void nav_push(int p) {
+/* p opened from the current page. U3g (decision 16.27), p already below on
+ * the stack: a shortcut (Ctrl+K, Ctrl+, - and the tray's "Bir siteyi kontrol
+ * et…") goes back down to it, as before; a control of the current page
+ * (from_control: "Site ekle…" on Sitelerim) opens it on top, so back returns
+ * to the page the control is on - p's older entry leaves the stack. Every
+ * page is on the stack at most once and the current page never, so a push
+ * that takes one entry out never makes the stack longer; the exhaustive walk
+ * of every control and shortcut (decision 16.27) reaches at most 4 pages
+ * below the current one (home > Ayrıntılar > Ayarlar > Kaldır > Site
+ * kontrolü): g_nav[4] is never full when a push needs it. */
+static void nav_push_ex(int p, int from_control) {
     HWND f = GetFocus();
     int opener = f && GetParent(f) == g_wnd && uictl_known(GetDlgCtrlID(f)) ? GetDlgCtrlID(f)
                                                                               : nav_opener_default(p);
     if (p == g_page) return;
     for (int i = 0; i < g_nav_n; i++) {
-        if (g_nav[i].page == p) {      /* already below: go back down to it */
+        if (g_nav[i].page != p) continue;
+        if (from_control && p != PG_HOME) {   /* its older entry goes; pushed on top below */
+            for (int j = i; j + 1 < g_nav_n; j++) g_nav[j] = g_nav[j + 1];
+            g_nav_n--;
+            break;
+        }
+        {                              /* already below: go back down to it */
             HWND o = ctl(g_nav[i].opener) ? ctl(g_nav[i].opener)->hwnd : NULL;
             g_nav_n = i;
             page_switch(p, o, 1);
@@ -4151,6 +4167,14 @@ static void nav_push(int p) {
     g_nav[g_nav_n].opener = opener;
     g_nav_n++;
     page_switch(p, page_first(p), 1);
+}
+
+static void nav_push(int p) {          /* a shortcut / the tray (see nav_push_ex) */
+    nav_push_ex(p, 0);
+}
+
+static void nav_open(int p) {          /* a control of the current page (see nav_push_ex) */
+    nav_push_ex(p, 1);
 }
 
 static void site_cancel(void);
@@ -5983,7 +6007,7 @@ static void home_action(int k, const ui_state_t *st) {
         return;
     }
     switch (a) {
-    case UH_A_SITECHECK: nav_push(PG_SITE); return;
+    case UH_A_SITECHECK: nav_open(PG_SITE); return;
     }
     if (g_ui_preview) {
         wchar_t n[200];
@@ -6147,9 +6171,9 @@ static void do_click_run(int id) {
     /* navigation and menus are UI only; everything else is an action */
     switch (id) {
     case ID_BACK:    nav_back(); return;
-    case ID_GEAR:    nav_push(PG_SETTINGS); return;
+    case ID_GEAR:    nav_open(PG_SETTINGS); return;
     case ID_DETAILS:
-    case ID_MORE:    nav_push(PG_DETAILS); return;
+    case ID_MORE:    nav_open(PG_DETAILS); return;
     case ID_CHANGE:  profile_menu(); return;
     case ID_N_CLOSE: {
         const uh_notice_t *n = notice_by_id(g_laid_notice[NS_HOME_CLOSE]);
@@ -6170,16 +6194,16 @@ static void do_click_run(int id) {
     case ID_DN_ACT3: case ID_DN_ACT4: case ID_DN_ACT5:
         notice_action(NS_DN_ACT0 + id - ID_DN_ACT0);
         return;
-    case ID_SITE_ROW: nav_push(PG_SITE); return;
+    case ID_SITE_ROW: nav_open(PG_SITE); return;
     /* the site check posts through ui_post (the preview's mock controller
      * answers): the same in the real app and in the preview */
     case ID_TEST:        do_site_test(); return;
     case ID_SITE_CANCEL: site_cancel(); return;
     /* U3d: Ayarlar' nav rows, Sitelerim's "Site ekle…", the confirmation's
      * "Vazgeç" */
-    case ID_MYSITES:   nav_push(PG_MYSITES); return;
-    case ID_UNINSTALL: nav_push(PG_UNINSTALL); return;
-    case ID_MS_ADD:    nav_push(PG_SITE); return;
+    case ID_MYSITES:   nav_open(PG_MYSITES); return;
+    case ID_UNINSTALL: nav_open(PG_UNINSTALL); return;
+    case ID_MS_ADD:    nav_open(PG_SITE); return;
     case ID_UN_CANCEL: nav_back(); return;
     }
     /* The clicks that are answered later behave the same in the real app
