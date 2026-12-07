@@ -1565,7 +1565,12 @@ built by hand (`tests/uia_probe.c`; the scripts never compile).
 Bump `src/app/version.h` (string macros AND the three numeric
 `TURKISHDPI_VER_*` macros: the updater compares the numbers, the exe's file
 version comes from them), commit, push `main`, push a tag `vX.Y.Z` (tags with a
-`-`, e.g. `v1.1.0-rc2`, become pre-releases). CI refuses a tag that differs from
+`-`, e.g. `v1.1.0-rc2`, become pre-releases). Since the one-click updater
+exists, a pre-release carries a number BELOW the final version (3.0.0's
+pre-releases are `v2.99.0-rcN` with version.h 2.99.0, tagged on dev/v30
+without merging into `main`): a copy labelled 3.0.0 would never see the final
+3.0.0 as newer and the Program Files copy would not be replaced by it. A
+pre-release is never "latest", so released copies do not update to it. CI refuses a tag that differs from
 version.h (a `-suffix` of the tag is ignored for the comparison), builds with
 `SOURCE_DATE_EPOCH` = the commit time, runs the tests and the shipped exes
 ("smoke"), and the release job creates the GitHub Release as a DRAFT with
