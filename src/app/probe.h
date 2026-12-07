@@ -19,7 +19,8 @@ struct reach_facts;   /* reach.h (not included here: ui.c has a reach_t of its o
  * While the signal is set, a new probe returns PROBE_CANCELLED at once.
  * Not cancellable on purpose: probe_tcp_connect_ms (the 400 ms loopback
  * proxy check in system.c, which would read "cancelled" as "nothing
- * listens"), probe_normalize_host and probe_flush_dns_cache (no waits).
+ * listens"), probe_normalize_host, probe_flush_dns_cache and probe_flush_dns_names
+ * (no waits).
  */
 #define PROBE_CANCELLED (-100)
 void probe_cancel(void);
@@ -87,7 +88,15 @@ long probe_test_live_requests(void);
 void probe_test_https_port(unsigned short port);
 /* Tests only: undo probe_cancel_latch. */
 void probe_test_unlatch(void);
+/* Empties the WHOLE Windows DNS resolver cache (every name the user looked
+ * up). For the start/scan paths, where an engine (re)start must not leave
+ * answers in the cache that came past no engine. */
 void probe_flush_dns_cache(void);
+/* Drops the cached answers of these names only (3.1.0): the watchdog's
+ * probes then resolve them afresh through the running engine, the rest of the
+ * user's cache stays. Falls back to probe_flush_dns_cache when dnsapi.dll
+ * lacks the per-name export. Names longer than 255 characters are skipped. */
+void probe_flush_dns_names(const wchar_t *const *names, int n);
 /* What the user typed in the site box -> a host name that DNS and WinHTTP
  * accept: trimmed, scheme/user@/port/path/query stripped, lower case, non-ASCII
  * letters (Turkish c-cedilla, g-breve, dotless i, o/u-umlaut, s-cedilla, ...)

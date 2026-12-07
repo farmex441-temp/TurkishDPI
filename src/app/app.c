@@ -862,11 +862,26 @@ static int reach_apply(const reach_plan_t *p, const char *src) {
  * sites never count: a dead one cannot make a preset fail. 3.0.0: an
  * unreachable built-in target (reach.h) that did not open is neutral
  * (reach_round_score); g_ntargets when none counts ("nothing to verify"). */
-int targets_score(int *avg_ms) {
+/* The DNS cache before a round: every start, scan, restart and site check
+ * (targets_score) empties the WHOLE cache - the engine was just (re)started
+ * or changed, and answers cached while no engine (or another one) ran, e.g.
+ * the ISP's forged ones, must not survive into the measurement nor into the
+ * user's browser. The watchdog's rounds and the network-change check
+ * (targets_score_watch, 3.1.0) run with the engine of the last start, whose
+ * flush already happened: only the names this round resolves are dropped
+ * (the built-in targets, the user's sites, the control sites), so each is
+ * still looked up afresh through the running engine, and the rest of the
+ * user's cache stays (before 3.1.0: ~144 whole-cache flushes a day). */
+static int targets_score_x(int *avg_ms, int whole_cache) {
     const wchar_t *hosts[PROBE_MAX_HOSTS];
     int ok[PROBE_MAX_HOSTS], ms[PROBE_MAX_HOSTS], opened[PROBE_MAX_HOSTS], sum = 0, cnt = 0, n = watch_list(hosts);
     if (avg_ms) *avg_ms = -1;
-    probe_flush_dns_cache();
+    if (whole_cache) {
+        probe_flush_dns_cache();
+    } else {
+        probe_flush_dns_names(hosts, n);
+        probe_flush_dns_names(g_control, g_ncontrol);
+    }
     if (probe_https_many(hosts, n, 5000, ok, ms) == CANCELLED) {
         reach_stamp(g_ntargets);
         return CANCELLED;
@@ -887,6 +902,16 @@ int targets_score(int *avg_ms) {
         return c ? g_ntargets : 0;
     }
     return reach_round_score(opened, g_ntargets);
+}
+
+int targets_score(int *avg_ms) {
+    return targets_score_x(avg_ms, 1);
+}
+
+/* The watchdog's round and the network-change check: the engine of the last
+ * start runs unchanged, only the probed names leave the DNS cache. */
+static int targets_score_watch(void) {
+    return targets_score_x(NULL, 0);
 }
 
 /* The last probe round of the built-in targets as measured (never adjusted):
@@ -3014,7 +3039,7 @@ static int health_ok(int record) {
     int score, st, s;
     ctl_health_t h;
     if (g_running_preset >= 0 && !engine_alive()) return 0;
-    score = targets_score(NULL);
+    score = targets_score_watch();
     if (score == CANCELLED) return CANCELLED;
     h = ctl_health(g_ui.kind == ST_PARTIAL && g_last_score >= 0, g_last_score, score, g_ntargets, g_watch.streak,
                    g_watch.rescans, partial_age_s(), &st);
@@ -3075,7 +3100,7 @@ static void partial_again_quietly(const ctl_watch_t *w, int score) {
  * mode decided there is not judged here: WD_NEWNET. */
 static int watch_round(int phase, ctl_watch_t *w, int *score) {
     int same;
-    *score = targets_score(NULL);
+    *score = targets_score_watch();
     if (*score == CANCELLED) return CANCELLED;
     *w = g_watch;
     same = ctl_watch_net(w, smart_network_id());
