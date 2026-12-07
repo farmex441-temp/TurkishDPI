@@ -354,6 +354,25 @@ src/app/            the app (controller, UI, probes, learning)
                     MENU/UNMENU; the `notice-*` scenarios show the notice
                     texts; smoke.ps1 compares the capture sims with and
                     without `--lazy`.
+                    3.0.0 WIP (U3g, decision 16.27): while hidden or minimized
+                    nothing runs (`do_click` / `nav_key` / focus / a late
+                    report window gated on `view_visible`); after a tray menu
+                    closed without a choice the hidden or minimized window
+                    hands the foreground back to the taskbar; a tray double
+                    click only shows (traypolicy.h `tray_toggle_action`);
+                    hiding on the uninstall page returns to Ayarlar and
+                    "Kaldır" (named "Kaldır, bekleyin" until armed) re-arms on
+                    every show or restore; an action slot runs only the action
+                    it showed at the press, the trash removes the host
+                    recorded at the press; pages opened by a control are
+                    pushed fresh (`nav_open`), shortcuts go back down
+                    (`nav_push`), at most 4 below; the update note's hold
+                    pauses off home; IAccPropServices comes from System32
+                    oleacc's own DllGetClassObject (never CoCreateInstance);
+                    the crossfade overlay is annotated off-screen for screen
+                    readers; sims HIDE/HIDEF/MIN/SHOW/RESTORE/MOUSEX, and
+                    DRAG/MENU/MOUSEX hold the mouse only in the simulation
+                    (`g_pv_hold`, never a real capture).
                     3.0.0 WIP (U3a): dark and light
                     palettes from ui_tokens.h (Windows app mode, re-checked on
                     WM_SETTINGCHANGE "ImmersiveColorSet", show and activation;
@@ -2093,9 +2112,22 @@ likewise first ran in CI only.
   U3f (wanted focus, focus cues, crisp borders, two-line notices) and the
   engine option names `--resolver`, `--resolver-port`, `--resolver6`,
   `--resolver6-port` are merged too (preview and unit tests only).
-  Open: fixes from the whole-branch bug hunt (controller, window), M1 (DoH measurement, on dev/v31
-  for 3.1.0), H2, C1; elevated end-to-end tests of 2.2.0 and 3.0.0; the release
-  decisions (owner).
+  A whole-branch bug hunt by three independent reviewers (controller, window,
+  engine + security) found no memory-safety, TOCTOU or option-injection defect
+  in the changed code; its logic findings are fixed in K4 (controller, four
+  rounds, see "Controller rules from the whole-branch bug hunt") and U3g
+  (window, decision 16.27), each re-reviewed. The elevated end-to-end kit for
+  3.0.0 (`tools/e2e_v30.ps1`, `tools/e2e_common.ps1`, `tests/uia_probe.c`,
+  docs/E2E-V30.md; restores the installed copy on every exit path, a test
+  build must be labelled lower than the installed version: `make
+  VERSION=2.0.99`) is merged after two safety reviews; it has only been run
+  with `-DryRun`, its helper tests and the preview trial. probe_loop_test no
+  longer depends on thread scheduling under heavy CPU load (it failed there,
+  not a product bug). All of this: unit tests, preview, local builds,
+  MSVC/ASan and CI only - nothing run elevated or on a real line.
+  Not fixed: tray icons and report fonts are not rescaled on a DPI change.
+  Open: the elevated end-to-end run of 3.0.0 (and of 2.2.0), M1 and A4 (on
+  dev/v31 for 3.1.0), H2, C1; the release decisions (owner).
 - Size and memory of the released v2.0.1 (measured 2026-11-14, idle): exe
   2.16 MB, x64 zip about 0.57 MB; app process 16 MB working set / 7 MB private,
   engine process 3 MB / 2 MB (README quotes these; do not quote older figures).
