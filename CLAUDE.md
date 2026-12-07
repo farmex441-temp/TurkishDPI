@@ -2251,7 +2251,7 @@ likewise first ran in CI only.
   this PC (a02c5da); report `ipv6` / `dns_forged` filled, provider and latency
   lines removed, 0 hops = "yakin" (433daac, bf4395d); the uninstall note says
   other programs may use the WinDivert service (9495d8f); comments (the
-  195.175.254.2 block page and port-53 interception seen only on Türk Telekom;
+  Türk Telekom block page and port-53 interception seen only on that ISP;
   decide.c's dropped-fragment cost).
   Window findings B1-B5 of the window hunt: [PLACEHOLDER - lead fills in what
   was fixed, on which branch, and how it was checked].
