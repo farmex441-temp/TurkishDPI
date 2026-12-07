@@ -143,11 +143,11 @@ int us_click_armed(unsigned long long now, unsigned long long laid_at, unsigned 
 #define US_UN_NOTE_Y 236
 #define US_UN_NOTE_H 120        /* up to six caption lines: ends at 356, buttons at 456 */
 #define US_UN_BTN_Y 456
-/* the WinDivert service is shared: other tools (DPI tools, some VPN and
- * monitoring tools) may load the same driver, and uninstall deletes it */
+/* the WinDivert service is shared: other WinDivert-based programs (e.g.
+ * other DPI tools) may load the same driver, and uninstall deletes it */
 #define US_UN_NOTE L"İndirdiğiniz TurkishDPI klasörü silinmez; onu sonra kendiniz silebilirsiniz. WinDivert " \
-                   L"sürücü hizmetini başka programlar da (başka DPI araçları, bazı VPN'ler) kullanıyor " \
-                   L"olabilir; öyleyse onları yeniden başlatmanız gerekebilir."
+                   L"sürücü hizmetini başka programlar da (ör. başka DPI araçları) kullanıyor olabilir; " \
+                   L"bu durumda onları yeniden başlatmanız gerekebilir."
 #define US_UN_CANCEL L"Vazgeç"
 #define US_UN_OK L"Kaldır"
 const wchar_t *us_un_item(int i);

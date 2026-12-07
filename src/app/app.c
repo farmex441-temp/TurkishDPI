@@ -1768,12 +1768,7 @@ static void network_identify(void) {
 
 /* ---------- network kind: runs, confirmation, the managed state ---------- */
 
-/*
- * Is there a route out at all? GetBestRoute2 to a public address (IPv4, else
- * IPv6), the same look-up the network id uses (smart.c): no traffic, no new
- * import. 0 = Windows has no usable connection (no adapter up / no default
- * route): offline at once, nothing a probe could tell.
- */
+/* GetBestRoute2 toward a public IPv6 address; its error code (no traffic). */
 static DWORD route_v6(void) {
     static const unsigned char google6[16] = { 0x20, 0x01, 0x48, 0x60, 0x48, 0x60, 0, 0,
                                                0, 0, 0, 0, 0, 0, 0x88, 0x88 };
@@ -1787,6 +1782,12 @@ static DWORD route_v6(void) {
     return GetBestRoute2(NULL, 0, NULL, &dst, 0, &route, &src);
 }
 
+/*
+ * Is there a route out at all? GetBestRoute2 to a public address (IPv4, else
+ * IPv6), the same look-up the network id uses (smart.c): no traffic, no new
+ * import. 0 = Windows has no usable connection (no adapter up / no default
+ * route): offline at once, nothing a probe could tell.
+ */
 static int route_up(void) {
     MIB_IPFORWARD_ROW2 route;
     SOCKADDR_INET dst, src;

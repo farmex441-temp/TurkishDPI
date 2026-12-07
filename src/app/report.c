@@ -270,7 +270,7 @@ static void build_body(sb_t *b, const report_in_t *in) {
     line(b, "proxy çözümlenemedi", yes_no(in->proxy_unknown));
     line(b, "ağ trafik taşıyor", yes_no(in->net_up));
     line(b, "ağ tanı denemesi (aynı sonuç)", few_bucket(in->netkind_runs));
-    line(b, "IPv6 bağlantısı", tri(in->ipv6));
+    line(b, "IPv6 yolu", tri(in->ipv6));
     line(b, "bozuk proxy onarıldı", tri(in->proxy_repaired));
     line(b, "başka DPI aracı", few_bucket(clampl(in->rivals, 0, 9)));
     if (in->av_vendor > 0 && in->av_vendor <= netkind_av_count()) {

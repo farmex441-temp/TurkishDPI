@@ -110,7 +110,7 @@ static const char GOLDEN[] =
     "proxy \xC3\xA7\xC3\xB6z\xC3\xBCmlenemedi: hayir\r\n"
     "a\xC4\x9F trafik ta\xC5\x9F\xC4\xB1yor: evet\r\n"
     "a\xC4\x9F tan\xC4\xB1 denemesi (ayn\xC4\xB1 sonu\xC3\xA7): 2+\r\n"
-    "IPv6 ba\xC4\x9Flant\xC4\xB1s\xC4\xB1: hayir\r\n"
+    "IPv6 yolu: hayir\r\n"
     "bozuk proxy onar\xC4\xB1ld\xC4\xB1: hayir\r\n"
     "ba\xC5\x9Fka DPI arac\xC4\xB1: 1\r\n"
     "g\xC3\xBCvenlik yaz\xC4\xB1l\xC4\xB1m\xC4\xB1: kaspersky\r\n"

@@ -165,7 +165,8 @@ typedef struct {
     int filter_open;           /* tri: the engine printed "Filter activated" */
     int rivals;                /* other DPI tools detected, clamped 0..9, printed 0 / 1 / 2+ */
     int ipv6;                  /* tri: Windows has a route to a public IPv6
-                                  address (route look-up only, nothing sent) */
+                                  address (a route look-up, nothing sent; not
+                                  proof of connectivity): "IPv6 yolu"    */
     int proxy_repaired;        /* tri: a broken system proxy was repaired this session */
     int rescans_1h;            /* rescans in the last hour: 0, 1, 2-5, >5   */
     int managed_override;      /* tri: the user chose "Yine de çalıştır" here */
