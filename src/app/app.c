@@ -2135,12 +2135,21 @@ static void scan_interrupted(const char *where, int fast_trigger) {
 /* The same for the restart of one decided preset p (a setting changed, the
  * deferred DNS switch, a scan's winner, the restore after a site test): the
  * engine is stopped or unverified, and finishing it means starting p again
- * and checking it (restart_redo), not a whole new scan. */
-static void scan_interrupted_restart(const char *where, int p) {
+ * and checking it (restart_redo), not a whole new scan. pb: the partial
+ * score the restart started from (startplan_settle's partial_before, 0
+ * none), kept with the preset - by the time restart_redo runs the window
+ * says "restarting", so it could not be read again. */
+static int g_abort_pb;
+static void scan_interrupted_restart_pb(const char *where, int p, int pb) {
     log_line("scan: interrupted by a command (%s, preset %d)", where, p);
     g_abort_seq = g_in_scan || g_scan_cont;   /* a scan's winner: its restart is the scan's decision */
     g_abort_preset = p;
+    g_abort_pb = pb;
     InterlockedExchange(&g_scan_aborted, SCAN_ABORT_RESTART);
+}
+
+static void scan_interrupted_restart(const char *where, int p) {
+    scan_interrupted_restart_pb(where, p, 0);
 }
 
 /* Before the restart of a preset that runs and was announced: the window
@@ -2275,7 +2284,7 @@ static int settle_check(int p, int s, int scan, int pb, const char *where) {
         case SETTLE_CHECK_LINK:
             link = trial_link_ok();
             if (link == CANCELLED) {
-                scan_interrupted_restart(where, p);
+                scan_interrupted_restart_pb(where, p, scan ? 0 : pb);
                 return 1;
             }
             continue;
@@ -3652,13 +3661,16 @@ static void finish_interrupted_scan_ex(int report_first) {
  * automatic mode, falls back to the full scan. The same rule restarts the
  * preset that ran after an engine crash in automatic mode (ctl_crash_action).
  */
-static void restart_checked(int p, int crash) {
-    int es, s, pb = partial_before(g_ui.kind, g_last_score);   /* e.g. a crash in partial mode */
+static void restart_checked(int p, int crash, int pb_kept) {
+    /* the partial score it restarts from: kept with an interrupted restart
+     * (the window says "restarting" by now), else read from the window (e.g.
+     * a crash in partial mode); either only while it is this network's */
+    int es, s, pb = pb_kept >= 0 ? (partial_before(ST_PARTIAL, pb_kept)) : partial_before(g_ui.kind, g_last_score);
     InterlockedExchange(&g_scan_aborted, 0);
     show_restarting(p);
     es = ENGINE_TRY(p);
     if (es == ENGINE_START_CANCELLED) {
-        scan_interrupted_restart(crash ? "engine restart after a crash" : "engine restart (finishing)", p);
+        scan_interrupted_restart_pb(crash ? "engine restart after a crash" : "engine restart (finishing)", p, pb);
         return;
     }
     if (es != ENGINE_START_OK) {
@@ -3669,7 +3681,8 @@ static void restart_checked(int p, int crash) {
     }
     s = targets_score(NULL);
     if (s == CANCELLED) {
-        scan_interrupted_restart(crash ? "check after a crash restart" : "check after the restart (finishing)", p);
+        scan_interrupted_restart_pb(crash ? "check after a crash restart" : "check after the restart (finishing)", p,
+                                    pb);
         return;
     }
     /* startplan_settle (startplan_restart_kept, and a zero score asks about the link) */
@@ -3681,7 +3694,8 @@ static void restart_redo(int p) {
     /* the winner of a scan sequence: announced as that scan's decision; a
      * full scan it falls back to continues the sequence (g_scan_cont) */
     g_scan_announce = g_scan_cont;
-    restart_checked(p, 0);
+    restart_checked(p, 0, g_abort_pb);   /* with the partial score it was interrupted from */
+    g_abort_pb = 0;
     g_scan_announce = 0;
     g_scan_cont = 0;
 }
@@ -3761,10 +3775,11 @@ static site_end_t site_test(const wchar_t *raw) {
             int s = targets_score(NULL);           /* the real score, not an assumed one */
             /* partial mode before the test, on this network: kept unless worse */
             int pb = wcscmp(before_net, smart_network_id()) ? 0 : before_pb;
-            if (s == CANCELLED) scan_interrupted_restart("check of the restored preset", prev);
+            if (s == CANCELLED) scan_interrupted_restart_pb("check of the restored preset", prev, pb);
             else settle_check(prev, s, 0, pb, "link check of the restored preset");   /* startplan_settle */
         } else if (es == ENGINE_START_CANCELLED)
-            scan_interrupted_restart("engine start of the restored preset", prev);
+            scan_interrupted_restart_pb("engine start of the restored preset", prev,
+                                        wcscmp(before_net, smart_network_id()) ? 0 : before_pb);
         else
             auto_scan();
         break;
@@ -3803,11 +3818,11 @@ static void restart_running(int interrupted) {
         if (es == ENGINE_START_OK) {
             int s = targets_score(NULL);
             /* unverified: finished by restarting it again */
-            if (s == CANCELLED) scan_interrupted_restart("check after the restart", p);
+            if (s == CANCELLED) scan_interrupted_restart_pb("check after the restart", p, pb);
             else settle_check(p, s, 0, pb, "link check after the restart");   /* startplan_settle */
         } else if (es == ENGINE_START_CANCELLED) {
             /* the engine is stopped: the queued command finishes the restart */
-            scan_interrupted_restart("engine restart for the setting", p);
+            scan_interrupted_restart_pb("engine restart for the setting", p, pb);
         } else if (!engine_fatal()) {
             if (g_auto) auto_scan(); else manual_start(g_preset);
         }
@@ -5297,7 +5312,7 @@ static DWORD WINAPI controller(LPVOID unused) {
             case CTL_CRASH_RESTART:
                 log_line("engine restart: preset %d (crash %d), kept only if every target opens", p, fails);
                 identify_if_changed("engine restart");
-                restart_checked(p, 1);
+                restart_checked(p, 1, -1);
                 break;
             case CTL_CRASH_MANUAL:
                 manual_start(p);
