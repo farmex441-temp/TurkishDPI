@@ -1895,7 +1895,7 @@ static int netkind_run(const char *src, int confirming) {
     /* S5: at most one confirmation stop of a running engine per network per
      * NETGATE_CONFIRM_GAP_MS after a completed one (netgate.h) */
     if (!confirming) a = netgate_gap(&g_gate, a, engine_pid() != 0, GetTickCount64());
-    if (confirming) netgate_confirmed(&g_gate, a, GetTickCount64());
+    if (confirming) netgate_confirmed(&g_gate, a, (int)k, GetTickCount64());
     gate_sync();
     g_nk_last.f = f;                 /* the report's copy (no names in it, only facts) */
     g_nk_last.kind = (int)k;

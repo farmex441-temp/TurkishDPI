@@ -194,7 +194,7 @@ static netgate_act_t first(netgate_t *g, int kind, int engine, unsigned long lon
 /* a confirmation run, recorded as app.c's netkind_run does */
 static netgate_act_t confirm(netgate_t *g, int kind, int n_ok, unsigned long long now) {
     netgate_act_t a = netgate_result(g, kind, n_ok, 1);
-    netgate_confirmed(g, a, now);
+    netgate_confirmed(g, a, kind, now);
     return a;
 }
 
@@ -214,11 +214,34 @@ static void confirmation_gap(void) {
           "deferred: nothing pending, nothing shown");
     CHECK(first(&g, NET_MANAGED_PROXY, 1, T + 20000 + GAP - 1) == NG_ACT_DEFERRED, "1 ms before the end: deferred");
     CHECK(first(&g, NET_MANAGED_INTERCEPT, 1, T + 20000 + GAP) == NG_ACT_CONFIRM, "at 10 min: confirm again");
-    CHECK(confirm(&g, NET_UNKNOWN, 0, T + 20000 + GAP + 20000) == NG_ACT_NONE, "confirmation unknown: gap again");
-    CHECK(first(&g, NET_MANAGED_INTERCEPT, 1, T + 20000 + GAP + 30000) == NG_ACT_DEFERRED, "and deferred again");
+    /* K4-D: an inconclusive confirmation (UNKNOWN) opens no gap: the next
+     * first verdict is confirmed at once */
+    CHECK(confirm(&g, NET_UNKNOWN, 0, T + 20000 + GAP + 20000) == NG_ACT_NONE, "confirmation unknown: nothing");
+    CHECK(first(&g, NET_MANAGED_INTERCEPT, 1, T + 20000 + GAP + 30000) == NG_ACT_CONFIRM, "D: unknown: no gap");
+    /* a confirmation that says OPEN again opens it again */
+    CHECK(confirm(&g, NET_OPEN, 3, T + 20000 + GAP + 50000) == NG_ACT_NONE, "confirmation open");
+    CHECK(first(&g, NET_MANAGED_INTERCEPT, 1, T + 20000 + GAP + 60000) == NG_ACT_DEFERRED, "and deferred again");
     /* with no engine running a confirmation stops nothing: never deferred */
-    CHECK(first(&g, NET_MANAGED_INTERCEPT, 0, T + 20000 + GAP + 40000) == NG_ACT_CONFIRM, "no engine: confirm");
+    CHECK(first(&g, NET_MANAGED_INTERCEPT, 0, T + 20000 + GAP + 70000) == NG_ACT_CONFIRM, "no engine: confirm");
     CHECK(g.phase == NG_PENDING, "pending as before");
+    /* K4-D: a borderline real managed network - the confirmation disagrees
+     * (the other managed kind) or is inconclusive: no gap, so each first
+     * verdict is confirmed and the managed state can be entered */
+    g = fresh(L"borderline");
+    CHECK(first(&g, NET_MANAGED_INTERCEPT, 1, T) == NG_ACT_CONFIRM, "D: borderline first");
+    CHECK(confirm(&g, NET_MANAGED_PROXY, 0, T + 20000) == NG_ACT_NONE && !g.stop_valid, "D: disagreeing kind: no gap");
+    CHECK(first(&g, NET_MANAGED_INTERCEPT, 1, T + 30000) == NG_ACT_CONFIRM, "D: next verdict confirmed at once");
+    CHECK(confirm(&g, NET_UNKNOWN, 0, T + 50000) == NG_ACT_NONE && !g.stop_valid, "D: unknown: no gap");
+    CHECK(first(&g, NET_MANAGED_INTERCEPT, 1, T + 60000) == NG_ACT_CONFIRM, "D: confirmed again");
+    CHECK(confirm(&g, NET_MANAGED_INTERCEPT, 0, T + 80000) == NG_ACT_ENTER && netgate_managed(&g), "D: entered");
+    /* a local filter (LOCAL_AV) is conclusive: it opens the gap */
+    g = fresh(L"av");
+    first(&g, NET_MANAGED_INTERCEPT, 1, T);
+    CHECK(confirm(&g, NET_INTERCEPT_LOCAL_AV, 3, T + 20000) == NG_ACT_NONE && g.stop_valid, "D: local filter: gap");
+    /* captive / clock: no gap (the engine is stopped and offline shown anyway) */
+    g = fresh(L"portal");
+    first(&g, NET_MANAGED_INTERCEPT, 1, T);
+    CHECK(confirm(&g, NET_CAPTIVE, 0, T + 20000) == NG_ACT_NOTE && !g.stop_valid, "D: captive: no gap");
     /* a clock behind the stamp counts as inside the gap */
     g = fresh(L"home");
     first(&g, NET_MANAGED_INTERCEPT, 1, T);

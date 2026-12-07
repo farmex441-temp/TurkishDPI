@@ -37,7 +37,9 @@
  *    verdict is OVERRIDDEN - logged, no confirmation, no state.
  *  - Confirmation gap (S5, netgate_gap / netgate_confirmed): a confirmation
  *    stops the running engine for 20 s. After a COMPLETED confirmation that
- *    did not enter the managed state, a new first managed verdict within
+ *    came out conclusively not managed (OPEN or LOCAL_AV; an UNKNOWN or the
+ *    other managed kind opens no gap, so a borderline real managed network
+ *    is not held off), a new first managed verdict within
  *    NETGATE_CONFIRM_GAP_MS on the same network is DEFERRED - noted (EV line),
  *    no stop, the engine keeps running - but only while an engine runs (with
  *    none running a confirmation costs nothing and is never deferred). A
@@ -103,9 +105,12 @@ netgate_act_t netgate_result(netgate_t *g, int kind, int n_ok, int confirming);
  * clock behind the stamp counts as inside). Any other action is returned
  * unchanged. now_ms: a monotonic clock. */
 netgate_act_t netgate_gap(netgate_t *g, netgate_act_t a, int engine_running, unsigned long long now_ms);
-/* A confirmation run completed with action a (never for a cancelled one):
- * NG_ACT_ENTER clears the gap, anything else starts it at now_ms. */
-void netgate_confirmed(netgate_t *g, netgate_act_t a, unsigned long long now_ms);
+/* A confirmation run completed with action a and verdict kind (never for a
+ * cancelled one): a conclusive non-managed verdict (NET_OPEN,
+ * NET_INTERCEPT_LOCAL_AV) starts the gap at now_ms; NG_ACT_ENTER clears it;
+ * anything else (UNKNOWN, the other managed kind, captive / clock) leaves it
+ * as it was. */
+void netgate_confirmed(netgate_t *g, netgate_act_t a, int kind, unsigned long long now_ms);
 /* What the controller may do now (NK_ALLOW_* bits). */
 unsigned netgate_allowed(const netgate_t *g);
 /* 1 while the managed state holds (and no override). */

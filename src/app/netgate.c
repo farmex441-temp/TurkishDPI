@@ -104,14 +104,20 @@ netgate_act_t netgate_gap(netgate_t *g, netgate_act_t a, int engine_running, uns
     return to_idle(g, NG_ACT_DEFERRED);   /* the pending verdict is dropped */
 }
 
-void netgate_confirmed(netgate_t *g, netgate_act_t a, unsigned long long now_ms) {
-    if (a == NG_ACT_ENTER) {
-        g->stop_valid = 0;
-        g->stop_at = 0;
+void netgate_confirmed(netgate_t *g, netgate_act_t a, int kind, unsigned long long now_ms) {
+    /* only a conclusive "not managed" opens the gap: the internet works
+     * (OPEN) or a local filter explains the certificates (LOCAL_AV) */
+    if (a != NG_ACT_ENTER && (kind == NET_OPEN || kind == NET_INTERCEPT_LOCAL_AV)) {
+        g->stop_valid = 1;
+        g->stop_at = now_ms;
         return;
     }
-    g->stop_valid = 1;
-    g->stop_at = now_ms;
+    if (a == NG_ACT_ENTER) {   /* managed now: a later first verdict is confirmed at once */
+        g->stop_valid = 0;
+        g->stop_at = 0;
+    }
+    /* UNKNOWN, a disagreeing managed kind, captive / clock: the gap is left as
+     * it was - none opened, an older one not extended */
 }
 
 int netgate_managed(const netgate_t *g) {
