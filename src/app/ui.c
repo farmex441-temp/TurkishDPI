@@ -2484,8 +2484,32 @@ static xfade_t g_xf;
 
 static unsigned long long g_page_at, g_xf_done_at;   /* page switched / crossfade ended (GetTickCount64) */
 
+/* U3g: the overlay is a picture, not content. As the top child it would be
+ * the first element UI Automation lists (an empty "pane") for the 200 ms it
+ * exists; while an assistive technology is around (acc_props_get) its MSAA
+ * state says invisible + off-screen, so UIA reports IsOffscreen (measured with
+ * a UIA client on the preview: 11 of 12 overlays; INVISIBLE alone was not
+ * enough) and screen readers skip it in their reading order. It stays in the
+ * raw tree - removing it would need an own UIA provider. Cleared before the
+ * window goes (on 0: only if the service is there). */
+static void xf_annotate(int on) {
+    static const GUID propid_state = { 0xa8d4d5b0, 0x0a21, 0x42d0, { 0xa5, 0xc0, 0x51, 0x4e, 0x98, 0x4f, 0x45, 0x7b } };
+    acc_props *p = on ? acc_props_get() : g_accp;
+    if (!p || !g_xf.ov) return;
+    if (on) {
+        VARIANT v;
+        memset(&v, 0, sizeof v);       /* VariantInit is oleaut32's: not imported */
+        v.vt = VT_I4;
+        v.lVal = STATE_SYSTEM_INVISIBLE | STATE_SYSTEM_OFFSCREEN;
+        p->lpVtbl->SetHwndProp(p, g_xf.ov, (DWORD)OBJID_CLIENT, CHILDID_SELF, propid_state, v);
+    } else {
+        p->lpVtbl->ClearHwndProps(p, g_xf.ov, (DWORD)OBJID_CLIENT, CHILDID_SELF, &propid_state, 1);
+    }
+}
+
 static void xf_free(void) {
     if (g_xf.on) g_xf_done_at = GetTickCount64();
+    if (g_xf.ov) xf_annotate(0);
     if (g_xf.ov) DestroyWindow(g_xf.ov);
     g_xf.ov = NULL;
     for (int i = 0; i < 3; i++) {
@@ -4109,6 +4133,7 @@ static void page_switch(int p, HWND focus_to, int fade) {
         return;
     }
     SetWindowPos(g_xf.ov, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    xf_annotate(1);
     g_xf.t0 = now_ms();
     g_xf.on = 1;
     InvalidateRect(g_xf.ov, NULL, FALSE);
