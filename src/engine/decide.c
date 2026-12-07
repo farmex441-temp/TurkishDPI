@@ -193,8 +193,15 @@ static int decide_udp(decide_ctx *d, desync_out *out, const pkt_view *v, uint32_
          *  - inbound DNS answers while the hybrid race is on: a fragmented
          *    answer cannot be judged, and passing it would let a forged one
          *    (an ISP's block page sent as a fragment) reach the program
-         *    unchecked. The name is still served: by the other resolver's
-         *    answer of the race, or by the program's retry over TCP. The
+         *    unchecked. What the program gets is the other resolver's
+         *    answer of the race, as it is: for a name only the asked
+         *    resolver knows (split DNS: a VPN or LAN name) that is the
+         *    clean resolver's NXDOMAIN once the hold runs out (no TC bit,
+         *    so no retry over TCP), and dns.c counts a miss against the
+         *    asked resolver, whose answer it never saw (DNS_HOLD_SILENT
+         *    such misses and its names are no longer waited for). Rare:
+         *    it needs a UDP answer over ~1472 bytes. If both answers are
+         *    fragmented nothing arrives and the program retries. The
          *    clean resolver's port counts too (the same test as for whole
          *    answers below; the filter diverts that port only from the
          *    clean resolver's address): its answer cannot be rewritten
