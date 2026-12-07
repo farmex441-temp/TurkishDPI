@@ -51,6 +51,73 @@ static int key_at(long x, long y) {
     return tray_decide(&in);
 }
 
+/* U3g (decision 16.27): a double click on the icon arrives as UP, DBLCLK, UP
+ * (120 / 200 ms after the first UP here). The window is modelled as ui.c
+ * runs it: a show makes it the front window and takes show_cost ms (the
+ * first show of a quiet start builds the page); the messages that arrived
+ * meanwhile are handled after it; ui.c records the end of a tray-caused show. */
+enum { W_HIDDEN, W_FRONT, W_BEHIND, W_MINIMIZED, W_NEVER };
+
+static const char *const w_name[] = { "hidden", "visible in front", "visible behind", "minimized", "never shown (lazy)" };
+
+static int dbl_run(int start, unsigned show_cost, unsigned t0, int *acts) {
+    static const unsigned ev[3] = { TRAY_EV_LBUTTONUP, TRAY_EV_LBUTTONDBLCLK, TRAY_EV_LBUTTONUP };
+    static const unsigned at[3] = { 0, 120, 200 };
+    int state = start, show_valid = 0;
+    unsigned show_ms = 0, busy_until = t0;
+    for (int i = 0; i < 3; i++) {
+        unsigned now = t0 + at[i];
+        int a;
+        if ((int)(busy_until - now) > 0) now = busy_until;   /* queued behind the show */
+        a = tray_toggle_action(ev[i], state == W_FRONT, now, show_valid, show_ms, 500);
+        acts[i] = a;
+        if (a == TRAY_ACT_SHOW) {
+            unsigned cost = state == W_NEVER ? show_cost : 30;
+            state = W_FRONT;
+            busy_until = now + cost;
+            show_ms = busy_until;
+            show_valid = 1;
+        } else if (a == TRAY_ACT_HIDE) {
+            state = W_HIDDEN;
+        }
+    }
+    return state;
+}
+
+static void test_double_click(void) {
+    char what[160];
+    for (int s = W_HIDDEN; s <= W_NEVER; s++) {
+        /* t0 near the 32-bit wrap too: GetTickCount() wraps after 49.7 days */
+        static const unsigned t0s[2] = { 100000u, 0xFFFFFF80u };
+        for (int t = 0; t < 2; t++) {
+            int acts[3], end = dbl_run(s, 1500, t0s[t], acts), hides_after_show = 0;
+            for (int i = 1; i < 3; i++)
+                if (acts[i] == TRAY_ACT_HIDE) hides_after_show = 1;
+            snprintf(what, sizeof(what), "double click, %s (t0 %u): the window ends in front", w_name[s], t0s[t]);
+            CHECK(end == W_FRONT, what);
+            snprintf(what, sizeof(what), "double click, %s (t0 %u): the double click never hides", w_name[s], t0s[t]);
+            CHECK(acts[1] != TRAY_ACT_HIDE && !hides_after_show, what);
+            snprintf(what, sizeof(what), "double click, %s (t0 %u): first up %s", w_name[s], t0s[t],
+                     s == W_FRONT ? "hides (a single click so far)" : "shows");
+            CHECK(acts[0] == (s == W_FRONT ? TRAY_ACT_HIDE : TRAY_ACT_SHOW), what);
+        }
+    }
+    /* single clicks keep toggling */
+    CHECK(tray_toggle_action(TRAY_EV_LBUTTONUP, 1, 100000, 0, 0, 500) == TRAY_ACT_HIDE, "click, in front, no tray show: hides");
+    CHECK(tray_toggle_action(TRAY_EV_LBUTTONUP, 1, 100600, 1, 100000, 500) == TRAY_ACT_HIDE,
+          "click 600 ms after a tray show (double-click time 500): hides");
+    CHECK(tray_toggle_action(TRAY_EV_LBUTTONUP, 1, 100499, 1, 100000, 500) == TRAY_ACT_NONE,
+          "click 499 ms after a tray show: the end of the double click, nothing");
+    CHECK(tray_toggle_action(TRAY_EV_LBUTTONUP, 1, 0x50u, 1, 0xFFFFFF00u, 500) == TRAY_ACT_NONE,
+          "the same across the tick wrap");
+    CHECK(tray_toggle_action(TRAY_EV_LBUTTONUP, 0, 100100, 1, 100000, 500) == TRAY_ACT_SHOW,
+          "click on a window not in front: shows, however recent the last show");
+    CHECK(tray_toggle_action(TRAY_EV_LBUTTONDBLCLK, 1, 900000, 0, 0, 500) == TRAY_ACT_NONE,
+          "double click with the window in front: nothing (never a hide)");
+    CHECK(tray_toggle_action(TRAY_EV_LBUTTONDBLCLK, 0, 900000, 0, 0, 500) == TRAY_ACT_SHOW,
+          "double click with the window not in front: shows");
+}
+
 int main(void) {
     tray_input_t in;
 
@@ -366,6 +433,7 @@ int main(void) {
         CHECK(t[0] == 0, "one character: empty");
     }
 
+    test_double_click();
     printf("%d checks, %d failed\n", g_n, g_fail);
     return g_fail ? 1 : 0;
 }

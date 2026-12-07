@@ -412,6 +412,7 @@ static int g_realized;                /* the content exists */
 static int g_gdip_state;              /* GDI+: 0 not tried, 1 started, -1 failed */
 static int g_page_deferred;           /* a page switch came before the content: ui_realize replays it */
 static int ui_show_as(int say);
+static void ui_tray_toggle(unsigned ev);
 
 static int gdip_start(void) {
     GpStartupInput gi = { 1, NULL, FALSE, TRUE };
@@ -2081,11 +2082,13 @@ typedef struct {
     int home[5];                   /* what only the window knows (home_input) */
     int site[4];                   /* ... and Site kontrolü (site_pend_check): pending test, cancel, error */
     int ms_removing;               /* U3d: Sitelerim rows whose removal waits (bit k = row k) */
-    unsigned long cnt[5];          /* engine counters, compared apart (last member) */
+    int un_armed;                  /* U3g: "Kaldır" is armed (its name loses ", bekleyin") */
+    unsigned long cnt[5];         /* engine counters, compared apart (last member) */
 } view_t;
 #define VIEW_CORE ((int)offsetof(view_t, cnt))
 static view_t g_shown;
 static int g_shown_valid;
+static int un_ok_armed(void);
 
 static void view_make(view_t *v) {
     memset(v, 0, sizeof(*v));
@@ -2115,6 +2118,7 @@ static void view_make(view_t *v) {
     v->site[1] = g_site_cancel.on;
     v->site[2] = g_site_err;
     v->site[3] = (int)g_inv_hidden;
+    v->un_armed = un_ok_armed();
 }
 
 /* A window nobody can see (tray only, minimized) is not painted or updated;
@@ -3115,8 +3119,10 @@ static int g_pv_sim;                   /* --sim-keys runs: g_pv_active is the wi
 static int g_pv_active = 1;            /* the activation the sim driver simulates */
 static HWND g_pv_seen;                 /* --sim-keys: the control that got the focus last */
 static int g_pv_hold;                  /* --sim-keys: between DRAG / MENU and DROP / UNMENU (the window's capture) */
+static int g_pv_hidden;                /* --sim-keys: between HIDE / HIDEF / MIN and SHOW / RESTORE */
 static int g_in_bmclick;               /* inside a BM_CLICK: its button-down / -up are not the mouse */
 static int g_mouse_click;              /* inside a mouse button-up on a control (not BM_CLICK) */
+static int g_was_away;                 /* U3g: hidden or minimized since the last activation */
 enum { CUE_NONE, CUE_SHOW, CUE_HIDE };
 static int g_cue_req;                  /* what a page switch does to the focus cues: what caused it */
 
@@ -3126,8 +3132,10 @@ static int g_cue_req;                  /* what a page switch does to the focus c
  * the focus to our own controls itself; the preview only) */
 static HWND focus_now(void) {
     HWND f = GetFocus();
-    /* (a real re-activation leaves the focus on the bare window instead) */
-    if ((!f || f == g_wnd) && g_realized && g_pv_sim && g_pv_active && g_pv_seen && ctl_up(g_pv_seen)) {
+    /* (a real re-activation leaves the focus on the bare window instead);
+     * never into a hidden or minimized window (U3g: it holds no control focus) */
+    if ((!f || f == g_wnd) && g_realized && g_pv_sim && g_pv_active && g_pv_seen && ctl_up(g_pv_seen) &&
+        view_visible()) {
         g_focus_noscroll++;
         g_focus_self++;
         SetFocus(g_pv_seen);
@@ -3161,7 +3169,10 @@ static void nav_cues(int hide) {
  * the report window or a message box of ours is the active one. */
 static int focus_window_active(void) {
     if (!g_wnd) return 0;
-    if (g_ui_preview || g_preview_shot) return g_pv_active;   /* the preview: the simulated activation */
+    if (g_preview_shot) return g_pv_active;   /* the off-screen shot: the simulated activation */
+    /* the preview: the simulated activation, of a window that is shown (U3g:
+     * a hidden or minimized window is never the active one for the focus) */
+    if (g_ui_preview) return g_pv_active && IsWindowVisible(g_wnd) && !IsIconic(g_wnd);
     return GetActiveWindow() == g_wnd && IsWindowVisible(g_wnd) && !IsIconic(g_wnd);
 }
 
@@ -3754,7 +3765,9 @@ static void apply_view(int hidden_ok) {
             ctl_geom(c, 24, us_ms_add_y(ms_n), 352, US_MS_ADD_H);
             break;
         case ID_UN_CANCEL: wcscpy(buf, US_UN_CANCEL); break;
-        case ID_UN_OK:     wcscpy(buf, US_UN_OK); break;
+        /* U3g: until armed, every Invoke is refused - the name says to wait
+         * (as the busy "Kontrol et"); the label stays "Kaldır" (paint_label) */
+        case ID_UN_OK:     wcscpy(buf, us_un_ok_name(cur.un_armed)); break;
         }
         buf[199] = 0;
         GetWindowTextW(c->hwnd, cur_txt, 200);
@@ -4070,6 +4083,7 @@ static void un_ok_timer(void) {
         const ctl_t *c = ctl(ID_UN_OK);
         KillTimer(g_wnd, TIMER_UNARM);
         if (c && c->hwnd) InvalidateRect(c->hwnd, NULL, FALSE);   /* its armed look */
+        if (g_shown_valid && !g_shown.un_armed) update_controls();   /* U3g: its name loses ", bekleyin" */
         return;
     }
     SetTimer(g_wnd, TIMER_UNARM, g_xf.on || due <= now ? GetDoubleClickTime() : (UINT)(due - now) + 1, NULL);
@@ -4137,6 +4151,39 @@ static void show_page(int p) {
     page_switch(p, NULL, 0);
 }
 
+/* U3g (decision 16.27): the window shown again (ui_show) or restored from
+ * minimized on the uninstall confirmation: "Kaldır" is armed one double-click
+ * time after that, not after the page's first show - the click or Enter that
+ * brought the window back cannot confirm it */
+static void un_rearm(void) {
+    const ctl_t *c;
+    if (g_page != PG_UNINSTALL || !g_realized) return;
+    g_page_at = GetTickCount64();
+    un_ok_timer();
+    update_controls();                 /* its name says ", bekleyin" again */
+    c = ctl(ID_UN_OK);
+    if (c && c->hwnd) InvalidateRect(c->hwnd, NULL, FALSE);   /* its disabled look */
+}
+
+/* The window goes to the tray (the caption's close button, WM_CLOSE). U3g
+ * (decision 16.27): the uninstall confirmation does not survive it - the page
+ * below it (Ayarlar) is shown instead, so no later show opens on "Kaldır". */
+static void ui_hide(void) {
+    ShowWindow(g_wnd, SW_HIDE);
+    g_last_focus = NULL;    /* shown again: starts on page_safe() */
+    g_was_away = 1;
+    spinner_update();
+    motion_stop_all();
+    note_pause();
+    if (g_realized && g_page == PG_UNINSTALL && g_nav_n > 0) {
+        nav_t e = g_nav[--g_nav_n];
+        ctl_t *o = ctl(e.opener);
+        page_switch(e.page, o ? o->hwnd : NULL, 0);
+        apply_view(1);      /* its controls now (Tab or a screen reader never meets the old page's) */
+    }
+    cache_free();           /* the hidden window keeps no page bitmap */
+}
+
 /* Alt+Left back, Ctrl+K Site kontrolü, Ctrl+, Ayarlar, F5 on Ayrıntılar
  * "Yeniden tara" (V3-SPEC section 7); 1 = handled. Esc arrives as IDCANCEL.
  * U3d: Backspace is back too on a pushed page, except in the site field
@@ -4153,6 +4200,9 @@ static int nav_key(UINT msg, WPARAM wp, LPARAM lp) {
 static int nav_key_run(UINT msg, WPARAM wp, LPARAM lp) {
     int ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0, alt = (GetKeyState(VK_MENU) & 0x8000) != 0;
     if (!g_realized) return 0;         /* H5: a hidden window without content (active after the tray menu) */
+    /* U3g (decision 16.27): a window hidden to the tray (still the foreground
+     * window after its tray menu) or minimized takes no shortcut */
+    if (!view_visible()) return 0;
     if (msg == WM_SYSKEYDOWN && wp == VK_LEFT && alt && !ctrl) {
         nav_back();
         return 1;
@@ -4633,6 +4683,7 @@ static void paint_label(int id, wchar_t *label, int n) {
     else if (id == ID_REPORT) _snwprintf(label, n - 1, L"%ls", US_T_REPORT);     /* + "Göster" */
     else if (id == ID_VER_CHECK) _snwprintf(label, n - 1, L"%ls", g_us.ver_btn);
     else if (id == ID_TEST) _snwprintf(label, n - 1, L"%ls", US_CHECK);   /* the name may add ", bekleyin" */
+    else if (id == ID_UN_OK) _snwprintf(label, n - 1, L"%ls", US_UN_OK);  /* ... as this one's (U3g) */
     else if (id == ID_MORE && g_hout_valid) _snwprintf(label, n - 1, L"%ls", g_hout.more);
     else if (id == ID_N_ACT && g_hout_valid && g_hout.nnotice && g_hout.notice[0].action_label)
         _snwprintf(label, n - 1, L"%ls", g_hout.notice[0].action_label);
@@ -5219,11 +5270,28 @@ static void tray_menu_at(long x, long y) {
         g_menu_hook = (HHOOK)(INT_PTR)1;
     }
     if (g_menu_hook) {   /* without the filter the menu is not shown at all */
+        UINT cmd;
         SetForegroundWindow(g_wnd);
-        TrackPopupMenu(m, TPM_RIGHTBUTTON | TPM_BOTTOMALIGN, (int)x, (int)y, 0, g_wnd, NULL);
+        /* the chosen item is returned and sent below, as the menu would have
+         * posted it: so a menu closed without a choice is known */
+        cmd = (UINT)TrackPopupMenu(m, TPM_RIGHTBUTTON | TPM_BOTTOMALIGN | TPM_RETURNCMD, (int)x, (int)y, 0, g_wnd,
+                                   NULL);
         PostMessageW(g_wnd, WM_NULL, 0, 0);
         if (g_menu_hook != (HHOOK)(INT_PTR)1) UnhookWindowsHookEx(g_menu_hook);
         g_menu_hook = NULL;
+        g_tray_menu_open = 0;
+        if (!cmd && !g_ui_preview && !IsWindowVisible(g_wnd) && GetForegroundWindow() == g_wnd) {
+            /* U3g (decision 16.27): closed without a choice (Esc) while the
+             * window is in the tray - SetForegroundWindow above made the
+             * hidden window the foreground one. The foreground goes back to
+             * the taskbar the menu was opened from, as a click there leaves
+             * it; if the shell refuses (or has no taskbar), the hidden window
+             * stays in front, holding no control focus and taking no input
+             * (focus_activate, nav_key, do_click) */
+            HWND tb = FindWindowW(L"Shell_TrayWnd", NULL);
+            if (tb) SetForegroundWindow(tb);
+        }
+        if (cmd) SendMessageW(g_wnd, WM_COMMAND, MAKEWPARAM(cmd, 0), 0);
     }
     g_tray_menu_open = 0;
     DestroyMenu(m);
@@ -5251,6 +5319,7 @@ static void do_site_test(void) {
     unsigned t;
     int r;
     if (g_card.busy) return;
+    if (!view_visible()) return;       /* U3g: Enter in the field of a hidden / minimized window */
     GetWindowTextW(g_edit, buf, US_INPUT_MAX + 2);
     r = us_check_input(buf, host, UI_HOST_CAP);
     if (r == US_IN_OK || r == US_IN_IDN) {
@@ -5952,7 +6021,15 @@ static void do_click_run(int id) {
          * Shortcuts (F5) are not the control and are not stopped. */
         const ctl_t *k = uictl_known(id) ? ctl(id) : NULL;
         const char *why = NULL;
-        if (!g_click_shortcut) {
+        /* U3g (decision 16.27): nothing runs while the window is hidden to
+         * the tray or minimized - whatever reached the control (a key while
+         * the hidden window kept the foreground after its tray menu, BM_CLICK
+         * / UI Automation's Invoke, a queued WM_UI_CLICK). No click is meant
+         * to work hidden: the tray menu's items are commands (command()), a
+         * second start shows the window (ui_show); shortcuts are refused
+         * before they get here (nav_key). */
+        if (!view_visible()) why = "window not shown";
+        else if (!g_click_shortcut) {
             if (k && ctl_scrolls(k) && (g_page != PG_DETAILS || !k->clip_known || IsRectEmpty(&k->clip)))
                 why = "out of view";
             /* U3d review: every control - a control of another page, a hidden
@@ -5970,7 +6047,12 @@ static void do_click_run(int id) {
             g_click_why = why;
             /* a BM_CLICK on a hidden button also gave it the focus: never
              * leave the focus where nothing can be seen */
-            if (k && GetFocus() == k->hwnd && !ctl_up(k->hwnd)) focus_want(page_safe(g_page));
+            if (!view_visible()) {
+                HWND f = GetFocus();   /* U3g: a hidden window holds no control focus */
+                if (f && g_wnd && GetParent(f) == g_wnd) SetFocus(NULL);
+            } else if (k && GetFocus() == k->hwnd && !ctl_up(k->hwnd)) {
+                focus_want(page_safe(g_page));
+            }
             return;
         }
         g_clicks_run++;
@@ -6572,9 +6654,26 @@ static void focus_activate(HWND h, int active) {
         } else {
             g_last_focus = NULL;
         }
+    } else if (!g_preview_shot && g_realized && (!IsWindowVisible(h) || IsIconic(h))) {
+        /* U3g (decision 16.27): activated while hidden to the tray (the tray
+         * menu makes the hidden window the foreground one, and it stays so
+         * after Esc) or minimized: it holds no control focus, so the dialog
+         * manager has nothing to move or press; the restore (WM_SIZE) or
+         * ui_show gives the focus when the window can be seen */
+        HWND f = GetFocus();
+        if (f && (f == h || GetParent(f) == h)) SetFocus(NULL);
+        g_last_focus = NULL;
     } else if (!g_preview_shot && g_realized) {   /* H5: no controls to focus yet */
         HWND f = g_last_focus && IsWindowVisible(g_last_focus) && IsWindowEnabled(g_last_focus)
                      ? g_last_focus : page_safe(g_page);
+        /* U3g (N2): back from hidden or minimized it starts on the safe
+         * control; a want left from before (a page's first control, say
+         * "Duraklat") must not move it on - only the safe control's own want
+         * (ui_show's) stays */
+        if (g_was_away) {
+            g_was_away = 0;
+            if (g_want && g_want != page_safe(g_page)) focus_drop();
+        }
         g_focus_noscroll++;           /* a restored focus never scrolls the content */
         g_focus_self++;               /* ... and is not the user's move */
         SetFocus(f);
@@ -6706,12 +6805,18 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         if (lp && !wcscmp((const wchar_t *)lp, L"ImmersiveColorSet")) theme_changed();
         break;
     case WM_SHOWWINDOW:
-        if (!wp) { motion_stop_all(); note_pause(); }   /* hidden: every animation at its end, no timer */
+        if (!wp) { motion_stop_all(); note_pause(); g_was_away = 1; }   /* hidden: every animation at its end, no timer */
         /* H5: shown by any other way than ui_show (which builds first): built
          * now, before the first paint; if it cannot be, hidden again at once */
         else if (!g_realized) {
             if (!ui_realize(0)) ShowWindowAsync(h, SW_HIDE);
-            else apply_view(1);        /* texts in the first frame, as ui_show does */
+            else {
+                apply_view(1);         /* texts in the first frame, as ui_show does */
+                /* the window is not visible yet inside WM_SHOWWINDOW: what
+                 * runs only on a visible view (the busy spinner, the note's
+                 * hold) runs once it is (WM_STATUS, as after ui_show) */
+                PostMessageW(h, WM_STATUS, 0, 0);
+            }
         }
         break;
     case WM_ERASEBKGND:
@@ -6799,6 +6904,7 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         return (LRESULT)g_sunken_brush;
     case WM_COMMAND: {
         int id = LOWORD(wp), code = HIWORD(wp);
+        if ((id == IDCANCEL || id == IDOK) && !view_visible()) return 0;   /* U3g: keys of a hidden window */
         if (id == IDCANCEL) {              /* Esc (IsDialogMessage) */
             /* back on a pushed page; nothing on home (V3-SPEC section 7: the
              * caption's close button takes the window to the tray). An open
@@ -6860,10 +6966,12 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         if (c && ctl_custom(c) && (HWND)lp == c->hwnd) do_click(c->id);
         return 0;
     }
-    case WM_SIZE:            /* minimize/restore: start or stop the spinner, catch up */
+    case WM_SIZE: {          /* minimize/restore: start or stop the spinner, catch up */
+        int restored = g_was_min && wp != SIZE_MINIMIZED;
         spinner_update();
         if (wp == SIZE_MINIMIZED) {
             g_was_min = 1;
+            g_was_away = 1;      /* U3g: back on the safe control (focus_activate) */
             g_last_focus = NULL;
             motion_stop_all();   /* every animation at its end, no timer */
             note_pause();        /* the one-time note's hold waits for the window */
@@ -6879,9 +6987,17 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             g_was_min = 0;
             refit_window(0, 0, 0);
         }
+        if (restored) {
+            un_rearm();         /* U3g: "Kaldır" armed again a double-click time after the restore */
+            /* U3g: the activation of a minimized window gave no control the
+             * focus (focus_activate): it is given now, if the window is the
+             * active one (else its activation does it) */
+            if (focus_window_active()) focus_activate(h, 1);
+        }
         update_controls();
         note_hold();             /* restored: the one-time note's hold starts again */
         return 0;
+    }
     case WM_TIMER:
         if (wp == TIMER_TRAY) { tray_add(); tray_update(); return 0; }
         if (wp == TIMER_PV) { pv_tick(); return 0; }
@@ -6922,7 +7038,7 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         tray_input_t in;
         if (!tray_facts(wp, lp, &in)) return 0;
         switch (tray_decide(&in)) {
-        case TRAY_TOGGLE: ui_toggle(); break;
+        case TRAY_TOGGLE: ui_tray_toggle(in.event); break;   /* a double click only shows (U3g) */
         case TRAY_SHOW:   ui_show(); break;
         case TRAY_MENU_AT_CURSOR:
             tray_menu_at(in.cx, in.cy);
@@ -6966,12 +7082,7 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         break;
     case WM_CLOSE:
         if (g_ui_preview) { DestroyWindow(h); PostQuitMessage(0); return 0; }
-        ShowWindow(h, SW_HIDE);
-        g_last_focus = NULL;    /* shown again: starts on page_safe() */
-        spinner_update();
-        motion_stop_all();
-        note_pause();
-        cache_free();           /* the hidden window keeps no page bitmap */
+        ui_hide();
         SetProcessWorkingSetSize(GetCurrentProcess(), (SIZE_T)-1, (SIZE_T)-1);
         return 0;
     case WM_POWERBROADCAST:
@@ -7085,17 +7196,36 @@ static int ui_show_as(int say) {
         refit_window(0, 0, 0);
     }
     spinner_update();                    /* the ring turns from the first frame on */
+    un_rearm();                          /* U3g: "Kaldır" armed only a double-click time after this show */
     SetForegroundWindow(g_wnd);
     focus_want(page_safe(g_page));       /* already active: no WM_ACTIVATE; else on the activation */
     PostMessageW(g_wnd, WM_STATUS, 0, 0);
     return 1;
 }
 
-void ui_toggle(void) {
-    if (IsWindowVisible(g_wnd) && !IsIconic(g_wnd) && GetForegroundWindow() == g_wnd)
+/* U3g: when the last show the tray caused ended (tray_toggle_action) */
+static unsigned g_tray_show_at;
+static int g_tray_show_valid;
+
+/* a click (ev: TRAY_EV_LBUTTONUP / _LBUTTONDBLCLK) on the tray icon:
+ * traypolicy.h's tray_toggle_action decides */
+static void ui_tray_toggle(unsigned ev) {
+    int front = IsWindowVisible(g_wnd) && !IsIconic(g_wnd) && GetForegroundWindow() == g_wnd;
+    switch (tray_toggle_action(ev, front, GetTickCount(), g_tray_show_valid, g_tray_show_at, GetDoubleClickTime())) {
+    case TRAY_ACT_HIDE:
         PostMessageW(g_wnd, WM_CLOSE, 0, 0);
-    else
-        ui_show();
+        break;
+    case TRAY_ACT_SHOW:
+        if (ui_show_as(1)) {
+            g_tray_show_at = GetTickCount();   /* after the (maybe slow first) show */
+            g_tray_show_valid = 1;
+        }
+        break;
+    }
+}
+
+void ui_toggle(void) {
+    ui_tray_toggle(TRAY_EV_LBUTTONUP);
 }
 
 void ui_refresh(void) {
@@ -7167,7 +7297,9 @@ void ui_restore_after_update(int show) {
  *                          wheel), P0-P5 page jumps, T=text: the site field's
  *                          text, WAIT: one second of the mock controller,
  *                          ENDB / ENDC: the mock's running site test ends
- *                          blocked / certificate refused),
+ *                          blocked / certificate refused, HIDE / HIDEF / MIN
+ *                          and SHOW / RESTORE: hidden to the tray / minimized
+ *                          while still active, shown / restored again),
  *                          focus log (on Ayrıntılar with its scroll offset, on
  *                          Site kontrolü with the card, buttons, field and
  *                          accessible descriptions)
@@ -8172,7 +8304,7 @@ static void sim_focus_line(FILE *f, const char *key) {
     wchar_t t[200], cls[32];
     /* a real activation change under way can refuse focus_now's give-back
      * for a moment: retried briefly (the simulated window is active) */
-    for (int i = 0; !fh && g_pv_sim && g_pv_active && g_pv_seen && ctl_up(g_pv_seen) && i < 10; i++) {
+    for (int i = 0; !fh && g_pv_sim && g_pv_active && g_pv_seen && ctl_up(g_pv_seen) && view_visible() && i < 10; i++) {
         sim_wait(20);
         fh = focus_now();
     }
@@ -8230,6 +8362,8 @@ static void sim_focus_line(FILE *f, const char *key) {
         fprintf(f, " cues=%s", always ? "always"
                                : (SendMessageW(g_wnd, WM_QUERYUISTATE, 0, 0) & UISF_HIDEFOCUS) ? "off" : "on");
     }
+    if (!IsWindowVisible(g_wnd)) fprintf(f, " win=hidden");   /* U3g: HIDE / MIN */
+    else if (IsIconic(g_wnd)) fprintf(f, " win=min");
     fputc('\n', f);
 }
 
@@ -8242,7 +8376,10 @@ static void sim_focus_line(FILE *f, const char *key) {
  * uninstall confirmation; no key: show_page); WAIT<ms> (the mock controller
  * answers queued commands meanwhile); PGUP PGDN
  * HOME END, WHEELUP WHEELDN (a notch) WHEELHR (a quarter notch down);
- * DEACT / ACT (the window loses / regains activation); DRAG / DROP and MENU /
+ * DEACT / ACT (the window loses / regains activation); HIDE (to the tray) /
+ * MIN (minimized) while staying the active window, HIDEF (HIDE with the focus
+ * left on the bare window), SHOW (ui_show, as the tray's "Aç") / RESTORE;
+ * DRAG / DROP and MENU /
  * UNMENU (the window holds the capture: move loop, menu loop); CLICK<id> (BM_CLICK to
  * that control, as UI Automation's Invoke: a content control out of view
  * scrolls into view first, then runs); FOCUS<id> (SetFocus without the mouse,
@@ -8403,6 +8540,39 @@ static int preview_sim_keys(const char *keys, const char *out) {
             sim_focus_line(f, k);
             continue;
         }
+        if (!strcmp(k, "HIDE") || !strcmp(k, "HIDEF") || !strcmp(k, "MIN")) {
+            /* U3g: the window goes to the tray (ui_hide, as the caption's
+             * close button) or is minimized, but stays the active window -
+             * as after its tray menu was dismissed with Esc: the activation
+             * runs as WM_ACTIVATE's (focus_activate). HIDEF also leaves the
+             * focus on the bare window (as if something had put it there), so
+             * the dialog manager's keys reach the hidden controls and only the
+             * click gate stands (do_click, nav_key) */
+            if (k[0] == 'M') ShowWindow(g_wnd, SW_SHOWMINNOACTIVE);
+            else ui_hide();
+            g_pv_hidden = 1;
+            g_pv_active = 1;
+            focus_activate(g_wnd, 1);
+            if (!strcmp(k, "HIDEF")) SetFocus(g_wnd);
+            pump_dlg();
+            sim_focus_line(f, k);
+            continue;
+        }
+        if (!strcmp(k, "SHOW") || !strcmp(k, "RESTORE")) {
+            /* U3g: shown again from the tray ("Aç": ui_show) / restored from
+             * minimized (the taskbar); the window is the active one */
+            g_pv_hidden = 0;
+            g_pv_active = 1;
+            if (k[0] == 'S') {
+                ui_show();
+                focus_activate(g_wnd, 1);   /* the activation ui_show brings (the real one has no say) */
+            } else {
+                ShowWindow(g_wnd, SW_RESTORE);   /* WM_SIZE gives the focus (the window is active) */
+            }
+            pump_dlg();
+            sim_focus_line(f, k);
+            continue;
+        }
         if (!strcmp(k, "DRAG") || !strcmp(k, "DROP") || !strcmp(k, "MENU") || !strcmp(k, "UNMENU")) {
             /* U3f: the window itself holds the mouse capture, as in the move
              * loop (caption drag: DRAG ... DROP - the capture is released,
@@ -8481,13 +8651,23 @@ static int preview_sim_keys(const char *keys, const char *out) {
         ks[VK_MENU] = alt ? 0x80 : 0;
         SetKeyboardState(ks);
         to = focus_now() ? focus_now() : g_wnd;
+        /* U3g: no window has the keyboard focus (a hidden or minimized active
+         * window holds none): Windows sends the keys to the active window as
+         * WM_SYSKEYDOWN / WM_SYSKEYUP, which the dialog manager does not act on */
+        if (!GetFocus() && g_pv_hidden && !alt) {
+            PostMessageW(g_wnd, WM_SYSKEYDOWN, vk, rep ? 0x40000001 : 1);
+            PostMessageW(g_wnd, WM_SYSKEYUP, vk, 0xC0000001);
+            vk = 0;
+        }
         EnterCriticalSection(&g_lock);
         _snwprintf(before, 159, L"%ls", g_ui.site_result);
         LeaveCriticalSection(&g_lock);
         before[159] = 0;
         run0 = g_clicks_run;
         blocked0 = g_clicks_blocked;
-        if (rep) {
+        if (!vk) {
+            /* (sent above, as WM_SYSKEYDOWN / WM_SYSKEYUP) */
+        } else if (rep) {
             /* three repeats (lParam bit 30 set), then the key-up */
             for (int r = 0; r < 3; r++) {
                 PostMessageW(to, WM_KEYDOWN, vk, 0x40000001);
@@ -8501,11 +8681,11 @@ static int preview_sim_keys(const char *keys, const char *out) {
             if (vk == VK_RETURN) PostMessageW(to, WM_CHAR, L'\r', 1);
             if (vk == VK_ESCAPE) PostMessageW(to, WM_CHAR, 27, 1);
         }
-        PostMessageW(to, alt ? WM_SYSKEYUP : WM_KEYUP, vk, alt ? 0xE0000001 : 0xC0000001);
+        if (vk) PostMessageW(to, alt ? WM_SYSKEYUP : WM_KEYUP, vk, alt ? 0xE0000001 : 0xC0000001);
         pump_dlg();
         ks[VK_SHIFT] = ks[VK_CONTROL] = ks[VK_MENU] = 0;
         SetKeyboardState(ks);
-        if (!IsWindow(g_wnd) || !IsWindowVisible(g_wnd)) { fprintf(f, "%-6s window closed\n", k); break; }
+        if (!IsWindow(g_wnd) || (!IsWindowVisible(g_wnd) && !g_pv_hidden)) { fprintf(f, "%-6s window closed\n", k); break; }
         sim_focus_line(f, k);
         /* do_click: a control's action ran, or was refused (out of view) */
         if (g_clicks_run != run0) fprintf(f, "       click: ran id=%d\n", g_click_last);
