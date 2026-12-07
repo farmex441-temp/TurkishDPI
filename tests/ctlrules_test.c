@@ -360,6 +360,33 @@ static void test_netchange_during_start(void) {
         CHECK(ctl_may_record(l, r, n) == (l && r > 0 && !n), "may_record %d %d %d", l, r, n);
 }
 
+/* ---------- a state without a decision in force (3.0.0, bug hunt F4 / F5) ---------- */
+static void test_idle_check(void) {
+    /* F4 scenario: offline shown, the link comes back with a network change
+     * and the unblocked targets open without the engine - before, that was
+     * "healthy" and offline stayed up to 30 s: now a start */
+    CHECK(ctl_idle_check(CTL_SHOWN_OFFLINE, 0, 0) == CTL_CHK_START, "F4: offline is never healthy");
+    /* F4 scenario: a driver error with an automatic retry (retry_due), the
+     * targets open without the engine - before, the watchdog's OK kept the
+     * error for good: now a start (the STANDBY rule decides there) */
+    CHECK(ctl_idle_check(CTL_SHOWN_ERROR, 1, 0) == CTL_CHK_START, "F4: retried error starts");
+    /* F4 scenario: "Bağlantı kontrol ediliyor…" left over while idle */
+    CHECK(ctl_idle_check(CTL_SHOWN_BUSY, 0, 0) == CTL_CHK_START, "F4: leftover busy state starts");
+    /* F1 scenario: a scan ended for the pending network change - the change
+     * starts it once (not zero: a healthy-looking round must not keep the
+     * scanning state; not two: the start clears the flag) */
+    for (int sh = CTL_SHOWN_DECIDED; sh <= CTL_SHOWN_BUSY; sh++)
+        for (int rd = 0; rd <= 1; rd++)
+            CHECK(ctl_idle_check(sh, rd, 1) == CTL_CHK_START, "F1: an interrupted start always starts (%d %d)", sh, rd);
+    /* F5 scenario: "Motor sürekli kapanıyor" / "Başlatılamadı" (retry_due 0,
+     * "only a click can"): neither the watchdog nor a network change retries */
+    CHECK(ctl_idle_check(CTL_SHOWN_ERROR, 0, 0) == CTL_CHK_HOLD, "F5: only a click retries");
+    /* a decision in force is checked as before (active / partial / standby) */
+    CHECK(ctl_idle_check(CTL_SHOWN_DECIDED, 0, 0) == CTL_CHK_HEALTH, "decided: health check");
+    CHECK(ctl_idle_check(CTL_SHOWN_DECIDED, 1, 0) == CTL_CHK_HEALTH, "decided: retry_due is an error's flag only");
+    CHECK(ctl_idle_check(CTL_SHOWN_BUSY + 1, 0, 0) == CTL_CHK_START, "an unknown class is no decision");
+}
+
 /* ---------- A4 ---------- */
 static void test_slots(void) {
     for (int nreq = 0; nreq <= 8; nreq++)
@@ -1042,6 +1069,7 @@ int main(void) {
     test_crash();
     test_records();
     test_netchange_during_start();
+    test_idle_check();
     test_slots();
     test_split();
     test_rows();

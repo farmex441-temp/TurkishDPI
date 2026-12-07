@@ -4331,6 +4331,16 @@ static void site_retry_after_command(void) {
 }
 
 /* ---------- controller thread ---------- */
+/* The window's state for ctl_idle_check (controller thread: it writes g_ui.kind). */
+static int shown_class(void) {
+    switch (g_ui.kind) {
+    case ST_ACTIVE: case ST_PARTIAL: case ST_STANDBY: return CTL_SHOWN_DECIDED;
+    case ST_OFFLINE:                                  return CTL_SHOWN_OFFLINE;
+    case ST_ERROR:                                    return CTL_SHOWN_ERROR;
+    default:                                          return CTL_SHOWN_BUSY;
+    }
+}
+
 /* What a command's handling is called in the "served after" line of the
  * command that interrupts it. */
 static const char *cmd_activity(LONG c) {
@@ -4420,21 +4430,30 @@ static int network_change(OVERLAPPED *ov, HANDLE *notify_h) {
      * change earlier): another network's grace, hold and streak are dropped,
      * and its partial mode (score, window text) is not judged here - a start
      * follows and announces this network's state. */
-    if (g_scan_aborted) {
-        /* a start ended for this change (ctl_scan_go: YIELD_NET), or one no
-         * command finished: nothing is decided, so the change starts once */
-        log_line("network change: a start was interrupted, starting");
-        h = 0;
-    } else if (!ctl_watch_net(&g_watch, smart_network_id()) && g_ui.kind == ST_PARTIAL) {
+    if (!ctl_watch_net(&g_watch, smart_network_id()) && g_ui.kind == ST_PARTIAL) {
         log_line("network change: partial mode was decided on another network, starting");
         h = 0;
-    } else if (g_ui.kind == ST_MANAGED) {
-        /* the managed state was another network's (this id reset the gate):
-         * nothing runs here yet, so a check without the engine says nothing */
-        log_line("network change: the managed state was another network's, starting");
-        h = 0;
     } else {
-        h = health_ok(1);
+        /* ctl_idle_check: only a decision in force is checked for health. A
+         * state without one starts once: offline, a retried error, a leftover
+         * busy state, an interrupted start (e.g. one that ended for this very
+         * change, ctl_scan_go) or the managed state of another network (this
+         * id reset the gate: nothing runs here yet). An error only a click
+         * retries stays. */
+        switch (ctl_idle_check(shown_class(), g_ui.retry_due, g_scan_aborted != 0)) {
+        case CTL_CHK_HOLD:
+            log_line("network change: an error only a click retries is shown, nothing started");
+            net_handled();
+            return 1;
+        case CTL_CHK_START:
+            log_line("network change: no decision in force (state %d%s), starting", (int)g_ui.kind,
+                     g_scan_aborted ? ", an interrupted start" : "");
+            h = 0;
+            break;
+        default:
+            h = health_ok(1);
+            break;
+        }
     }
     if (h == CANCELLED) { log_line("network change: check interrupted by a command, still pending"); return 1; }
     net_handled();
@@ -5051,6 +5070,21 @@ static DWORD WINAPI controller(LPVOID unused) {
                 if (g_auto) auto_start(WHY_ONLINE); else manual_start(g_preset);
             }
             continue;
+        }
+        /* only a decision in force is watched (ctl_idle_check): a retried
+         * error or a leftover busy state starts; an error only a click
+         * retries ("Motor sürekli kapanıyor", "Başlatılamadı") stays */
+        switch (ctl_idle_check(shown_class(), g_ui.retry_due, g_scan_aborted != 0)) {
+        case CTL_CHK_HOLD:
+            continue;
+        case CTL_CHK_START:
+            set_activity("start");
+            log_line("watchdog: no decision in force (state %d), starting", (int)g_ui.kind);
+            set_reason(WHY_WATCHDOG);
+            if (g_auto) auto_start(WHY_WATCHDOG); else manual_start(g_preset);
+            continue;
+        default:
+            break;
         }
         {
             int h, c;

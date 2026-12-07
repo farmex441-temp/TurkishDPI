@@ -120,6 +120,29 @@ typedef enum { CTL_GO, CTL_YIELD_CMD, CTL_YIELD_NET } ctl_go_t;
 ctl_go_t ctl_scan_go(int cmd_pending, int net_pending);
 int ctl_may_record(int learn_allowed, int required, int net_pending);
 
+/* ---------- a state without a decision in force (3.0.0) ---------- */
+/*
+ * What a network change (after its link check) and the watchdog do with the
+ * state the window shows (app.c maps g_ui.kind to CTL_SHOWN_*):
+ *   DECIDED  active / partial / standby: a decision is in force -> HEALTH
+ *            (its check: healthy keeps it, a failure starts; STANDBY's rule
+ *            - the targets open without the engine - is unchanged)
+ *   OFFLINE  nothing runs                                     -> START
+ *   ERROR    with retry_due (the controller retries by itself) -> START;
+ *            without it ("Motor sürekli kapanıyor", "Başlatılamadı" after
+ *            three refusals: app.h, "0 = only a click can")     -> HOLD,
+ *            for the watchdog and for a network change alike
+ *   BUSY     starting / scanning / the managed state of another network
+ *            while the controller idles: a leftover              -> START
+ *   aborted  a start was interrupted and nothing finished it (e.g. one that
+ *            ended for a pending network change, ctl_scan_go)  -> START
+ * A state without a running decision is never "healthy": targets that open
+ * without the engine say nothing about it - the start that follows decides.
+ */
+enum { CTL_SHOWN_DECIDED, CTL_SHOWN_OFFLINE, CTL_SHOWN_ERROR, CTL_SHOWN_BUSY };
+typedef enum { CTL_CHK_HEALTH, CTL_CHK_START, CTL_CHK_HOLD } ctl_chk_t;
+ctl_chk_t ctl_idle_check(int shown, int retry_due, int aborted);
+
 /* ---------- a scan trial that opened no built-in target ---------- */
 /*
  * ctl_on: control sites with the engine running (1 / 0); ctl_off: without

@@ -97,6 +97,15 @@ int ctl_may_record(int learn_allowed, int required, int net_pending) {
     return learn_allowed && required > 0 && !net_pending;
 }
 
+ctl_chk_t ctl_idle_check(int shown, int retry_due, int aborted) {
+    if (aborted) return CTL_CHK_START;                   /* a start nothing finished */
+    switch (shown) {
+    case CTL_SHOWN_DECIDED: return CTL_CHK_HEALTH;
+    case CTL_SHOWN_ERROR:   return retry_due ? CTL_CHK_START : CTL_CHK_HOLD;   /* only a click retries */
+    default:                return CTL_CHK_START;        /* offline, leftovers: no decision */
+    }
+}
+
 ctl_trial_t ctl_zero_trial(int ctl_on, int ctl_off) {
     if (ctl_on > 0) return CTL_TRIAL_RECORD;          /* the link works with the engine */
     if (ctl_off < 0) return CTL_TRIAL_CHECK_OFF;      /* engine or link: ask without it */
