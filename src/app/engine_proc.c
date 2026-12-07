@@ -15,6 +15,7 @@
 #include <wchar.h>
 #include "app_int.h"
 #include "presets.h"
+#include "statsline.h"
 
 /* Attribute numbers newer than the Windows 7 SDK target, defined by value
  * (ProcThreadAttributeValue(n, FALSE, TRUE, FALSE)). JOB_LIST exists from
@@ -94,7 +95,7 @@ void engine_reset_distance(int *blocker_hops, int *server_hops) {
 
 /* One hop count of a "Reset distance" line: 1..3 digits ending at a space or
  * the line's end, 0..255 -> value + 1; anything else ("?", too long) -> 0
- * (unknown). No sscanf: nothing can overflow. */
+ * (unknown). Hand-parsed: nothing can overflow. */
 static LONG hops_plus1(const char *s) {
     int v = 0, n = 0;
     while (s[n] >= '0' && s[n] <= '9') {
@@ -138,17 +139,16 @@ static DWORD WINAPI engine_reader(LPVOID p) {
                 log_write(line, (DWORD)(ll + 2 <= sizeof(line) ? ll + 2 : ll + 1));
                 line[ll] = 0;
             } else {
-                unsigned long a = 0, b = 0, c = 0, d = 0, e = 0;
-                if (current && sscanf(line + 6, "packets=%lu https=%lu http=%lu excluded=%lu dns=%lu",
-                                      &a, &b, &c, &d, &e) == 5) {
+                unsigned long v[STATS_FIELDS];
+                if (current && stats_line_parse(line + 6, v)) {
                     int wrote = 0;
                     EnterCriticalSection(&g_lock);
                     /* the generation again, under the lock engine_start zeroes
                      * the counters under: an old engine's late line never
                      * lands after the new engine's reset */
                     if (ctx->gen == g_engine_gen) {
-                        g_ui.st_packets = a; g_ui.st_https = b; g_ui.st_http = c;
-                        g_ui.st_excluded = d; g_ui.st_dns = e;
+                        g_ui.st_packets = v[0]; g_ui.st_https = v[1]; g_ui.st_http = v[2];
+                        g_ui.st_excluded = v[3]; g_ui.st_dns = v[4];
                         g_ui.st_known = 1;
                         wrote = 1;
                     }

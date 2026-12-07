@@ -1,4 +1,4 @@
-/* MSVC: /Isrc/app /Isrc/engine tests/engproc_test.c advapi32.lib */
+/* MSVC: /Isrc/app /Isrc/engine tests/engproc_test.c src/app/statsline.c advapi32.lib */
 /*
  * TurkishDPI: the engine process control of src/app/engine_proc.c (start,
  * stop, job object, handle list, image check, cancel, graceful stop) against
