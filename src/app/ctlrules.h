@@ -226,14 +226,17 @@ unsigned long ctl_watch_interval_ms(int standby, int backoff, int watchdog_min);
  *   CTL_SB_STANDBY  standby was decided (set_state's entry): set when the
  *                   scan that decided it was a watchdog rescan begun in
  *                   standby (from_standby_rescan), else cleared;
- *   CTL_SB_ROUND_OK a watchdog round succeeded: cleared;
+ *   CTL_SB_ROUND_OK a watchdog round, or network_change's health check,
+ *                   succeeded: cleared;
  *   CTL_SB_RESTART  a command, an announced decision: cleared.
- * A network event clears it only when the network is known to be another
- * one (ctl_standby_backoff_net: peek_known and not peek_same); the same id
- * (a flapping adapter) or an id that cannot be determined now keeps it. */
+ * A network event by itself does not touch it (no look-up of its own):
+ * network_change ends in a start whose decision clears it (announce ->
+ * wd_restart, or standby -> wd_standby_entered outside the standby
+ * rescan), in a successful health check (ROUND_OK), or in a state other
+ * than standby (offline, error, managed), where the flag does not change
+ * the interval and the next standby decision clears it. */
 enum { CTL_SB_STANDBY = 1, CTL_SB_ROUND_OK, CTL_SB_RESTART };
 int ctl_standby_backoff(int flag, int ev, int from_standby_rescan);
-int ctl_standby_backoff_net(int flag, int peek_known, int peek_same);
 
 /* ---------- the attention check (3.1.0 A4) ----------
  * When the window is shown (ui_show_as -> app_attention -> g_attn_event)

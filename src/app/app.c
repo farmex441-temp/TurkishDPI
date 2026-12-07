@@ -4876,6 +4876,10 @@ static int network_change(OVERLAPPED *ov, HANDLE *notify_h) {
     }
     if (h == CANCELLED) { log_line("network change: check interrupted by a command, still pending"); return 1; }
     net_handled();
+    /* 3.1.0 A4: a standby that stays standby after the check (another
+     * network included) is the one exit without a decision: its success
+     * brings the short standby interval back, as a good watchdog round does */
+    if (h) g_sb_backoff = ctl_standby_backoff(g_sb_backoff, CTL_SB_ROUND_OK, 0);
     if (!h) { if (g_auto) auto_start(wake ? WHY_WAKE : WHY_NETWORK); else manual_start(g_preset); }
     return 1;
 }
@@ -5508,11 +5512,9 @@ static DWORD WINAPI controller(LPVOID unused) {
         if (g_net_pending) {
             cancel_reset_if_idle();
             set_activity("network check");
-            if (g_sb_backoff) {   /* 3.1.0 A4: only another network brings the short interval back */
-                wchar_t id[LEARN_ID_CAP + 8];
-                int known = smart_network_peek(id, sizeof(id) / sizeof(id[0]));   /* cached, no side effect */
-                g_sb_backoff = ctl_standby_backoff_net(g_sb_backoff, known, known && !wcscmp(id, smart_network_id()));
-            }
+            /* the standby back-off is not touched here: what network_change
+             * ends in clears it (a start's announce / standby decision, a
+             * successful health check; see ctl_standby_backoff) */
             if (!network_change(&ov, &notify_h)) return 0;
             continue;
         }

@@ -144,10 +144,6 @@ unsigned long ctl_wd_arm_step(unsigned long long *due, unsigned long long *kept_
     return ctl_wd_left(*due, now);
 }
 
-int ctl_standby_backoff_net(int flag, int peek_known, int peek_same) {
-    return peek_known && !peek_same ? 0 : flag != 0;   /* another network: short again */
-}
-
 unsigned long ctl_watch_interval_ms(int standby, int backoff, int watchdog_min) {
     int m = watchdog_min < 1 ? 1 : watchdog_min > 240 ? 240 : watchdog_min;
     if (standby && !backoff && m > CTL_STANDBY_WATCH_MIN) m = CTL_STANDBY_WATCH_MIN;

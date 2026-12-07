@@ -846,13 +846,6 @@ static void test_watch_interval(void) {
     CHECK(ctl_standby_backoff(1, CTL_SB_ROUND_OK, 0) == 0, "a round that succeeded: short again");
     CHECK(ctl_standby_backoff(1, CTL_SB_RESTART, 0) == 0, "a command / network change: short again");
     CHECK(ctl_standby_backoff(1, 99, 0) == 1 && ctl_standby_backoff(0, 99, 1) == 0, "unknown event: unchanged");
-    /* A4 nit 2: a network event clears it only for another, known network */
-    CHECK(ctl_standby_backoff_net(1, 1, 0) == 0, "net event, another network: short again");
-    CHECK(ctl_standby_backoff_net(1, 1, 1) == 1, "net event, same id (flapping adapter): back-off kept");
-    CHECK(ctl_standby_backoff_net(1, 0, 0) == 1 && ctl_standby_backoff_net(1, 0, 1) == 1,
-          "net event, id unknown: back-off kept");
-    CHECK(ctl_standby_backoff_net(0, 1, 0) == 0 && ctl_standby_backoff_net(0, 1, 1) == 0 &&
-          ctl_standby_backoff_net(0, 0, 0) == 0, "net event: never sets it");
     {
         int on = sb_rescans(1, 3600000ull), off = sb_rescans(0, 3600000ull);
         CHECK(on <= 6, "flaky standby with the back-off: %d full rescans an hour", on);
