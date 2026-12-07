@@ -715,6 +715,7 @@ cannot be met on one line; the limit here is tighter on purpose.
 | site.noaddr.text | Böyle bir site yok ya da adres yanlış yazılmış. | 47 | 90 | 2 | result |
 | site.notfound.title | Çözüm bulunamadı | 16 | 32 | 1 | result |
 | site.notfound.text | Denenen yöntemlerin hiçbiri bu siteyi açamadı. | 46 | 90 | 2 | result |
+| site.gated.text | Bu ağ ya da bilgisayardaki bir program bağlantıları denetliyor olabilir; site denenemedi. | 89 | 90 | 3 | result (title "Bu ağda kapalı"); 3 card lines at 1x, 1.25x and 2x (`--ui-preview site-gated --page site`) |
 | details.* | Ağ, Yöntem, Otomatik, Elle, Hız, DNS, Öğrenilen, Test siteleri, Yeniden tara, engelli, açık, —, Günlüğü aç | - | - | 1 | Ayrıntılar (technical words allowed) |
 | details.method.name | Yöntem: {Otomatik\|Elle}, değiştir | - | - | - | accessible name of the method control |
 | details.speed | {ms} ms · iyi / orta / yavaş | - | - | 1 | "Hız" value: iyi under 250 ms, orta 250-600, yavaş over 600 |

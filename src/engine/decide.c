@@ -196,10 +196,15 @@ static int decide_udp(decide_ctx *d, desync_out *out, const pkt_view *v, uint32_
          *    unchecked. What the program gets is the other resolver's
          *    answer of the race, as it is: for a name only the asked
          *    resolver knows (split DNS: a VPN or LAN name) that is the
-         *    clean resolver's NXDOMAIN once the hold runs out (no TC bit,
-         *    so no retry over TCP), and dns.c counts a miss against the
-         *    asked resolver, whose answer it never saw (DNS_HOLD_SILENT
-         *    such misses and its names are no longer waited for). Rare:
+         *    clean resolver's NXDOMAIN (no TC bit, so no retry over TCP).
+         *    If dns.c held it (hold_reserve), it goes out when the hold
+         *    runs out and counts a miss against the asked resolver, whose
+         *    answer it never saw; after DNS_HOLD_SILENT misses that
+         *    resolver is silent: NXDOMAINs for it are delivered at once
+         *    until DNS_HOLD_SILENT_MS after the last miss, then the next
+         *    one is held again as a probe. When nothing is held (the
+         *    resolver is silent, or no hold slot is free) the NXDOMAIN is
+         *    delivered at once and no miss is counted. Rare:
          *    it needs a UDP answer over ~1472 bytes. If both answers are
          *    fragmented nothing arrives and the program retries. The
          *    clean resolver's port counts too (the same test as for whole
