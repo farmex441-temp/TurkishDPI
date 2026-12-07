@@ -633,11 +633,14 @@ Runtime data: `%ProgramData%\TurkishDPI\` (admin-owned, protected DACL):
 `TurkishDPI.ini` (settings + learned data), `TurkishDPI.log` (rotated at 1 MB).
 `[TurkishDPI]` keys read by the app: `Auto`, `Preset`, `Dns`, `PaymentProtection`,
 `DnsHybrid`, `WatchdogMinutes`, `CheckUpdates`, `AutoUpdate`, `Targets`, `Sites`
-(2.2.0), `Control`, `AutostartOffered` (3.0.0, see Home codes);
+(2.2.0), `Control`, `AutostartOffered` (3.0.0, see Home codes), `DohMeasure`
+(3.1.0, M1: 0 = no DoH contact; default 1);
 written by the updater: `UpdateLastCheck`, `UpdateFailedTag`, `UpdateFailedCount`, `UpdateFailedKind`.
 `[net_<id>]`: `e<N>` records, `Dns`, `Name`, `u`, `w`, `bt`, `b0..b7`, `mo` (2.2.0,
 app.c: 1 = the user chose "Yine de çalıştır" on this network), `ur` (3.0.0,
-unreachable built-in targets, reach.c).
+unreachable built-in targets, reach.c), `du`, `dd`, `dm`, `dt` (3.1.0, M1: clean
+UDP DNS and DoH tri-states 0/1/2, last DoH measurement in seconds since 1601,
+time-outs in a row 0/1; see M1 below).
 
 ## Key behaviours (what was built and why)
 
@@ -1214,7 +1217,9 @@ unreachable built-in targets, reach.c).
     `g_wd_next` = the old due, so the next due is old due + interval
     (`ctl_wd_next`), moved by the pulled round's own length at the first wait
     after it (`g_wd_ran_at`, `ctl_wd_kept_shift`; a scheduled round's next due
-    also counts from its end). It replaces the scheduled round: rounds per
+    also counts from its end). The pulled round ends at the loop top
+    (`g_wd_ran_end`, stamped with `g_attn_last`), before the deferred work and
+    M1's DoH contact, so neither lengthens it (G4a). It replaces the scheduled round: rounds per
     day, the every-6th `health_record` and partial mode's thresholds see the
     same count (simulated with 20-90 s rounds; a pulled round that announces
     restarts the deadline like any decision). `ctl_wd_arm` clamps a deadline
@@ -1397,7 +1402,7 @@ unreachable built-in targets, reach.c).
   by index in order, never a user site's name, a host name, an address, a
   network id, certificate or proxy data. Extending a type: append keys, update
   the app.h block.
-- **Encrypted-DNS measurement M1** (3.1.0 on wp/m1-dohm, not released;
+- **Encrypted-DNS measurement M1** (3.1.0, merged on dev/v31, not released;
   docs/design/D1-SIFRELI-DNS.md 4, revised after review 2026-12-07; dohm.c
   pure, dohreq.c requests, m1.c glue): records for the report only
   `udp_clean_ok` (a clean UDP resolver answered pick_dns truthfully) and
@@ -2418,6 +2423,26 @@ likewise first ran in CI only.
   docs/RELEASE-NOTES-3.0.0.md). For 3.1.0: M1 and A4 (on dev/v31, not run on
   the real line), C1. H2 (scan timeouts) waits for data: H0 is read
   (docs/GELISTIRME-PLANI-V3.md section 10) but there are only 8 EV lines.
+- 3.1.0 (branch `dev/v31` = dev/v30 + M1 + A4; not released, version.h still
+  2.99.0 from dev/v30): M1, the encrypted-DNS measurement (D1 section 0; dohm.c,
+  dohreq.c, m1.c; key `DohMeasure`, `[net_]` du/dd/dm/dt, report fields
+  `udp_clean_ok` / `doh_ok`, `EV type=dohm`; see Key behaviours) and A4, the
+  attention check and standby interval (D3 section 0; ctl_attention,
+  ctl_watch_interval_ms, ctl_standby_backoff). Each package was reviewed
+  independently before merging; A4's review nits merged as wp/a4-nits. dev/v30
+  merged in several times, last on 2026-12-08 (dev/v30 8a73f6e: window fixes
+  B1-B5, report without provider/latency lines and with "IPv6 yolu", docs truth
+  pass), with G4a on top: a pulled watchdog round's length ends at the loop top,
+  before the deferred work and M1's DoH contact (`g_wd_ran_end`, ctlrules_test).
+  Verification: 39 unit tests x64/x86 (-static), both exes 0 warnings, token
+  checks, the dev/v30 preview smoke lines (uninstall focus, triple click,
+  payment gate, held report) by hand; M1 also against the real endpoints with
+  `tests/doh_probe.c` (not elevated). NOT verified: no elevated run of a
+  dev/v31 build was ever made (both 3.0.0 kit runs used dev/v30 builds), so
+  neither the app's DoH contact on a real line nor A4's pull-forward / standby
+  timing has run for real; M1's exe-growth target (<= 20 KB x64) and A4's "is
+  it worth it" count are not measured; Windows 7/8.1 not tried. C1 is not
+  started.
 - Size and memory of the released v2.0.1 (measured 2026-11-14, idle): exe
   2.16 MB, x64 zip about 0.57 MB; app process 16 MB working set / 7 MB private,
   engine process 3 MB / 2 MB (README quotes these; do not quote older figures).

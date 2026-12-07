@@ -442,10 +442,10 @@ make ARCH=x86_64      # 64-bit
 make ARCH=i686        # 32-bit
 # WinDivert.dll ve WinDivert64.sys exe ile aynı klasöre konur
 make ARCH=x86_64 VERSION=1.9.9   # yalnızca deneme: sürüm etiketini değiştirir (güncelleme testi için; sürümlerde kullanılmaz)
-bash .github/scripts/build-tests.sh gcc build/tests   # birim testleri: 3.0.0 dalında 37 (2.1.0'da 26; yönetici izni gerekmez)
+bash .github/scripts/build-tests.sh gcc build/tests   # birim testleri: 3.1.0 dalında 39, 3.0.0 dalında 37 (2.1.0'da 26; yönetici izni gerekmez)
 ```
 
-Fuzz testleri `tests/fuzz/` altındadır (10 hedef). Yönetici izniyle çalışan uçtan uca betikler ve güvenlik kuralları `tools/README.md` içinde anlatılmıştır; MSVC ile tüm birim testlerini AddressSanitizer altında çalıştırmak için `tools\msvc_check.ps1`. Derleme zaman damgası, ortamda `SOURCE_DATE_EPOCH` varsa ondan alınır (CI'da commit zamanı); amaç, aynı kaynaktan derlenen exe'lerin birebir aynı olmasıdır (CI'daki `reproducible` işi bunu denetler; ilk kez 2.1.0 hazırlanırken çalıştı ve geçti).
+Fuzz testleri `tests/fuzz/` altındadır (11 hedef; 8'i Linux'ta, 3'ü Windows'ta). Yönetici izniyle çalışan uçtan uca betikler ve güvenlik kuralları `tools/README.md` içinde anlatılmıştır; MSVC ile tüm birim testlerini AddressSanitizer altında çalıştırmak için `tools\msvc_check.ps1`. Derleme zaman damgası, ortamda `SOURCE_DATE_EPOCH` varsa ondan alınır (CI'da commit zamanı); amaç, aynı kaynaktan derlenen exe'lerin birebir aynı olmasıdır (CI'daki `reproducible` işi bunu denetler; ilk kez 2.1.0 hazırlanırken çalıştı ve geçti).
 
 Derleme için `third_party/WinDivert/include/windivert.h` başlığı depodadır; DLL ve sürücü depoda yoktur. Sürüm exe'sinde yalnızca hata ayıklama bilgisi atılır (`-Wl,-S`); sembol tablosu bilerek kalır. Yerel derlemede WinDivert dosyaları `$(WINDIVERT)` içinde yoksa Makefile uyarır ve özet gömmez; böyle bir exe yayımlanmamalıdır. GitHub Actions her `v*` etiketi için x64/x86 sürümlerini (Ubuntu üzerinde MinGW-w64 ile) derleyip Release'e yükler; WinDivert 2.2.2-A arşivi iş akışında SHA-256 ile sabitlenmiştir. Yerelde llvm-mingw ile derlenen exe ucrt'ye, CI'daki MinGW-w64 sürümü msvcrt'ye bağlanır (kod ikisinde de derlenmelidir; bkz. CLAUDE.md). Etiket `src/app/version.h` ile aynı değilse CI derlemeyi durdurur; Release önce taslak olarak oluşturulur, üç dosyası (iki zip ve `SHA256SUMS.txt`) doğrulanınca yayımlanır, yayımlanmış bir sürüm yeniden yazılmaz. CI ayrıca zip'teki exe'leri ve x64/x86 birim testlerini çalıştırır.
 

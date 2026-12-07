@@ -83,7 +83,7 @@ and names the failing file when an invariant aborts.
 
 ## CI
 
-`.github/workflows/fuzz.yml`: `fuzz-linux` (7 targets, <= 60 s each) and
+`.github/workflows/fuzz.yml`: `fuzz-linux` (8 targets, <= 60 s each) and
 `fuzz-windows` (3 targets, 60 s each, the loader 36 s), and a seed replay with plain gcc + ASan/UBSan (`run-replay.sh`, proves the harnesses and `replay.c` build without libFuzzer) on every push to `main` and every pull
 request; a crash or failed invariant fails the job and uploads the reproducer
 (artifact `fuzz-*-reproducers`).

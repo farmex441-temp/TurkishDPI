@@ -41,8 +41,11 @@ Contents:
 - **The exact evidence that un-defers it.** Diagnostic reports from real networks with
   `udp_clean_ok=no` **and** `doh_ok=yes`. That combination says the UDP clean leg fails there
   while DoH works, so the leg would change what the user sees. I propose a threshold of at least
-  3 such reports from at least 2 different providers (report `provider` label), or 1 report from
-  a network type the owner wants to support (e.g. KYK) (Q1). Reports with `udp_clean_ok=yes`
+  3 such reports from at least 2 different providers, or 1 report from
+  a network type the owner wants to support (e.g. KYK) (Q1). (Note 2026-12-08: the report's
+  `provider` label planned here was never filled and was removed from the report on dev/v30
+  on 2026-12-07; the report does not name the provider, so "different providers" has to come
+  from what the sender says, not from the report text.) Reports with `udp_clean_ok=yes`
   are evidence *against* building it.
 - **Why.** The gain is unmeasured. On the one measured line (Türk Telekom) it is zero: the UDP
   clean leg works there (self-test PASS 3/3, CLAUDE.md Status v2.0.2), and in hybrid mode the
@@ -713,7 +716,19 @@ and Google works, for the diagnostic report only. No behaviour changes; no DoH l
 10. Docs: README / BENIOKU paragraph 4.5, release notes, CLAUDE.md (keys `DohMeasure`, `du`,
    `dd`, `dm`; EV type; report fields).
 
-**Files.**
+**As built (note 2026-12-08, dev/v31).** The brief below was not followed file for file:
+- the certificate name check is `dohm_cert_name_ok` in the pure `src/app/dohm.c/.h` (no
+  `dohcert.c/.h`); its tests are in `tests/m1_test.c` against the 11 OpenSSL-made
+  certificates embedded in `tests/dohcert_vectors.h` (no `tests/dohcert_test.c`, no `.der`
+  files under `tests/data/`);
+- the WinHTTP transport is `src/app/dohreq.c/.h` (`dohreq_post`, `dohreq_measure`), tested by
+  `tests/dohreq_test.c` against a loopback HTTP server; the glue to the app (gates, ini,
+  report, EV line) is `src/app/m1.c/.h`;
+- crypt32 is loaded through `sysdll_crypt32()` (`sysdll.c/.h`); `tests/doh_probe.c` and
+  `tests/fuzz/fuzz_dnswire.c` (with `src/app/dnswire.c`) exist as planned.
+The unit-test list therefore gained `m1_test` and `dohreq_test` (39 tests on dev/v31).
+
+**Files** (as planned).
 - New: `src/app/dohm.c/.h`, `src/app/dohcert.c/.h`, `tests/m1_test.c`, `tests/dohcert_test.c`
   (+ fixed `.der` blobs under `tests/data/`), `tests/doh_probe.c`, `tests/fuzz/fuzz_dnswire.c`.
 - Changed: `src/app/app.c` (two call sites, report_fill), `config.c`, `netgate.c/.h`

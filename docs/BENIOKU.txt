@@ -319,7 +319,8 @@ AYARLAR DOSYASI
   Auto (1 otomatik, 0 elle seçilen yöntem), Preset (0-9), Dns (0-5),
   PaymentProtection (1/0), DnsHybrid (1/0), WatchdogMinutes (1-240),
   CheckUpdates (1/0), AutoUpdate (1/0), AutostartOffered (3.0.0; program
-  yazar), Targets (yerleşik test siteleri;
+  yazar), DohMeasure (3.1.0; 1 şifreli DNS ölçümü, 0 hiç yapılmaz),
+  Targets (yerleşik test siteleri;
   başka adlar sizin siteniz sayılır), Sites (sizin siteleriniz), Control
   (virgülle ayrılmış site adları; Targets ile Sites birlikte en çok 8;
   yorumu satır sonuna değil ayrı satıra, ; ile yazın). Bir siteyi
@@ -328,7 +329,8 @@ AYARLAR DOSYASI
   düğmesi de kaldırır.
   [net_...] bölümleri programın öğrendikleridir; elle düzenlemeyin
   (mo=1: bu ağda "Yine de çalıştır" seçildi; ur=: 3.0.0'da bu ağda
-  ulaşılamayan yerleşik test siteleri).
+  ulaşılamayan yerleşik test siteleri; du=, dd=, dm=, dt=: 3.1.0'da
+  şifreli DNS ölçümünün sonuçları ve zamanı).
   Ayrıntı: README.md.
 
 SINIRLAR
