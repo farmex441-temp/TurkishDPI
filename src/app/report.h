@@ -149,7 +149,10 @@ typedef struct {
     /* engine */
     int driver_error;          /* last driver error code, 0 = none; printed
                                   only if it is on a fixed list, else "diger" */
-    int reset_hops;            /* hops to the blocker's resets, <= 0 = unknown */
+    int reset_known;           /* 1 = a forged reset was dropped and its
+                                  sender's distance estimated, 0 = none seen */
+    int reset_hops;            /* that distance in hops (0 = the next device,
+                                  e.g. the home modem); only with reset_known */
     int server_known;
 
     /* settings */

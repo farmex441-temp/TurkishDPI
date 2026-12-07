@@ -107,7 +107,7 @@ glued to it; the following word "ağında" is a separate word).
 | offline | offline | İnternet yok | Bağlantı gelince TurkishDPI kendiliğinden başlar. | empty | - | Duraklat |
 | captive | captive (globe) | Giriş gerekiyor | Bu ağa önce giriş yapmanız gerekiyor. | primary "Giriş sayfasını aç" | - | Duraklat |
 | clock-wrong | clock | Saat yanlış | Bilgisayarın saati yanlış; bu yüzden güvenli siteler açılmıyor. | primary "Saat ayarlarını aç" | - | Duraklat |
-| managed-network | managed (shield-off, warn tone); engine stopped | Bu ağda kapalı | Okul ya da kurum ağı bağlantıları denetliyor olabilir. TurkishDPI bu ağda kapalı kalır. | secondary "Yine de çalıştır" (asks for confirmation; then the engine runs on this network and the choice is remembered per network, as in 2.2.0) | - | none (hidden) |
+| managed-network | managed (shield-off, warn tone); engine stopped | Bu ağda kapalı | Bu ağ ya da bilgisayardaki bir güvenlik/filtre programı bağlantıları denetliyor olabilir. | secondary "Yine de çalıştır" (asks for confirmation; then the engine runs on this network and the choice is remembered per network, as in 2.2.0) | - | none (hidden) |
 | error-driver (driver error 2, 126, 193, 1006: files missing or wrong; decision 16.21) | error | Sürücü yüklenemedi | TurkishDPI'ın ağ sürücüsü eksik ya da bozuk. Programı yeniden indirmek sorunu çözer. | primary "Nasıl düzeltilir?" (asks, then opens the download page) | - | none (hidden) |
 | error-driver, any other code (5, 577, 1753, unknown, ...) | error | Sürücü yüklenemedi | the controller's own text for that code (`windivert_error_text`, with "(hata N)"), ended at a word with "…" if it needs more than three lines | empty: no download offer (a new download does not help) | - | none (hidden) |
 | error-antivirus (driver error 1275, 1920) | error | Antivirüs engelledi | Antivirüs programı TurkishDPI'ın sürücüsünü durdurdu. | primary "Nasıl izin verilir?" | - | none (hidden) |
@@ -380,7 +380,7 @@ controller reports each as an `SR_*` code (src/app/uisite.h), uisite.c maps it:
 | manual mode | not-found | Seçili yöntem açamıyor | Uygun yöntemi otomatik seçim arar; Ayrıntılar sayfasından açabilirsiniz. |
 | no internet | not-found | İnternet bağlantısı yok | Site denenemedi; bağlantı gelince yeniden deneyin. |
 | link lost while searching | not-found | Bağlantı kesildi | Arama yarıda kaldı; bağlantı gelince yeniden deneyin. |
-| network inspects connections | not-found | Bu ağda kapalı | Bu ağ bağlantıları denetliyor olabilir; site denenemedi. |
+| network inspects connections | not-found | Bu ağda kapalı | Bu ağ ya da bilgisayardaki bir program bağlantıları denetliyor olabilir; site denenemedi. |
 | paused, opens / does not | ok / not-found | {site} açılıyor / açılmadı | Koruma duraklatılmışken TurkishDPI olmadan denendi. / Koruma duraklatıldı. Devam ettirip yeniden deneyin. |
 | managed, opens / does not | ok / not-found | {site} açılıyor / açılmadı | TurkishDPI bu ağda kapalı; site onsuz denendi. / TurkishDPI bu ağda kapalı; site onsuz açılmıyor. |
 | conflict question open | not-found | Kontrol yapılamadı | Önce çakışan program sorusunu yanıtlayın. |
@@ -656,7 +656,7 @@ cannot be met on one line; the limit here is tighter on purpose.
 | home.clock.sub | Bilgisayarın saati yanlış; bu yüzden güvenli siteler açılmıyor. | 63 | 90 | 2 | home |
 | home.clock.action | Saat ayarlarını aç | 18 | 28 | 1 | home (primary) |
 | home.managed.head | Bu ağda kapalı | 14 | 22 | 1 | home |
-| home.managed.sub | Okul ya da kurum ağı bağlantıları denetliyor olabilir. TurkishDPI bu ağda kapalı kalır. | 87 | 90 | 2 | home |
+| home.managed.sub | Bu ağ ya da bilgisayardaki bir güvenlik/filtre programı bağlantıları denetliyor olabilir. | 89 | 90 | 2 | home |
 | home.managed.action | Yine de çalıştır | 16 | 28 | 1 | home (secondary; asks for confirmation) |
 | home.err.driver.head | Sürücü yüklenemedi | 18 | 22 | 1 | home |
 | home.err.driver.sub | TurkishDPI'ın ağ sürücüsü eksik ya da bozuk. Programı yeniden indirmek sorunu çözer. | 84 | 90 | 2 | home |
@@ -715,6 +715,7 @@ cannot be met on one line; the limit here is tighter on purpose.
 | site.noaddr.text | Böyle bir site yok ya da adres yanlış yazılmış. | 47 | 90 | 2 | result |
 | site.notfound.title | Çözüm bulunamadı | 16 | 32 | 1 | result |
 | site.notfound.text | Denenen yöntemlerin hiçbiri bu siteyi açamadı. | 46 | 90 | 2 | result |
+| site.gated.text | Bu ağ ya da bilgisayardaki bir program bağlantıları denetliyor olabilir; site denenemedi. | 89 | 90 | 3 | result (title "Bu ağda kapalı"); 3 card lines at 1x, 1.25x and 2x (`--ui-preview site-gated --page site`) |
 | details.* | Ağ, Yöntem, Otomatik, Elle, Hız, DNS, Öğrenilen, Test siteleri, Yeniden tara, engelli, açık, —, Günlüğü aç | - | - | 1 | Ayrıntılar (technical words allowed) |
 | details.method.name | Yöntem: {Otomatik\|Elle}, değiştir | - | - | - | accessible name of the method control |
 | details.speed | {ms} ms · iyi / orta / yavaş | - | - | 1 | "Hız" value: iyi under 250 ms, orta 250-600, yavaş over 600 |
@@ -938,7 +939,12 @@ defaults.
 3. **Managed network is its own state, not "broken".** Own glyph (shield with a
    slash, warn tone; never the grey minus of standby), headline "Bu ağda kapalı",
    sub-line "Okul ya da kurum ağı bağlantıları denetliyor olabilir. TurkishDPI bu
-   ağda kapalı kalır." (87 characters, inside the 90 limit).
+   ağda kapalı kalır." (87 characters, inside the 90 limit). Changed before the
+   3.0.0 release to "Bu ağ ya da bilgisayardaki bir güvenlik/filtre programı
+   bağlantıları denetliyor olabilir." (89): an HTTPS-filtering program on this PC
+   whose root is not in the vendor table gives the same verdict, so the text no
+   longer blames the network alone; the "Yine de çalıştır" confirmation, the
+   balloon and the site-check card say the same.
 4. **Paused:** primary "Devam et" in the action slot plus the footer toggle;
    "1 saat duraklat" stays tray-only. Timed sub-line: "Saat {ss:dd} olunca
    kendiliğinden devam eder."

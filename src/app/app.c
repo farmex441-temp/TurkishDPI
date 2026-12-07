@@ -2003,7 +2003,7 @@ static int netkind_confirm(const char *src) {
 }
 
 #define MANAGED_STATUS L"Bu ağda kapalı"
-#define MANAGED_DETAIL L"Okul ya da kurum ağı bağlantıları denetliyor olabilir. TurkishDPI bu ağda kapalı kalır."
+#define MANAGED_DETAIL L"Bu ağ ya da bilgisayardaki bir güvenlik/filtre programı bağlantıları denetliyor olabilir."
 
 /* The managed state is (still) in force: nothing runs, nothing is started
  * or recorded until it is left (netgate.h) or the user overrides it. */
@@ -2014,7 +2014,7 @@ static void managed_show(void) {
     set_state(ST_MANAGED, MANAGED_STATUS, MANAGED_DETAIL);
     if (wcscmp(g_gate_balloon_net, g_gate.net) != 0) {   /* once per network */
         notify_state(ST_MANAGED, L"TurkishDPI bu ağda kapalı",
-                     L"Okul ya da kurum ağı bağlantıları denetliyor olabilir. Bu karar yanlışsa: Yine de çalıştır.");
+                     L"Bu ağ ya da bilgisayardaki bir güvenlik/filtre programı bağlantıları denetliyor olabilir. Bu karar yanlışsa: Yine de çalıştır.");
         wcsncpy(g_gate_balloon_net, g_gate.net, NETGATE_NET_LEN - 1);
         g_gate_balloon_net[NETGATE_NET_LEN - 1] = 0;
     }
@@ -3461,7 +3461,7 @@ static site_end_t site_test_run(const wchar_t *raw, int prev) {
         switch (site_gate()) {
         case CANCELLED:     goto interrupted;
         case SGATE_MANAGED:
-            site_result(SR_GATED, L"✗ %ls test edilemedi; bu ağ bağlantıları denetliyor olabilir", show);
+            site_result(SR_GATED, L"✗ %ls test edilemedi; bağlantılar denetleniyor olabilir", show);
             return SITE_GATED;
         case SGATE_OFFLINE: return SITE_OFFLINE;
         case SGATE_STOPPED: return SITE_RESTORE;
@@ -4942,7 +4942,8 @@ static void report_fill(report_in_t *in) {
     {
         int b, s;
         engine_reset_distance(&b, &s);
-        in->reset_hops = b > 0 ? b : 0;
+        in->reset_known = b >= 0;          /* 0 hops is a distance, not "unknown" */
+        in->reset_hops = b >= 0 ? b : 0;
         in->server_known = s >= 0;
     }
     in->payment_protection = g_payment_protect != 0;
@@ -5468,8 +5469,11 @@ static DWORD WINAPI controller(LPVOID unused) {
                     if (g_auto) auto_scan(); else manual_start(g_preset);
                     g_partial_rescan_pending = 0;
                 } else {
+                    /* offline, then the network-kind diagnosis, as on the
+                     * prelude, trial and network-change paths: a network
+                     * that started intercepting gets its explanation */
                     engine_stop();
-                    offline_show();
+                    link_down_offline("watchdog");
                 }
                 g_wd_failed = -1;
             }

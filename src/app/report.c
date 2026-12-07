@@ -115,8 +115,8 @@ static const char *traffic_bucket(unsigned long n) {
     return ">1 milyon";
 }
 
-static const char *hops_bucket(long h) {
-    if (h <= 0) return "bilinmiyor";
+static const char *hops_bucket(int known, long h) {
+    if (!known || h < 0) return "bilinmiyor";
     if (h <= 3) return "yakin";
     if (h <= 8) return "orta";
     return "uzak";
@@ -387,7 +387,7 @@ static void build_body(sb_t *b, const report_in_t *in) {
         else sb_put(b, "diger");
     }
     sb_put(b, "\r\n");
-    line(b, "engelleyici uzaklığı", hops_bucket(in->reset_hops));
+    line(b, "engelleyici uzaklığı", hops_bucket(in->reset_known, in->reset_hops));
     line(b, "sunucu biliniyor", yes_no(in->server_known));
 
     heading(b, "Sayaçlar");

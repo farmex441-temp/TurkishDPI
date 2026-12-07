@@ -6282,8 +6282,12 @@ static void home_action(int k, const ui_state_t *st) {
     case UH_A_AV_HELP:     command(IDM_AVHELP); break;
     case UH_A_NETGATE:
         /* the user's choice for this network, remembered: say what it means */
-        if (MessageBoxW(g_wnd, L"Bu ağ bağlantıları denetliyor olabilir. TurkishDPI bu ağda yine de "
-                               L"çalıştırılsın mı?\n\nBu seçim bu ağ için hatırlanır.",
+        /* the verdict cannot tell the network (school, work) from a filtering
+         * program on this PC: the text says both, and what running means */
+        if (MessageBoxW(g_wnd, L"Bu ağ (okul, iş yeri) ya da bilgisayardaki bir güvenlik/filtre programı "
+                               L"bağlantıları denetliyor olabilir.\n\nYine de çalıştırırsanız TurkishDPI bu ağda "
+                               L"çalışır; denetleyen okul ya da iş yeri ağıysa bu, ağın kurallarına aykırı "
+                               L"olabilir.\n\nÇalıştırılsın mı? Bu seçim bu ağ için hatırlanır.",
                         L"TurkishDPI", MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) == IDYES)
             ui_post(CMD_NETGATE_RUN, 0);
         break;
@@ -7886,6 +7890,9 @@ static int pv_site_scenario(const char *s) {
           L"ornek-bir-site-adresi-com.com.tr" },
         { "typed",         SR_NONE,          0,                   0, 0,  US_IN_OK,  L"", L"discord.com" },
         { "paused",        SR_PAUSED_FAIL,   0,                   0, 0,  US_IN_OK,  L"discord.com", L"discord.com" },
+        /* the check stopped at a network-kind verdict (managed: the card says
+         * the network or a filtering program may inspect connections) */
+        { "gated",         SR_GATED,         0,                   0, 0,  US_IN_OK,  L"discord.com", L"discord.com" },
     };
     for (size_t i = 0; i < sizeof(t) / sizeof(t[0]); i++) {
         if (strcmp(s, t[i].name)) continue;
@@ -8079,7 +8086,7 @@ static int preview_fill(const char *name) {
         g_ui.st_packets = 0;
         wcscpy(g_ui.network, L"Okul-Ogrenci");
         pv_state(ST_MANAGED, L"Bu ağda kapalı",
-                 L"Okul ya da kurum ağı bağlantıları denetliyor olabilir. TurkishDPI bu ağda kapalı kalır.");
+                 L"Bu ağ ya da bilgisayardaki bir güvenlik/filtre programı bağlantıları denetliyor olabilir.");
     } else if (!strcmp(name, "error-driver")) {
         pv_targets(3, t3, unk, NULL);
         pv_driver(2);
@@ -8310,7 +8317,7 @@ static int preview_fill(const char *name) {
             g_ui.preset = -1;
             g_ui.st_packets = 0;
             pv_state(ST_MANAGED, L"Bu ağda kapalı",
-                     L"Okul ya da kurum ağı bağlantıları denetliyor olabilir. TurkishDPI bu ağda kapalı kalır.");
+                     L"Bu ağ ya da bilgisayardaki bir güvenlik/filtre programı bağlantıları denetliyor olabilir.");
             known = 1;
         } else if (!strcmp(v, "rival-warp") || !strcmp(v, "rival-winws")) {
             /* the longest names system.c reports */
