@@ -3172,10 +3172,12 @@ static int watchdog_act(int act, const ctl_watch_t *w, int score, int phase) {
  * wd_drop. */
 static ULONGLONG g_wd_due, g_wd_next, g_wd_kept;
 static unsigned long g_wd_kept_iv;
-/* when the pulled-forward round began (wd_ran with g_wd_next); consumed by
- * the first wait after it, which moves the kept due by the round's length
- * only if the due is still kept (ctl_wd_arm_step); 0 none */
-static ULONGLONG g_wd_ran_at;
+/* when the pulled-forward round began (wd_ran with g_wd_next) and ended
+ * (the loop top after it, before the deferred work and M1's DoH contact:
+ * neither is part of the round, 3.1.0 G4a); consumed by the first wait
+ * after it, which moves the kept due by the round's length only if the due
+ * is still kept (ctl_wd_arm_step); 0 none */
+static ULONGLONG g_wd_ran_at, g_wd_ran_end;
 
 /* WatchdogMinutes; in standby at most 3 min (ctl_watch_interval_ms). The
  * controller thread's own state (it is the only writer of g_ui.kind). */
@@ -3187,8 +3189,8 @@ static unsigned long wd_interval(void) {
 static DWORD wd_arm(void) {
     ULONGLONG now = GetTickCount64();
     unsigned long iv = wd_interval();
-    /* shift a kept due by the pulled round's length, arm, consume g_wd_ran_at */
-    return (DWORD)ctl_wd_arm_step(&g_wd_due, &g_wd_kept, g_wd_kept_iv, &g_wd_ran_at, now, iv);
+    /* shift a kept due by the pulled round's length, arm, consume g_wd_ran_at / g_wd_ran_end */
+    return (DWORD)ctl_wd_arm_step(&g_wd_due, &g_wd_kept, g_wd_kept_iv, &g_wd_ran_at, &g_wd_ran_end, now, iv);
 }
 
 /* a decision was announced / a command came: the next run one interval later */
@@ -3196,7 +3198,7 @@ static void wd_restart(void) {
     g_wd_due = 0;
     g_wd_next = 0;
     g_wd_kept = 0;
-    g_wd_ran_at = 0;
+    g_wd_ran_at = g_wd_ran_end = 0;
     g_sb_backoff = ctl_standby_backoff(g_sb_backoff, CTL_SB_RESTART, 0);   /* the short standby interval again */
 }
 
@@ -3216,6 +3218,7 @@ static void wd_ran(void) {
     ULONGLONG now = GetTickCount64();
     g_wd_due = g_wd_next ? ctl_wd_next(g_wd_next, now, iv) : 0;
     g_wd_ran_at = g_wd_next ? now : 0;
+    g_wd_ran_end = 0;                  /* stamped at the loop top after the round */
     g_wd_kept = g_wd_due;
     g_wd_kept_iv = iv;
     g_wd_next = 0;
@@ -3226,7 +3229,7 @@ static void wd_drop(void) {
     g_wd_due = 0;
     g_wd_next = 0;
     g_wd_kept = 0;
-    g_wd_ran_at = 0;
+    g_wd_ran_at = g_wd_ran_end = 0;
 }
 
 static int watchdog_check(void) {
@@ -5231,10 +5234,13 @@ static DWORD WINAPI controller(LPVOID unused) {
 
         if (g_quitting) return 0;
         /* 3.1.0 A4: "one per interval" counts from the END of the pulled
-         * round, as a scheduled round's next due does (ctl_attention) */
+         * round, as a scheduled round's next due does (ctl_attention). The
+         * same tick ends the round for the kept due's shift (wd_arm): taken
+         * here, before the deferred work and M1's DoH contact below (G4a) */
         if (g_attn_pulled) {
             g_attn_pulled = 0;
             g_attn_last = GetTickCount64();
+            if (g_wd_ran_at) g_wd_ran_end = g_attn_last;
         }
         /* no start was interrupted: the start sequence is over - its network
          * yields and the bound's mark start from nothing (ctl_net_bounded) */

@@ -134,11 +134,15 @@ unsigned long long ctl_wd_kept_shift(unsigned long long due, unsigned long long 
 }
 
 unsigned long ctl_wd_arm_step(unsigned long long *due, unsigned long long *kept_due, unsigned long kept_iv,
-                              unsigned long long *ran_at, unsigned long long now, unsigned long interval_ms) {
+                              unsigned long long *ran_at, unsigned long long *ran_end, unsigned long long now,
+                              unsigned long interval_ms) {
     int kept = ctl_wd_is_kept(*due, *kept_due, kept_iv, interval_ms);
+    /* the round's end as stamped at the loop top (not the time spent on the
+     * deferred work and the DoH contact after it); unknown or later: now */
+    unsigned long long end = *ran_end && *ran_end <= now ? *ran_end : now;
     if (kept && *ran_at)   /* the first wait after the pulled-forward round: add its length */
-        *due = *kept_due = ctl_wd_kept_shift(*due, *ran_at, now, interval_ms);
-    *ran_at = 0;           /* consumed by every arm: never a stale length later */
+        *due = *kept_due = ctl_wd_kept_shift(*due, *ran_at, end, interval_ms);
+    *ran_at = *ran_end = 0;   /* consumed by every arm: never a stale length later */
     *due = ctl_wd_arm(*due, kept, now, interval_ms);
     if (*due != *kept_due) *kept_due = 0;   /* moved: no longer the kept due */
     return ctl_wd_left(*due, now);

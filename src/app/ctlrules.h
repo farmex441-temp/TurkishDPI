@@ -198,15 +198,20 @@ int ctl_wd_is_kept(unsigned long long due, unsigned long long kept_due, unsigned
  * now adds nothing. */
 unsigned long long ctl_wd_kept_shift(unsigned long long due, unsigned long long ran_at, unsigned long long now,
                                      unsigned long interval_ms);
-/* The loop's arm in one step (app.c wd_arm): *due, *kept_due and *ran_at
- * are app.c's g_wd_due / g_wd_kept / g_wd_ran_at, kept_iv g_wd_kept_iv. A
- * kept due is first moved by the round's length (ctl_wd_kept_shift); then
- * ctl_wd_arm; a due that moved loses the kept mark. ran_at is consumed by
- * EVERY arm - used when the due is kept, dropped otherwise (the interval
- * changed, the mark is gone) - so a later kept due never gets a stale
- * round length. Returns the ms to wait (ctl_wd_left). */
+/* The loop's arm in one step (app.c wd_arm): *due, *kept_due, *ran_at and
+ * *ran_end are app.c's g_wd_due / g_wd_kept / g_wd_ran_at / g_wd_ran_end,
+ * kept_iv g_wd_kept_iv. A kept due is first moved by the round's length
+ * (ctl_wd_kept_shift from *ran_at to *ran_end; *ran_end 0 or after now
+ * counts as now); then ctl_wd_arm; a due that moved loses the kept mark.
+ * *ran_end is the round's end, stamped at the loop top before the deferred
+ * work and M1's DoH contact (3.1.0 G4a), so neither counts as the round.
+ * ran_at and ran_end are consumed by EVERY arm - used when the due is kept,
+ * dropped otherwise (the interval changed, the mark is gone) - so a later
+ * kept due never gets a stale round length. Returns the ms to wait
+ * (ctl_wd_left). */
 unsigned long ctl_wd_arm_step(unsigned long long *due, unsigned long long *kept_due, unsigned long kept_iv,
-                              unsigned long long *ran_at, unsigned long long now, unsigned long interval_ms);
+                              unsigned long long *ran_at, unsigned long long *ran_end, unsigned long long now,
+                              unsigned long interval_ms);
 unsigned long long ctl_wd_next(unsigned long long old_due, unsigned long long now, unsigned long interval_ms);
 unsigned long ctl_wd_left(unsigned long long due, unsigned long long now);
 

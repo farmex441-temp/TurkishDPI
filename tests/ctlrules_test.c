@@ -453,34 +453,55 @@ static void test_wd_deadline(void) {
         /* A4 nit 1: ctl_wd_arm_step consumes ran_at on every arm */
         {
             const unsigned long S = 3ul * 60000ul;
-            unsigned long long t = now, due, kept, ran, e = t + 60000ull;
+            unsigned long long t = now, due, kept, ran, rend = 0, e = t + 60000ull;
             unsigned long left;
             /* kept: shifted by the 60 s round, ran_at consumed */
             due = kept = ctl_wd_next(t + 5ul * 60000ul, t, I);
             ran = t;
-            left = ctl_wd_arm_step(&due, &kept, I, &ran, e, I);
+            left = ctl_wd_arm_step(&due, &kept, I, &ran, &rend, e, I);
             CHECK(due == t + 15ul * 60000ul + 60000ull && kept == due && ran == 0 && left == due - e,
                   "arm_step kept: shifted, still kept, ran_at consumed");
             /* the interval changed before the first wait (standby): not kept,
              * clamped to one new interval, and ran_at is dropped too */
             due = kept = ctl_wd_next(t + 5ul * 60000ul, t, I);
             ran = t;
-            ctl_wd_arm_step(&due, &kept, I, &ran, e, S);
+            ctl_wd_arm_step(&due, &kept, I, &ran, &rend, e, S);
             CHECK(due == e + S && kept == 0, "arm_step, interval changed: one new interval, mark gone");
             CHECK(ran == 0, "arm_step, interval changed: ran_at dropped (no stale length later)");
             /* a later kept due (another pull) never gets the stale length */
             {
                 unsigned long long e2 = e + 20ul * 60000ul, d2 = ctl_wd_next(e2 + 4ul * 60000ul, e2, I), k2 = d2;
-                ctl_wd_arm_step(&due, &kept, I, &ran, e2, I);   /* any arm in between */
+                ctl_wd_arm_step(&due, &kept, I, &ran, &rend, e2, I);   /* any arm in between */
                 due = d2;
                 kept = k2;
-                ctl_wd_arm_step(&due, &kept, I, &ran, e2, I);
+                ctl_wd_arm_step(&due, &kept, I, &ran, &rend, e2, I);
                 CHECK(due == d2, "a later kept due: no stale round length (moved %lld ms)", (long long)(due - d2));
             }
             /* unarmed: now + interval, ran_at consumed */
             due = 0; kept = 0; ran = t;
-            ctl_wd_arm_step(&due, &kept, I, &ran, e, I);
+            ctl_wd_arm_step(&due, &kept, I, &ran, &rend, e, I);
             CHECK(due == e + I && ran == 0, "arm_step unarmed");
+            /* 3.1.0 G4a: the round ends at the loop top (rend); the deferred
+             * work and M1's DoH contact after it (up to the wait at e + 3 s)
+             * do not count as the round */
+            due = kept = ctl_wd_next(t + 5ul * 60000ul, t, I);
+            ran = t; rend = e;
+            ctl_wd_arm_step(&due, &kept, I, &ran, &rend, e + 3000ull, I);
+            CHECK(due == t + 15ul * 60000ul + 60000ull && kept == due && ran == 0 && rend == 0,
+                  "arm_step G4a: shifted by the round only, not the DoH contact after it; both consumed");
+            /* no end stamped, or one after now: the wait's own time */
+            due = kept = ctl_wd_next(t + 5ul * 60000ul, t, I);
+            ran = t; rend = 0;
+            ctl_wd_arm_step(&due, &kept, I, &ran, &rend, e, I);
+            CHECK(due == t + 15ul * 60000ul + 60000ull, "arm_step G4a: no end stamped counts to now");
+            due = kept = ctl_wd_next(t + 5ul * 60000ul, t, I);
+            ran = t; rend = e + 5000ull;
+            ctl_wd_arm_step(&due, &kept, I, &ran, &rend, e, I);
+            CHECK(due == t + 15ul * 60000ul + 60000ull && rend == 0, "arm_step G4a: an end after now counts as now");
+            /* not kept: the end is dropped as well */
+            due = 0; kept = 0; ran = t; rend = e;
+            ctl_wd_arm_step(&due, &kept, I, &ran, &rend, e + 3000ull, I);
+            CHECK(due == e + 3000ull + I && ran == 0 && rend == 0, "arm_step G4a unarmed: end consumed");
         }
         CHECK(ctl_wd_next(now + 60000ull, now, 0) == 0, "zero interval: nothing kept");
     }
@@ -583,7 +604,7 @@ static unsigned sim_rand(unsigned *s) {
 
 static sim_out_t attn_sim(const sim_in_t *p) {
     const unsigned long I = p->interval;
-    unsigned long long now = 1000000ull, end = now + p->span, due = 0, kept_due = 0, ran_at = 0;
+    unsigned long long now = 1000000ull, end = now + p->span, due = 0, kept_due = 0, ran_at = 0, ran_end = 0;
     unsigned long long next_show = p->show_every ? now + p->show_every : ~0ull, last_end = now, s1 = 0, s2 = 0;
     unsigned long kept_iv = 0;
     unsigned seed = p->seed;
@@ -599,7 +620,7 @@ static sim_out_t attn_sim(const sim_in_t *p) {
     for (;;) {
         int pull = 0;
         unsigned long d;
-        ctl_wd_arm_step(&due, &kept_due, kept_iv, &ran_at, now, I);   /* app.c wd_arm */
+        ctl_wd_arm_step(&due, &kept_due, kept_iv, &ran_at, &ran_end, now, I);   /* app.c wd_arm */
         if (ev || next_show < due) {
             ctl_attn_r r;
             if (!ev) {                            /* a show while the loop waits */
@@ -624,6 +645,7 @@ static sim_out_t attn_sim(const sim_in_t *p) {
         /* wd_ran */
         due = pull ? ctl_wd_next(due, now, I) : 0;
         ran_at = pull ? now : 0;
+        ran_end = 0;
         kept_due = due;
         kept_iv = I;
         o.runs++;
@@ -641,9 +663,12 @@ static sim_out_t attn_sim(const sim_in_t *p) {
         now += d;
         last_end = now;
         a.round_tick = now;
-        if (pull) a.attn_last = now;              /* stamped when the pulled round is over (app.c) */
+        if (pull) {                               /* stamped when the pulled round is over (app.c) */
+            a.attn_last = now;
+            if (ran_at) ran_end = now;            /* the round's end (G4a) */
+        }
         if ((int)(sim_rand(&seed) % 100) < p->announce_pct) {   /* announce -> wd_restart */
-            due = kept_due = ran_at = 0;
+            due = kept_due = ran_at = ran_end = 0;
             if (pull) o.pulled_ann++;
         }
     }
