@@ -4299,6 +4299,15 @@ static int site_run(const wchar_t *h) {
         interrupted = site_test_plain(h, 0);   /* nothing is started while paused */
     } else if (netgate_managed(&g_gate)) {
         interrupted = site_test_plain(h, 1);   /* ... nor on a managed network */
+        if (!interrupted && g_scan_aborted && !g_quitting) {
+            /* the test cancelled a start (e.g. a rescan's re-check of the
+             * managed state): finishing it here is the managed state again -
+             * nothing runs, nothing is searched (otherwise "Bağlantı kontrol
+             * ediliyor…" stayed with no engine and the controller never idle) */
+            InterlockedExchange(&g_scan_aborted, 0);
+            log_line("site test on a managed network: the interrupted start ends in the managed state");
+            managed_show();
+        }
     } else {
         set_reason(WHY_SITE_TEST);
         interrupted = site_test(h) == SITE_INTERRUPTED;
@@ -4790,8 +4799,12 @@ static DWORD WINAPI controller(LPVOID unused) {
         {
             static DWORD last_fix;
             int gm = netgate_managed(&g_gate) != 0, k = (int)g_ui.kind;
-            int bad = (k == ST_MANAGED && !gm) ||
-                      (gm && (k == ST_ACTIVE || k == ST_PARTIAL || k == ST_STANDBY));
+            int view = k == ST_MANAGED ? CTL_VIEW_MANAGED
+                     : k == ST_ACTIVE || k == ST_PARTIAL || k == ST_STANDBY ? CTL_VIEW_PROTECTED
+                     : k == ST_SCANNING || k == ST_STARTING ? CTL_VIEW_BUSY : CTL_VIEW_OTHER;
+            /* ctl_managed_mismatch; a busy state counts only while nothing is
+             * queued (a command or a change is handled next) */
+            int bad = ctl_managed_mismatch(view, gm, !cmd_pending() && !network_change_pending());
             if (bad && !g_paused && !g_conflict_wait && !g_start_due &&
                 (!last_fix || GetTickCount() - last_fix >= 60000u)) {
                 last_fix = GetTickCount();

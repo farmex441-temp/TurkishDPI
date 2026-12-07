@@ -143,6 +143,22 @@ enum { CTL_SHOWN_DECIDED, CTL_SHOWN_OFFLINE, CTL_SHOWN_ERROR, CTL_SHOWN_BUSY };
 typedef enum { CTL_CHK_HEALTH, CTL_CHK_START, CTL_CHK_HOLD } ctl_chk_t;
 ctl_chk_t ctl_idle_check(int shown, int retry_due, int aborted);
 
+/* ---------- the managed state shown (3.0.0) ---------- */
+/*
+ * The controller loop's invariant between the window and the gate
+ * (netgate_managed: gm). view: CTL_VIEW_* of the state shown; idle: no
+ * command queued and no network change pending (the loop handles those
+ * next). 1 = wrong, a start puts it right (its prelude re-checks the gate):
+ *   "Bu ağda kapalı" (MANAGED) shown without a managed gate;
+ *   a managed gate behind a state that claims protection (PROTECTED: active,
+ *   partial, standby);
+ *   a managed gate behind a busy state (BUSY: scanning, starting) while the
+ *   controller idles - an interrupted start that nothing finished.
+ * Offline / error / paused with a managed gate are legitimate (OTHER).
+ */
+enum { CTL_VIEW_MANAGED, CTL_VIEW_PROTECTED, CTL_VIEW_BUSY, CTL_VIEW_OTHER };
+int ctl_managed_mismatch(int view, int gm, int idle);
+
 /* ---------- a scan trial that opened no built-in target ---------- */
 /*
  * ctl_on: control sites with the engine running (1 / 0); ctl_off: without

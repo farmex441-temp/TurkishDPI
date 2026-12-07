@@ -106,6 +106,12 @@ ctl_chk_t ctl_idle_check(int shown, int retry_due, int aborted) {
     }
 }
 
+int ctl_managed_mismatch(int view, int gm, int idle) {
+    if (view == CTL_VIEW_MANAGED) return !gm;
+    if (!gm) return 0;
+    return view == CTL_VIEW_PROTECTED || (view == CTL_VIEW_BUSY && idle);
+}
+
 ctl_trial_t ctl_zero_trial(int ctl_on, int ctl_off) {
     if (ctl_on > 0) return CTL_TRIAL_RECORD;          /* the link works with the engine */
     if (ctl_off < 0) return CTL_TRIAL_CHECK_OFF;      /* engine or link: ask without it */

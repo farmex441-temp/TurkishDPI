@@ -387,6 +387,28 @@ static void test_idle_check(void) {
     CHECK(ctl_idle_check(CTL_SHOWN_BUSY + 1, 0, 0) == CTL_CHK_START, "an unknown class is no decision");
 }
 
+/* ---------- the managed state shown (3.0.0, bug hunt F2) ---------- */
+static void test_managed_mismatch(void) {
+    /* F2 scenario: managed -> rescan -> its re-check of the managed state is
+     * cancelled by a site test; the window says "Bağlantı kontrol ediliyor…"
+     * with no engine while the controller idles: wrong, a start follows */
+    CHECK(ctl_managed_mismatch(CTL_VIEW_BUSY, 1, 1), "F2: busy behind a managed gate while idle");
+    /* ... but not while a command or a network change is still to be handled */
+    CHECK(!ctl_managed_mismatch(CTL_VIEW_BUSY, 1, 0), "F2: busy while work is queued: not yet");
+    /* busy on an ordinary network is not this invariant's business */
+    CHECK(!ctl_managed_mismatch(CTL_VIEW_BUSY, 0, 1), "busy, no managed gate");
+    /* the rules that held before */
+    CHECK(ctl_managed_mismatch(CTL_VIEW_MANAGED, 0, 1), "managed shown without the gate");
+    CHECK(ctl_managed_mismatch(CTL_VIEW_MANAGED, 0, 0), "managed shown without the gate (queued work too)");
+    CHECK(!ctl_managed_mismatch(CTL_VIEW_MANAGED, 1, 1), "managed shown with the gate");
+    CHECK(ctl_managed_mismatch(CTL_VIEW_PROTECTED, 1, 0), "protection claimed behind a managed gate");
+    CHECK(!ctl_managed_mismatch(CTL_VIEW_PROTECTED, 0, 1), "protection on an ordinary network");
+    for (int idle = 0; idle <= 1; idle++) {
+        CHECK(!ctl_managed_mismatch(CTL_VIEW_OTHER, 1, idle), "offline / error with a managed gate: legitimate");
+        CHECK(!ctl_managed_mismatch(CTL_VIEW_OTHER, 0, idle), "offline / error, no gate");
+    }
+}
+
 /* ---------- A4 ---------- */
 static void test_slots(void) {
     for (int nreq = 0; nreq <= 8; nreq++)
@@ -1070,6 +1092,7 @@ int main(void) {
     test_records();
     test_netchange_during_start();
     test_idle_check();
+    test_managed_mismatch();
     test_slots();
     test_split();
     test_rows();
