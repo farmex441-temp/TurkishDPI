@@ -3040,22 +3040,14 @@ static int notice_fit(HDC dc, const uh_notice_t *n, int home, wchar_t *out, int 
     return lines;
 }
 
-/* the same with the window's dc (layout, outside painting) */
-static int notice_lines(const uh_notice_t *n, int home) {
+/* draws a fitted notice text s (lines, brk: notice_fit) in the notice's
+ * column, y..y+h (logical), centred: one line, or two lines of type.body.line */
+static void notice_draw(HDC dc, const uh_notice_t *n, int home, int y, int h, COLORREF col, const wchar_t *fitted,
+                        int lines, int brk) {
     wchar_t s[UH_TEXT];
-    int brk, lines = 1;
-    HDC dc = g_wnd ? GetDC(g_wnd) : NULL;
-    if (!dc) return 1;
-    lines = notice_fit(dc, n, home, s, UH_TEXT, &brk);
-    ReleaseDC(g_wnd, dc);
-    return lines;
-}
-
-/* draws the notice's text in its column, y..y+h (logical), centred: one line,
- * or two lines of type.body.line */
-static void notice_text(HDC dc, const uh_notice_t *n, int home, int y, int h, COLORREF col) {
-    wchar_t s[UH_TEXT];
-    int x, w, brk = 0, lines = notice_fit(dc, n, home, s, UH_TEXT, &brk);
+    int x, w;
+    _snwprintf(s, UH_TEXT - 1, L"%ls", fitted);
+    s[UH_TEXT - 1] = 0;
     notice_col(n, home, &x, &w);
     if (lines < 2 || brk <= 0 || brk >= (int)wcslen(s)) {
         text(dc, f_body, col, rc(x, y, w, h), s, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
@@ -3067,6 +3059,50 @@ static void notice_text(HDC dc, const uh_notice_t *n, int home, int y, int h, CO
         text(dc, f_body, col, rc(x, top + TOK_TYPE_BODY_LINE, w, TOK_TYPE_BODY_LINE), s + brk + 1,
              DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
     }
+}
+
+/* fits the notice's text on dc, then draws it (notice_draw) */
+static void notice_text(HDC dc, const uh_notice_t *n, int home, int y, int h, COLORREF col) {
+    wchar_t s[UH_TEXT];
+    int brk = 0, lines = notice_fit(dc, n, home, s, UH_TEXT, &brk);
+    notice_draw(dc, n, home, y, h, col, s, lines, brk);
+}
+
+/* U3g (N4): Ayrıntılar' notice rows. details_measure decides one line or two
+ * (the row's height, 32 or 48) and keeps the fitted text here; paint_dn_row
+ * draws exactly that decision while the notice and the scale are the ones
+ * measured - a paint dc can never measure a row into two lines that was laid
+ * out for one (or the other way round). */
+typedef struct {
+    int valid, id, action, lines, brk;
+    const wchar_t *action_label;
+    float scale;
+    wchar_t src[UH_TEXT], s[UH_TEXT];
+} dn_fit_t;
+static dn_fit_t g_dn_fit[UH_MAX_NOTICES];
+
+static int dn_fit_same(const dn_fit_t *c, const uh_notice_t *n) {
+    return c->valid && c->id == n->id && c->action == n->action && c->action_label == n->action_label &&
+           c->scale == g_scale && !wcscmp(c->src, n->text);
+}
+
+/* details_measure: the row k's decision, with the window's dc; 1 or 2 lines */
+static int dn_fit_measure(int k, const uh_notice_t *n) {
+    dn_fit_t *c = &g_dn_fit[k];
+    HDC dc = g_wnd ? GetDC(g_wnd) : NULL;
+    c->valid = 0;
+    if (!dc) return 1;
+    c->brk = 0;
+    c->lines = notice_fit(dc, n, 0, c->s, UH_TEXT, &c->brk);
+    ReleaseDC(g_wnd, dc);
+    c->id = n->id;
+    c->action = n->action;
+    c->action_label = n->action_label;
+    c->scale = g_scale;
+    _snwprintf(c->src, UH_TEXT - 1, L"%ls", n->text);
+    c->src[UH_TEXT - 1] = 0;
+    c->valid = 1;
+    return c->lines;
 }
 
 /* the one-time "Sürüm x yüklendi" note: held note-hold while the window is
@@ -3426,7 +3462,7 @@ static void details_measure(const ui_state_t *st, const uh_out_t *uo) {
     }
     in.nnotice = uo->nnotice;
     for (int k = 0; k < uo->nnotice && k < UH_MAX_NOTICES; k++)
-        in.notice_two[k] = notice_lines(&uo->notice[k], 0) > 1;   /* decision 16.26 */
+        in.notice_two[k] = dn_fit_measure(k, &uo->notice[k]) > 1;   /* decision 16.26; U3g: kept for paint */
     in.nsites = dt_nsites(st);
     ud_layout(&in, &g_dl);
     g_scroll = ud_clamp(g_scroll, g_dl.height, UD_VIEW_H);
@@ -4352,12 +4388,16 @@ static void paint_appbar(HDC dc) {
  * (decision 16.26: the row is then 48 high; past two lines it ends at a word
  * with "…", the screen-reader mirror has all of it) and room for its button
  * (ID_DN_ACTk) */
-static void paint_dn_row(HDC dc, const uh_notice_t *n, int y, int h) {
+static void paint_dn_row(HDC dc, const uh_notice_t *n, int k, int y, int h) {
     int kind = n->tone == UH_NT_ERROR ? GL_CIRCLE_CROSS : n->tone == UH_NT_WARN ? GL_CIRCLE_BANG : GL_INFO;
     COLORREF fill = notice_tint(n->tone);
     fill_round(dc, rc(24, y, 352, h), TOK_RADIUS_CONTROL, fill, g_hc ? (long)P->border : -1, SF(1));
     glyph(dc, kind, SF(40), SF(y + h / 2.0f), SF(16), SF(1.5f), notice_color(n->tone));
-    notice_text(dc, n, 0, y, h, P->text);
+    /* U3g (N4): the decision details_measure made for this row (its height) */
+    if (k >= 0 && k < UH_MAX_NOTICES && dn_fit_same(&g_dn_fit[k], n))
+        notice_draw(dc, n, 0, y, h, P->text, g_dn_fit[k].s, g_dn_fit[k].lines, g_dn_fit[k].brk);
+    else
+        notice_text(dc, n, 0, y, h, P->text);
 }
 
 /* one info row at content y: the label at 24, the value at 136 on one or two
@@ -4390,7 +4430,7 @@ static void paint_details(HDC dc, const ui_state_t *st) {
 
     IntersectClipRect(dc, v.left, v.top, v.right, v.bottom);
     for (int k = 0; g_hout_valid && k < g_dl.nnotice && k < g_hout.nnotice; k++)
-        paint_dn_row(dc, &g_hout.notice[k], vy(g_dl.notice_y[k]), g_dl.notice_h[k]);
+        paint_dn_row(dc, &g_hout.notice[k], k, vy(g_dl.notice_y[k]), g_dl.notice_h[k]);
 
     details_texts(st, dc, &t);
     dt_row(dc, g_dl.row_y[UD_ROW_NET], L"Ağ", t.net, t.net_lines, t.net_brk, t.net_known, DTL_VALUE_W);
