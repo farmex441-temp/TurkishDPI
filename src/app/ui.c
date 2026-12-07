@@ -7275,9 +7275,13 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         if (!g_ui_preview) app_update_done((int)wp, (int)lp);
         return 0;
     case WM_REPORT: {      /* posted by our own controller thread only; no pointer in it */
+        /* the text is ours once taken (app_report_take hands it over): freed
+         * here on every path. U3g review: a report that arrives after the
+         * window was hidden or minimized is dropped - no report window
+         * without a shown owner; "Rapor" can be clicked again */
         wchar_t *t = g_ui_preview ? NULL : app_report_take();
         if (t) {
-            HWND r = rpt_open(t);           /* the box keeps its own copy */
+            HWND r = view_visible() ? rpt_open(t) : NULL;   /* the box keeps its own copy */
             HeapFree(GetProcessHeap(), 0, t);
             if (r) rpt_run(r);
         }
