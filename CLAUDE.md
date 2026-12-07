@@ -2146,8 +2146,45 @@ likewise first ran in CI only.
   MSVC/ASan and CI only - nothing run elevated or on a real line.
   U3h (reviewed, "safe to include") makes the tray icon and the report window
   follow a DPI change and keeps the app reachable while the report is open.
-  Open: the elevated end-to-end run of 3.0.0 (and of 2.2.0), M1 and A4 (on
-  dev/v31 for 3.1.0), H2, C1; the release decisions (owner).
+  First elevated run of 3.0.0 on the real line (2026-12-07 17:29, developer's
+  machine, Windows 11, Türk Telekom, Ethernet; local llvm-mingw builds of
+  c4d5568 labelled 2.0.99; kit result PASS=11 FAIL=2 WARN=1, installed 2.1.0
+  restored: every file, the logon task and the ini SAME, protecting again):
+  - `--selftest` x64 PASS: blocked targets 3/3, average 168 ms, payment
+    pass-through excluded=3, latency with/without engine 0 ms. x86 PASS: 3/3,
+    113 ms, excluded=3, -2 ms.
+  - Quiet `--tray` start (H5): tray icon 73 ms after the process start,
+    engine up 348 ms, verified and active 899 ms; before the first show 38
+    modules, no gdiplus.dll, no child window, 4.3 MB private / 15 MB working
+    set (5.7 / 18 MB after the decision); first show from a tray click with
+    its content after about 1.2 s (includes the probe's own start).
+  - Passed in the real app: the window walk by Invoke and by keyboard (every
+    page, focus rules), two site checks (out=untouched) and a check cancelled
+    by "İptal" and by Esc, the payment switch with its question box (No, Yes,
+    back on; ini and log follow), the autostart switch twice (task removed and
+    re-created with the expected principal, trigger, no battery or time
+    limit, Program Files copy), the uninstall page left by Esc and "Vazgeç",
+    the report window (no site/user/computer/network name in the text), exit.
+  - The two FAILs are kit faults, not product findings (analysed from the
+    code and reproduced): in Windows PowerShell 5.1 a single object returned
+    from a function or script block has no `.Count`, so every "engine
+    running" check and every toggle-name read failed and every "engine
+    stopped" check passed vacuously; the probe read the tray menu's highlight
+    through the UIA focused element, which is the owner's menu bar in menu
+    mode, so every tray menu choice was refused (nothing was chosen); the
+    Sitelerim row check ran against a hidden window. A code reading of
+    pause/resume found no path that shows ST_ACTIVE without a live engine.
+  - Therefore NOT verified by this run: every tray menu command (pause,
+    resume, 1 saat duraklat, site check, exit - exit went through the window),
+    that the engine process stops on pause and returns on resume (only the
+    log lines "paused" / "resumed" were seen), the pause toggle's and the
+    tooltip's texts while paused, removing a site in Sitelerim, a site check
+    that needs a method search (out=settled). The unmasked app log of the run
+    was not read (admin-only folder). K4's network-change rules, IPv6, other
+    ISPs, Windows 7/8.1, a screen reader and the updater were not part of it.
+  Open: a second elevated run with the repaired kit, the elevated run of
+  2.2.0, M1 and A4 (on dev/v31 for 3.1.0), H2, C1; the release decisions
+  (owner).
 - Size and memory of the released v2.0.1 (measured 2026-11-14, idle): exe
   2.16 MB, x64 zip about 0.57 MB; app process 16 MB working set / 7 MB private,
   engine process 3 MB / 2 MB (README quotes these; do not quote older figures).

@@ -343,14 +343,18 @@ Sonradan birleşenler (aynı gün):
 - **Birleşik dalın bağımsız hata avı** (denetleyici, pencere, motor ve güvenlik; üç inceleyici): değişen kodda bellek güvenliği ya da yetki hatası bulunmadı. Mantık hataları iki pakette düzeltildi:
   - **K4** (denetleyici, dört tur, her biri yeniden incelendi): başlatma sırasında ağ değişimi, boşta denetim ve yalnızca tıklamayla düzelen hatalar, kısmi kipte karar, "böyle bir ad yok" yanıtının bir test sitesini devre dışı bırakmaması, kurum ağı doğrulama aralığı, nöbetçi için sabit son tarih.
   - **U3g** (pencere): gizli ya da simge durumundaki pencere girdi almaz, tepsi çift tıklaması, kaldırma sayfasının yeniden kurulması, basıldığı andaki eylemin çalışması, sayfa yığını, ekran okuyucu için geçiş katmanı, `oleacc`'in yalnız System32'den yüklenmesi.
-- **Yönetici izinli uçtan uca test takımı** (`tools/e2e_v30.ps1`, `docs/E2E-V30.md`): yazıldı, kurulu kopyanın güvenliği açısından iki kez incelendi. Yalnızca deneme koşusu ve önizlemeyle denendi; gerçek koşu sahibin onayını bekliyor.
+- **Yönetici izinli uçtan uca test takımı** (`tools/e2e_v30.ps1`, `docs/E2E-V30.md`): yazıldı, kurulu kopyanın güvenliği açısından iki kez incelendi. İlk gerçek koşu 2026-12-07 17:29'da yapıldı (aşağıdaki "İlk yönetici izinli koşu" maddesi); takımın kendi kusurları bulundu, onarımı sürüyor.
 - `probe_loop_test`, ağır işlemci yükü altında iş parçacığı zamanlamasına bağlı olmaktan çıkarıldı (ürün hatası değildi).
 - **U3h** (pencere, incelendi): tepsi simgesi ve tanı raporu penceresi ekran ölçeği (DPI) değişimini izler; rapor açıkken tepsi menüsü devre dışı ana pencereyi değil raporu öne getirir. Yalnızca önizleme benzetimleriyle denetlendi (`--sim-keys DPI<yüzde>`, `--sim-report`); pencere gerçekten başka ölçekli bir ekrana taşınarak denenmedi.
 
 Sürmekte olanlar:
 - **D1** eleştiriden sonra yalnızca ölçüme indirildi: **M1** yazıldı ve incelendi, `dev/v31` dalında (taslak PR 9); bkz. `docs/design/D1-SIFRELI-DNS.md` bölüm 0.
 - **D3** (3.1.0 öğrenme tasarımı) eleştiriden sonra tek pakete indirildi: **A4** (pencere gösterilince sıradaki denetimin öne çekilmesi, bekleme kipinde kısa aralık), `dev/v31` için; bkz. `docs/design/D3-OGRENME-31.md` bölüm 0.
-- Bu bölümdeki paketlerin hiçbiri gerçek hatta ya da gerçek uygulamada çalıştırılmadı; hepsi birim testleri, önizleme, yerel derlemeler, MSVC/ASan ve CI ile denetlendi.
+- **İlk yönetici izinli koşu** (2026-12-07 17:29, geliştiricinin makinesi, Türk Telekom, Ethernet; c4d5568 kodundan 2.0.99 etiketli yerel derlemeler): 11 adım geçti, 2 adım başarısız, 1 uyarı; kurulu 2.1.0 eksiksiz geri yüklendi.
+  - Geçenler: `--selftest` x64 (3/3, 168 ms, ödeme siteleri dokunulmadan, motor farkı 0 ms) ve x86 (3/3, 113 ms, -2 ms); sessiz açılış (simge 73 ms, motor 348 ms, koruma 899 ms; ilk gösterimden önce 4,3 MB özel bellek, gdiplus ve pencere içeriği yok); pencere gezintisi; iki site kontrolü ve iptal; ödeme anahtarı; açılışta başlat anahtarı (görev silinip yeniden kuruldu); kaldırma sayfasından Esc/Vazgeç ile dönüş; tanı raporu; çıkış.
+  - İki başarısız adım (site kontrolü, duraklatma) test takımının kusuru, ürün bulgusu değil: PowerShell 5.1'de tek nesnenin `.Count` değeri boş olduğu için motor ve düğme adı denetimleri geçersizdi; yoklama aracı tepsi menüsündeki vurguyu yanlış yerden okuduğu için hiçbir menü öğesini seçmedi. Duraklat/devam et yolunun kod okuması, motor olmadan "Koruma açık" gösteren bir yol bulmadı.
+  - Bu yüzden bu koşuyla DOĞRULANMAYANLAR: tepsi menüsü komutlarının tümü, duraklatınca motorun durup devam edince geri gelmesi (yalnızca günlükteki "paused"/"resumed" satırları görüldü), duraklatılmışken düğme ve ipucu metinleri, Sitelerim'den site silme, yöntem araması gerektiren site kontrolü. Koşunun maskesiz uygulama günlüğü okunmadı.
+- Bu bölümdeki diğer her şey (K4'ün ağ değişimi kuralları, U3g/U3h'nin çoğu, IPv6, başka sağlayıcılar, Windows 7/8.1, ekran okuyucu, güncelleyici) gerçek uygulamada çalıştırılmadı; birim testleri, önizleme, yerel derlemeler, MSVC/ASan ve CI ile denetlendi.
 
 Açık kalanlar:
 - **H2**: ölçümü bekliyor.
