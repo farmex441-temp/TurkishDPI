@@ -8801,18 +8801,17 @@ static int preview_sim_keys(const char *keys, const char *out) {
              * then WM_EXITSIZEMOVE) or a menu's loop (MENU ... UNMENU -
              * WM_EXITMENULOOP while the capture is still held, then it is
              * released): a focus move made meanwhile waits for the end */
-            /* (a real activation change may take the capture meanwhile: the
-             * hold is the simulated one, g_pv_hold; the release is then
-             * delivered as WM_CAPTURECHANGED by the driver) */
+            /* (U3g: the hold is only the simulated one, g_pv_hold, which
+             * focus_mouse_busy reads - no real SetCapture, so the desktop's
+             * mouse is never captured by a preview; the release is delivered
+             * as WM_CAPTURECHANGED by the driver) */
             if (!strcmp(k, "DRAG") || !strcmp(k, "MENU")) {
                 g_pv_hold = 1;
                 SendMessageW(g_wnd, k[0] == 'D' ? WM_ENTERSIZEMOVE : WM_ENTERMENULOOP, k[0] == 'M', 0);
-                SetCapture(g_wnd);
             } else {
                 if (k[0] == 'U') SendMessageW(g_wnd, WM_EXITMENULOOP, TRUE, 0);   /* the capture still held */
                 g_pv_hold = 0;
-                if (GetCapture() == g_wnd) ReleaseCapture();
-                else SendMessageW(g_wnd, WM_CAPTURECHANGED, 0, 0);
+                SendMessageW(g_wnd, WM_CAPTURECHANGED, 0, 0);
                 if (k[0] == 'D') SendMessageW(g_wnd, WM_EXITSIZEMOVE, 0, 0);
             }
             pump_dlg();
