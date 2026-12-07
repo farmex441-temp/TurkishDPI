@@ -321,6 +321,15 @@ static void test_records(void) {
     CHECK(ctl_zero_trial(0, 0) == CTL_TRIAL_LINK_DOWN, "link down: nothing recorded");
     CHECK(ctl_zero_trial(-1, -1) == CTL_TRIAL_CHECK_OFF, "unknown with engine: check without");
 
+    /* 3.1.0: the watchdog's failure with the control sites down: the engine
+     * is stopped and they are probed again before "offline" */
+    CHECK(ctl_wd_link(1, 1, -1) == CTL_WDL_RESCAN, "wd link: works with the engine: rescan");
+    CHECK(ctl_wd_link(1, 0, -1) == CTL_WDL_RESCAN, "wd link: works, no engine ran: rescan");
+    CHECK(ctl_wd_link(1, 1, 0) == CTL_WDL_RESCAN, "wd link: works with the engine (off ignored)");
+    CHECK(ctl_wd_link(0, 1, -1) == CTL_WDL_CHECK_OFF, "wd link: down with the engine: check without it");
+    CHECK(ctl_wd_link(0, 0, -1) == CTL_WDL_OFFLINE, "wd link: down, no engine ran: offline at once");
+    CHECK(ctl_wd_link(0, 1, 1) == CTL_WDL_RESCAN, "wd link: opens only without the engine: rescan, not offline");
+    CHECK(ctl_wd_link(0, 1, 0) == CTL_WDL_OFFLINE, "wd link: down without the engine too: offline");
     CHECK(ctl_record_confirmed_fail(1, 0) == 1, "confirmed failure recorded");
     CHECK(ctl_record_confirmed_fail(1, 1) == 0, "network change pending: not recorded");
     CHECK(ctl_record_confirmed_fail(0, 0) == 0, "link down: not recorded");

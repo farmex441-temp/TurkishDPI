@@ -341,6 +341,20 @@ int ctl_managed_mismatch(int view, int gm, int idle);
 typedef enum { CTL_TRIAL_RECORD, CTL_TRIAL_CHECK_OFF, CTL_TRIAL_LINK_DOWN } ctl_trial_t;
 ctl_trial_t ctl_zero_trial(int ctl_on, int ctl_off);
 
+/* ---------- the watchdog's failure: offline, or the engine? (3.1.0) ----------
+ * After a watchdog failure confirmed twice (or a stale partial state) the
+ * loop either rescans or goes offline. ctl_on: the control sites as last
+ * measured (1 / 0; with the engine when one ran); had_engine: an engine ran
+ * when they were measured; ctl_off: probed again after the engine was
+ * stopped (-1 not yet).
+ *   RESCAN     the link works - with the engine, or only without it (the
+ *              engine broke every connection: that is never "offline")
+ *   CHECK_OFF  stop the engine and probe the control sites again
+ *   OFFLINE    no link, and none without an engine either: offline
+ */
+typedef enum { CTL_WDL_RESCAN, CTL_WDL_CHECK_OFF, CTL_WDL_OFFLINE } ctl_wdl_t;
+ctl_wdl_t ctl_wd_link(int ctl_on, int had_engine, int ctl_off);
+
 /* A watchdog failure of preset wd_failed (-1 none) was just recorded and a
  * rescan / manual start follows: its own failed trial of that preset is not
  * recorded a second time. 1 = record this trial. */

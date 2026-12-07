@@ -229,6 +229,12 @@ ctl_trial_t ctl_zero_trial(int ctl_on, int ctl_off) {
     return ctl_off > 0 ? CTL_TRIAL_RECORD : CTL_TRIAL_LINK_DOWN;
 }
 
+ctl_wdl_t ctl_wd_link(int ctl_on, int had_engine, int ctl_off) {
+    if (ctl_on > 0) return CTL_WDL_RESCAN;                     /* the link works with the engine */
+    if (ctl_off < 0) return had_engine ? CTL_WDL_CHECK_OFF : CTL_WDL_OFFLINE;
+    return ctl_off > 0 ? CTL_WDL_RESCAN : CTL_WDL_OFFLINE;      /* only without it: the engine broke it */
+}
+
 int ctl_trial_record(int ok, int preset, int wd_failed) {
     return ok || preset < 0 || preset != wd_failed;
 }

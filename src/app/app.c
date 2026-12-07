@@ -5673,6 +5673,7 @@ static DWORD WINAPI controller(LPVOID unused) {
         }
         {
             int h, c;
+            ctl_wdl_t wl;
             set_activity("watchdog");
             g_wd_failed = -1;
             h = watchdog_check();
@@ -5692,7 +5693,27 @@ static DWORD WINAPI controller(LPVOID unused) {
                 set_reason(h == WATCHDOG_STALE ? WHY_PARTIAL_STALE : WHY_WATCHDOG);
                 c = control_ok();             /* the watchdog's own result, if fresh */
                 if (c == CANCELLED) { g_wd_failed = -1; continue; }
-                if (c) {
+                /* control sites down with the engine running: never blame the
+                 * link for what the engine broke - stopped, probed again
+                 * (ctl_wd_link, as prelude_link; 3.1.0) */
+                wl = ctl_wd_link(c, g_running_preset >= 0, -1);
+                if (wl == CTL_WDL_CHECK_OFF) {
+                    int off;
+                    engine_stop();
+                    off = control_check(1);   /* a new probe: the engine is gone */
+                    if (off == CANCELLED) {
+                        /* the command runs first; the stopped engine is
+                         * started again by the loop unless it starts one */
+                        g_start_due = "watchdog_check_interrupted";
+                        g_wd_failed = -1;
+                        continue;
+                    }
+                    wl = ctl_wd_link(c, 1, off);
+                    if (wl == CTL_WDL_RESCAN)
+                        log_line("watchdog: control sites open without the engine: the engine broke the link, "
+                                 "rescanning");
+                }
+                if (wl == CTL_WDL_RESCAN) {
                     /* a stale partial state's rescan counts for its backoff
                      * (announce / partial_entered); the watchdog's recorded
                      * failure is not counted again by the trial (trial_record) */
