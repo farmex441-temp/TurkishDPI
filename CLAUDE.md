@@ -2309,6 +2309,19 @@ likewise first ran in CI only.
   network id; per-root override memory (needs the issuer id in the ini - owner,
   privacy statement). Before the WinDivert pin ever changes: a journal kept for
   retry can be cleared by `stage_clear`.
+  Later the same night (2026-12-08): a failed engine process creation got its
+  own home row ("Koruma başlatılamadı", merge 8119748; reviewed, preview and
+  unit tests only, no real blocked start). Exe size: the CI x64 exe was
+  1,542,136 bytes in rc1 (+383,605 over v2.1.0: 58% code, 27% symbol table);
+  after the size package (section-symbol trim, `-Os` for the window code, no
+  scanf - see "Exe size" in Build & test; reviewed) CI builds 1,280,859 bytes
+  (+122,328 over v2.1.0; x86 1,364,293), `symtrim_check: ok: 3276 section
+  symbols removed, 1287 function names kept` (x86: 1091 removed, 1297 kept),
+  reproducible job and smoke green on 838ca8a. 38 unit tests. The update
+  rehearsal kit (tools/e2e_updtest.ps1, docs/E2E-UPDTEST.md) is on dev/v30;
+  the test repository farmex441-temp/TurkishDPI-updtest holds test releases
+  v2.1.0 and v2.98.0-v2.98.2 built from history-free commits (never real
+  releases). Not run elevated yet.
   Open for 3.0.0: rc2, runs of the published files, VirusTotal, the update
   rehearsal, version.h 3.0.0 and the release notes (draft:
   docs/RELEASE-NOTES-3.0.0.md). For 3.1.0: M1 and A4 (on dev/v31, not run on
