@@ -2854,6 +2854,13 @@ static int g_health_passes = 0;
 static int health_record(int s) {
     if (!((unsigned)g_gate_allowed & NK_ALLOW_LEARN)) return 0;   /* this network's kind: no records */
     if (reach_required() == 0) return 0;                          /* nothing to verify (3.0.0) */
+    /* a change to another network came during the check: not this network's
+     * result (ctl_may_record; a network change's own check runs after it
+     * identified the network, so its pending flag alone is the same id) */
+    if (!ctl_may_record(1, 1, net_class(), 0)) {
+        log_line("health: another network is pending, not recorded");
+        return 0;
+    }
     if (g_running_preset >= 0 && g_ui.kind != ST_PARTIAL && (!s || ++g_health_passes % 6 == 0)) {
         smart_record(g_running_preset, s, 0);
         return 1;
