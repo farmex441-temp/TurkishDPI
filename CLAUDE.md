@@ -1474,7 +1474,11 @@ unreachable built-in targets, reach.c).
   (else it is terminated and `ENGINE_ERR_JOB` is reported). App-defined start
   errors (`ENGINE_ERR_JOB/IMAGE/SPAWN`, bit 29) are never Windows codes and are
   fatal like driver errors; the window shows "Motor başlatılamadı (JOB|IMAGE|
-  SPAWN)". `engine_start` returns 1/0/-1 (cancelled: test `== ENGINE_START_OK`,
+  SPAWN)". 3.0 home: a failed engine process creation (`ENGINE_ERR_SPAWN`,
+  `app_err` 1) shows "Koruma başlatılamadı" with the controller's text (Windows
+  error + antivirus hint), "Yeniden dene", and Duraklat while the watchdog
+  retries (V3-SPEC decision 16.29; preview scenario `error-engine-start`); a
+  driver error wins over it. `engine_start` returns 1/0/-1 (cancelled: test `== ENGINE_START_OK`,
   -1 is non-zero). An engine that prints `Filter activated` and exits at once
   counts as started ("engine: filter activated, then exited at once"): the
   activation event is checked again after the reader drained the pipe, and the

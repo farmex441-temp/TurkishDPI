@@ -8221,7 +8221,7 @@ static int preview_fill(const char *name) {
         g_ui.preset = -1;
         g_ui.retry_due = 1;
         g_ui.st_packets = 0;
-        pv_state(ST_ERROR, L"Motor başlatılamadı", L"Motor başlatılamadı; biraz sonra yeniden denenecek.");
+        pv_state(ST_ERROR, L"Başlatılamadı", L"Ters bölme (önerilen)");
     } else if (!strcmp(name, "error-engine-fatal")) {
         /* an app-defined start error (ENGINE_ERR_IMAGE): no retry offered */
         pv_targets(3, t3, unk, NULL);

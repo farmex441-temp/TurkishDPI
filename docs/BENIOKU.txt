@@ -230,7 +230,8 @@ SÜRÜCÜ HATALARI (kod günlükteki "err=" değeridir)
          yeniden açın; sürerse exe'yi resmi zip'ten yeniden çıkarın.
   SPAWN  Motor işlemi başlatılamadı (pencerede Windows hata numarası
          yazar): antivirüs TurkishDPI.exe'yi engellemiş olabilir
-         (Ayarlar > "Antivirüs yardımı").
+         (Ayarlar > "Antivirüs yardımı"). 3.0.0'da başlık "Koruma
+         başlatılamadı"dır ve "Yeniden dene" düğmesi görünür.
 
 GÜNCELLEME OLMAZSA
   Hazır güncelleme C:\ProgramData\TurkishDPI\update\ klasöründedir. Yeni

@@ -144,7 +144,8 @@ Rules:
   `conflict_name`, `pause_until`, `driver_err`), never from its status or detail
   text; the detail is shown verbatim only where a row says so.
 - A controller text shown on home (driver errors without a row, "Koruma durdu"
-  with a fatal start error, "Koruma başlatılamadı": `app_err` 2 or 1) never ends
+  with a fatal start error (`app_err` 2), "Koruma başlatılamadı" when the engine
+  process could not be created (`app_err` 1)) never ends
   mid-word: it is cut at a word boundary with "…" when it would need more than
   three lines.
 - The managed-network state stops the engine, records nothing, and never repairs
@@ -669,7 +670,7 @@ cannot be met on one line; the limit here is tighter on purpose.
 | home.err.engine.head | Koruma durdu | 12 | 22 | 1 | home |
 | home.err.engine.sub | Koruma beklenmedik biçimde kapandı. | 35 | 90 | 1 | home |
 | home.err.start.head | Koruma başlatılamadı | 20 | 22 | 1 | home, tray tooltip |
-| home.err.start.sub | (the controller's text; "Motor işlemi başlatılamadı (Windows hatası 12345). Antivirüs TurkishDPI.exe'yi engellemiş olabilir." at most) | 99 | 159 | 3, then end "…" at a word | home |
+| home.err.start.sub | (the controller's text; "Motor işlemi başlatılamadı (Windows hatası 12345). Antivirüs TurkishDPI.exe'yi engellemiş olabilir."; the code is a DWORD, so up to 10 digits = 104 characters, still three lines at 100/125/200 %) | 99 | 159 | 3, then end "…" at a word | home |
 | home.err.start.sub.fallback | Motor işlemi başlatılamadı. | 27 | 90 | 1 | home (no controller text) |
 | home.err.nomethod.head | Yöntem bulunamadı | 17 | 22 | 1 | home |
 | home.err.nomethod.sub | {ağ} ağında hiçbir yöntem engelli siteleri açamadı. | 46+{ağ} | 90 | 2 | home |
