@@ -2228,6 +2228,15 @@ static int trial_link_ok(void) {
  * scan = 1 when its no-winner path must follow; 1 when settled (announced,
  * offline, a full scan run, or interrupted - scan_interrupted_restart,
  * where).
+ *
+ * Manual mode at score 0 with the link working (K4-G): FALLBACK re-checks the
+ * user's preset through manual_start, which runs it and announces it at its
+ * score - "Kısmen çalışıyor" even at 0. Kept on purpose as the least
+ * surprising choice: the user picked that preset and it stays running (it
+ * may help sites outside the test list); the window has no state of its own
+ * for "the method you chose opens none of the test sites" (the error states
+ * would stop the engine or offer a retry that changes nothing), and adding
+ * one is UI work. Automatic mode never announces 0 (startplan_settle).
  */
 static void auto_scan(void);
 
@@ -3143,6 +3152,8 @@ static void manual_start(int p) {
         }
     }
     trial_record(p, score >= g_ntargets, ms);
+    /* the user's choice runs at whatever it scores, 0 included with a working
+     * link ("Kısmen çalışıyor": see settle_check, K4-G) */
     announce(p, score);
 }
 
