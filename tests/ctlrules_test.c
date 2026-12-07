@@ -450,6 +450,38 @@ static void test_wd_deadline(void) {
             due = ctl_wd_kept_shift(due, t, e, I);
             CHECK(ctl_wd_arm(due, 1, e, I) == due && due == t + 2 * I + 90000ull, "shifted kept due survives the wait");
         }
+        /* A4 nit 1: ctl_wd_arm_step consumes ran_at on every arm */
+        {
+            const unsigned long S = 3ul * 60000ul;
+            unsigned long long t = now, due, kept, ran, e = t + 60000ull;
+            unsigned long left;
+            /* kept: shifted by the 60 s round, ran_at consumed */
+            due = kept = ctl_wd_next(t + 5ul * 60000ul, t, I);
+            ran = t;
+            left = ctl_wd_arm_step(&due, &kept, I, &ran, e, I);
+            CHECK(due == t + 15ul * 60000ul + 60000ull && kept == due && ran == 0 && left == due - e,
+                  "arm_step kept: shifted, still kept, ran_at consumed");
+            /* the interval changed before the first wait (standby): not kept,
+             * clamped to one new interval, and ran_at is dropped too */
+            due = kept = ctl_wd_next(t + 5ul * 60000ul, t, I);
+            ran = t;
+            ctl_wd_arm_step(&due, &kept, I, &ran, e, S);
+            CHECK(due == e + S && kept == 0, "arm_step, interval changed: one new interval, mark gone");
+            CHECK(ran == 0, "arm_step, interval changed: ran_at dropped (no stale length later)");
+            /* a later kept due (another pull) never gets the stale length */
+            {
+                unsigned long long e2 = e + 20ul * 60000ul, d2 = ctl_wd_next(e2 + 4ul * 60000ul, e2, I), k2 = d2;
+                ctl_wd_arm_step(&due, &kept, I, &ran, e2, I);   /* any arm in between */
+                due = d2;
+                kept = k2;
+                ctl_wd_arm_step(&due, &kept, I, &ran, e2, I);
+                CHECK(due == d2, "a later kept due: no stale round length (moved %lld ms)", (long long)(due - d2));
+            }
+            /* unarmed: now + interval, ran_at consumed */
+            due = 0; kept = 0; ran = t;
+            ctl_wd_arm_step(&due, &kept, I, &ran, e, I);
+            CHECK(due == e + I && ran == 0, "arm_step unarmed");
+        }
         CHECK(ctl_wd_next(now + 60000ull, now, 0) == 0, "zero interval: nothing kept");
     }
     CHECK(ctl_wd_left(9000, 5000) == 4000 && ctl_wd_left(9000, 9000) == 0 && ctl_wd_left(9000, 12000) == 0,
@@ -565,14 +597,9 @@ static sim_out_t attn_sim(const sim_in_t *p) {
     a.required = 3;
     a.round_tick = now;
     for (;;) {
-        int pull = 0, kept = ctl_wd_is_kept(due, kept_due, kept_iv, I);
+        int pull = 0;
         unsigned long d;
-        if (kept && ran_at) {
-            due = kept_due = ctl_wd_kept_shift(due, ran_at, now, I);
-            ran_at = 0;
-        }
-        due = ctl_wd_arm(due, kept, now, I);
-        if (due != kept_due) kept_due = 0;
+        ctl_wd_arm_step(&due, &kept_due, kept_iv, &ran_at, now, I);   /* app.c wd_arm */
         if (ev || next_show < due) {
             ctl_attn_r r;
             if (!ev) {                            /* a show while the loop waits */
@@ -819,6 +846,13 @@ static void test_watch_interval(void) {
     CHECK(ctl_standby_backoff(1, CTL_SB_ROUND_OK, 0) == 0, "a round that succeeded: short again");
     CHECK(ctl_standby_backoff(1, CTL_SB_RESTART, 0) == 0, "a command / network change: short again");
     CHECK(ctl_standby_backoff(1, 99, 0) == 1 && ctl_standby_backoff(0, 99, 1) == 0, "unknown event: unchanged");
+    /* A4 nit 2: a network event clears it only for another, known network */
+    CHECK(ctl_standby_backoff_net(1, 1, 0) == 0, "net event, another network: short again");
+    CHECK(ctl_standby_backoff_net(1, 1, 1) == 1, "net event, same id (flapping adapter): back-off kept");
+    CHECK(ctl_standby_backoff_net(1, 0, 0) == 1 && ctl_standby_backoff_net(1, 0, 1) == 1,
+          "net event, id unknown: back-off kept");
+    CHECK(ctl_standby_backoff_net(0, 1, 0) == 0 && ctl_standby_backoff_net(0, 1, 1) == 0 &&
+          ctl_standby_backoff_net(0, 0, 0) == 0, "net event: never sets it");
     {
         int on = sb_rescans(1, 3600000ull), off = sb_rescans(0, 3600000ull);
         CHECK(on <= 6, "flaky standby with the back-off: %d full rescans an hour", on);

@@ -133,6 +133,21 @@ unsigned long long ctl_wd_kept_shift(unsigned long long due, unsigned long long 
     return due ? due + d : 0;
 }
 
+unsigned long ctl_wd_arm_step(unsigned long long *due, unsigned long long *kept_due, unsigned long kept_iv,
+                              unsigned long long *ran_at, unsigned long long now, unsigned long interval_ms) {
+    int kept = ctl_wd_is_kept(*due, *kept_due, kept_iv, interval_ms);
+    if (kept && *ran_at)   /* the first wait after the pulled-forward round: add its length */
+        *due = *kept_due = ctl_wd_kept_shift(*due, *ran_at, now, interval_ms);
+    *ran_at = 0;           /* consumed by every arm: never a stale length later */
+    *due = ctl_wd_arm(*due, kept, now, interval_ms);
+    if (*due != *kept_due) *kept_due = 0;   /* moved: no longer the kept due */
+    return ctl_wd_left(*due, now);
+}
+
+int ctl_standby_backoff_net(int flag, int peek_known, int peek_same) {
+    return peek_known && !peek_same ? 0 : flag != 0;   /* another network: short again */
+}
+
 unsigned long ctl_watch_interval_ms(int standby, int backoff, int watchdog_min) {
     int m = watchdog_min < 1 ? 1 : watchdog_min > 240 ? 240 : watchdog_min;
     if (standby && !backoff && m > CTL_STANDBY_WATCH_MIN) m = CTL_STANDBY_WATCH_MIN;
