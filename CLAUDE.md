@@ -1209,10 +1209,14 @@ app.c: 1 = the user chose "Yine de çalıştır" on this network).
     entering ST_STANDBY (`set_state` -> `wd_standby_entered`, the one way in)
     restarts the deadline. Back-off (`ctl_standby_backoff`, flag
     `g_sb_backoff`): a watchdog rescan begun in standby that ends in standby
-    again uses the full WatchdogMinutes for the next rounds; a round that
-    succeeded, a command, an announce or a network change bring the 3 minutes
-    back. Known limits: restoring from minimized or Alt-Tab does not signal;
-    a same-id network event also clears the standby back-off.
+    again uses the full WatchdogMinutes for the next rounds; a command, an
+    announce, or a watchdog round or post-network-change health check that
+    succeeds brings the 3 minutes back. A network event by itself does not
+    touch the back-off (the start that follows clears it through `wd_restart`
+    or `wd_standby_entered`; a passed check in `network_change` counts as a
+    good round), and every arm consumes the pulled round's start time
+    (`ctl_wd_arm_step`), so a stale round length is never added later. Known
+    limit: restoring from minimized or Alt-Tab does not signal.
 - **Site kontrolü** (3.0.0 U3e on dev/v30, not released; V3-SPEC 5, decision
   16.25): a pushed page (home's action slot / Ayrıntılar' "Site kontrolü" row,
   Sitelerim's "Site ekle…", Ctrl+K, tray "Bir siteyi kontrol et…"). The field
