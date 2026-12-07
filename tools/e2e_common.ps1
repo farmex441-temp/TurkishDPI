@@ -580,6 +580,12 @@ function Save-Manifest($s) {
             taskXmlSha = $s.TaskXmlSha; taskNormSha = $s.TaskNormSha; iniExisted = $s.IniExisted; iniSha = $s.IniSha
             iniBackupName = $(if ($s.IniBackup) { Split-Path -Leaf $s.IniBackup } else { $null })
             procs = @($s.Procs | ForEach-Object { @{ path = $_.Path; cmd = $_.Cmd } }); saved = (Get-Date -Format s) }
+    # opt-in (tools\e2e_updtest.ps1 only): the restore also empties the stage folder and puts back the data
+    # folder's other files, and starts the installed app only when both are verified (Restore-State)
+    if ($s.ContainsKey('UpdateRehearsal') -and $s.UpdateRehearsal) {
+        $m.updateRehearsal = $true
+        $m.dataFiles = $(if ($s.ContainsKey('DataFiles')) { $s.DataFiles } else { @{} })
+    }
     $file = Join-Path $s.RunDir 'manifest.json'
     try {
         $m | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $file -Encoding UTF8
@@ -607,7 +613,87 @@ function Read-Manifest([string]$RunDir) {
     if ($bn -match '[\\/]' -or $bn -notlike 'TurkishDPI.ini*') { throw "manifest names an odd ini backup: $bn" }
     $s.IniBackup = Join-Path $s.BackupDir $bn
     $s.Procs = @($j.procs | Where-Object { $_ } | ForEach-Object { @{ Path = [string]$_.path; Cmd = [string]$_.cmd } })
+    if ($j.updateRehearsal) {
+        $s.UpdateRehearsal = $true
+        $s.DataFiles = @{}
+        if ($j.dataFiles) { foreach ($f in $j.dataFiles.PSObject.Properties) { $s.DataFiles[$f.Name] = [string]$f.Value } }
+    }
     return $s
+}
+
+# ---------- update rehearsal (opt-in: $s.UpdateRehearsal, set only by tools\e2e_updtest.ps1) ----------
+# The data folder's files other than the ini, the log and the stage folder, relative path -> SHA-256, each
+# copied to backup\data\<relative path>. Taken after the installed app stopped. Links are refused.
+function Test-DataRel([string]$Rel) {
+    return -not ($Rel -match '(^|\\)\.\.(\\|$)' -or $Rel -match '^[\\/]|:' -or $Rel -ieq 'TurkishDPI.ini' -or $Rel -like 'TurkishDPI.log*' -or $Rel -like 'update\*' -or $Rel -ieq 'update')
+}
+function Save-DataFiles($s) {
+    $s.DataFiles = @{}
+    $root = $script:DataDir.TrimEnd('\')
+    $dest = Join-Path $s.BackupDir 'data'
+    New-Item -ItemType Directory -Force $dest | Out-Null
+    foreach ($f in @(Get-ChildItem -LiteralPath $root -Recurse -Force -File -ErrorAction Stop)) {
+        $rel = $f.FullName.Substring($root.Length + 1)
+        if (-not (Test-DataRel $rel)) { continue }
+        if ($f.Attributes -band [IO.FileAttributes]::ReparsePoint) { $s.Errors += "data folder entry is a link: $rel"; continue }
+        $sha = Get-FileSha $f.FullName
+        $to = Join-Path $dest $rel
+        New-Item -ItemType Directory -Force (Split-Path $to) | Out-Null
+        Copy-Item -LiteralPath $f.FullName -Destination $to -Force
+        if (-not $sha -or (Get-FileSha $to) -ne $sha) { $s.Errors += "data folder file $rel could not be backed up consistently"; continue }
+        $s.DataFiles[$rel] = $sha
+    }
+}
+# Empties the stage folder (%ProgramData%\TurkishDPI\update): files directly in it are deleted (never a
+# link is followed, no sub-folder is entered), retried $Tries times. '' when the folder is verifiably empty
+# or absent afterwards, else the reason.
+function Clear-StageVerified([int]$Tries = 10) {
+    $why = ''
+    for ($i = 0; $i -lt $Tries; $i++) {
+        if (-not (Test-Path -LiteralPath $script:StageDir)) { return '' }
+        try { $items = @(Get-ChildItem -LiteralPath $script:StageDir -Force -ErrorAction Stop) }
+        catch { $why = "cannot list the stage folder: $($_.Exception.Message)"; Start-Sleep -Milliseconds 500; continue }
+        if ($items.Count -eq 0) { return '' }
+        foreach ($it in $items) {
+            if ($it.PSIsContainer -or ($it.Attributes -band [IO.FileAttributes]::ReparsePoint)) { continue }
+            try { $it.Attributes = 'Normal'; $it.Delete() } catch { }
+        }
+        $why = 'still holds: ' + ((@(Get-ChildItem -LiteralPath $script:StageDir -Force -ErrorAction SilentlyContinue) | ForEach-Object { $_.Name }) -join ', ')
+        Start-Sleep -Milliseconds 500
+    }
+    return "the stage folder $($script:StageDir) is not empty after $Tries attempts ($why)"
+}
+# Puts back the backed-up data files; returns the problems (files added during the run are only noted).
+function Restore-DataFiles($s) {
+    $problems = @()
+    foreach ($rel in @($s.DataFiles.Keys)) {
+        if (-not (Test-DataRel $rel)) { $problems += "manifest names an odd data file: $rel"; continue }
+        $dst = Join-Path $script:DataDir $rel
+        if ((Get-FileSha $dst) -ne $s.DataFiles[$rel]) {
+            New-Item -ItemType Directory -Force (Split-Path $dst) | Out-Null
+            $r = Restore-File (Join-Path (Join-Path $s.BackupDir 'data') $rel) $dst $s.DataFiles[$rel]
+            if ($r) { $problems += $r } else { Out-Line "   restored: data folder $rel" }
+        }
+    }
+    return $problems
+}
+# The checks that must hold before the owner's app may start after an update rehearsal: stage folder empty,
+# ini and data files equal to the snapshot. Returns the reasons (empty = fine).
+function Get-RehearsalGate($s) {
+    $bad = @()
+    $st = Clear-StageVerified 3
+    if ($st) { $bad += $st }
+    if ($s.IniExisted -and (Get-FileSha $script:IniFile) -ne $s.IniSha) { $bad += 'the ini is not the snapshot''s' }
+    # a test exe left in Program Files would be what the logon task starts
+    foreach ($k in @($s.Pf.Keys)) {
+        foreach ($n in @($s.Pf[$k].Files.Keys)) {
+            if ((Get-FileSha (Join-Path $s.Pf[$k].Dir $n)) -ne $s.Pf[$k].Files[$n]) { $bad += "$(Join-Path $s.Pf[$k].Dir $n) is not the snapshot's" }
+        }
+    }
+    foreach ($rel in @($s.DataFiles.Keys)) {
+        if ((Get-FileSha (Join-Path $script:DataDir $rel)) -ne $s.DataFiles[$rel]) { $bad += "data folder $rel is not the snapshot's" }
+    }
+    return $bad
 }
 
 function Show-State($s, [string]$Title) {
@@ -798,8 +884,22 @@ function Restore-State($s) {
         if ($r) { $problems += $r } else { Out-Line '   restored: TurkishDPI.ini' }
     }
     $pr = @(); Restore-Task $s ([ref]$pr); $problems += $pr
+    # update rehearsal (opt-in): the stage folder is emptied and verified, the data files put back; the
+    # owner's app is started only when stage, ini and data files are verified (a staged test build would be
+    # installed by the real app at its next start). Each part in its own try.
+    $gate = @()
+    if ($s.ContainsKey('UpdateRehearsal') -and $s.UpdateRehearsal) {
+        try { $st = Clear-StageVerified 10; if ($st) { $problems += $st } else { Out-Line "   stage folder empty: $($script:StageDir)" } } catch { $problems += "emptying the stage folder threw: $($_.Exception.Message)" }
+        try { $problems += @(Restore-DataFiles $s) } catch { $problems += "restoring the data files threw: $($_.Exception.Message)" }
+        try { $gate = @(Get-RehearsalGate $s) } catch { $gate = @("the pre-start check threw: $($_.Exception.Message)") }
+    }
     # optional hook of the caller: compare the restored state BEFORE the installed app starts and writes again
     if ($s.ContainsKey('PreRestart') -and $s.PreRestart) { try { & $s.PreRestart } catch { $problems += "pre-restart check threw: $($_.Exception.Message)" } }
+    if ($gate.Count -gt 0) {
+        $problems += ('THE INSTALLED APP WAS NOT STARTED: ' + ($gate -join '; ') + '. Do NOT start TurkishDPI. In an elevated console run <script> -RestoreFrom "' + $s.RunDir + '" again; if that keeps failing, empty ' + $script:StageDir + ' by hand and see docs\E2E-UPDTEST.md "If the run dies".')
+        Out-Line '   !!! the installed app is NOT started: the stage folder / data folder could not be verified (see PROBLEM lines) !!!'
+        return $problems
+    }
     # the app that was running, started again the way it was, checked by path
     $procs0 = @($s.Procs)
     if ($procs0.Count -gt 0 -and $procs0[0].Path) {
@@ -981,6 +1081,13 @@ function Get-MissingBackups($s) {
         if (-not $s.IniBackup -or -not (Test-Path -LiteralPath $s.IniBackup)) { $miss += "the ini backup ($(Split-Path -Leaf ([string]$s.IniBackup))) missing" }
         elseif ((Get-FileSha $s.IniBackup) -ne $s.IniSha) { $miss += 'the ini backup does not match its recorded hash' }
     }
+    if ($s.ContainsKey('UpdateRehearsal') -and $s.UpdateRehearsal) {
+        foreach ($rel in @($s.DataFiles.Keys)) {
+            $f = Join-Path (Join-Path $s.BackupDir 'data') $rel
+            if (-not (Test-DataRel $rel)) { $miss += "manifest names an odd data file: $rel" }
+            elseif ((Get-FileSha $f) -ne $s.DataFiles[$rel]) { $miss += "backup\data\$rel missing or not matching its recorded hash" }
+        }
+    }
     return $miss
 }
 $script:IncompleteAdvice = 'this run folder is incomplete and cannot be restored from; nothing was stopped or changed. If the installed copy is running and intact (Program Files files, logon task), delete the folder by hand from an elevated console; otherwise reinstall from the release.'
@@ -1122,7 +1229,8 @@ function Format-RunFolder($r) { return ("{0}: saved {1}, installed version then 
 
 # $Dir: a run-* folder, or the work folder - then it must hold exactly ONE run-* folder with a manifest;
 # with more, they are listed and the exact folder must be named (the newest is not always the original state).
-function Invoke-RestoreFromFolder([string]$Dir, [string]$Work, [bool]$DryRun) {
+# $Hooks (optional, tools\e2e_updtest.ps1): @{ PreRestart; PostRestart } handed to Restore-State
+function Invoke-RestoreFromFolder([string]$Dir, [string]$Work, [bool]$DryRun, [hashtable]$Hooks = $null) {
     $Dir = (Resolve-Path -LiteralPath $Dir -ErrorAction Stop).Path.TrimEnd('\')
     if ((Split-Path -Leaf $Dir) -notlike 'run-*') {
         $rf = Get-RunFolders $Dir
@@ -1149,6 +1257,8 @@ function Invoke-RestoreFromFolder([string]$Dir, [string]$Work, [bool]$DryRun) {
     Show-State $s 'recorded state'
     # the test builds of THAT run (any exe below the run folder) are ours: Restore-State stops them, app first
     $script:RunRoot = $Dir
+    if ($Hooks) { foreach ($k in 'PreRestart', 'PostRestart') { if ($Hooks.ContainsKey($k)) { $s[$k] = $Hooks[$k] } } }
+    if ($s.ContainsKey('UpdateRehearsal') -and $s.UpdateRehearsal) { Write-Host "update rehearsal run folder: the stage folder $($script:StageDir) is emptied and verified; the installed app starts only if stage, ini and data files are verified" }
     if ($DryRun) { Write-Host 'dry run: nothing restored'; return 0 }
     Assert-Elevated $false
     $problems = @(Restore-State $s)

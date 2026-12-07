@@ -28,10 +28,10 @@ function Get-UpdtestPlan([string]$Scenario) {
 # What a scenario does, step by step (printed by -DryRun; the real run follows the same order).
 function Get-ScenarioSteps([string]$Scenario) {
     $common = @('snapshot (Program Files files, logon task XML, ini) into the protected run folder; task round-trip check',
-                'stop the installed app (app before engine); delete the logon task for the run; stage folder must be empty',
+                'stop the installed app (app before engine); back up ini + data files; delete the logon task for the run; stage folder must be empty (first failed check stops)',
                 'ini: AutoUpdate / CheckUpdates=1 / UpdateLastCheck removed / UpdateFailed* removed / WatchdogMinutes marker',
                 'copy the -From package into the run folder')
-    $tail = @('stop the copies; empty the stage folder; restore (Program Files, task, ini, installed app started again)')
+    $tail = @('only if touched: stop the copies; empty + VERIFY the stage folder; restore Program Files, task, ini, data files; SAME/DIFF; installed app started only if verified, must protect again')
     switch ($Scenario) {
         'S1' { $s = @('start the copy with its window; wait "update: vX available" (first check 2 min after the first decision)',
                       'press the banner "Yeni surum hazir" (UI Automation Invoke); "download requested"; "downloaded, verified and staged"',
@@ -42,7 +42,7 @@ function Get-ScenarioSteps([string]$Scenario) {
         { $_ -eq 'S3' -or $_ -eq 'S4' } { $s = @('start the copy with --tray; wait "downloaded, verified and staged" (the broken build)',
                       'restart -> install at start; the new exe logs "TEST ONLY: broken ..." and never confirms; "did not confirm in time"/"exited before confirming"; "rolled back to <From>"',
                       'check: old exe byte-identical, one app instance, UpdateFailedTag/Count/Kind, decision + engine again',
-                      'watch -NoRetryMin minutes: no second "update: installing" in this run',
+                      'watch -NoRetryMin minutes (evidence only; NOT TESTED below 120 s): no second "update: installing" in this run; "update: moment:" lines checked when logged',
                       'strike 1 (too slow): restart -> second attempt at start -> rollback -> strike 2, "not installed automatically again", stage emptied',
                       'restart with the check due: "failed before: not installed automatically", nothing downloaded or installed') }
         'S5' { $s = @('start the copy with its window; wait "downloaded, verified and staged"',
@@ -106,7 +106,7 @@ function Expand-ReleaseZip([string]$Zip, [string]$Dest) {
         foreach ($e in $z.Entries) {
             $n = $e.FullName
             if ($n.EndsWith('/')) { continue }
-            # case-SENSITIVE: under a Turkish culture -match folds "I" to dotless "ı", which is outside A-Za-z
+            # case-SENSITIVE: under a Turkish culture -match folds "I" to dotless i (U+0131), which is outside A-Za-z
             if ($n -cnotmatch '^([A-Za-z0-9._-]+)/([A-Za-z0-9._-]+)$' -or $n.Contains('..')) { throw "unexpected entry in $Zip`: $n" }
             [void]($n -cmatch '^([A-Za-z0-9._-]+)/([A-Za-z0-9._-]+)$')
             if ($null -eq $top) { $top = $Matches[1] } elseif ($top -ne $Matches[1]) { throw "more than one top folder in $Zip" }

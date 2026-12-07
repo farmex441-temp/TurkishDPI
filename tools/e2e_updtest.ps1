@@ -19,9 +19,11 @@
         with -Trigger lock, after a minute of locked screen; same checks, and silently (--tray, no window)
     S3  rollback by the OLD code: the broken build is "latest"; 2.1.0 stages it, installs it at the next
         start, the new exe never confirms; 2.1.0 ends it, puts its own exe back (byte-identical), runs and
-        protects, remembers the tag (UpdateFailedTag/Count/Kind) and does NOT retry in this run (watched
-        for -NoRetryMin minutes); a "too slow" strike is retried once at the next start, then blocked;
-        a further start with a due check says "failed before: not installed automatically"
+        protects, remembers the tag (UpdateFailedTag/Count/Kind); a "too slow" strike is retried once at
+        the next start, then blocked; an exit before confirming blocks at once; a plain restart installs
+        nothing, a start with a due check says "failed before: not installed automatically". The no-retry
+        rule is proved by these restarts; the same-run watch (-NoRetryMin) is evidence only, NOT TESTED
+        below 120 s
     S4  the same, rollback by the NEW code (a 3.0-based copy, -From v2.98.0, broken v2.98.1)
     S5  3.x -> 3.x+1 (v2.98.0 -> v2.98.2) with a timed pause: staged automatically, "1 saat duraklat" from
         the tray menu, then "Simdi kur" in the window; the new process gets --start-paused-for N, logs the
@@ -79,7 +81,53 @@ $Repo = Split-Path -Parent $PSScriptRoot
 
 $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
 if (-not $Work) { $Work = Join-Path $env:ProgramData 'TurkishDPI-e2e' }
-if ($RestoreFrom) { exit (Invoke-RestoreFromFolder $RestoreFrom $Work ([bool]$DryRun)) }
+# Restore hooks (Restore-State runs them; $s is the restore's state, also in -RestoreFrom):
+#   PreRestart  after files / task / ini / data / stage are back and BEFORE the installed app starts:
+#               SAME/DIFF of every Program Files file, the task, the ini, the data files and the stage folder
+#   PostRestart the restarted installed app must PROTECT again (decision line or its engine) within 90 s
+$script:Cmp = $null
+$script:RestartMark = $null
+$UpdtestHooks = @{
+    PreRestart = {
+        $c = New-Object Collections.ArrayList
+        foreach ($k in @($s.Pf.Keys)) {
+            foreach ($n in @($s.Pf[$k].Files.Keys)) {
+                $p = Join-Path $s.Pf[$k].Dir $n
+                [void]$c.Add(('{0,-5} {1}' -f $(if ((Get-FileSha $p) -eq $s.Pf[$k].Files[$n]) { 'SAME' } else { 'DIFF' }), $p))
+            }
+        }
+        $taskNow = Get-CurrentTaskNorm
+        [void]$c.Add(('{0,-5} logon task (normalised XML)' -f $(if ((-not $s.TaskPresent -and -not $taskNow) -or ($taskNow -and $taskNow -eq $s.TaskNormSha)) { 'SAME' } else { 'DIFF' })))
+        $iniNow = Get-FileSha $script:IniFile
+        [void]$c.Add(('{0,-5} {1}' -f $(if ((-not $s.IniExisted -and -not $iniNow) -or ($iniNow -and $iniNow -eq $s.IniSha)) { 'SAME' } else { 'DIFF' }), $script:IniFile))
+        if ($s.ContainsKey('DataFiles')) {
+            foreach ($rel in @($s.DataFiles.Keys)) { [void]$c.Add(('{0,-5} data folder {1}' -f $(if ((Get-FileSha (Join-Path $script:DataDir $rel)) -eq $s.DataFiles[$rel]) { 'SAME' } else { 'DIFF' }), $rel)) }
+        }
+        $st = @(Get-ChildItem -LiteralPath $script:StageDir -Force -ErrorAction SilentlyContinue)
+        [void]$c.Add(('{0,-5} stage folder {1}' -f $(if ($st.Count -eq 0) { 'SAME' } else { 'DIFF' }), $(if ($st.Count) { 'holds ' + (($st | ForEach-Object { $_.Name }) -join ', ') } else { 'empty' })))
+        $script:Cmp = $c
+        $script:RestartMark = Get-LogMark
+        foreach ($l in $c) { Out-Line "   $l" }
+    }
+    PostRestart = {
+        if (@($s.Procs).Count -eq 0) { Out-Line '   no app was running before the test: nothing to check'; return }
+        $sw = [Diagnostics.Stopwatch]::StartNew()
+        $engOf = { @(Get-AllTdpi | Where-Object { ($_.ExecutablePath -ieq $script:PfExe -or ($script:PfExe86 -and $_.ExecutablePath -ieq $script:PfExe86)) -and [string]$_.CommandLine -match '--engine' }) }
+        $ok = Wait-Until { (@(Select-LogSince $script:RestartMark 'decision: preset').Count -gt 0) -or (@(& $engOf).Count -gt 0) } 90 1000
+        $r = New-Object PSObject -Property @{ Name = 'installed-protecting'; Status = $(if ($ok) { 'PASS' } else { 'FAIL' }); Evidence = (New-Object Collections.ArrayList); Failed = (-not $ok); Seconds = [Math]::Round($sw.Elapsed.TotalSeconds, 1); Error = '' }
+        if ($ok) { [void]$r.Evidence.Add("ok: installed app protecting again after $($r.Seconds) s (engine processes $(@(& $engOf).Count))") }
+        else { [void]$r.Evidence.Add('FAIL: installed app protecting again: no decision line and no engine of the installed copy within 90 s') }
+        Out-Line "   installed app protecting again: $($r.Status) ($($r.Seconds) s)"
+        [void]$script:Results.Add($r)
+    }
+}
+if ($RestoreFrom) {
+    $rc = Invoke-RestoreFromFolder $RestoreFrom $Work ([bool]$DryRun) $UpdtestHooks
+    if ($rc -eq 0 -and $script:Cmp -and @($script:Cmp | Where-Object { $_ -like 'DIFF*' }).Count -gt 0) { Write-Host 'PROBLEM: the comparison before the restart shows DIFF lines'; $rc = 1 }
+    $pp = @($script:Results | Where-Object { $_.Name -eq 'installed-protecting' -and $_.Status -ne 'PASS' })
+    if ($rc -eq 0 -and $pp.Count -gt 0) { Write-Host 'PROBLEM: the installed app is not protecting again'; $rc = 1 }
+    exit $rc
+}
 if (-not $Scenario) { Write-Host 'ERROR: -Scenario S1..S6 is required (one scenario per run)'; exit 2 }
 try { if ($Out) { $Out = Resolve-OutFile $Out } } catch { Write-Host "ERROR: $($_.Exception.Message)"; exit 2 }
 $plan = Get-UpdtestPlan $Scenario
@@ -194,6 +242,12 @@ try {
     $in = Test-Inputs (Join-Path $run 'pkg')
     if (@($in.Problems).Count -gt 0) { throw ('inputs: ' + (@($in.Problems) -join '; ')) }
     $before = Save-State $run
+    # opt-in restore parts of e2e_common.ps1: stage folder emptied + verified, data files put back, the
+    # installed app started only when stage, ini, data files and Program Files are verified (also -RestoreFrom)
+    $before.UpdateRehearsal = $true
+    $before.DataFiles = @{}
+    $before.PreRestart = $UpdtestHooks.PreRestart
+    $before.PostRestart = $UpdtestHooks.PostRestart
     if ($before.Errors.Count -eq 0 -and -not (Save-Manifest $before)) { $before.Errors += 'manifest.json could not be written and read back' }
 } catch {
     Write-Host "ERROR: $($_.Exception.Message)"
@@ -257,6 +311,9 @@ function Set-ScenarioIni {
     Remove-IniKey 'UpdateLastCheck'                  # last = 0: the first check is due 2 minutes after the first decision
     foreach ($k in 'UpdateFailedTag', 'UpdateFailedCount', 'UpdateFailedKind') { Remove-IniKey $k }
     Set-IniValue 'WatchdogMinutes' $MarkerWatchdog   # a setting that must survive the update
+    # the 3.0 first-run offer "Windows ile baslasin mi?" must never appear in a test copy: a "yes" would
+    # register the logon task and copy the TEST build into Program Files (2.1.0 ignores the key)
+    Set-IniValue 'AutostartOffered' '1'
     if ($Scenario -eq 'S6') {
         Set-IniValue 'UpdateFailedTag' $plan.Failed; Set-IniValue 'UpdateFailedCount' '2'; Set-IniValue 'UpdateFailedKind' 'start'
     }
@@ -314,6 +371,11 @@ function Use-TrayItem([string]$Label) {
 }
 function Get-EngineOfPid([int]$AppPid) { return @(Select-EngineOf (Get-AllTdpi) $AppPid) }
 function Get-OldFiles([string]$Dir) { return @(Get-ChildItem -LiteralPath $Dir -Force -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '\.\d+\.old$|\.upd-new$' }) }
+# a preparation check that must hold: recorded like Chk, and the first failure throws (stops the step)
+function Need($Cond, [string]$What) {
+    Chk $Cond $What
+    if (-not $Cond) { throw "preparation stopped: $What" }
+}
 function Write-AppLog($Mark, [string]$Title) {
     Get-LogSince $Mark | Where-Object { $_ -match 'update|starting$|decision|paused|pause|TEST ONLY|exit|autostart' } | Select-Object -First 200 | ForEach-Object { Ev "log: $_" }
 }
@@ -339,7 +401,10 @@ function Test-Success($r, $old, [bool]$Quiet, [bool]$Paused, $NetBefore) {
     Chk (Wait-LogB $r.Mark "update: v$([regex]::Escape($ToVer)) confirmed its start" 40) "log ""update: v$ToVer confirmed its start"" (old process)"
     Chk (Wait-LogB $r.Mark 'update: start confirmed to the previous version' 40) 'log "update: start confirmed to the previous version" (new process)'
     Chk (Wait-LogB $r.Mark "update: started by version $([regex]::Escape($FromVer)) \(confirming\)" 40) "log ""update: started by version $FromVer (confirming)"""
-    Ev "a moved-aside <name>.<n>.old seen while swapping: $($script:sawOld)"
+    # the product's rule: the running exe is renamed to <name>.<n>.old before the new one starts; the new
+    # version removes it 20 s after its start (checked below: gone within 60 s)
+    $oldNow = @(Get-OldFiles $dir | Where-Object { $_.Name -match '^TurkishDPI\.exe\.\d+\.old$' })
+    Chk ($script:sawOld -or $oldNow.Count -gt 0) "the old exe was moved aside to TurkishDPI.exe.<n>.old (seen while swapping: $($script:sawOld); now: $(($oldNow | ForEach-Object { $_.Name }) -join ', '))"
     if ($new) {
         $script:ExpectPid = [int]$new.ProcessId
         $cmd = [string]$new.CommandLine
@@ -460,39 +525,72 @@ function Invoke-S2 {
     Test-Success $r2 $r2.Proc $true $false $netBefore
 }
 
+# The no-retry rule is proven through the mechanism that would retry: RESTARTS (a staged or re-downloaded
+# build is installed at a start). Product rule (updplan_strike): a too-slow start = 1 strike, retried once at
+# the NEXT start; a second strike or an exit before confirming = blocked (UpdateFailedCount=2) until a newer
+# release. After the block, neither a plain restart nor a restart with the check due may download, stage
+# or install the tag again.
+$MinSameRunWatchS = 120
 function Invoke-Rollback {
     $origHash = Get-FileSha $script:AppExe
+    $tagRe = [regex]::Escape($plan.To)
     $r = Start-AppAndWait $script:AppExe @('--tray') 20 120
     Chk (-not $r.Exited -and $r.Decision) "the $FromVer copy runs, protection decided"
-    Chk (Wait-LogB $r.Mark "update: $([regex]::Escape($plan.To)) downloaded, verified and staged" 420) "the broken $($plan.To) is staged by itself"
+    Chk (Wait-LogB $r.Mark "update: $tagRe downloaded, verified and staged" 420) "the broken $($plan.To) is staged by itself"
     # attempt 1: at the next start
     $r2 = Invoke-NextStartInstall $r
     $n = Test-Rollback $r2 $r2.Proc $origHash
+    $early = @(Select-LogSince $r2.Mark 'exited before confirming').Count -gt 0
     Write-AppLog $r2.Mark 'attempt 1'
-    # no second attempt in this run
-    $watch = [Math]::Min($NoRetryMin * 60, [Math]::Max(0, (Get-Left) - 420))
-    Ev "watching $([int]$watch) s for a second attempt in the same run"
-    Start-Sleep -Seconds ([int]$watch)
-    Chk (@(Select-LogSince $r2.Mark 'update: installing ').Count -eq 1) "no second attempt in the same run ($([int]$watch) s watched)"
+    # same run: no second attempt. In this run the update thread re-evaluates the moment only at its next
+    # wake-up (up to an hour away after a start-time rollback), so this watch is evidence, not the proof -
+    # the restarts below are. Below the minimum it is NOT TESTED, never PASS.
+    $watch = [int][Math]::Min($NoRetryMin * 60, [Math]::Max(0, (Get-Left) - 600))
+    if ($watch -lt $MinSameRunWatchS) {
+        NotTested 'no second attempt in the same run' "only $watch s of the time budget left for the watch (minimum $MinSameRunWatchS s)"
+    } else {
+        Ev "watching $watch s for a second attempt in the same run"
+        Start-Sleep -Seconds $watch
+        Chk (@(Select-LogSince $r2.Mark 'update: installing ').Count -eq 1) "no second attempt in the same run ($watch s watched)"
+    }
+    $mom = @(Select-LogSince $r2.Mark 'update: moment: ')
+    if ($mom.Count -gt 0) {
+        Ev ('moment lines: ' + ($mom -join ' | '))
+        if (-not $early -and $n -eq 1) { Chk ($mom[-1] -match 'waiting: the next start \(gave up in this run\)') 'the last logged moment after strike 1 is "waiting: the next start (gave up in this run)"' }
+        Chk (@($mom | Where-Object { $_ -match 'update: moment: install' }).Count -eq 0) 'no "moment: install" after the rollback'
+    } else { NotTested 'the logged "update: moment:" state after the rollback' 'no moment line in this run (the update thread had not woken up yet)' }
     if ($n -eq 1) {
-        Chk (@(Select-LogSince $r2.Mark 'too slow to confirm \(strike 1 of 2\): tried again at the next start').Count -gt 0) 'log "... was too slow to confirm (strike 1 of 2): tried again at the next start"'
-        # attempt 2: the next start tries once more, then the tag is blocked
+        Chk (@(Select-LogSince $r2.Mark "update: $tagRe was too slow to confirm \(strike 1 of 2\): tried again at the next start").Count -gt 0) 'log "... was too slow to confirm (strike 1 of 2): tried again at the next start"'
+        Chk (Test-Path -LiteralPath (Join-Path $StageDir 'staged.txt')) 'after strike 1 the release stays staged for the next start'
+        # restart 1: the next start tries it once more -> strike 2 -> blocked
         $r3 = Restart-Copy
-        Chk (Wait-LogB $r3.Mark "update: $([regex]::Escape($plan.To)) is staged: installed before the engine starts" 60) 'the next start tries the slow release once more'
+        Chk (Wait-LogB $r3.Mark "update: $tagRe is staged: installed before the engine starts" 60) 'restart 1: the next start tries the slow release once more'
         $n = Test-Rollback $r3 $r3.Proc $origHash
         Chk ($n -eq 2) 'second strike: UpdateFailedCount=2'
-        Chk (Wait-LogB $r3.Mark "update: $([regex]::Escape($plan.To)) is not installed automatically again \(strike 2\)" 10) 'log "... is not installed automatically again (strike 2)"'
+        Chk (Wait-LogB $r3.Mark "update: $tagRe is not installed automatically again \(strike 2\)" 10) 'log "... is not installed automatically again (strike 2)"'
         Write-AppLog $r3.Mark 'attempt 2'
+    } else {
+        Chk ($early -and $n -eq 2) 'an exit before confirming blocks at once (UpdateFailedCount=2)'
     }
     Chk (Wait-Until { -not (Test-Path -LiteralPath (Join-Path $StageDir 'staged.txt')) } 20 500) 'the blocked release is no longer staged'
-    # a later start with the check due: remembered, nothing fetched or installed
+    # restart 2: a plain next start (check NOT due) - nothing staged, nothing installed
+    $r4 = Restart-Copy
+    Chk (Wait-LogB $r4.Mark 'decision: preset' 150) 'restart 2: protection decided'
+    Start-Sleep -Seconds 30
+    Chk (@(Select-LogSince $r4.Mark 'update: (installing |.* is staged: installed|downloading )').Count -eq 0) 'restart 2: no install at start, nothing downloaded'
+    # restart 3: the check is due - the blocked tag is recognised and not fetched again
     Chk (Stop-AllApp) 'stopped'
     Remove-IniKey 'UpdateLastCheck'
-    $r4 = Start-Copy @('--tray')
-    Chk (Wait-LogB $r4.Mark "update: $([regex]::Escape($plan.To)) failed before: not installed automatically" 420) 'with the check due: "<tag> failed before: not installed automatically"'
-    Chk (@(Select-LogSince $r4.Mark 'update: (downloading|installing) ').Count -eq 0) 'nothing downloaded or installed'
-    Chk ((Get-FileSha $script:AppExe) -eq $origHash) "still the $FromVer exe"
-    Write-AppLog $r4.Mark 'blocked'
+    $r5 = Start-Copy @('--tray')
+    Chk (Wait-LogB $r5.Mark "update: $tagRe failed before: not installed automatically" 420) 'restart 3 (check due): "<tag> failed before: not installed automatically"'
+    Chk (@(Select-LogSince $r5.Mark 'update: (downloading |installing |.* downloaded, verified and staged|.* is staged: installed)').Count -eq 0) 'restart 3: nothing downloaded, staged or installed'
+    # final state
+    Chk ((Get-IniString 'UpdateFailedTag') -eq $plan.To -and (Get-IniInt 'UpdateFailedCount' -1) -eq 2 -and (Get-IniString 'UpdateFailedKind') -eq 'start') "final ini: UpdateFailedTag=$($plan.To) UpdateFailedCount=2 UpdateFailedKind=start"
+    Chk (@(Get-ChildItem -LiteralPath $StageDir -Force -ErrorAction SilentlyContinue | Where-Object { $_.Name -eq 'staged.txt' }).Count -eq 0) 'final: nothing staged'
+    Chk ((Get-FileSha $script:AppExe) -eq $origHash) "final: still the $FromVer exe"
+    $att = @(Select-LogSince $script:RunMark 'update: installing ').Count
+    Chk ($att -eq $(if ($early) { 1 } else { 2 })) "install attempts over the whole scenario: $att (rule: $(if ($early) { '1 for an exit before confirming' } else { '2 for a too-slow start' }))"
+    Write-AppLog $r5.Mark 'blocked'
 }
 
 function Invoke-S5 {
@@ -515,7 +613,7 @@ function Invoke-S5 {
     if (-not $pressed) {
         Ev ('home: ' + (Get-UiDump))
         [void](Press (Tr 'Ayarlar')); Start-Sleep -Milliseconds 600
-        $pressed = ((Press (Tr 'Şimdi kur')) -eq 0)
+        $pressed = ((Press (Tr '\u015eimdi kur')) -eq 0)
     }
     Chk $pressed '"Simdi kur" pressed (home notice, else the settings page)'
     if (-not $pressed) { Ev ('window: ' + (Get-UiDump)); return }
@@ -537,21 +635,27 @@ function Invoke-S6 {
 $finished = $false
 try {
     Invoke-Step 'task-roundtrip' { Invoke-TaskRoundtrip $before } @() @() $false $true
+    # every check of the preparation is a Need: the first one that fails throws, the step fails and
+    # nothing after it runs (the finally block restores what was done up to there)
     Invoke-Step 'prepare' {
-        $before.Touched = $true
-        Chk (Stop-AllApp) 'the installed app and its engine are stopped (app first)'
+        Need ($before.IniExisted) 'the installed app has an ini (a test ini would otherwise be left behind)'
+        $before.Touched = $true   # from here on the finally block stops, empties and restores
+        Need (Stop-AllApp) 'the installed app and its engine are stopped (app first)'
+        Need (-not (Test-AnyIn { Get-AppProcs })) 'no TurkishDPI process of ours runs any more'
         [void](Save-Ini $before 'afterstop')
-        Chk ($before.Errors.Count -eq 0) 'ini copied again after the app stopped'
-        Chk (Save-Manifest $before) 'manifest written in the protected run folder'
+        Need ($before.Errors.Count -eq 0) 'ini copied again after the app stopped'
+        Save-DataFiles $before
+        Need ($before.Errors.Count -eq 0) "the data folder's other files backed up and verified ($(@($before.DataFiles.Keys).Count) files)"
+        Need (Save-Manifest $before) 'manifest (with the data files) written in the protected run folder'
         if (Get-LogonTask) {
             & "$env:SystemRoot\System32\schtasks.exe" /Delete /F /TN $TaskName 2>&1 | Out-Null
-            Chk (-not (Get-LogonTask)) 'logon task deleted for the run (re-created from the snapshot by the restore)'
+            Need (-not (Get-LogonTask)) 'logon task deleted for the run (re-created from the snapshot by the restore)'
         } else { Ev 'there is no logon task' }
-        Chk (@(Get-ChildItem -LiteralPath $StageDir -Force -ErrorAction SilentlyContinue).Count -eq 0) 'stage folder empty'
+        Need (@(Get-ChildItem -LiteralPath $StageDir -Force -ErrorAction SilentlyContinue).Count -eq 0) 'stage folder empty'
         $dir = Join-Path $run 'app'
         [void](Copy-Package $FromPkg $dir)
         $script:AppExe = Join-Path $dir 'TurkishDPI.exe'
-        Chk ((Get-FileVer $script:AppExe) -eq $FromVer) "test copy $($plan.From) in the run folder"
+        Need ((Get-FileVer $script:AppExe) -eq $FromVer) "test copy $($plan.From) in the run folder"
         Set-ScenarioIni
     } @() @() $false $true
     Invoke-Step "$Scenario $($plan.What)" {
@@ -567,18 +671,32 @@ try {
     $finished = $true
 }
 finally {
+    # Runs on every exit of the script body (a failed check, an exception, a timeout, Ctrl+C). Only when the
+    # preparation touched anything ($before.Touched): the test copies are stopped and the stage folder is
+    # emptied, each in its OWN try; Complete-Run -> Restore-State then empties and VERIFIES the stage folder
+    # again and starts the owner's app only if stage, ini, data files and Program Files are verified.
+    $script:ExpectPid = 0
+    if ($before.Touched) {
+        try { if (-not (Stop-AllApp)) { Out-Line '   cleanup: not every test process stopped (the restore tries again)' } }
+        catch { Out-Line "   cleanup (stop): $($_.Exception.Message)" }
+        try {
+            $st = Clear-StageVerified 10
+            if ($st) { Out-Line "   cleanup: $st - the restore tries again and does NOT start the installed app while it is not empty" }
+            else { Out-Line "   stage folder empty: $StageDir" }
+        } catch { Out-Line "   cleanup (stage): $($_.Exception.Message)" }
+    }
+    # UNMASKED app log of the run (admin-only folder): for the lead only, never shared or attached
+    $appLog = Join-Path $outDir 'applog-UNMASKED-do-not-share.txt'
     try {
-        $script:ExpectPid = 0
-        [void](Stop-AllApp)
-        Remove-StagedUpdate
-        if (@(Get-ChildItem -LiteralPath $StageDir -Force -ErrorAction SilentlyContinue).Count -gt 0) { Out-Line "   WARNING: the stage folder is not empty after the run: $StageDir" }
-        # unmasked app log of the run (admin-only folder) for the lead
         New-ProtectedDir $outDir
-        $lines = @(Get-LogSince $script:RunMark)
-        [IO.File]::WriteAllLines((Join-Path $outDir 'applog.txt'), [string[]]$lines)
-    } catch { Out-Line "   cleanup: $($_.Exception.Message)" }
+        [IO.File]::WriteAllLines($appLog, [string[]]@(Get-LogSince $script:RunMark))
+    } catch { Out-Line "   app log: $($_.Exception.Message)" }
     $script:ExitCode = Complete-Run $before "e2e_updtest $Scenario" $Json $Work $finished ([bool]$KeepWork) @{ scenario = $Scenario; from = $plan.From; to = $plan.To; failed = $plan.Failed }
+    # the comparison before the restart (PreRestart) and the protecting check after it (PostRestart)
+    if ($script:Cmp -and @($script:Cmp | Where-Object { $_ -like 'DIFF*' }).Count -gt 0) { Out-Line 'PROBLEM: the comparison before the restart shows DIFF lines'; if ($script:ExitCode -eq 0) { $script:ExitCode = 1 } }
+    if (@($script:Results | Where-Object { $_.Name -eq 'installed-protecting' -and $_.Status -ne 'PASS' }).Count -gt 0 -and $script:ExitCode -eq 0) { $script:ExitCode = 1 }
     try { Copy-Item -LiteralPath $Out -Destination (Join-Path $outDir 'summary.txt') -Force } catch { }
-    Out-Line "result file: $Out ; summary.txt and applog.txt (unmasked) in $outDir"
+    Out-Line "result file: $Out ; summary.txt in $outDir"
+    Out-Line "UNMASKED app log (addresses, names, network ids - DO NOT SHARE, do not attach to issues): $appLog"
 }
 exit $script:ExitCode

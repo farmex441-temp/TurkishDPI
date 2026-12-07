@@ -357,6 +357,20 @@ if (Test-Path -LiteralPath $lib) {
     Is ($fa.Updtest -eq 2 -and $fa.Real -eq 1 -and $fa.Broken) "exe facts: a real-repo address is found, the broken marker too ($($fa.Updtest)/$($fa.Real)/$($fa.Broken))"
     $ns = @(Get-NetSections "[TurkishDPI]`r`nA=1`r`n[net_0a1b2c3d4e5f]`r`nbt=1`r`n [net_ff]`r`n[netx]")
     Is ($ns.Count -eq 2 -and $ns[0] -eq 'net_0a1b2c3d4e5f') 'ini: [net_*] sections found'
+    # rehearsal restore helpers of e2e_common.ps1 (stage folder pointed at a temp folder)
+    Is ((Test-DataRel 'sub\x.txt') -and -not (Test-DataRel 'TurkishDPI.ini') -and -not (Test-DataRel 'TurkishDPI.log.1') -and -not (Test-DataRel 'update\staged.txt') -and -not (Test-DataRel '..\x') -and -not (Test-DataRel 'C:\x')) 'data files: ini, logs, stage folder and odd paths are excluded'
+    $oldStage = $script:StageDir
+    $script:StageDir = Join-Path $t 'stage'
+    Is ((Clear-StageVerified 2) -eq '') 'stage: an absent folder counts as empty'
+    New-Item -ItemType Directory -Force $script:StageDir | Out-Null
+    'x' | Set-Content (Join-Path $script:StageDir 'staged.txt'); 'y' | Set-Content (Join-Path $script:StageDir 'journal.txt')
+    (Get-Item (Join-Path $script:StageDir 'journal.txt')).Attributes = 'ReadOnly'
+    Is (((Clear-StageVerified 2) -eq '') -and @(Get-ChildItem -LiteralPath $script:StageDir -Force).Count -eq 0) 'stage: files (read-only too) are deleted and the folder verified empty'
+    New-Item -ItemType Directory -Force (Join-Path $script:StageDir 'sub') | Out-Null
+    $why = Clear-StageVerified 2
+    Is ($why -match 'not empty after 2 attempts' -and $why -match 'sub') "stage: what cannot be removed is reported, never ignored ($why)"
+    Remove-Item -Recurse -Force $script:StageDir
+    $script:StageDir = $oldStage
 } else { 'note: e2e_updtest_lib.ps1 not present (not the updtest branch)' }
 
 (Get-Item $t).Attributes = 'Directory'
