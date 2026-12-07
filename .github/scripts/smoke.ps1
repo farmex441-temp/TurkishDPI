@@ -443,7 +443,7 @@ foreach ($w in 'x64', 'x86') {
                          'kontrol et +reports=1 main_enabled=0 page=0 fronted=3$',
                          '^tray menu over the modal report: shown=1 command=0$',
                          '^tray menu closed with Esc +reports=1 main_enabled=0 page=0 fronted=4$',
-                         '^second report \(WM_REPORT\) +reports=1 ',
+                         '^second report \(WM_REPORT\) +reports=1 main_enabled=0 page=0 fronted=4$',
                          '^exit request +reports=0 main_enabled=1 ', '^modal loop returned +reports=0 main_enabled=1 ')))) {
         $out = Join-Path $shotDir $d[1]
         $code = Invoke-Timed $exe "--ui-preview active $($d[0]) `"$out`"" 60 $null
