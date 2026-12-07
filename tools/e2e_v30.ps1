@@ -33,8 +33,16 @@
                     refuses it too)
     report          the diagnostic report window: text read through UIA, checked for site names,
                     the user / computer / network name, paths, IP and MAC addresses; closed
+    site-cases      a name that cannot exist (no_dns), -UnreachSite (ip_block), both without a method
+                    search; -SearchSite: a real method search, NOT TESTED when the running method opens it
+    net-change      only with -AskNetworkChange: a person pulls the cable / cuts Wi-Fi when asked
+    measure         app + engine private bytes / working set active and after -IdleSec idle; sizes
     exit            exit through the tray menu (the window's "Cikis" if the menu cannot be opened);
-                    no process left
+                    no process left; seconds from the exit command to the process end
+    pause-expiry    only with -PauseExpiry: a one-minute timed pause (hand-over form) ends by itself
+    ui-x86          the x86 copy: window walk, pause/resume, measure, exit (logon task held aside)
+    uninstall       only with -Uninstall, last: the TEST copy uninstalls for real; the restore
+                    re-creates folders (recorded permissions), files, task and ini (docs\E2E-V30.md)
     restore         ALWAYS when anything was stopped: Program Files files, ini, logon task put back
                     (hash-checked), compared (SAME/DIFF) BEFORE the installed app is started again
                     with schtasks /Run on its task; "installed-protecting": a decision line or an
@@ -98,6 +106,13 @@ param(
     [string[]]$ExpectSha = @(),
     [string]$Published = '',
     [switch]$AcceptInstalledReplace,
+    [string]$UnreachSite = '192.0.2.1.nip.io',
+    [string]$SearchSite = 'pastebin.com',
+    [int]$IdleSec = 60,
+    [switch]$AskNetworkChange,
+    [int]$NetChangeSec = 180,
+    [switch]$PauseExpiry,
+    [switch]$Uninstall,
     [switch]$DryRun
 )
 $ErrorActionPreference = 'Continue'
@@ -137,13 +152,22 @@ Add-MaskWord $BlockedSite '<blocked-site>'
 Add-MaskWord $OpenSite '<open-site>'
 Add-MaskWord $SeedSite '<seed-site>'
 Add-MaskWord $SlowSite '<slow-site>'
+Add-MaskWord $UnreachSite '<unreachable-site>'
+Add-MaskWord $SearchSite '<search-site>'
+# a name that cannot exist (RFC 2606 .invalid), new per run so no cache answers it
+$script:NxName = 'tdpi-e2e-' + [guid]::NewGuid().ToString('N').Substring(0, 8) + '.invalid'
+Add-MaskWord $script:NxName '<nx-site>'
 Add-MaskWord $env:USERNAME '<user>'
 Add-MaskWord $env:COMPUTERNAME '<computer>'
 if ($env:USERDOMAIN -ne $env:COMPUTERNAME) { Add-MaskWord $env:USERDOMAIN '<domain>' }
 
 $AllSteps = @('preflight', 'h0', 'stop-installed', 'selftest-x64', 'selftest-x86', 'quiet-start', 'window-walk',
-              'site-check', 'pause', 'settings', 'report', 'exit')
-$UiSteps = @('window-walk', 'site-check', 'pause', 'settings', 'report', 'exit')
+              'site-check', 'site-cases', 'pause', 'settings', 'report', 'net-change', 'measure', 'exit', 'pause-expiry',
+              'ui-x86', 'uninstall')
+$UiSteps = @('window-walk', 'site-check', 'site-cases', 'pause', 'settings', 'report', 'net-change', 'measure', 'exit',
+             'pause-expiry', 'ui-x86', 'uninstall')
+# steps that run only when their switch is given (otherwise SKIP "not asked")
+$OptSteps = @{ 'net-change' = 'AskNetworkChange'; 'pause-expiry' = 'PauseExpiry'; 'uninstall' = 'Uninstall' }
 Assert-StepNames $Only $AllSteps '-Only'
 Assert-StepNames $Skip $AllSteps '-Skip'
 
@@ -1374,13 +1398,20 @@ function Step-Report {
     Chk (Wait-Until { $h = [E2EV30.W]::Find($script:ReportCls, [uint32]$script:AppPid); $h -eq [IntPtr]::Zero -or -not [E2EV30.W]::IsWindowVisible($h) } 5 200) 'report window hidden'
     Need-Page 'home'
 }
-function Step-Exit {
+function Step-Exit([string]$Label = 'x64') {
     Ensure-App
     $m = $(if ($script:IsPreview) { $null } else { Get-LogMark })
     $via = 'tray'
+    $tExit = $null; $pApp = $null; $pEng = $null
+    if (-not $script:IsPreview) {
+        $pApp = Get-Process -Id $script:AppPid -ErrorAction SilentlyContinue
+        $e = @(Get-EngineOf $script:AppPid)
+        if ($e.Count) { $pEng = Get-Process -Id $e[0].ProcessId -ErrorAction SilentlyContinue }
+    }
     if ($script:IsPreview) { $via = 'window' }
     else {
         $tm = Use-TrayMenu (Tr '\u00c7\u0131k\u0131\u015f')
+        if ($tm.Ok) { $tExit = Get-Date }
         if (-not $tm.Ok) {
             $via = 'window'
             Ev "WARN: tray item could not be chosen ($($tm.Why)): exit through the window's button instead"
@@ -1389,10 +1420,18 @@ function Step-Exit {
     }
     if ($via -eq 'window') {
         Need-Page 'settings'
+        if (-not $script:IsPreview) { $tExit = Get-Date }
         Chk ((Invoke-Id '221') -eq 0) '"Cikis" (id 221) pressed'
     }
     Ev "exit through the $via"
     Chk (Wait-Until { -not (Test-AppAlive) } 25 500) 'the app process ended within 25 s'
+    if ($null -ne $tExit) {
+        # exit command -> process end: from the moment the command was given (tray: the menu had closed
+        # after Enter, so up to ~0.2 s late) to the processes' own exit times
+        $line = "exit_${Label}_app_s=$(Get-ExitSeconds $pApp $tExit) exit_${Label}_engine_s=$(Get-ExitSeconds $pEng $tExit) via=$via"
+        Ev "time from the exit command to the end: $line"
+        $script:MeasureLines += $line
+    }
     if (-not $script:IsPreview) {
         Chk (Wait-Until { -not (Test-AnyIn { Get-AppProcs }) } 10 500) 'no TurkishDPI process of ours is left (engine included)'
         $l = [string[]]@(Get-LogSince $m)
@@ -1401,6 +1440,364 @@ function Step-Exit {
         Chk ($i1 -ge 0 -and $i2 -gt $i1) 'log "exit: window hidden, stopping" then "exit"'
     }
     $script:AppPid = 0
+}
+# seconds from $Since to the process's own exit time ('-' when it was not there or did not end)
+function Get-ExitSeconds($Proc, [datetime]$Since) {
+    if (-not $Proc) { return '-' }
+    try { if (-not $Proc.WaitForExit(30000)) { return 'not-ended' }; return [Math]::Round(($Proc.ExitTime - $Since).TotalSeconds, 2) } catch { return '?' }
+}
+
+# ---------- measurements: memory active and after -IdleSec idle, sizes (result: measure-<label>.txt) ----------
+$script:MeasureLines = @()
+function Format-Mem([string]$Who, $r) { if (-not $r) { return "${Who}_private_mb=- ${Who}_ws_mb=-" }; return "${Who}_private_mb=$($r.PrivateMB) ${Who}_ws_mb=$($r.WorkingSetMB)" }
+function Get-EngineRes { $e = @(Get-EngineOf $script:AppPid); if ($e.Count) { return (Get-ResUse ([int]$e[0].ProcessId)) }; return $null }
+function Step-Measure([string]$Label) {
+    Ensure-App
+    Need-Page 'home'
+    # "active": protection on (an engine of the app runs) and the window shown, right after a decision
+    $act = Test-EngineSeen 'for the measurement (active)' 30
+    $a1 = Get-ResUse $script:AppPid; $e1 = Get-EngineRes
+    $l1 = "${Label}_active (window shown): $(Format-Mem 'app' $a1) $(Format-Mem 'engine' $e1)"
+    Ev $l1
+    Chk (Hide-Window) 'window hidden (to the tray) for the idle measurement'
+    Ev "idle for $IdleSec s (window hidden, no input)"
+    Start-Sleep -Seconds $IdleSec
+    $a2 = Get-ResUse $script:AppPid; $e2 = Get-EngineRes
+    $l2 = "${Label}_idle_${IdleSec}s (window hidden): $(Format-Mem 'app' $a2) $(Format-Mem 'engine' $e2)"
+    Ev $l2
+    Chk ($a2 -and $e2) 'app and engine still run after the idle time'
+    $sz = @()
+    if ($cand -and $cand[$Label]) { $sz += "${Label}_exe_bytes=$((Get-Item -LiteralPath $cand[$Label]).Length)" }
+    if ($script:Pub -and $script:Pub.Zips[$Label]) { $sz += "${Label}_zip_bytes=$((Get-Item -LiteralPath $script:Pub.Zips[$Label]).Length)" }
+    $sz | ForEach-Object { Ev "size: $_" }
+    $script:MeasureLines += @($l1, $l2) + $sz
+    [void](Write-OutFile "measure-$Label.txt" (@($l1, $l2) + $sz + @("engine seen before the active reading: $act")))
+    Ensure-App
+}
+
+# ---------- more site checks: a name that does not exist, an unreachable address, a real method search ----------
+# One check of $Site through the window; returns @{ Diag; Tried; Out; Card; Ev } from the EV type=site line.
+function Invoke-SiteCase([string]$Site, [int]$Sec) {
+    $m = Get-LogMark
+    [void](Start-SiteCheck $Site)
+    $busy = (Uia @('wait-id', '231', '5000')).Rc -eq 0
+    $done = (-not $busy) -or ((Uia @('gone-id', '231', "$($Sec * 1000)") -TimeoutMs ($Sec * 1000 + 10000)).Rc -eq 0)
+    [void](Wait-Log $m '\[app\] EV type=site ' 20)
+    $ev = @(Select-LogSince $m '\[app\] EV type=site ')
+    $r = @{ Diag = ''; Tried = -1; Out = ''; Card = (Get-SiteCard).Text; Ev = $(if ($ev.Count) { $ev[-1] } else { '' }); Done = $done }
+    if ($r.Ev -match ' diag=(\S+)') { $r.Diag = $Matches[1] }
+    if ($r.Ev -match ' tried=(\d+)') { $r.Tried = [int]$Matches[1] }
+    if ($r.Ev -match ' out=(\S+)') { $r.Out = $Matches[1] }
+    Select-LogSince $m 'site test|EV type=site' | ForEach-Object { Ev "log: $_" }
+    Ev "card for ${Site}: $($r.Card)"
+    Chk $done "the check of $Site ended within $Sec s"
+    return $r
+}
+function Step-SiteCases {
+    Ensure-App
+    # 1. a name that does not exist (.invalid never resolves, RFC 2606): "alan adi bulunamadi", no search
+    $r = Invoke-SiteCase $script:NxName 60
+    Chk ($r.Diag -eq 'no_dns') "$($script:NxName): diagnosis no_dns (got diag=$($r.Diag))"
+    Chk ($r.Tried -eq 0) "$($script:NxName): no method was tried (tried=$($r.Tried))"
+    Chk ($r.Card -match (Tr 'alan ad\u0131 bulunamad\u0131')) 'card says "alan adi bulunamadi"'
+    # 2. an address that never answers (TEST-NET-1 through a public wildcard DNS name): a verdict at once
+    $r = Invoke-SiteCase $UnreachSite 120
+    Chk ($r.Diag -eq 'ip_block') "$UnreachSite`: diagnosis ip_block (got diag=$($r.Diag))"
+    Chk ($r.Tried -eq 0) "$UnreachSite`: no method search (tried=$($r.Tried))"
+    Chk ($r.Card -match (Tr 'IP engeli ya da sunucu kapal\u0131')) 'card says "IP engeli ya da sunucu kapali - DPI ile asilamaz"'
+    # 3. a blocked site that is not a built-in target: the method search runs only when the running method
+    #    does not open it - otherwise this is NOT TESTED (said, never passed)
+    if (-not $SearchSite) { NotTested 'method search for a blocked site' 'no -SearchSite given'; return }
+    $m = Get-LogMark
+    $r = Invoke-SiteCase $SearchSite 300
+    if ($r.Tried -gt 0) {
+        Ev "method search ran for ${SearchSite}: tried=$($r.Tried) out=$($r.Out) diag=$($r.Diag)"
+        Chk ($r.Diag -in @('dns_poison', 'tls_block', 'cert')) "the search followed a bypassable diagnosis (diag=$($r.Diag))"
+        Chk ($r.Out -in @('settled', 'notfound')) "the search ended settled or notfound (out=$($r.Out))"
+        Chk (@(Select-LogSince $m 'decision: preset|standing by|site test: previous state restored|scan:').Count -gt 0 -or (Test-EngineRuns)) 'protection runs again after the search (decision line or engine)'
+    } elseif ($r.Out -eq 'untouched' -and $r.Card -match (Tr '\u00e7\u0131l\u0131yor')) {
+        NotTested "method search for $SearchSite" "it opened with the running method (diag=$($r.Diag), out=untouched): not blocked for this method on this line"
+    } else {
+        NotTested "method search for $SearchSite" "no search ran (diag=$($r.Diag) tried=$($r.Tried) out=$($r.Out))"
+    }
+    # a site the search added to Sitelerim is removed there again (the ini restore covers the rest)
+    if ($r.Out -eq 'settled') {
+        Need-Page 'mysites'
+        $btn = @(Get-PageEls | Where-Object { $_.Name -eq ((Tr 'Kald\u0131r: ') + $SearchSite) })
+        Chk ($btn.Count -eq 1) "$SearchSite was added to Sitelerim by the search"
+        if ($btn.Count) {
+            $m2 = Get-LogMark
+            Chk ((Invoke-Id $btn[0].Id) -eq 0) "trash of $SearchSite pressed"
+            Chk (Wait-Until { @(Get-PageEls | Where-Object { $_.Name -eq ((Tr 'Kald\u0131r: ') + $SearchSite) }).Count -eq 0 } 15 500) "$SearchSite row gone"
+            Chk (Wait-Log $m2 'site remove: removed' 10) 'log "site remove: removed"'
+            Chk ((Get-IniStr 'Sites') -notmatch [regex]::Escape($SearchSite)) "ini Sites= no longer holds $SearchSite"
+        }
+    }
+    Need-Page 'home'
+}
+
+# ---------- network change (only with -AskNetworkChange: a person pulls the cable / switches Wi-Fi) ----------
+function Step-NetChange {
+    if (-not $AskNetworkChange) { Skip-Step 'not asked (-AskNetworkChange)' }
+    Ensure-App
+    [void](Test-EngineSeen 'before the network change' 30)
+    $m = Get-LogMark
+    $t0 = Get-Date
+    Write-Host ''
+    Write-Host (Tr '>>> A\u011e DE\u011e\u0130\u015e\u0130KL\u0130\u011e\u0130 TEST\u0130: \u015fimdi Ethernet kablosunu \u00e7ekin ya da Wi-Fi ba\u011flant\u0131s\u0131n\u0131 kesin.')
+    Write-Host (Tr ">>> Yakla\u015f\u0131k 15 saniye bekleyin, sonra kabloyu geri tak\u0131n / Wi-Fi'yi yeniden ba\u011flay\u0131n.")
+    Write-Host (Tr ">>> Klavyeye ve fareye dokunmay\u0131n. $NetChangeSec saniye i\u00e7inde bir \u015fey olmazsa bu ad\u0131m TEST ED\u0130LMED\u0130 say\u0131l\u0131r.")
+    Write-Host ''
+    $off = Wait-Log $m 'control sites unreachable, waiting for network' $NetChangeSec 500
+    $chg = @(Select-LogSince $m 'network change detected \(\d+ event')
+    if (-not $off) {
+        Get-LogSince $m | Where-Object { $_ -match 'network change|offline|control sites|decision' } | ForEach-Object { Ev "log: $_" }
+        if ($chg.Count) { NotTested 'offline decision after the link went down' "a network change was seen but the control sites stayed reachable within $NetChangeSec s (another adapter still online?)" }
+        else { NotTested 'network change' "nothing happened within $NetChangeSec s (nobody changed the network)" }
+        return
+    }
+    $tOff = (Get-Date) - $t0
+    Ev "offline decision $([Math]::Round($tOff.TotalSeconds)) s after the prompt"
+    $chg = @(Select-LogSince $m 'network change detected \(\d+ event')
+    Chk ($chg.Count -gt 0) 'the change was folded into one "network change detected (N event(s))" line (debounce: logged only after 4 s without another change, 20 s at most)'
+    Chk (-not (Test-EngineRuns)) 'engine stopped while offline'
+    Write-Host (Tr '>>> \u00c7evrimd\u0131\u015f\u0131 g\u00f6r\u00fcld\u00fc. \u015eimdi kabloyu geri tak\u0131n / Wi-Fi\u2019yi ba\u011flay\u0131n (varsa).')
+    $m2 = Get-LogMark
+    $back = Wait-Until { (@(Select-LogSince $m2 'decision: preset|network change: .*starting|scan: reason').Count -gt 0) -and (Test-EngineRuns) } $NetChangeSec 1000
+    Get-LogSince $m | Where-Object { $_ -match 'network change|control sites|decision|scan: reason|offline|EV type=watch|EV type=netkind' } | Select-Object -First 60 | ForEach-Object { Ev "log: $_" }
+    if (-not $back) { NotTested 're-check after the link came back' "no decision with a running engine within $NetChangeSec s after the offline line (link not restored in time?)"; return }
+    Chk (@(Select-LogSince $m2 'network change detected|scan: reason').Count -gt 0) 'the link coming back was seen (network change / scan line)'
+    Chk (Test-EngineSeen 'after the link came back' 10) 'protection active again after the link came back'
+}
+
+# ---------- the end of a timed pause, without waiting an hour ----------
+# The app takes a timed pause of N minutes at start only as the hand-over of an update (--updated-from V
+# --start-paused-for N, src/app/app.c); its end goes through the SAME code as the tray's "1 saat duraklat"
+# (ctl_pause_due -> pause_timer_check: "pause timer ran out: resumed", EV type=pause act=timeout). So the
+# test build is started that way with N = 1 and the end is waited for (about 70 s). What this does NOT
+# exercise: the tray command itself (checked in the pause step) and a pause longer than one minute.
+function Step-PauseExpiry {
+    if (-not $PauseExpiry) { Skip-Step 'not asked (-PauseExpiry)' }
+    [void](Stop-AllApp)
+    $m = Get-LogMark
+    $ver = ConvertTo-Ver3 (Get-FileVer $script:AppExe)
+    if (-not $ver) { $ver = '0.0.0' }
+    Seed-SitesOnce
+    $p = Start-Process -FilePath $script:AppExe -ArgumentList @('--tray', '--updated-from', $ver, '--start-paused-for', '1') -WorkingDirectory (Split-Path $script:AppExe) -PassThru
+    $script:AppPid = $p.Id; $script:ExpectPid = $p.Id
+    $set = Wait-Log $m 'start: timed pause handed over, 1 minute' 30
+    Chk $set 'log "start: timed pause handed over, 1 minute(s) left" (the timer is set)'
+    Chk (Wait-Log $m '\[app\] EV type=pause act=start min=1' 5) 'log "EV type=pause act=start min=1"'
+    if (-not $set) { throw 'the timed pause was not set: its end is not waited for' }
+    $tSet = Get-Date
+    Start-Sleep -Seconds 20
+    Chk (-not (Test-EngineRuns)) 'no engine while paused (20 s after the start)'
+    $end = Wait-Log $m 'pause timer ran out: resumed' 100 500
+    $late = @(Select-LogSince $m '\[app\] EV type=pause act=timeout')
+    Chk $end "log ""pause timer ran out: resumed"" ($([Math]::Round(((Get-Date) - $tSet).TotalSeconds)) s after the timer was set; expected about 60)"
+    Chk ($late.Count -gt 0) 'log "EV type=pause act=timeout" (late= seconds after the deadline)'
+    $late | ForEach-Object { Ev "log: $_" }
+    if ($end) {
+        Chk (Wait-Log $m 'decision: preset|standing by' 90) 'a decision after the resume'
+        [void](Test-EngineSeen 'after the timed pause ended' 30)
+    } else { NotTested 'protection after the timed resume' 'the pause did not end within 120 s' }
+    Ev 'note: started with --updated-from (the app logs "update: started by version ..."; update repair, update-at-start and the conflict question are skipped for this one start)'
+    [void](Stop-AllApp)   # app first, then its engine; the next step starts a normal copy
+    $script:AppPid = 0
+}
+
+# ---------- a short pass with the x86 build ----------
+# The logon task is deleted for this step: a 32-bit process's %ProgramFiles% is Program Files (x86), so
+# autostart_migrate (every UI start while the task exists) would install a copy there and re-point the task.
+# Put back right after the step (Restore-Task, normalised XML compared); the final restore checks it again.
+function Step-UiX86 {
+    if (-not ($cand -and $cand['x86'])) { Skip-Step 'no x86 build' }
+    [void](Stop-AllApp)
+    if (Get-LogonTask) {
+        & "$env:SystemRoot\System32\schtasks.exe" /Delete /F /TN $TaskName 2>&1 | Out-Null
+        Chk (-not (Get-LogonTask)) 'logon task deleted for the x86 pass (put back after it)'
+        if (Get-LogonTask) { throw 'the logon task could not be deleted: no x86 UI start (it would install into Program Files (x86))' }
+    }
+    $x64 = $script:AppExe
+    $script:AppExe = $cand['x86']; $script:AppPid = 0
+    try {
+        Ensure-App
+        $pi = @(Get-AllTdpi | Where-Object { $_.ProcessId -eq $script:AppPid })
+        Ev "x86 app: pid $($script:AppPid) $(if ($pi.Count) { $pi[0].ExecutablePath })"
+        Chk (Test-Path -LiteralPath $script:AppExe) 'the x86 copy of the run folder runs'
+        Step-WindowWalk
+        Need-Page 'home'
+        # pause / resume through the window, the engine followed
+        if (-not (Restore-NotPaused 'x86: start')) { throw 'x86: not in the not-paused state' }
+        $eng = Test-EngineSeen 'x86: before the pause'
+        $mm = Get-LogMark
+        Chk ((Invoke-Id '206') -eq 0) 'x86 window: "Duraklat" pressed'
+        Chk (Wait-ToggleName 'Devam et' 10) 'x86: the toggle reads "Devam et"'
+        if (Wait-Log $mm '\[app\] paused$' 10) { Test-EngineStopped $eng 'x86: engine stopped' } else { Chk $false 'x86: log "paused"' }
+        Chk (Restore-NotPaused 'x86: resume') 'x86: resumed through the window ("Duraklat" read back)'
+        Chk (Wait-Engine $true 60) 'x86: engine running again'
+        Step-Measure 'x86'
+        Step-Exit 'x86'
+    } finally {
+        $script:AppExe = $x64
+        [void](Stop-AllApp)
+        $pr = @(); Restore-Task $before ([ref]$pr)
+        foreach ($p in $pr) { Ev "FAIL: logon task after the x86 pass: $p"; $script:Cur.Failed = $true }
+        Chk ((-not $before.TaskPresent) -or (Get-CurrentTaskNorm) -eq $before.TaskNormSha) 'logon task back as recorded (normalised XML)'
+    }
+}
+
+# ---------- real uninstall (only with -Uninstall; the last step) and what it takes to put it all back ----------
+# The app's uninstall deletes the logon task, stops and deletes the WinDivert / WinDivert14 / TurkishDPI services,
+# deletes %ProgramData%\TurkishDPI and %ProgramFiles%\TurkishDPI (src/app/app.c app_uninstall, system.c). The
+# restore of e2e_common never re-creates a vanished Program Files folder (it would get Program Files'
+# inherited permissions), so this mode records both folders' security descriptors (owner + protected DACL,
+# SDDL) at the start of the run and re-creates exactly those before the normal restore runs.
+$script:UnSnap = $null; $script:Uninstalled = $false
+$SidBaObj = New-Object Security.Principal.SecurityIdentifier 'S-1-5-32-544'
+function Get-UnDir([string]$Run) { return (Join-Path $Run 'uninstall') }
+function Save-UnSnap([string]$Run) {
+    $d = Get-UnDir $Run
+    New-Item -ItemType Directory -Force $d | Out-Null
+    $j = @{ dirs = @{} }
+    foreach ($k in @(@('pf', $PfDir), @('data', $DataDir))) {
+        $ex = Test-Path -LiteralPath $k[1]
+        $sd = $(if ($ex) { (Get-Acl -LiteralPath $k[1]).Sddl } else { $null })
+        if ($ex -and -not $sd) { throw "cannot read the permissions of $($k[1])" }
+        if ($ex -and ((Get-Item -LiteralPath $k[1] -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw "$($k[1]) is a link" }
+        $j.dirs[$k[0]] = @{ dir = $k[1]; existed = $ex; sddl = $sd }
+    }
+    $j.windivert = Get-WinDivertInfo
+    $f = Join-Path $d 'acl.json'
+    $j | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $f -Encoding UTF8
+    $script:UnSnap = Read-UnSnap $Run
+    if (-not $script:UnSnap) { throw 'uninstall\acl.json could not be read back' }
+}
+function Read-UnSnap([string]$Run) {
+    $f = Join-Path (Get-UnDir $Run) 'acl.json'
+    if (-not (Test-Path -LiteralPath $f)) { return $null }
+    $j = Get-Content -LiteralPath $f -Raw | ConvertFrom-Json
+    $s = @{ Dirs = @{}; Data = @{}; WinDivert = [string]$j.windivert; Run = $Run }
+    foreach ($p in $j.dirs.PSObject.Properties) { $s.Dirs[$p.Name] = @{ Dir = [string]$p.Value.dir; Existed = [bool]$p.Value.existed; Sddl = [string]$p.Value.sddl } }
+    $df = Join-Path (Get-UnDir $Run) 'data.json'
+    if (Test-Path -LiteralPath $df) { $dj = Get-Content -LiteralPath $df -Raw | ConvertFrom-Json; foreach ($p in $dj.PSObject.Properties) { $s.Data[$p.Name] = [string]$p.Value } }
+    return $s
+}
+# every file of the data folder except the ini (put back from the ORIGINAL backup by Restore-State): relative
+# path -> SHA-256, copied to uninstall\data\<rel>. Taken with no app running. Links refused.
+function Save-UnData {
+    $d = Join-Path (Get-UnDir $script:RunRoot) 'data'
+    New-Item -ItemType Directory -Force $d | Out-Null
+    $map = @{}
+    foreach ($f in @(Get-ChildItem -LiteralPath $DataDir -Recurse -Force -ErrorAction Stop)) {
+        if ($f.Attributes -band [IO.FileAttributes]::ReparsePoint) { return "a link in the data folder: $($f.FullName)" }
+        if ($f.PSIsContainer) { continue }
+        $rel = $f.FullName.Substring($DataDir.TrimEnd('\').Length + 1)
+        if ($rel -ieq 'TurkishDPI.ini' -or $rel -match '\.\.') { continue }
+        $sha = Get-FileSha $f.FullName
+        $dst = Join-Path $d $rel
+        New-Item -ItemType Directory -Force (Split-Path $dst) | Out-Null
+        Copy-Item -LiteralPath $f.FullName -Destination $dst -Force
+        if (-not $sha -or (Get-FileSha $dst) -ne $sha) { return "the copy of $rel does not match" }
+        $map[$rel] = $sha
+    }
+    $map | ConvertTo-Json -Depth 3 | Set-Content -LiteralPath (Join-Path (Get-UnDir $script:RunRoot) 'data.json') -Encoding UTF8
+    $script:UnSnap = Read-UnSnap $script:RunRoot
+    if ($script:UnSnap.Data.Count -ne $map.Count) { return 'uninstall\data.json could not be read back' }
+    return ''
+}
+function Set-OwnerBa([string]$Path) {
+    $a = Get-Acl -LiteralPath $Path
+    if ($a.GetOwner([Security.Principal.SecurityIdentifier]) -eq $SidBaObj) { return }
+    $a.SetOwner($SidBaObj); Set-Acl -LiteralPath $Path -AclObject $a
+}
+# Re-creates the folders the uninstall removed with the recorded owner and permissions, puts the Program
+# Files files and the data files back (hash-checked, owner Administrators: the app removes data-folder
+# entries that SYSTEM or Administrators do not own). The ini, the task and the restart are left to the
+# normal restore (Restore-State) that runs right after. Returns the problems.
+function Restore-Uninstalled($Snap, $State) {
+    $problems = @()
+    foreach ($k in 'pf', 'data') {
+        $e = $Snap.Dirs[$k]
+        if (-not $e -or -not $e.Existed) { continue }
+        if (Test-Path -LiteralPath $e.Dir) { Out-Line "   $($e.Dir) exists (not re-created)"; continue }
+        try {
+            [void][IO.Directory]::CreateDirectory($e.Dir)
+            $a = Get-Acl -LiteralPath $e.Dir
+            $a.SetSecurityDescriptorSddlForm($e.Sddl)
+            Set-Acl -LiteralPath $e.Dir -AclObject $a
+            $now = (Get-Acl -LiteralPath $e.Dir).Sddl
+            if ($now -ne $e.Sddl) { $problems += "$($e.Dir) re-created, but its permissions differ from the recorded ones (now $now, recorded $($e.Sddl))" }
+            else { Out-Line "   re-created: $($e.Dir) (owner and permissions as recorded)" }
+        } catch { $problems += "could not re-create $($e.Dir): $($_.Exception.Message)" }
+    }
+    # Program Files files from the run's backup (Restore-State would then find them SAME)
+    $pf = $State.Pf['pf']
+    if ($pf -and $pf.Existed -and (Test-Path -LiteralPath $pf.Dir)) {
+        foreach ($n in @($pf.Files.Keys)) {
+            $dst = Join-Path $pf.Dir $n
+            if ((Get-FileSha $dst) -eq $pf.Files[$n]) { continue }
+            $r = Restore-File (Join-Path $State.BackupDir "pf\$n") $dst $pf.Files[$n]
+            if ($r) { $problems += $r } else { try { Set-OwnerBa $dst; Out-Line "   restored: $dst" } catch { $problems += "owner of ${dst}: $($_.Exception.Message)" } }
+        }
+    }
+    # the data folder's other files (log, learned files, ...)
+    if (Test-Path -LiteralPath $DataDir) {
+        foreach ($rel in @($Snap.Data.Keys)) {
+            if ($rel -match '\.\.' -or $rel -match '^[\\/]' -or $rel -match ':') { $problems += "odd name in data.json: $rel"; continue }
+            $dst = Join-Path $DataDir $rel
+            if ((Get-FileSha $dst) -eq $Snap.Data[$rel]) { continue }
+            try {
+                $sub = Split-Path $dst
+                if (-not (Test-Path -LiteralPath $sub)) { [void][IO.Directory]::CreateDirectory($sub); Set-OwnerBa $sub }
+                $r = Restore-File (Join-Path (Join-Path (Get-UnDir $Snap.Run) 'data') $rel) $dst $Snap.Data[$rel]
+                if ($r) { $problems += $r } else { Set-OwnerBa $dst; Out-Line "   restored: data\$rel" }
+            } catch { $problems += "data file ${rel}: $($_.Exception.Message)" }
+        }
+    }
+    return $problems
+}
+function Step-Uninstall {
+    if (-not $Uninstall) { Skip-Step 'not asked (-Uninstall)' }
+    if (-not $script:UnSnap) { throw 'no snapshot of the folder permissions (taken at the start of the run): refusing the uninstall' }
+    if (-not $before.TaskPresent -or -not $before.Pf['pf'].Existed) { throw 'the installed copy or its logon task was not there at the start: refusing the uninstall (nothing to verify or restore)' }
+    [void](Stop-AllApp)
+    $why = Save-UnData
+    if ($why) { throw "refusing the uninstall: $why" }
+    Ev "data folder backed up for the restore: $($script:UnSnap.Data.Count) file(s) besides the ini; WinDivert before the run: $($script:UnSnap.WinDivert)"
+    $script:Uninstalled = $true   # from here on the finally re-creates whatever is missing BEFORE the normal restore
+    Ensure-App
+    $pi = @(Get-AllTdpi | Where-Object { $_.ProcessId -eq $script:AppPid })
+    Chk ($pi.Count -and $pi[0].ExecutablePath -like "$($script:RunRoot)\*") "the test copy of the run folder is the one that uninstalls (pid $($script:AppPid))"
+    Need-Page 'uninstall'
+    $f = Wait-FocusId '411'
+    Chk ($f -and $f.Id -eq '411') "the uninstall page is open, focus on 'Vazgec' (got $(if ($f) { $f.Id } else { 'none' }))"
+    $r = Uia @('invoke-id', '412') -Opts @('--allow-uninstall', "$($script:AppPid)")
+    $r.Out | ForEach-Object { Ev "probe: $_" }
+    Chk ($r.Rc -eq 0) "'Kaldir' (412) pressed for the test copy (probe rc $($r.Rc))"
+    if ($r.Rc -ne 0) { return }
+    # the app's last word: a box "TurkishDPI kaldirildi: ..." of our process; OK only when its text says so
+    $box = Wait-Until { [E2EV30.W]::Find('#32770', [uint32]$script:AppPid) -ne [IntPtr]::Zero } 90 250
+    Chk $box 'the "TurkishDPI kaldirildi" box of our process appeared within 90 s'
+    if ($box) {
+        $d = Uia @('dump') -Class '#32770'
+        $texts = @($d.Out | ForEach-Object { (ConvertFrom-Tsv $_) } | Where-Object { $_ -and $_.Type -in 'Text', 'Button' } | ForEach-Object { $_.Name })
+        Ev ('box: ' + ($texts -join ' | '))
+        if (($texts -join ' ') -notmatch (Tr 'kald\u0131r\u0131ld\u0131')) { throw 'a message box of our process that is not the uninstall result is open: not answered' }
+        $ok = $false
+        foreach ($id in '2', '1') { if (-not $ok) { $ok = (Uia @('invoke-id', $id) -Class '#32770').Rc -eq 0 } }
+        Chk $ok 'box answered with OK'
+    }
+    Chk (Wait-Until { -not (Test-AppAlive) } 20 250) 'the test copy ended after the box'
+    $script:AppPid = 0
+    # what is gone
+    Chk (-not (Test-Path -LiteralPath $PfExe)) "Program Files copy removed ($PfExe gone)"
+    if (Test-Path -LiteralPath $PfDir) { Ev "note: $PfDir still exists: $((Get-ChildItem -LiteralPath $PfDir -Force -ErrorAction SilentlyContinue | ForEach-Object { $_.Name }) -join ', ')" }
+    Chk (-not (Get-LogonTask)) 'logon task removed'
+    Chk (-not (Test-Path -LiteralPath $DataDir)) 'data folder removed'
+    $q = & "$env:SystemRoot\System32\sc.exe" query WinDivert 2>&1; $rc = $LASTEXITCODE
+    Ev "sc query WinDivert: exit $rc $(($q | Where-Object { $_ -match 'STATE|1060|1072' }) -join ' ')"
+    Chk ($rc -eq 1060 -or ($q -join ' ') -match '1072|marked for deletion') 'WinDivert service deleted (1060) or marked for deletion (1072)'
 }
 
 # ======================================================================
@@ -1458,6 +1855,21 @@ if ($script:IsPreview) {
 # ======================================================================
 if ($RestoreFrom) {
     if (-not $Work) { $Work = Join-Path $env:ProgramData 'TurkishDPI-e2e' }
+    # a run folder of an -Uninstall run: the removed folders and files come back first (recorded owner and
+    # permissions, hash-checked files), then the normal restore (ini, task, restart)
+    if ((Split-Path -Leaf $RestoreFrom.TrimEnd('\')) -like 'run-*' -and (Test-Path -LiteralPath (Join-Path (Get-UnDir $RestoreFrom) 'acl.json') -ErrorAction SilentlyContinue)) {
+        Write-Host 'this run folder holds an uninstall snapshot: the Program Files and data folders are re-created (recorded permissions) before the restore'
+        if (-not $DryRun) {
+            Assert-Elevated $false
+            $rs = Read-Manifest $RestoreFrom.TrimEnd('\')
+            $script:RunRoot = $rs.RunDir
+            foreach ($p in $rs.Procs) { if ($p.Path) { $script:KnownExes += $p.Path } }
+            [void](Stop-AllApp)
+            $up = @(Restore-Uninstalled (Read-UnSnap $rs.RunDir) $rs)
+            foreach ($p in $up) { Write-Host "PROBLEM: $p" }
+            if ($up.Count) { Write-Host "the uninstall was NOT fully undone; nothing else restored; the folder is kept: $($rs.RunDir)"; exit 1 }
+        }
+    }
     exit (Invoke-RestoreFromFolder $RestoreFrom $Work ([bool]$DryRun))
 }
 if (-not $WinDivertDir) { $WinDivertDir = Join-Path $Repo 'third_party\WinDivert' }
@@ -1631,12 +2043,19 @@ if ($DryRun) {
         'pause'          = 'pause/resume by window and tray menu, 1 saat duraklat (log/menu/tooltip only), engine process'
         'settings'       = 'payment switch (box: No, Yes) and back; autostart twice and back (task checked); uninstall page Esc / Vazgec (never Kaldir)'
         'report'         = 'Tani raporu window: text via UIA, privacy pattern check, close'
-        'exit'           = 'exit via tray menu (window fallback); no process left'
+        'site-cases'     = "check $($script:NxName) (no_dns, no search), $UnreachSite (ip_block, no search), $SearchSite (a method search; NOT TESTED when the running method opens it); a site the search adds is removed via Sitelerim"
+        'net-change'     = "a Turkish console prompt: pull the cable / cut Wi-Fi for ~15 s, then back; waits up to $NetChangeSec s for 'control sites unreachable', the folded 'network change detected (N event(s))', then a decision with an engine; NOT TESTED when nothing happens"
+        'measure'        = "x64: app + engine private bytes / working set with protection active and the window shown, again after $IdleSec s idle (window hidden); exe (and zip) sizes -> measure-x64.txt"
+        'exit'           = 'exit via tray menu (window fallback); no process left; seconds from the exit command to the app / engine process end'
+        'pause-expiry'   = 'x64 started with --tray --updated-from <its version> --start-paused-for 1 (the hand-over form: the only way to set a timed pause at start); "pause timer ran out: resumed" + EV act=timeout about 60 s later, then a decision and an engine; stopped again (about 2.5 min)'
+        'ui-x86'         = 'logon task deleted for the pass (a 32-bit start would install into Program Files (x86)); x86 copy: window walk, pause/resume by the window, measure (x86), exit (timed); task put back and compared'
+        'uninstall'      = 'LAST: Kaldir on the confirmation page of the TEST copy (probe --allow-uninstall <pid>, only for an exe in an e2e run folder); checks Program Files copy, logon task, data folder and WinDivert service are gone; then the full restore re-creates them (see docs\E2E-V30.md "Uninstall")'
     }
     Write-Host 'planned steps:'
     foreach ($s in $AllSteps) {
         $sel = ($s -eq 'preflight') -or ($wantSteps -contains $s) -or ($s -eq 'stop-installed' -and $needStop)
-        Write-Host ("   {0,-15} {1,-13} {2}" -f $s, $(if ($sel) { 'will run' } else { 'not selected' }), $plan[$s])
+        $state = $(if (-not $sel) { 'not selected' } elseif ($OptSteps.ContainsKey($s) -and -not (Get-Variable -Name $OptSteps[$s] -ValueOnly)) { "SKIP (no -$($OptSteps[$s]))" } else { 'will run' })
+        Write-Host ("   {0,-15} {1,-24} {2}" -f $s, $state, $plan[$s])
     }
     Write-Host '   restore         always when anything was stopped: Program Files files, ini, logon task (hash-checked); SAME/DIFF compared; THEN schtasks /Run; "installed app protecting again" (decision line or engine within 90 s); summary.txt'
     if ($problems.Count -gt 0) { Write-Host 'PRECONDITION PROBLEMS:'; $problems | ForEach-Object { Write-Host "   $_" }; exit 2 }
@@ -1694,6 +2113,7 @@ try {
     $script:AppExe = $cand['x64']
     $before = Save-State $run
     if ($before.Errors.Count -eq 0 -and -not (Save-Manifest $before)) { $before.Errors += 'manifest.json could not be written and read back' }
+    if ($Uninstall -and $before.Errors.Count -eq 0) { try { Save-UnSnap $run } catch { $before.Errors += "uninstall snapshot: $($_.Exception.Message)" } }
 } catch { Write-Host "ERROR: $($_.Exception.Message)"; exit 2 }
 if ($before.Errors.Count -gt 0) {
     $before.Errors | ForEach-Object { Write-Host "ERROR: snapshot incomplete: $_" }
@@ -1882,13 +2302,30 @@ try {
 
     Invoke-V30Step 'window-walk' { Step-WindowWalk }
     Invoke-V30Step 'site-check' { Step-SiteCheck }
+    Invoke-V30Step 'site-cases' { Step-SiteCases }
     Invoke-V30Step 'pause' { Step-Pause }
     Invoke-V30Step 'settings' { Step-Settings }
     Invoke-V30Step 'report' { Step-Report }
-    Invoke-V30Step 'exit' { Step-Exit }
+    Invoke-V30Step 'net-change' { Step-NetChange }
+    Invoke-V30Step 'measure' { Step-Measure 'x64' }
+    Invoke-V30Step 'exit' { Step-Exit 'x64' }
+    Invoke-V30Step 'pause-expiry' { Step-PauseExpiry }
+    Invoke-V30Step 'ui-x86' { Step-UiX86 }
+    Invoke-V30Step 'uninstall' { Step-Uninstall }
     $finished = $true
 }
 finally {
+    # after a real uninstall: the folders it removed come back first, with the recorded owner and permissions,
+    # and the Program Files and data files from the backups; the normal restore below does the ini, the task
+    # and the restart. A problem here keeps the run folder and makes the restore FAIL (PreRestart throws).
+    $script:UnProblems = @()
+    if ($script:Uninstalled) {
+        Out-Line ''
+        Out-Line '== after the uninstall: re-creating the removed folders and files'
+        [void](Stop-AllApp)
+        try { $script:UnProblems = @(Restore-Uninstalled $script:UnSnap $before) } catch { $script:UnProblems = @("re-creating after the uninstall threw: $($_.Exception.Message)") }
+        foreach ($p in $script:UnProblems) { Out-Line "   PROBLEM: $p" }
+    }
     # evidence of the test run (admin-only folder): ini as the test builds left it, the log lines since the start
     try {
         if ($before.Touched) {
@@ -1902,8 +2339,17 @@ finally {
     # restarted installed app to protect again and records that as its own result.
     $before.PreRestart = {
         $script:Cmp = Get-RestoreCompare
+        if ($script:Uninstalled) {
+            foreach ($k in 'pf', 'data') {
+                $e = $script:UnSnap.Dirs[$k]
+                if (-not $e.Existed) { continue }
+                $now = $(if (Test-Path -LiteralPath $e.Dir) { (Get-Acl -LiteralPath $e.Dir).Sddl } else { '(missing)' })
+                $script:Cmp = @($script:Cmp) + @(('{0,-5} {1} permissions (SDDL) as recorded before the uninstall' -f $(if ($now -eq $e.Sddl) { 'SAME' } else { 'DIFF' }), $e.Dir))
+            }
+        }
         $script:RestartMark = Get-LogMark
         foreach ($c in $script:Cmp) { Out-Line "   $c" }
+        if (@($script:UnProblems).Count) { throw ('the uninstall was NOT fully undone: ' + ($script:UnProblems -join '; ')) }
     }
     $before.PostRestart = {
         $sw = [Diagnostics.Stopwatch]::StartNew()
