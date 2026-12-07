@@ -4942,7 +4942,8 @@ static void report_fill(report_in_t *in) {
     {
         int b, s;
         engine_reset_distance(&b, &s);
-        in->reset_hops = b > 0 ? b : 0;
+        in->reset_known = b >= 0;          /* 0 hops is a distance, not "unknown" */
+        in->reset_hops = b >= 0 ? b : 0;
         in->server_known = s >= 0;
     }
     in->payment_protection = g_payment_protect != 0;
