@@ -146,3 +146,79 @@ function Get-ExeRepoFacts([string]$Exe) {
 function Get-NetSections([string]$IniText) {
     return @([regex]::Matches([string]$IniText, '(?m)^\s*\[(net_[0-9A-Za-z]+)\]\s*$') | ForEach-Object { $_.Groups[1].Value })
 }
+
+# ---------- tools\e2e_updtest_all.ps1: the whole sequence in one elevated console ----------
+$script:LatestApiUrl = "https://api.github.com/repos/$($script:UpdtestRepo)/releases/latest"
+
+# The sequence: phase A (latest v2.98.0) S1, S2; phase B (v2.98.1) S3, S4; phase C (v2.98.2) S5, S6,
+# S6 -From v2.98.0. Latest = the scenario plan's To (Get-UpdtestPlan), so the two tables cannot drift.
+function Get-UpdtestSequence {
+    $rows = @(@{ Id = 'S1'; Scenario = 'S1'; Args = @() }, @{ Id = 'S2'; Scenario = 'S2'; Args = @() },
+              @{ Id = 'S3'; Scenario = 'S3'; Args = @() }, @{ Id = 'S4'; Scenario = 'S4'; Args = @() },
+              @{ Id = 'S5'; Scenario = 'S5'; Args = @() }, @{ Id = 'S6'; Scenario = 'S6'; Args = @() },
+              @{ Id = 'S6b'; Scenario = 'S6'; Args = @('-From', 'v2.98.0') })
+    $phase = @{ 'v2.98.0' = 'A'; 'v2.98.1' = 'B'; 'v2.98.2' = 'C' }
+    foreach ($r in $rows) {
+        $r.Latest = (Get-UpdtestPlan $r.Scenario).To
+        $r.Phase = $phase[$r.Latest]
+        $r.Label = ($r.Scenario + $(if ($r.Args.Count) { ' ' + ($r.Args -join ' ') } else { '' }))
+    }
+    return $rows
+}
+
+# The rows to run: -Scenarios (ids, in sequence order whatever order they are given) and -StartAt (first
+# id to run). Throws on an unknown id or a StartAt outside the chosen rows.
+function Select-UpdtestRuns($Seq, [string[]]$Scenarios, [string]$StartAt) {
+    $ids = @($Seq | ForEach-Object { $_.Id })
+    foreach ($s in @($Scenarios)) { if ($s -and $ids -notcontains $s) { throw "unknown scenario id '$s' (known: $($ids -join ', '))" } }
+    $rows = @($Seq | Where-Object { -not @($Scenarios | Where-Object { $_ }).Count -or $Scenarios -contains $_.Id })
+    if ($StartAt) {
+        $i = [array]::IndexOf([string[]]@($rows | ForEach-Object { $_.Id }), $StartAt)
+        if ($i -lt 0) { throw "-StartAt $StartAt is not among the scenarios to run ($(@($rows | ForEach-Object { $_.Id }) -join ', '))" }
+        $rows = @($rows[$i..($rows.Count - 1)])
+    }
+    return $rows
+}
+
+# One answer of the releases/latest API -> @{ Ok; Tag; Kind ('ok' | 'ratelimit' | 'error'); Why; Remaining; Reset }.
+# $Status 0 = no HTTP answer (network error, $Body holds the reason). Remaining/Reset come from the
+# X-RateLimit-* headers ($null when absent). Never Ok without a well-formed tag_name.
+function ConvertFrom-LatestAnswer([int]$Status, [string]$Body, [string]$Remaining = '', [string]$Reset = '') {
+    $a = @{ Ok = $false; Tag = $null; Kind = 'error'; Why = ''; Remaining = $null; Reset = $null }
+    $n = 0L
+    if ($Remaining -and [long]::TryParse($Remaining, [ref]$n)) { $a.Remaining = $n }
+    if ($Reset -and [long]::TryParse($Reset, [ref]$n)) { $a.Reset = $n }
+    $j = $null
+    if ($Body) { try { $j = $Body | ConvertFrom-Json -ErrorAction Stop } catch { $j = $null } }
+    $msg = $(if ($j -and $j.PSObject.Properties['message']) { [string]$j.message } else { '' })
+    if ($Status -eq 0) { $a.Why = 'no answer: ' + $(if ($Body) { $Body } else { 'network error' }); return $a }
+    if (($Status -eq 403 -or $Status -eq 429) -and ($msg -match '(?i)rate limit' -or $a.Remaining -eq 0)) {
+        $a.Kind = 'ratelimit'; $a.Why = "HTTP $Status rate limit" + $(if ($msg) { ": $msg" } else { '' }); return $a
+    }
+    if ($Status -ne 200) { $a.Why = "HTTP $Status" + $(if ($msg) { ": $msg" } else { '' }); return $a }
+    if (-not $j) { $a.Why = 'HTTP 200 but the body is not JSON'; return $a }
+    $t = $(if ($j.PSObject.Properties['tag_name']) { [string]$j.tag_name } else { '' })
+    if ($t -cnotmatch '^v\d+\.\d+\.\d+$') { $a.Why = "HTTP 200 without a usable tag_name ('$t')"; return $a }
+    $a.Ok = $true; $a.Kind = 'ok'; $a.Tag = $t
+    return $a
+}
+
+# What to do with an answer while waiting for $Want: 'reached' (start, quota permitting), 'other' (a
+# different release is latest: keep waiting), 'retry' (error / rate limit: never counts as reached),
+# 'low-quota' (the tag is right but fewer than $Reserve API requests are left this hour: the scenario's own
+# app needs some of them for its update checks from the same address).
+function Get-TagDecision($Answer, [string]$Want, [int]$Reserve = 10) {
+    if (-not $Answer -or -not $Answer.Ok) { return 'retry' }
+    if ($Answer.Tag -cne $Want) { return 'other' }
+    if ($null -ne $Answer.Remaining -and $Answer.Remaining -lt $Reserve) { return 'low-quota' }
+    return 'reached'
+}
+
+# Seconds until the next poll: $Base normally; when the quota is (nearly) used up and the reset time is
+# known, until 5 s after the reset (unauthenticated: 60 requests per hour per address).
+function Get-PollDelay($Answer, [long]$NowEpoch, [int]$Reserve = 10, [int]$Base = 20) {
+    if ($Answer -and $null -ne $Answer.Reset -and (($Answer.Kind -eq 'ratelimit') -or ($null -ne $Answer.Remaining -and $Answer.Remaining -lt $Reserve))) {
+        return [int][Math]::Max($Base, [Math]::Min(3600, $Answer.Reset - $NowEpoch + 5))
+    }
+    return $Base
+}

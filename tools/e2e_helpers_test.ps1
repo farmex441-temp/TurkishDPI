@@ -284,7 +284,7 @@ Is (-not (Test-FirstIs { Get-PageElsT | Where-Object { $_.Id -eq '999' } } 'Name
 Is ((Get-CountOf { Get-PageElsT }) -eq 1) 'Get-CountOf: one page element = 1'
 # the scripts hold no ".Count" taken directly on a call's output any more
 $bad = @()
-foreach ($sf in @('e2e_v30.ps1', 'e2e_v30_lib.ps1', 'e2e_common.ps1', 'e2e_updtest.ps1', 'e2e_updtest_lib.ps1') | Where-Object { Test-Path -LiteralPath (Join-Path $Tools $_) }) {
+foreach ($sf in @('e2e_v30.ps1', 'e2e_v30_lib.ps1', 'e2e_common.ps1', 'e2e_updtest.ps1', 'e2e_updtest_lib.ps1', 'e2e_updtest_all.ps1') | Where-Object { Test-Path -LiteralPath (Join-Path $Tools $_) }) {
     $n = 0
     foreach ($line in [IO.File]::ReadAllLines((Join-Path $Tools $sf))) {
         $n++
@@ -461,6 +461,32 @@ if (Test-Path -LiteralPath $lib) {
     Is ($why -match 'not empty after 2 attempts' -and $why -match 'sub') "stage: what cannot be removed is reported, never ignored ($why)"
     Remove-Item -Recurse -Force $script:StageDir
     $script:StageDir = $oldStage
+    # e2e_updtest_all.ps1: phase table, selection, API answers, decisions
+    $seq = @(Get-UpdtestSequence)
+    Is ((($seq | ForEach-Object { "$($_.Id)=$($_.Phase)/$($_.Latest)" }) -join ' ') -eq 'S1=A/v2.98.0 S2=A/v2.98.0 S3=B/v2.98.1 S4=B/v2.98.1 S5=C/v2.98.2 S6=C/v2.98.2 S6b=C/v2.98.2') 'all: phase table A S1 S2 / B S3 S4 / C S5 S6 S6b'
+    $s6b = @($seq | Where-Object { $_.Id -eq 'S6b' })[0]
+    Is (($s6b.Args -join ' ') -eq '-From v2.98.0' -and $s6b.Scenario -eq 'S6') 'all: S6b is S6 -From v2.98.0'
+    Is (((@(Select-UpdtestRuns $seq @() '') | ForEach-Object { $_.Id }) -join ',') -eq 'S1,S2,S3,S4,S5,S6,S6b') 'all: no selection = the whole sequence'
+    Is (((@(Select-UpdtestRuns $seq @('S6', 'S1') '') | ForEach-Object { $_.Id }) -join ',') -eq 'S1,S6') 'all: -Scenarios keeps the sequence order'
+    Is (((@(Select-UpdtestRuns $seq @() 'S4') | ForEach-Object { $_.Id }) -join ',') -eq 'S4,S5,S6,S6b') 'all: -StartAt S4 resumes there'
+    $thrown = 0
+    foreach ($bad in @(@(@('S9'), ''), @(@('S1', 'S2'), 'S5'), @(@(), 'S7'))) { try { [void](Select-UpdtestRuns $seq $bad[0] $bad[1]) } catch { $thrown++ } }
+    Is ($thrown -eq 3) 'all: unknown id, -StartAt outside the selection and an unknown -StartAt are refused'
+    $ok = ConvertFrom-LatestAnswer 200 '{"tag_name":"v2.98.1","name":"x"}' '57' '1765000000'
+    Is ($ok.Ok -and $ok.Tag -eq 'v2.98.1' -and $ok.Remaining -eq 57 -and $ok.Reset -eq 1765000000) 'api: 200 with tag_name parsed, quota headers read'
+    $rl = ConvertFrom-LatestAnswer 403 '{"message":"API rate limit exceeded for <ip>. (But here''s the good news...)","documentation_url":"x"}' '0' '1765000000'
+    Is (-not $rl.Ok -and $rl.Kind -eq 'ratelimit') 'api: 403 rate limit body -> ratelimit, not ok'
+    Is ((ConvertFrom-LatestAnswer 429 '' '0' '').Kind -eq 'ratelimit') 'api: 429 with no quota left -> ratelimit'
+    $nf = ConvertFrom-LatestAnswer 404 '{"message":"Not Found"}'
+    Is (-not $nf.Ok -and $nf.Kind -eq 'error' -and $nf.Why -match '404.*Not Found') 'api: 404 Not Found -> error'
+    Is (-not (ConvertFrom-LatestAnswer 200 '<html>oops</html>').Ok) 'api: 200 with an HTML body -> not ok'
+    Is (-not (ConvertFrom-LatestAnswer 200 '{"tag_name":"latest"}').Ok -and -not (ConvertFrom-LatestAnswer 200 '{"name":"v2.98.1"}').Ok) 'api: odd or missing tag_name -> not ok'
+    Is (-not (ConvertFrom-LatestAnswer 0 'The remote name could not be resolved').Ok) 'api: network error -> not ok'
+    Is ((Get-TagDecision $ok 'v2.98.1') -eq 'reached' -and (Get-TagDecision $ok 'v2.98.2') -eq 'other' -and (Get-TagDecision $ok 'V2.98.1') -eq 'other') 'decision: exact tag reached, another tag waits (case-sensitive)'
+    Is ((Get-TagDecision $rl 'v2.98.1') -eq 'retry' -and (Get-TagDecision $nf 'v2.98.1') -eq 'retry' -and (Get-TagDecision $null 'v2.98.1') -eq 'retry') 'decision: errors and rate limits never count as reached'
+    Is ((Get-TagDecision (ConvertFrom-LatestAnswer 200 '{"tag_name":"v2.98.1"}' '3' '') 'v2.98.1' 10) -eq 'low-quota') 'decision: right tag but too few API requests left -> low-quota'
+    Is ((Get-TagDecision (ConvertFrom-LatestAnswer 200 '{"tag_name":"v2.98.1"}') 'v2.98.1' 10) -eq 'reached') 'decision: no quota header -> reached'
+    Is ((Get-PollDelay $ok 1764999000 10 20) -eq 20 -and (Get-PollDelay $rl 1764999000 10 20) -eq 1005 -and (Get-PollDelay $nf 0 10 20) -eq 20) 'poll delay: 20 s normally, until the reset when the quota is used up'
 } else { 'note: e2e_updtest_lib.ps1 not present (not the updtest branch)' }
 
 (Get-Item $t).Attributes = 'Directory'
