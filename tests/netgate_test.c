@@ -234,6 +234,16 @@ static void confirmation_gap(void) {
     CHECK(confirm(&g, NET_UNKNOWN, 0, T + 50000) == NG_ACT_NONE && !g.stop_valid, "D: unknown: no gap");
     CHECK(first(&g, NET_MANAGED_INTERCEPT, 1, T + 60000) == NG_ACT_CONFIRM, "D: confirmed again");
     CHECK(confirm(&g, NET_MANAGED_INTERCEPT, 0, T + 80000) == NG_ACT_ENTER && netgate_managed(&g), "D: entered");
+    /* an older gap is left as it was by a confirmation with the other
+     * managed kind (neither extended nor cleared) */
+    g = fresh(L"older");
+    first(&g, NET_MANAGED_INTERCEPT, 1, T);
+    confirm(&g, NET_OPEN, 3, T + 20000);          /* gap from T + 20000 */
+    first(&g, NET_MANAGED_INTERCEPT, 0, T + 30000);   /* no engine: confirmed */
+    CHECK(confirm(&g, NET_MANAGED_PROXY, 0, T + 50000) == NG_ACT_NONE && g.stop_valid && g.stop_at == T + 20000,
+          "D: disagreeing kind: the older gap unchanged");
+    CHECK(first(&g, NET_MANAGED_INTERCEPT, 1, T + 20000 + GAP - 1) == NG_ACT_DEFERRED &&
+          first(&g, NET_MANAGED_INTERCEPT, 1, T + 20000 + GAP) == NG_ACT_CONFIRM, "D: it ends when it would have");
     /* a local filter (LOCAL_AV) is conclusive: it opens the gap */
     g = fresh(L"av");
     first(&g, NET_MANAGED_INTERCEPT, 1, T);

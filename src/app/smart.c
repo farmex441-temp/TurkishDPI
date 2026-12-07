@@ -38,6 +38,7 @@ static wchar_t g_net_id[LEARN_ID_CAP] = L"unknown";
 static wchar_t g_net_name[64] = L"Ağ";
 static int g_net_src = LEARN_SRC_UNKNOWN;
 static learn_net_memo_t g_memo;
+static learn_peek_cache_t g_peek;   /* smart_network_peek's answer for its route tuple (learn.h) */
 static learn_rec_t g_stats[PRESET_COUNT];
 static int g_winner = -1;                    /* incumbent of the order, -1 = none */
 /* the text each key has in the file right now ("" = absent) */
@@ -312,9 +313,10 @@ static unsigned long long connection_stamp(const SOCKADDR_INET *src, NET_IFINDEX
     return (unsigned long long)row.CreationTimeStamp.QuadPart;
 }
 
-/* IPv4 default route first (exactly the v2.0 look-up, so ids stay the same);
- * the IPv6 one only when there is no IPv4 route at all. */
-static void detect(learn_net_t *n, wchar_t *name, size_t name_cap) {
+/* The cheap part of the look-up: IPv4 default route first (exactly the v2.0
+ * look-up, so ids stay the same), the IPv6 one only when there is no IPv4
+ * route at all. Fills n's route fields (no MAC, no adapter), route and src. */
+static void detect_route(learn_net_t *n, MIB_IPFORWARD_ROW2 *route_out, SOCKADDR_INET *src_out) {
     static const unsigned char google6[16] = { 0x20, 0x01, 0x48, 0x60, 0x48, 0x60, 0, 0,
                                                0, 0, 0, 0, 0, 0, 0x88, 0x88 };
     static const unsigned char zero16[16];
@@ -352,10 +354,35 @@ static void detect(learn_net_t *n, wchar_t *name, size_t name_cap) {
         }
     }
     n->if_index = ifidx;
-    if (n->gw_family) {
-        n->has_mac = gateway_mac(&route.NextHop, ifidx, n->mac);
-        n->conn = connection_stamp(&src, ifidx);
+    if (n->gw_family) n->conn = connection_stamp(&src, ifidx);
+    *route_out = route;
+    *src_out = src;
+}
+
+/* The route tuple the peek's cache is keyed on (learn_peek_get). */
+static void route_key(const learn_net_t *n, const SOCKADDR_INET *src, learn_route_key_t *k) {
+    ZeroMemory(k, sizeof(*k));
+    k->has_route = n->has_route;
+    k->family = n->gw_family;
+    k->if_index = n->if_index;
+    memcpy(k->next_hop, n->gw_addr, sizeof(k->next_hop));
+    if (src->si_family == AF_INET) {
+        k->src_family = 4;
+        memcpy(k->src, &src->Ipv4.sin_addr, 4);
+    } else if (src->si_family == AF_INET6) {
+        k->src_family = 6;
+        memcpy(k->src, &src->Ipv6.sin6_addr, 16);
     }
+    /* the creation time even for an on-link route (conn is only read with a
+     * gateway): the key must tell a reconnect */
+    k->stamp = n->has_route && n->if_index ? connection_stamp(src, n->if_index) : 0;
+}
+
+/* The expensive part: the gateway's MAC (may resolve synchronously) and the
+ * adapter's name and GUID. */
+static void detect_rest(learn_net_t *n, const MIB_IPFORWARD_ROW2 *route, wchar_t *name, size_t name_cap) {
+    NET_IFINDEX ifidx = n->if_index;
+    if (n->gw_family) n->has_mac = gateway_mac(&route->NextHop, ifidx, n->mac);
     if (ifidx) {
         MIB_IF_ROW2 ifr;
         ZeroMemory(&ifr, sizeof(ifr));
@@ -366,6 +393,13 @@ static void detect(learn_net_t *n, wchar_t *name, size_t name_cap) {
             n->has_guid = 1;
         }
     }
+}
+
+static void detect(learn_net_t *n, wchar_t *name, size_t name_cap) {
+    MIB_IPFORWARD_ROW2 route;
+    SOCKADDR_INET src;
+    detect_route(n, &route, &src);
+    detect_rest(n, &route, name, name_cap);
 }
 
 /* ---- loading --------------------------------------------------------------- */
@@ -420,6 +454,7 @@ void smart_network_changed(void) {
     int nkv = 0, src, day = today(), present, is_new;
 
     init_keys();
+    learn_peek_drop(&g_peek);   /* identified anew: the next peek looks again */
     detect(&net, name, 64);
     src = learn_net_id(&net, &g_memo, id);
 
@@ -475,16 +510,28 @@ const wchar_t *smart_network_id(void) {
     return g_net_id;
 }
 
+void smart_network_peek_drop(void) {
+    learn_peek_drop(&g_peek);
+}
+
 int smart_network_peek(wchar_t *out, size_t cap) {
     learn_net_t net;
     learn_net_memo_t memo = g_memo;   /* a copy: the real memo is identify's alone */
+    learn_route_key_t key;
+    MIB_IPFORWARD_ROW2 route;
+    SOCKADDR_INET srca;
     wchar_t id[LEARN_ID_CAP];
     wchar_t name[64] = L"";
-    int src;
+    int src, hit;
     if (!out || !cap) return 0;
     out[0] = 0;
-    detect(&net, name, 64);
+    detect_route(&net, &route, &srca);            /* cheap: no neighbour look-up */
+    route_key(&net, &srca, &key);
+    hit = learn_peek_get(&g_peek, &key, out, cap);
+    if (hit >= 0) return hit;                     /* the same route and connection: no gateway look-up */
+    detect_rest(&net, &route, name, 64);
     src = learn_net_id(&net, &memo, id);
+    learn_peek_put(&g_peek, &key, src != LEARN_SRC_UNKNOWN, id);
     if (src == LEARN_SRC_UNKNOWN) return 0;
     copy_w(out, cap, id);
     return 1;

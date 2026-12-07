@@ -256,6 +256,41 @@ typedef struct {
  * gateway address, re-creates the address. */
 int learn_net_id(const learn_net_t *n, learn_net_memo_t *memo, wchar_t *out);
 
+/* ---- the peek's cache (smart_network_peek, 3.0.0 K4) ----------------------
+ * A peek costs a neighbour look-up of the gateway, which resolves
+ * synchronously (seconds when the gateway does not answer). Its answer is
+ * kept for the cheap route tuple it was computed for: the default route
+ * (interface, next hop), the local source address and that address's
+ * creation time (a reconnect re-creates it, even to another network with the
+ * same gateway address). A tuple without a route or with an unknown creation
+ * time (0) is never cached. app.c drops the cache whenever it consumes the
+ * address-change event and whenever the network is identified. */
+typedef struct {
+    int has_route;
+    int family;                     /* of the next hop: 0 on-link, 4 or 6 */
+    unsigned int if_index;
+    unsigned char next_hop[16];     /* zero-filled past the family's length */
+    int src_family;                 /* 4 or 6, 0 unknown */
+    unsigned char src[16];
+    unsigned long long stamp;       /* source address creation time, 0 unknown */
+} learn_route_key_t;
+
+typedef struct {
+    int valid;
+    int known;                      /* the cached answer: 1 an id, 0 "unknown" */
+    learn_route_key_t key;
+    wchar_t id[LEARN_ID_CAP];
+} learn_peek_cache_t;
+
+/* 1 when the two tuples name the same route and connection */
+int learn_route_key_eq(const learn_route_key_t *a, const learn_route_key_t *b);
+/* -1 miss (look up and learn_peek_put); else the cached answer (1 known, id
+ * copied to out, cap >= 1; 0 unknown) */
+int learn_peek_get(const learn_peek_cache_t *c, const learn_route_key_t *k, wchar_t *out, size_t cap);
+/* Stores an answer for k (ignored for a tuple that is never cached). */
+void learn_peek_put(learn_peek_cache_t *c, const learn_route_key_t *k, int known, const wchar_t *id);
+void learn_peek_drop(learn_peek_cache_t *c);
+
 /* ---- helpers ------------------------------------------------------------- */
 
 /* Days since 1970-01-01 for a Unix time; values before 1970 give LEARN_DAY_NONE. */

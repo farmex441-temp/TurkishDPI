@@ -314,6 +314,9 @@ const wchar_t *smart_network_id(void);
  * no side effect: nothing stored, the identified id and its memo unchanged.
  * 1 and out set (cap >= 1) when known, 0 when not ("unknown": no route). */
 int smart_network_peek(wchar_t *out, size_t cap);
+/* Forgets the peek's cached answer (learn_peek_cache_t): when the controller
+ * consumes the address-change event; identification drops it itself. */
+void smart_network_peek_drop(void);
 void smart_order(int *order, int n);         /* best-first preset order       */
 void smart_record(int preset, int ok, int avg_ms);
 int  smart_record_fast(int preset, int avg_ms);  /* fast-start success, once a day */
