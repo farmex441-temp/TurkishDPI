@@ -112,6 +112,11 @@ endif
 ENGINE_SRC := $(wildcard src/engine/*.c src/engine/core/*.c)
 APP_SRC    := $(wildcard src/app/*.c)
 OBJS := $(patsubst src/%.c,$(OUT)/obj/%.o,$(ENGINE_SRC) $(APP_SRC)) $(OUT)/obj/res.o
+# The window code (painting, layout, page views, motion) is not a hot path:
+# optimised for size. Engine, controller, probes and updater stay at -O2.
+UI_SRC  := ui uihome uisite uisettings uidetails motion
+UI_OBJS := $(patsubst %,$(OUT)/obj/app/%.o,$(UI_SRC))
+$(UI_OBJS): CFLAGS += -Os
 
 .PHONY: all clean
 all: $(OUT)/TurkishDPI.exe
