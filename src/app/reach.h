@@ -5,11 +5,15 @@
  * stores the text.
  *
  * WHY: a built-in target that no method can open - its addresses take no TCP
- * connection (an IP-level block or a dead server) or its name does not exist
- * - made every method "fail" and kept the controller in partial mode with
- * every record going down. Such a target stops counting against methods, but
- * only on strict evidence, and never so that a site a method COULD open is
- * hidden:
+ * connection (an IP-level block or a dead server) - made every method "fail"
+ * and kept the controller in partial mode with every record going down. Such
+ * a target stops counting against methods, but only on strict evidence, and
+ * never so that a site a method COULD open is hidden. Only an IP verdict is
+ * such evidence: a name that "does not exist" is not (the clean resolver's
+ * NXDOMAIN is plain UDP that an on-path ISP can forge, and two forged answers
+ * would have hidden a target and, with every target out, left the running
+ * method unverified); built-in targets are well-known sites, a name that
+ * really died is fixed by a new list:
  *
  *   - the test (probe_reach_many) runs with the engine STOPPED and only when
  *     none of OUR probes connected to the site in the last REACH_QUIET_MS (a
@@ -21,9 +25,10 @@
  *     name proves the clean resolver and the link in the same round;
  *   - a verdict (reach_classify): OPEN (a connection was accepted), IP (every
  *     address refused or timed out while the control name connected), NAME
- *     (no resolver gave an address, the clean resolver's own answer was a real
+ *     (no resolver gave an address, the clean resolver's own answer was an
  *     NXDOMAIN / NODATA - a time-out or SERVFAIL is not - and it resolved the
- *     control name in the same round), NONE (inconclusive: nothing changes);
+ *     control name in the same round: information for the log only, it never
+ *     moves a target toward OUT), NONE (inconclusive: nothing changes);
  *   - honest limits: app.c runs the test only beside the block-page learning
  *     (the one moment the engine is stopped anyway) and only when a target's
  *     test is due. The learning runs when its result is older than 24 h (an
@@ -39,10 +44,10 @@
  *     SYN with the engine off can read as IP although a method would open the
  *     site - any probe round that opens it brings it back at once; the 60 s
  *     rule sees only our own probes;
- *   - the same unreachable verdict must come out twice, at least
- *     REACH_PAIR_MIN_S (10 min) apart (and at most REACH_PAIR_MAX_S, else the
- *     pair starts over) before the target is OUT; a different verdict in
- *     between starts the pair over (flapping never accumulates);
+ *   - the IP verdict must come out twice, at least REACH_PAIR_MIN_S (10 min)
+ *     apart (and at most REACH_PAIR_MAX_S, else the pair starts over) before
+ *     the target is OUT; a NAME verdict in between drops the pair (flapping
+ *     never accumulates);
  *   - OUT is not a fixed exclusion: re-checks are due 1 h, 6 h, 24 h after
  *     marking, then every 3 days (reach_delay); an OPEN verdict, or ANY probe
  *     round in which the target opens (reach_seen), makes it count again at
@@ -76,7 +81,9 @@
  * only for built-in targets not in the default state (counting, not
  * suspect); the key is removed when every target is in it. host: the
  * built-in target's normalised name (never a user site's name); state 0 OK,
- * 1 PENDING, 2 OUT; kind 0 none, 1 IP, 2 NAME; suspect 0/1; first, since,
+ * 1 PENDING, 2 OUT; kind 0 none, 1 IP (2 NAME was written by earlier 3.0.0
+ * builds: such a PENDING / OUT entry is not valid and is dropped - the
+ * target counts); suspect 0/1; first, since,
  * next: Unix seconds (0 = none); rechecks: re-checks done while OUT.
  * A version that does not know the key ignores it; an entry this version
  * cannot read is dropped (the target counts: the safe default); fields after
@@ -98,7 +105,9 @@
 #define REACH_TEXT_CAP     (REACH_MAX * (REACH_HOST_CAP + 8 * 13) + 1)   /* the ur= value (also a 9-field one) */
 
 enum { REACH_OK = 0, REACH_PENDING = 1, REACH_OUT = 2 };              /* reach_t.state */
-enum { REACH_K_NONE = 0, REACH_K_IP = 1, REACH_K_NAME = 2 };          /* reach_t.kind */
+/* reach_t.kind: PENDING and OUT are always REACH_K_IP; REACH_K_NAME only
+ * names the stored value of earlier 3.0.0 builds (read as not valid) */
+enum { REACH_K_NONE = 0, REACH_K_IP = 1, REACH_K_NAME = 2 };
 enum { REACH_V_NONE = 0, REACH_V_OPEN, REACH_V_IP, REACH_V_NAME };   /* a test's verdict */
 
 /* What a call changed (for the EV line); REACH_EV_NONE = nothing worth a line. */
@@ -114,7 +123,7 @@ enum {
 
 typedef struct {
     int state;            /* REACH_OK / REACH_PENDING / REACH_OUT                     */
-    int kind;             /* REACH_K_IP / REACH_K_NAME with PENDING and OUT, else 0     */
+    int kind;             /* REACH_K_IP with PENDING and OUT, else 0                    */
     int suspect;          /* OK: failed in a probe round since it last opened / tested */
     long long first;      /* PENDING: time of the first verdict of the pair            */
     long long since;      /* OUT: time it was marked unreachable                        */
@@ -147,7 +156,8 @@ void reach_init(reach_t *r);
  *   not complete                                   -> NONE
  *   a connection was accepted                      -> OPEN
  *   no A record from either resolver               -> NAME if clean_nx and ctl_clean,
- *                                                     else NONE
+ *                                                     else NONE (NAME is information
+ *                                                     only: see reach_verdict)
  *   real addresses tried, none accepted            -> IP if ctl_tcp, else NONE
  *   otherwise (only forged / no usable address)    -> NONE */
 int reach_classify(const reach_facts_t *f);
@@ -158,11 +168,13 @@ int reach_classify(const reach_facts_t *f);
 int reach_seen(reach_t *r, int opened, long long now);
 
 /* A test's verdict (REACH_V_*). NONE changes nothing; OPEN: back to OK, not
- * suspect; IP / NAME: OK -> PENDING; PENDING with the same kind at least
- * REACH_PAIR_MIN_S after the first (and within REACH_PAIR_MAX_S) -> OUT,
- * another kind or too old -> PENDING anew, too early -> unchanged; OUT -> a
- * re-check: rechecks + 1, kind updated, next = now + reach_delay(rechecks).
- * Returns REACH_EV_*. */
+ * suspect; IP: OK -> PENDING; PENDING at least REACH_PAIR_MIN_S after the
+ * first (and within REACH_PAIR_MAX_S) -> OUT, too old -> PENDING anew, too
+ * early -> unchanged; OUT -> a re-check: rechecks + 1, next = now +
+ * reach_delay(rechecks). NAME never moves a target toward OUT (a forged
+ * NXDOMAIN): on PENDING the pair is dropped (OK, suspect: CLEARED), on OK and
+ * OUT nothing changes (an OUT target's re-check stays due). Returns
+ * REACH_EV_*. */
 int reach_verdict(reach_t *r, int verdict, long long now);
 
 /* 1 when a test is due: OK and suspect; PENDING and REACH_PAIR_MIN_S since

@@ -529,7 +529,7 @@ static void reach_publish(void) {
     EnterCriticalSection(&g_lock);
     for (int i = 0; i < PROBE_MAX_HOSTS; i++) {
         int out = i < g_reach_n && g_reach[i].state == REACH_OUT;
-        g_ui.reach[i] = !out ? REACH_UI_COUNTS : g_reach[i].kind == REACH_K_NAME ? REACH_UI_NAME : REACH_UI_IP;
+        g_ui.reach[i] = out ? REACH_UI_IP : REACH_UI_COUNTS;   /* only IP verdicts make OUT (S2) */
         g_ui.reach_since[i] = out ? g_reach[i].since : 0;
     }
     g_ui.reach_empty = empty;

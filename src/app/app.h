@@ -215,8 +215,8 @@ typedef struct {
                                  * check starts or a newer release is known (update.c) */
     /* 3.0.0 L2 (reach.h; not painted yet): per built-in row (i < nreq)
      * REACH_UI_*: 0 counts, 1 unreachable - no TCP connection to any address
-     * (IP-level block or server down), 2 unreachable - the name does not
-     * exist; reach_since[i]: Unix seconds when it was marked (0 none).
+     * (IP-level block or server down), 2 (never set since S2: a "no such
+     * name" answer can be forged, it never takes a target out); reach_since[i]: Unix seconds when it was marked (0 none).
      * Rows i >= nreq (the user's sites) are always 0. reach_empty: every
      * built-in target is unreachable - "nothing to verify", no method's
      * result is recorded. Written by the controller under g_lock. */
@@ -225,6 +225,9 @@ typedef struct {
     int reach_empty;
 } ui_state_t;
 
+/* g_ui.reach[]: REACH_UI_NAME is never set since a "no such name" verdict no
+ * longer takes a target out (S2: a forged NXDOMAIN); kept so the value stays
+ * reserved */
 enum { REACH_UI_COUNTS = 0, REACH_UI_IP = 1, REACH_UI_NAME = 2 };
 
 /* g_ui.phase: what a busy state is doing (home shows "k / n" only in PH_SCAN) */

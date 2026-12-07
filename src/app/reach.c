@@ -39,13 +39,15 @@ static void sane(reach_t *r) {
         r->rechecks = 0;
         break;
     case REACH_PENDING:
-        if ((r->kind != REACH_K_IP && r->kind != REACH_K_NAME) || r->first <= 0) goto reset;
+        /* only an IP verdict makes a target unreachable: a NAME state (written
+         * by earlier 3.0.0 builds) is not valid - the target counts */
+        if (r->kind != REACH_K_IP || r->first <= 0) goto reset;
         r->since = r->next = 0;
         r->rechecks = 0;
         r->suspect = 0;
         break;
     case REACH_OUT:
-        if ((r->kind != REACH_K_IP && r->kind != REACH_K_NAME) || r->since <= 0 || r->next <= 0) goto reset;
+        if (r->kind != REACH_K_IP || r->since <= 0 || r->next <= 0) goto reset;
         r->first = 0;
         r->suspect = 0;
         break;
@@ -127,7 +129,20 @@ int reach_verdict(reach_t *r, int verdict, long long now) {
     switch (verdict) {
     case REACH_V_OPEN: return back_to_ok(r, ev);
     case REACH_V_IP:   kind = REACH_K_IP;   break;
-    case REACH_V_NAME: kind = REACH_K_NAME; break;
+    case REACH_V_NAME:
+        /* "no such name" never moves a target toward OUT: the clean
+         * resolver's NXDOMAIN / NODATA is plain UDP, an on-path ISP can forge
+         * it. It is information only (the caller logs it); a pending IP pair
+         * is dropped by it - a different verdict in between starts the pair
+         * over - and the target stays due for a test (suspect) */
+        if (r->state == REACH_PENDING) {
+            long long hw = r->hw;
+            reach_init(r);
+            r->hw = hw;
+            r->suspect = 1;
+            return REACH_EV_CLEARED;
+        }
+        return ev;                          /* OK / OUT: nothing changes (an OUT target stays due) */
     default:           return ev;           /* inconclusive: nothing changes */
     }
     if (r->state == REACH_OUT) {
