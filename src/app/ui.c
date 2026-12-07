@@ -8170,6 +8170,12 @@ static void sim_wait(DWORD ms) {
 static void sim_focus_line(FILE *f, const char *key) {
     HWND fh = focus_now();
     wchar_t t[200], cls[32];
+    /* a real activation change under way can refuse focus_now's give-back
+     * for a moment: retried briefly (the simulated window is active) */
+    for (int i = 0; !fh && g_pv_sim && g_pv_active && g_pv_seen && ctl_up(g_pv_seen) && i < 10; i++) {
+        sim_wait(20);
+        fh = focus_now();
+    }
     char a[600];
     int id = fh ? GetDlgCtrlID(fh) : 0;
     t[0] = cls[0] = 0;
