@@ -141,10 +141,13 @@ int us_click_armed(unsigned long long now, unsigned long long laid_at, unsigned 
 #define US_UN_ITEM_Y0 112       /* item i at 112 + 28 i: bullet at 24, text at 40 */
 #define US_UN_ITEM_PITCH 28
 #define US_UN_NOTE_Y 236
-#define US_UN_NOTE_H 80
+#define US_UN_NOTE_H 120        /* up to six caption lines: ends at 356, buttons at 456 */
 #define US_UN_BTN_Y 456
-#define US_UN_NOTE L"İndirdiğiniz TurkishDPI klasörü silinmez; onu sonra kendiniz silebilirsiniz. Başka bir " \
-                   L"WinDivert aracı kullanıyorsanız onu yeniden başlatmanız gerekebilir."
+/* the WinDivert service is shared: other WinDivert-based programs (e.g.
+ * other DPI tools) may load the same driver, and uninstall deletes it */
+#define US_UN_NOTE L"İndirdiğiniz TurkishDPI klasörü silinmez; onu sonra kendiniz silebilirsiniz. WinDivert " \
+                   L"sürücü hizmetini başka programlar da (ör. başka DPI araçları) kullanıyor olabilir; " \
+                   L"bu durumda onları yeniden başlatmanız gerekebilir."
 #define US_UN_CANCEL L"Vazgeç"
 #define US_UN_OK L"Kaldır"
 const wchar_t *us_un_item(int i);

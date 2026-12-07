@@ -1768,6 +1768,20 @@ static void network_identify(void) {
 
 /* ---------- network kind: runs, confirmation, the managed state ---------- */
 
+/* GetBestRoute2 toward a public IPv6 address; its error code (no traffic). */
+static DWORD route_v6(void) {
+    static const unsigned char google6[16] = { 0x20, 0x01, 0x48, 0x60, 0x48, 0x60, 0, 0,
+                                               0, 0, 0, 0, 0, 0, 0x88, 0x88 };
+    MIB_IPFORWARD_ROW2 route;
+    SOCKADDR_INET dst, src;
+    ZeroMemory(&route, sizeof(route));
+    ZeroMemory(&dst, sizeof(dst));
+    ZeroMemory(&src, sizeof(src));
+    dst.Ipv6.sin6_family = AF_INET6;
+    memcpy(&dst.Ipv6.sin6_addr, google6, 16);
+    return GetBestRoute2(NULL, 0, NULL, &dst, 0, &route, &src);
+}
+
 /*
  * Is there a route out at all? GetBestRoute2 to a public address (IPv4, else
  * IPv6), the same look-up the network id uses (smart.c): no traffic, no new
@@ -1775,8 +1789,6 @@ static void network_identify(void) {
  * route): offline at once, nothing a probe could tell.
  */
 static int route_up(void) {
-    static const unsigned char google6[16] = { 0x20, 0x01, 0x48, 0x60, 0x48, 0x60, 0, 0,
-                                               0, 0, 0, 0, 0, 0, 0x88, 0x88 };
     MIB_IPFORWARD_ROW2 route;
     SOCKADDR_INET dst, src;
     ZeroMemory(&route, sizeof(route));
@@ -1785,12 +1797,19 @@ static int route_up(void) {
     dst.Ipv4.sin_family = AF_INET;
     dst.Ipv4.sin_addr.s_addr = htonl(0x08080808);
     if (GetBestRoute2(NULL, 0, NULL, &dst, 0, &route, &src) == NO_ERROR) return 1;
-    ZeroMemory(&route, sizeof(route));
-    ZeroMemory(&dst, sizeof(dst));
-    ZeroMemory(&src, sizeof(src));
-    dst.Ipv6.sin6_family = AF_INET6;
-    memcpy(&dst.Ipv6.sin6_addr, google6, 16);
-    return GetBestRoute2(NULL, 0, NULL, &dst, 0, &route, &src) == NO_ERROR;
+    return route_v6() == NO_ERROR;
+}
+
+/* For the diagnostic report: does Windows have a route to a public IPv6
+ * address? The same local route look-up (nothing is sent, nothing waits).
+ * REPORT_TRI_*: yes, no (no route / unreachable), unknown (any other error,
+ * e.g. the IPv6 stack is off or the call is unavailable). */
+static int ipv6_route_tri(void) {
+    DWORD r = route_v6();
+    if (r == NO_ERROR) return REPORT_TRI_YES;
+    if (r == ERROR_NETWORK_UNREACHABLE || r == ERROR_HOST_UNREACHABLE || r == ERROR_NOT_FOUND)
+        return REPORT_TRI_NO;
+    return REPORT_TRI_UNKNOWN;
 }
 
 /* The user SID of a process token, copied into buf (TOKEN_USER). */
@@ -4782,9 +4801,11 @@ static int report_tri(int known, int yes) {
 
 /*
  * The ONE mapping from the app's state to report_in_t. Only numbers, flags
- * and indexes - never a name, an address or a network id. Left 0 (unknown):
- * provider, ipv6, dns_forged, lat_with_ms / lat_without_ms (only the
- * self-test measures them).
+ * and indexes - never a name, an address or a network id. dns_forged is
+ * only ever YES (learned block pages), never NO. ipv6 is a local route
+ * look-up (ipv6_route_tri: nothing sent). The provider and the latency with
+ * / without the engine are not in the report: only the self-test measures
+ * the latency, and nothing names the provider.
  */
 static void report_fill(report_in_t *in) {
     ui_state_t ui;
@@ -4869,6 +4890,9 @@ static void report_fill(report_in_t *in) {
     in->dns_hybrid = g_dns_hybrid != 0;
     in->dns_resolver = g_dns >= 0 && g_dns < DNS_SERVER_COUNT ? g_dns + 1 : 0;
     in->dns_block_count = block_ips_get(NULL, NULL);   /* this network's; 0 when none known */
+    /* the system resolver's forgery is known from learned block pages; no
+     * block page learned does not prove the opposite */
+    if (in->dns_block_count > 0) in->dns_forged = REPORT_TRI_YES;
 
     {
         int alive = g_running_preset >= 0 && engine_alive();
@@ -4929,6 +4953,7 @@ static void report_fill(report_in_t *in) {
     in->age_last_netchange_s = report_age(g_netchange_tick);
     in->rivals = ui.rival[0] ? 1 : 0;
     in->proxy_repaired = report_tri(1, g_proxy_repaired != 0);
+    in->ipv6 = ipv6_route_tri();
     {
         ULONGLONG now = GetTickCount64();
         for (int i = 0; i < 8; i++)   /* watchdog, network-change and user rescans only */

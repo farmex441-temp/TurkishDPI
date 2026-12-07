@@ -9876,6 +9876,7 @@ static wchar_t *preview_report_text(void) {
     in.dns_hybrid = 1;
     in.dns_resolver = 2;
     in.dns_block_count = 1;
+    in.dns_forged = REPORT_TRI_YES;   /* as report_fill: block pages learned */
     in.nmethods = 2;
     in.method[0].index = 0;
     in.method[0].cls = LEARN_CLASS_WORKED;
@@ -9905,6 +9906,7 @@ static wchar_t *preview_report_text(void) {
     in.engine_running = REPORT_TRI_NO;
     in.filter_open = REPORT_TRI_NO;
     in.proxy_repaired = REPORT_TRI_NO;
+    in.ipv6 = REPORT_TRI_NO;
     in.managed_override = REPORT_TRI_NO;
     in.netkind_runs = 2;
     in.rescans_1h = 1;

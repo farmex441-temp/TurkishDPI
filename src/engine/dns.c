@@ -73,8 +73,8 @@ static int n_block_v4, n_block_v6, builtins_added;
 void dns_set_hybrid(int on) {
     hybrid = on ? 1 : 0;
     if (on && !builtins_added) {
-        /* the BTK block page all Turkish ISPs answer with, whatever the order
-         * of the command-line options */
+        /* the block page seen on Turk Telekom (2026); other providers not
+         * verified. Added whatever the order of the command-line options */
         builtins_added = 1;
         dns_add_block_ip("195.175.254.2");
         dns_add_block_ip("2a01:358:4014:a00::3");
