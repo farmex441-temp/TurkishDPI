@@ -40,7 +40,7 @@ static int fails, checks;
  * test_app_source() finds each of them in the app's source, so a change
  * there fails this test (when the test runs from the repository root). */
 #define APP_PLACEHOLDER "{DNS}"
-#define APP_DNS_FMT     "--dns-addr %s --dns-port %u --dnsv6-addr %s --dnsv6-port %u%s"
+#define APP_DNS_FMT     "--resolver %s --resolver-port %u --resolver6 %s --resolver6-port %u%s"
 #define APP_HYBRID      " --dns-hybrid"
 #define APP_BLOCK_FMT   " --dns-block-ip %s"
 #define APP_NO_PAYMENT  " --no-payment-exclude"
@@ -224,8 +224,8 @@ static void test_parser(void) {
     CHECK(parse_line("--split sideways", &a) == 2 && parse_line("--desync wild", &a) == 2);
     CHECK(parse_line("--split-pos 0", &a) == 2 && parse_line("--split-pos 1001", &a) == 2);
     CHECK(parse_line("--seqovl -1", &a) == 2);
-    CHECK(parse_line("--dns-addr 1.2.3", &a) == 2 && parse_line("--dnsv6-addr 1.2.3.4", &a) == 2);
-    CHECK(parse_line("--dns-port 0", &a) == 2 && parse_line("--dns-port 65536", &a) == 2 && parse_line("--dns-port 53x", &a) == 2);
+    CHECK(parse_line("--resolver 1.2.3", &a) == 2 && parse_line("--resolver6 1.2.3.4", &a) == 2);
+    CHECK(parse_line("--resolver-port 0", &a) == 2 && parse_line("--resolver-port 65536", &a) == 2 && parse_line("--resolver-port 53x", &a) == 2);
     CHECK(parse_line("--dns-block-ip nonsense", &a) == 2 && !strcmp(a.bad, "--dns-block-ip"));
     CHECK(parse_line("--dns-block-ip 195.175.254.2 --dns-block-ip 2a01:358:4014:a00::3", &a) == 0 && a.nblock == 2);
     CHECK(parse_line("--decoy-name nodot", &a) == 2);
@@ -239,7 +239,7 @@ static void test_parser(void) {
     /* the ports are kept in network order, the filter gets them in host order */
     {
         policy_filter_opts o;
-        CHECK(parse_line("--dns-addr 94.140.14.140 --dns-port 5353 --dns-hybrid", &a) == 0);
+        CHECK(parse_line("--resolver 94.140.14.140 --resolver-port 5353 --dns-hybrid", &a) == 0);
         engine_args_filter(&a, 1, &o);
         CHECK(o.dns4_port == 5353 && o.dns6_port == 53 && o.dns_hybrid && !strcmp(o.dns4_addr, "94.140.14.140"));
         CHECK(((const uint8_t *)&a.dns4_port)[0] == 0x14 && ((const uint8_t *)&a.dns4_port)[1] == 0xe9);
@@ -264,7 +264,7 @@ static void test_addresses(void) {
     char line[256], f[POLICY_FILTER_CAP];
     policy_filter_opts o;
     for (size_t i = 0; i < sizeof(V6) / sizeof(V6[0]); i++) {
-        snprintf(line, sizeof(line), "--dnsv6-addr %s --dnsv6-port 5353", V6[i].in);
+        snprintf(line, sizeof(line), "--resolver6 %s --resolver6-port 5353", V6[i].in);
         CHECK(parse_line(line, &a) == 0 && a.dns6);
         if (strcmp(a.dns6_text, V6[i].want)) printf("  %s -> %s\n", V6[i].in, a.dns6_text);
         CHECK(!strcmp(a.dns6_text, V6[i].want));
@@ -272,9 +272,9 @@ static void test_addresses(void) {
         CHECK(policy_build_filter(f, sizeof(f), &o) > 0 && strstr(f, V6[i].want) &&
               (!strcmp(V6[i].in, V6[i].want) || !strstr(f, V6[i].in)));
     }
-    CHECK(parse_line("--dns-addr 94.140.14.140", &a) == 0 && !strcmp(a.dns4_text, "94.140.14.140"));
-    CHECK(parse_line("--dns-addr 0.0.0.0", &a) == 0 && !strcmp(a.dns4_text, "0.0.0.0"));
-    CHECK(parse_line("--dns-addr 255.255.255.255", &a) == 0 && !strcmp(a.dns4_text, "255.255.255.255"));
+    CHECK(parse_line("--resolver 94.140.14.140", &a) == 0 && !strcmp(a.dns4_text, "94.140.14.140"));
+    CHECK(parse_line("--resolver 0.0.0.0", &a) == 0 && !strcmp(a.dns4_text, "0.0.0.0"));
+    CHECK(parse_line("--resolver 255.255.255.255", &a) == 0 && !strcmp(a.dns4_text, "255.255.255.255"));
 }
 
 /* ---------- the filter TEXT over the synthetic packets ----------

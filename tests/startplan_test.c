@@ -197,7 +197,7 @@ int main(void) {
             /* valid forms, by who passes them */
             { "user: no arguments",                 { NULL }, STARTARGS_APP },
             { "logon task 1.0.0-3.x",              { "--tray", NULL }, STARTARGS_APP },
-            { "engine child",                       { "--engine", "--stop-on-stdin-eof", "-5", "--dns-addr", "1.1.1.1", NULL }, STARTARGS_ENGINE },
+            { "engine child",                       { "--engine", "--stop-on-stdin-eof", "-5", "--resolver", "1.1.1.1", NULL }, STARTARGS_ENGINE },
             { "engine help",                        { "--engine", "--help", NULL }, STARTARGS_ENGINE },
             { "help",                               { "--help", NULL }, STARTARGS_HELP },
             { "help -h",                            { "-h", "x", NULL }, STARTARGS_HELP },
