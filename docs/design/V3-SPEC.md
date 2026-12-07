@@ -112,6 +112,7 @@ glued to it; the following word "ağında" is a separate word).
 | error-driver, any other code (5, 577, 1753, unknown, ...) | error | Sürücü yüklenemedi | the controller's own text for that code (`windivert_error_text`, with "(hata N)"), ended at a word with "…" if it needs more than three lines | empty: no download offer (a new download does not help) | - | none (hidden) |
 | error-antivirus (driver error 1275, 1920) | error | Antivirüs engelledi | Antivirüs programı TurkishDPI'ın sürücüsünü durdurdu. | primary "Nasıl izin verilir?" | - | none (hidden) |
 | error-engine | error | Koruma durdu | Koruma beklenmedik biçimde kapandı. | primary "Yeniden dene" | - | Duraklat only while the controller retries by itself (`g_ui.retry_due`); hidden in "Motor sürekli kapanıyor" and in "Başlatılamadı" after three refused starts |
+| error-engine-start (`g_ui.app_err` 1: the engine process could not be created, `ENGINE_ERR_SPAWN`; decision 29) | error | Koruma başlatılamadı | the controller's text verbatim (`windivert_error_text`: "Motor işlemi başlatılamadı (Windows hatası N). Antivirüs TurkishDPI.exe'yi engellemiş olabilir."; without a text "Motor işlemi başlatılamadı."), ended at a word with "…" if it needs more than three lines | primary "Yeniden dene" | - | Duraklat only while the controller retries by itself (`g_ui.retry_due`) |
 | error-no-method (`g_ui.no_method`) | error | Yöntem bulunamadı | {ağ} ağında hiçbir yöntem engelli siteleri açamadı. | primary "Yeniden dene" | - | none (hidden) |
 | conflict (`g_ui.conflict`; {ad} = `g_ui.conflict_name`, the service the open question asks about) | question | Çakışan program var | {ad} de aynı işi yapıyor; ikisi birlikte çalışamaz. (no name known: "Başka bir program da aynı işi yapıyor; ikisi birlikte çalışamaz.") | secondary "Soruyu göster" (brings the controller's question box to the front; shown only while that box exists; decision 16.19) | - | none (hidden) |
 | updated (one-time) | per state | per state | per state | per state | info "Sürüm {x.y.z} yüklendi" + close; fades after 6 s on screen (the hold stops while the window is hidden or minimised and starts again when it is shown) or at the first click | per state |
@@ -121,8 +122,8 @@ glued to it; the following word "ağında" is a separate word).
 Rules:
 - The pause toggle is always in the same place: "Duraklat" (pause icon, neutral)
   while something runs or is scheduled (active, partial, scanning, first-run,
-  standby, offline, captive, clock-wrong, error-engine with a retry pending); in
-  paused it reads "Devam et" (play icon, accent). It is **hidden** when the engine
+  standby, offline, captive, clock-wrong, error-engine and error-engine-start
+  with a retry pending); in paused it reads "Devam et" (play icon, accent). It is **hidden** when the engine
   is stopped and no retry is scheduled (managed-network, error-driver,
   error-antivirus, error-no-method, conflict): there is nothing to pause, and
   "Ayrıntılar" keeps its place on the right (decision 16.1).
@@ -143,8 +144,9 @@ Rules:
   `conflict_name`, `pause_until`, `driver_err`), never from its status or detail
   text; the detail is shown verbatim only where a row says so.
 - A controller text shown on home (driver errors without a row, "Koruma durdu"
-  with a fatal start error) never ends mid-word: it is cut at a word boundary with
-  "…" when it would need more than three lines.
+  with a fatal start error, "Koruma başlatılamadı": `app_err` 2 or 1) never ends
+  mid-word: it is cut at a word boundary with "…" when it would need more than
+  three lines.
 - The managed-network state stops the engine, records nothing, and never repairs
   the proxy (plan 2.4). "Yine de çalıştır" is the way out of a wrong verdict
   (decision 16.15); the diagnostic report is reached from Ayarlar ("Tanı raporu").
@@ -666,6 +668,9 @@ cannot be met on one line; the limit here is tighter on purpose.
 | home.err.av.action | Nasıl izin verilir? | 19 | 28 | 1 | home (primary) |
 | home.err.engine.head | Koruma durdu | 12 | 22 | 1 | home |
 | home.err.engine.sub | Koruma beklenmedik biçimde kapandı. | 35 | 90 | 1 | home |
+| home.err.start.head | Koruma başlatılamadı | 20 | 22 | 1 | home, tray tooltip |
+| home.err.start.sub | (the controller's text; "Motor işlemi başlatılamadı (Windows hatası 12345). Antivirüs TurkishDPI.exe'yi engellemiş olabilir." at most) | 99 | 159 | 3, then end "…" at a word | home |
+| home.err.start.sub.fallback | Motor işlemi başlatılamadı. | 27 | 90 | 1 | home (no controller text) |
 | home.err.nomethod.head | Yöntem bulunamadı | 17 | 22 | 1 | home |
 | home.err.nomethod.sub | {ağ} ağında hiçbir yöntem engelli siteleri açamadı. | 46+{ağ} | 90 | 2 | home |
 | home.retry | Yeniden dene | 12 | 28 | 1 | home (primary) |
@@ -1283,6 +1288,19 @@ defaults.
       handler and logs scale, client size and tray frame; **`--sim-report`**
       runs the report's DPI changes and the requests above inside its modal
       loop.
+
+29. **A failed engine start explains itself (2026-12-08).** When the app
+    cannot create the engine process (`ENGINE_ERR_SPAWN`, `g_ui.app_err` 1 -
+    typically an antivirus holding TurkishDPI.exe), home shows the row
+    error-engine-start: "Koruma başlatılamadı" (the site check's title for the
+    same case), the controller's text with the Windows error code and the
+    antivirus hint, "Yeniden dene", and Duraklat while a retry is scheduled.
+    Why: 2.1.0 showed this text on the home screen; until now 3.0 showed the
+    generic "Koruma beklenmedik biçimde kapandı." (wrong: the engine never
+    ran), and the text reached the user only in a balloon once per error code
+    and in the log. The tray tooltip and the screen-reader mirror follow the
+    headline and sub-line as in every other state. "Motor sürekli kapanıyor"
+    and "Başlatılamadı" after three refused starts stay error-engine.
 
 Open questions 1-5 of section 15 are answered by decisions 4, 3, 12, 13 and 10/17.
 Not reviewed by the critic (Figma rate limit): tray icons and menus, the motion

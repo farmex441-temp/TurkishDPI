@@ -8193,11 +8193,22 @@ static int preview_fill(const char *name) {
         pv_targets(3, t3, unk, NULL);
         pv_driver(1275);
     } else if (!strcmp(name, "error-engine")) {
-        /* refused three times ("Başlatılamadı"): no retry by itself */
+        /* refused three times ("Başlatılamadı", app.c announce): no retry by
+         * itself, no start error of the app's own */
+        pv_targets(3, t3, unk, NULL);
+        g_ui.preset = -1;
+        g_ui.st_packets = 0;
+        pv_state(ST_ERROR, L"Başlatılamadı", L"TurkishDPI'ı kapatıp yeniden açın.");
+    } else if (!strcmp(name, "error-engine-start")) {
+        /* the engine process could not be created (app.c engine_fatal,
+         * ENGINE_ERR_SPAWN; 225 = ERROR_VIRUS_INFECTED): retried by the
+         * watchdog, so the pause toggle is offered */
         pv_targets(3, t3, unk, NULL);
         g_ui.preset = -1; g_ui.app_err = 1;
+        g_ui.retry_due = 1;
         g_ui.st_packets = 0;
-        pv_state(ST_ERROR, L"Başlatılamadı", L"Motor üç kez başlatılamadı; Yeniden dene'ye basın.");
+        pv_state(ST_ERROR, L"Motor başlatılamadı",
+                 L"Motor işlemi başlatılamadı (Windows hatası 225). Antivirüs TurkishDPI.exe'yi engellemiş olabilir.");
     } else if (!strcmp(name, "error-engine-loop")) {
         /* the engine keeps exiting: the controller does not retry by itself */
         pv_targets(3, t3, unk, NULL);
@@ -8207,7 +8218,7 @@ static int preview_fill(const char *name) {
     } else if (!strcmp(name, "error-retrying")) {
         /* an error the controller retries by itself (watchdog): pause offered */
         pv_targets(3, t3, unk, NULL);
-        g_ui.preset = -1; g_ui.app_err = 1;
+        g_ui.preset = -1;
         g_ui.retry_due = 1;
         g_ui.st_packets = 0;
         pv_state(ST_ERROR, L"Motor başlatılamadı", L"Motor başlatılamadı; biraz sonra yeniden denenecek.");

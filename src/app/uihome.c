@@ -12,7 +12,7 @@
 
 /* text ids (head_id / sub_id): a text swap animates only when one changes */
 enum { H_NONE, H_ACTIVE, H_PARTIAL, H_SCAN, H_WAIT, H_WAIT_LONG, H_FIRSTRUN, H_STANDBY, H_PAUSED, H_OFFLINE,
-       H_CAPTIVE, H_CLOCK, H_MANAGED, H_DRIVER, H_AV, H_ENGINE, H_NOMETHOD, H_CONFLICT, H_UNVERIFIED };
+       H_CAPTIVE, H_CLOCK, H_MANAGED, H_DRIVER, H_AV, H_ENGINE, H_NOMETHOD, H_CONFLICT, H_UNVERIFIED, H_ENGINE_START };
 enum { S_NONE, S_ACTIVE, S_ACTIVE_LEARNED, S_ACTIVE_NEW, S_PARTIAL, S_SCAN, S_WAIT, S_WAIT_LONG, S_FIRSTRUN,
        S_STANDBY, S_PAUSED, S_OFFLINE, S_CAPTIVE, S_CLOCK, S_MANAGED, S_DRIVER, S_AV, S_ENGINE, S_NOMETHOD,
        S_CONFLICT, S_DETAIL, S_PAUSED_TIMED, S_UNVERIFIED };
@@ -142,6 +142,16 @@ static void map_error(const uh_in_t *in, uh_out_t *o, sb_t *sub) {
         o->head_id = H_ENGINE;
         o->sub_id = S_DETAIL;
         sb_add(sub, has(in->detail) ? in->detail : L"Koruma beklenmedik biçimde kapandı.");
+    } else if (in->app_err == 1) {
+        /* the engine process could not be created (often an antivirus
+         * holding TurkishDPI.exe): the controller's text, a retry can help
+         * (V3-SPEC error-engine-start, decision 16.29) */
+        o->head = L"Koruma başlatılamadı";
+        o->head_id = H_ENGINE_START;
+        o->sub_id = S_DETAIL;
+        sb_add(sub, has(in->detail) ? in->detail : L"Motor işlemi başlatılamadı.");
+        set_act(o, UH_A_RETRY, UH_BTN_PRIMARY, T_RETRY);
+        o->footer = in->retry_due ? UH_FOOT_PAUSE : UH_FOOT_NONE;
     } else if (in->no_method) {
         o->head = L"Yöntem bulunamadı";
         o->head_id = H_NOMETHOD;
