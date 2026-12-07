@@ -90,12 +90,12 @@ foreach ($p in $presetArgs) {
     $servers = if ($p -eq $presetArgs[0]) { $dnsServers } else { @($dnsServers[0]) }
     foreach ($d in $servers) {
         foreach ($hybrid in '', ' --dns-hybrid --dns-block-ip 195.175.254.2') {
-            $dns = "--dns-addr $($d.V4) --dns-port $($d.Port) --dnsv6-addr $($d.V6) --dnsv6-port $($d.Port)$hybrid"
+            $dns = "--resolver $($d.V4) --resolver-port $($d.Port) --resolver6 $($d.V6) --resolver6-port $($d.Port)$hybrid"
             $engineLines.Add($p.Replace('{DNS}', $dns))
         }
     }
-    $engineLines.Add($p.Replace('{DNS}', "--dns-addr $($dnsServers[0].V4) --dns-port $($dnsServers[0].Port) " +
-                                         "--dnsv6-addr $($dnsServers[0].V6) --dnsv6-port $($dnsServers[0].Port)") + ' --no-payment-exclude')
+    $engineLines.Add($p.Replace('{DNS}', "--resolver $($dnsServers[0].V4) --resolver-port $($dnsServers[0].Port) " +
+                                         "--resolver6 $($dnsServers[0].V6) --resolver6-port $($dnsServers[0].Port)") + ' --no-payment-exclude')
 }
 $engineLines = @($engineLines | Select-Object -Unique)
 Write-Host "engine argument lines: $($engineLines.Count) ($($presetArgs.Count) presets, $($dnsServers.Count) DNS servers)"
@@ -274,7 +274,21 @@ foreach ($w in 'x64', 'x86') {
                          '^CLICK412 .*un_ok_look=disabled', '^WAIT800 .*un_ok_look=armed'), @()),
                      @('mysites-5', 'P4,BKSP,RBKSP', @('^RBKSP +page=2 '), @('^RBKSP +page=0 ')),
                      @('settings-upd-current', 'P2,FOCUS401,ENTER,ENTER',
-                       @('^ENTER .*focus id=401 .*, bekleyin.* ver_stale=1'), @('^ENTER +page=0 ')))) {
+                       @('^ENTER .*focus id=401 .*, bekleyin.* ver_stale=1'), @('^ENTER +page=0 ')),
+                     # U3f (V3-SPEC 16.26): a page opened from the keyboard shows the
+                     # focus ring on its first control, one opened by a mouse click
+                     # does not ("always": the user keeps the cues on); a page opened
+                     # while the window is not active gets its focus on activation
+                     @('mysites-5', 'P2,TAB,TAB,TAB,TAB,TAB,TAB,TAB,TAB,ENTER',
+                       @('^ENTER +page=5 focus id=411 .*cues=(on|always)'), @()),
+                     @('mysites-5', 'P2,MOUSE220,MOUSE200,ENTER',
+                       @('^MOUSE220 +page=5 focus id=411 .*cues=(off|always)', '^MOUSE200 +page=2 focus id=220 .*cues=(off|always)',
+                         '^ENTER +page=5 focus id=411 .*cues=(on|always)'), @()),
+                     @('mysites-5', 'P2,MOUSE220,ESC', @('^ESC +page=2 focus id=220 .*cues=(on|always)'), @()),
+                     @('mysites-5', 'P0,MOUSE208,ENTER,ENTER',
+                       @('^MOUSE208 +page=2 focus id=200 .*cues=(off|always)', '^ENTER +page=0 focus id=208 .*cues=(on|always)',
+                         '^ENTER +page=2 focus id=200 .*cues=(on|always)'), @()),
+                     @('mysites-5', 'P2,DEACT,CLICK220,ACT', @('^DEACT +page=2 focus id=0 ', '^ACT +page=5 focus id=411 '), @()))) {
         $out = Join-Path $shotDir ("keys-u3d-" + ($k[1] -replace '[^A-Z0-9]', '') + ".txt")
         $code = Invoke-Timed $exe "--ui-preview $($k[0]) --sim-keys $($k[1]) `"$out`"" 60 $null
         if ($code -ne 0 -or -not (Test-Path $out)) { Fail "${w}: --sim-keys $($k[1]) exit code $code"; continue }
@@ -308,7 +322,26 @@ foreach ($w in 'x64', 'x86') {
                        @('^ENTER +page=3 focus id=222 .*checkbtn=inert'), @('^ENTER +page=0 ')),
                      @('site-step1', ' --page site', 'CLICK231', @('^CLICK231 +page=3 focus id=100 .*card=none'), @()),
                      @('mysites-5', '', 'P4,CLICK410,ESC',
-                       @('^CLICK410 +page=3 focus id=100 ', '^ESC +page=4 '), @()))) {
+                       @('^CLICK410 +page=3 focus id=100 ', '^ESC +page=4 '), @()),
+                     # U3f: a blocked result while the window is not active selects the
+                     # field on the next activation; a busy "Kontrol et" is named so
+                     @('site-empty', ' --page site', 'T=discord.com,ENTER,WAIT,TAB,DEACT,ENDB,ACT',
+                       @('^ENDB .*focus id=0 ', '^ACT .*focus id=100 .*sel=0-11 '), @()),
+                     @('site-empty', ' --page site', 'T=discord.com,TAB,ENTER',
+                       @("^ENTER +page=3 focus id=222 .*'Kontrol et, bekleyin'"), @()),
+                     # U3f: while the window itself holds the mouse (caption drag,
+                     # a menu) a focus move waits and runs at the end; the user's own
+                     # focus move meanwhile drops it; Ayrintilar' hand-on likewise
+                     @('site-empty', ' --page site', 'T=discord.com,ENTER,WAIT,FOCUS231,DRAG,ENDB,DROP,FOCUS200,WAIT',
+                       @('^FOCUS231 .*focus id=231 ', '^DROP .*focus id=100 .*sel=0-11 ', '^WAIT .*focus id=200 '),
+                       @('^ENDB .*focus id=100 ')),
+                     @('site-empty', ' --page site', 'T=discord.com,ENTER,WAIT,FOCUS231,MENU,ENDB,UNMENU',
+                       @('^FOCUS231 .*focus id=231 ', '^UNMENU .*focus id=100 .*sel=0-11 '), @('^ENDB .*focus id=100 ')),
+                     @('site-empty', ' --page site', 'T=discord.com,ENTER,WAIT,FOCUS231,DRAG,ENDB,FOCUS200,DROP',
+                       @('^FOCUS231 .*focus id=231 ', '^FOCUS200 .*focus id=200 ', '^DROP .*focus id=200 '),
+                       @('^DROP .*focus id=100 ')),
+                     @('details-notices-many', ' --page details', 'TAB,DRAG,WHEELDN,WHEELDN,WHEELDN,DROP',
+                       @('^DROP .*focus id=228 .*scroll=180/.* in-view'), @()))) {
         $out = Join-Path $shotDir ("keys-u3e-" + ($k[2] -replace '[^A-Z0-9]', '') + ".txt")
         $code = Invoke-Timed $exe "--ui-preview $($k[0])$($k[1]) --sim-keys $($k[2]) `"$out`"" 60 $null
         if ($code -ne 0 -or -not (Test-Path $out)) { Fail "${w}: --sim-keys $($k[2]) exit code $code"; continue }
@@ -373,6 +406,22 @@ foreach ($w in 'x64', 'x86') {
         if ($c1 -ne 0 -or $c2 -ne 0) { Fail "${w}: lazy sim-tray $s exit codes $c1 / $c2"; continue }
         if ((Get-FileHash $n).Hash -ne (Get-FileHash $l).Hash) { Fail "${w}: lazy sim-tray $s differs" }
         else { Write-Host "ok  $w lazy sim-tray $s" }
+    }
+    # U3f + H5: the focus sims give the same lines when the page is built on
+    # the first show (no want is made before it exists; the replayed page
+    # switch and ui_show's want give a normal start's focus)
+    foreach ($s in @(@('mysites-5', '', 'P2,DEACT,CLICK220,ACT'),
+                     @('site-empty', ' --page site', 'T=discord.com,ENTER,WAIT,FOCUS231,DRAG,ENDB,DROP,FOCUS200,WAIT'),
+                     @('site-empty', ' --page site', 'T=discord.com,ENTER,WAIT,FOCUS231,MENU,ENDB,UNMENU'),
+                     @('site-empty', ' --page site', 'T=discord.com,ENTER,WAIT,FOCUS231,DRAG,ENDB,FOCUS200,DROP'),
+                     @('details-notices-many', ' --page details', 'TAB,DRAG,WHEELDN,WHEELDN,WHEELDN,DROP'))) {
+        $name = "lazy-keys-$($s[0])-" + ($s[2] -replace '[^A-Z0-9]', '')
+        $n = Join-Path $shotDir "$name-normal.txt"; $l = Join-Path $shotDir "$name-lazy.txt"
+        $c1 = Invoke-Timed $exe "--ui-preview $($s[0])$($s[1]) --sim-keys $($s[2]) `"$n`"" 60 $null
+        $c2 = Invoke-Timed $exe "--ui-preview $($s[0])$($s[1]) --lazy --sim-keys $($s[2]) `"$l`"" 60 $null
+        if ($c1 -ne 0 -or $c2 -ne 0 -or -not (Test-Path $n) -or -not (Test-Path $l)) { Fail "${w}: $name exit codes $c1 / $c2"; continue }
+        if ((Get-FileHash $n).Hash -ne (Get-FileHash $l).Hash) { Fail "${w}: $name differs when built lazily"; Get-Content $l | Write-Host }
+        else { Write-Host "ok  $w ${name}: same focus lines built lazily" }
     }
     # what the tray-only window holds: no GDI+, no controls, no fonts; all of it once built
     $out = Join-Path $shotDir 'realize-report.txt'

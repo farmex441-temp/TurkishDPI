@@ -330,12 +330,22 @@ static void test_input(void) {
         CHECK(wl(us_input_error(r)) <= 60 && !banned(us_input_error(r)), "error line %d", r);
 }
 
+/* U3f: "Kontrol et" is named for what it does now - while a test runs it is
+ * inert, and its name says to wait instead of offering the verb */
+static void test_check_name(void) {
+    CHECK_W(us_check_name(0), L"Kontrol et", "check button, idle");
+    CHECK_W(us_check_name(1), L"Kontrol et, bekleyin", "check button, busy");
+    CHECK(!wcsncmp(us_check_name(1), US_CHECK, wcslen(US_CHECK)), "busy name starts with the visible text");
+    CHECK(!banned(us_check_name(0)) && !banned(us_check_name(1)), "check button names");
+}
+
 int main(void) {
     test_rows();
     test_progress();
     test_verdict();
     test_limits();
     test_input();
+    test_check_name();
     printf("uisite_test: %d checks, %d failures\n", checks, fails);
     return fails != 0;
 }

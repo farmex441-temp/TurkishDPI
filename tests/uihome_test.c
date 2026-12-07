@@ -811,6 +811,83 @@ static void test_fit(void) {
     }
 }
 
+/* U3f: a notice's text in its column at 100 / 125 / 150 / 200 % (decision
+ * 16.26). The font scales with the window: a text measures m_prop * scale,
+ * rounded up (GDI's widths are whole device px). */
+static float g_m_scale = 1.0f;
+
+static int m_scaled(void *ctx, const wchar_t *s, int len) {
+    float w = (float)m_prop(ctx, s, len) * g_m_scale;
+    int i = (int)w;
+    return (float)i < w ? i + 1 : i;
+}
+
+static void notice_case(const wchar_t *t, int x, int w, int want_lines, int want_cut) {
+    static const float scales[] = { 1.0f, 1.25f, 1.5f, 2.0f };
+    for (int k = 0; k < 4; k++) {
+        wchar_t out[UH_TEXT], ln[3][200];
+        int brk = -1, n, maxw, cut, len;
+        int b2[2];
+        g_m_scale = scales[k];
+        maxw = uh_notice_maxw(x, w, scales[k]);
+        n = uh_notice_fit(t, maxw, m_scaled, NULL, out, UH_TEXT, &brk);
+        len = (int)wcslen(out);
+        cut = wcscmp(out, t) != 0;
+        CHECK(n == want_lines, "notice %s at %.2f: %d lines, want %d", esc(t), scales[k], n, want_lines);
+        CHECK(cut == want_cut, "notice %s at %.2f: shortened %d, want %d (%s)", esc(t), scales[k], cut, want_cut,
+              esc(out));
+        CHECK(n == 1 ? brk == 0 : brk > 0 && brk < len && out[brk] == L' ', "notice %s at %.2f: break %d", esc(t),
+              scales[k], brk);
+        b2[0] = brk;
+        lines_of(out, n, b2, ln);
+        for (int l = 0; l < n; l++)
+            CHECK(m_scaled(NULL, ln[l], (int)wcslen(ln[l])) <= maxw, "notice %s at %.2f: line %d is %d px over %d",
+                  esc(t), scales[k], l, m_scaled(NULL, ln[l], (int)wcslen(ln[l])), maxw);
+        if (cut) {
+            /* ended at a word: a whole-word prefix of t, then "…" */
+            CHECK(len > 1 && out[len - 1] == 0x2026 && !wcsncmp(out, t, (size_t)(len - 1)) &&
+                  (t[len - 1] == L' ' || t[len - 1] == L',' || t[len - 1] == L';' || t[len - 1] == L':'),
+                  "notice %s at %.2f: cut at a word (%s)", esc(t), scales[k], esc(out));
+        }
+    }
+    g_m_scale = 1.0f;
+}
+
+static void test_notice_fit(void) {
+    int brk = 7, w7 = 7;
+    wchar_t out[UH_TEXT];
+    /* the column is measured in device px the way rc() rounds its edges:
+     * 66..241 at 125 % is 83..301 = 218 px, 216 for the text */
+    CHECK(uh_notice_maxw(66, 175, 1.25f) == 216, "maxw 125 %%: %d", uh_notice_maxw(66, 175, 1.25f));
+    CHECK(uh_notice_maxw(66, 175, 1.0f) == 173, "maxw 100 %%: %d", uh_notice_maxw(66, 175, 1.0f));
+    CHECK(uh_notice_maxw(66, 175, 1.5f) == 261, "maxw 150 %%: %d", uh_notice_maxw(66, 175, 1.5f));
+    CHECK(uh_notice_maxw(66, 175, 2.0f) == 348, "maxw 200 %%: %d", uh_notice_maxw(66, 175, 2.0f));
+    CHECK(uh_notice_maxw(10, 0, 1.0f) == 1, "maxw never below 1");
+    /* exactly the width: one line; one px more: two */
+    CHECK(uh_notice_fit(L"aaaa bbbb", 9 * 7, m_fixed, &w7, out, UH_TEXT, &brk) == 1 && brk == 0,
+          "exact fit: one line");
+    CHECK(uh_notice_fit(L"aaaa bbbb", 9 * 7 - 1, m_fixed, &w7, out, UH_TEXT, &brk) == 2 && brk == 4,
+          "one px short: two lines at the space (%d)", brk);
+    CHECK_W(out, L"aaaa bbbb", "two lines: the text unchanged");
+
+    /* home: "Güncellemeler denetlenemedi" (m_prop 173) beside "Yeniden dene"
+     * - the column 66..242 holds it on one line at every scale */
+    notice_case(L"Güncellemeler denetlenemedi", 66, 176, 1, 0);
+    /* a column 10 px too narrow: two lines at every scale, nothing cut */
+    notice_case(L"Güncellemeler denetlenemedi", 66, 150, 2, 0);
+    /* the longest update text (update.c) beside "Yeniden dene": two lines */
+    notice_case(L"v12.10.11 açılamadı; sonraki açılışta denenecek", 66, 176, 2, 0);
+    /* the rival notice without an action (column 66..364) */
+    notice_case(L"Cloudflare WARP çalışıyor; birini kapatın.", 66, 298, 1, 0);
+    /* more than two lines' worth: ends at a word with "…" */
+    notice_case(L"Bu çok uzun bir bildirim metnidir ve iki satıra hiçbir ölçekte sığmaz, bu yüzden kısaltılır.", 66,
+                150, 2, 1);
+    /* NULL and tiny buffers */
+    CHECK(uh_notice_fit(NULL, 100, m_fixed, &w7, out, UH_TEXT, &brk) == 1 && out[0] == 0 && brk == 0, "NULL");
+    brk = 5;
+    CHECK(uh_notice_fit(L"aaa", 100, m_fixed, &w7, out, 0, &brk) == 1 && brk == 0, "n = 0");
+}
+
 /* L2: the first-run offer waits for a state that verified something */
 static void test_firstrun_offer(void) {
     CHECK(uh_firstrun_offer(1, 0, 0, UH_ST_ACTIVE, 0, 0) == 1, "offer: first scan, active, verified, autostart off");
@@ -841,6 +918,7 @@ int main(void) {
     test_wrap();
     test_priority();
     test_fit();
+    test_notice_fit();
     printf("uihome_test: %d checks, %d failures\n", checks, fails);
     return fails != 0;
 }

@@ -49,8 +49,11 @@ void ud_layout(const ud_in_t *in, ud_layout_t *l) {
     int y = 0, n = in->nnotice < 0 ? 0 : in->nnotice > UH_MAX_NOTICES ? UH_MAX_NOTICES : in->nnotice;
     memset(l, 0, sizeof(*l));
     l->nnotice = n;
-    for (int i = 0; i < n; i++) l->notice_y[i] = i * UD_NOTICE_PITCH;
-    y = n * UD_NOTICE_PITCH;
+    for (int i = 0; i < n; i++) {
+        l->notice_y[i] = y;
+        l->notice_h[i] = in->notice_two[i] ? UD_NOTICE_H_TWO : UD_NOTICE_H;
+        y += l->notice_h[i] + UD_NOTICE_GAP;
+    }
     for (int r = 0; r < UD_ROWS; r++) {
         int two = (r == UD_ROW_NET && in->net_two) || (r == UD_ROW_METHOD && in->method_two);
         l->row_y[r] = y;

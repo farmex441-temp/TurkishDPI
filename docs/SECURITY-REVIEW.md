@@ -76,7 +76,7 @@ aynı ekleme yöntemi işe yarar. Ama o durumda en azından bir UAC penceresi ç
 - `Makefile` LIBS: `-lwinhttp -liphlpapi -lcomctl32 -lgdiplus …` (statik import).
   Bu makinenin `KnownDLLs` listesinde `winhttp.dll`, `iphlpapi.dll`, `dnsapi.dll` **yok**.
   Windows statik importları önce **uygulama klasöründen** arar.
-- `src/engine/dnsredir.c:167` → `LoadLibrary("dnsapi.dll")`. Motor `--dns-addr`
+- `src/engine/dnsredir.c:167` → `LoadLibrary("dnsapi.dll")`. Motor `--resolver`
   ayrıştırılırken (`goodbyedpi.c:899,916`) **her preset başlatmada** yönetici olarak
   çağırıyor. Uygulama tarafındaki `probe.c` doğru biçimde
   `LOAD_LIBRARY_SEARCH_SYSTEM32` kullanıyor; motor kullanmıyor.

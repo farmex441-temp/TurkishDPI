@@ -333,6 +333,27 @@ src/app/            the app (controller, UI, probes, learning)
                     real app): tray-only 25 modules / about 2.7 MB private /
                     9.8 MB working set, ready in 2.6 ms, against 32 modules /
                     3.1 MB / 13.2 MB / about 55 ms with the window built.
+                    3.0.0 WIP (U3f): keyboard focus is a "wanted focus"
+                    (`focus_want` / `focus_apply`): a page switch, dialog or
+                    rebuild names the control that should get the focus; it
+                    is applied only while the window is the active window
+                    (GetActiveWindow) and the mouse is not busy; a want held
+                    while the window has the capture, a move/size loop or a
+                    menu loop runs on WM_CAPTURECHANGED / WM_EXITSIZEMOVE /
+                    WM_EXITMENULOOP; a want is dropped when the user moves
+                    the focus and expires when its page is left; before the
+                    lazy window is realized no want is made. Focus cues are
+                    drawn only after keyboard use (a double-click counts as
+                    mouse). Borders are drawn crisp on whole device pixels
+                    (`stroke_px`, `crisp_round_path`; 1 px is 2 device px at
+                    200 %). Notice texts take one line, otherwise two lines
+                    (`uh_notice_fit`, width from `uh_notice_maxw`), otherwise
+                    words with an ellipsis; a two-line Ayrıntılar notice row
+                    is 48 px high. `--sim-keys` runs the app's own focus code
+                    (`focus_activate`) with the tokens DEACT/ACT, DRAG/DROP,
+                    MENU/UNMENU; the `notice-*` scenarios show the notice
+                    texts; smoke.ps1 compares the capture sims with and
+                    without `--lazy`.
                     3.0.0 WIP (U3a): dark and light
                     palettes from ui_tokens.h (Windows app mode, re-checked on
                     WM_SETTINGCHANGE "ImmersiveColorSet", show and activation;
@@ -1993,7 +2014,10 @@ likewise first ran in CI only.
   (lazy window on a quiet start, the argument check `startplan_args`); H5's
   real `--tray` start, the logon task and the update hand-over with the new
   argument check were NOT run (preview and unit tests only).
-  Open: focus/visual polish (U3f, in review), M1 (DoH measurement, on dev/v31
+  U3f (wanted focus, focus cues, crisp borders, two-line notices) and the
+  engine option names `--resolver`, `--resolver-port`, `--resolver6`,
+  `--resolver6-port` are merged too (preview and unit tests only).
+  Open: fixes from the whole-branch bug hunt (controller, window), M1 (DoH measurement, on dev/v31
   for 3.1.0), H2, C1; elevated end-to-end tests of 2.2.0 and 3.0.0; the release
   decisions (owner).
 - Size and memory of the released v2.0.1 (measured 2026-11-14, idle): exe
