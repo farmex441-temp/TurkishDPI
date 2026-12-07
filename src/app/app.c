@@ -5260,11 +5260,31 @@ void app_protection_restart(void) {
     if (g_auto) auto_start(WHY_UPDATE); else manual_start(g_preset);
 }
 
+/*
+ * g_site_req holds ONE name: a newer test replaces a queued older one (one
+ * entry, one name - two queued entries would both run the newer name). The
+ * older entry is taken out of the queue and the new one is queued at the
+ * end, in the order of the clicks; cmd_done covers the older ticket once a
+ * later one is done (app.h). A CMD_SITE_CANCEL queued after the older entry
+ * stays where it is and still belongs to it (site_cancel_queued looks only
+ * after the entry it pops, up to the next CMD_TESTSITE). UI thread only (the
+ * one poster of CMD_TESTSITE), so nothing queues another test between the
+ * removal and post_cmd; post_cmd runs outside g_lock (it may log).
+ */
 unsigned post_site_test(const wchar_t *host) {
+    int kept = 0, removed = 0;
     EnterCriticalSection(&g_lock);
+    for (int i = 0; i < g_cmdq_count; i++) {
+        int src = (g_cmdq_head + i) % CMD_QUEUE;
+        if (g_cmdq[src].cmd == CMD_TESTSITE) { removed++; continue; }
+        if (kept != i) g_cmdq[(g_cmdq_head + kept) % CMD_QUEUE] = g_cmdq[src];
+        kept++;
+    }
+    g_cmdq_count = kept;
     wcsncpy(g_site_req, host, 255);
     g_site_req[255] = 0;
     LeaveCriticalSection(&g_lock);
+    if (removed) log_line("site test: a newer test replaces the one still queued");
     return post_cmd(CMD_TESTSITE, 0);
 }
 
