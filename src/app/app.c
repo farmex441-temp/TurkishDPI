@@ -1198,6 +1198,19 @@ static void notify_state(state_kind_t kind, const wchar_t *title, const wchar_t 
     notify(title, text);
 }
 
+/* An error only a click retries ("Başlatılamadı" after three refusals,
+ * "Motor sürekli kapanıyor"): told once per entry even when the last state
+ * told was already an error (a driver error, "Hiçbir yöntem…" first) -
+ * notify_state's per-kind rule would swallow it. Cleared by the next
+ * announce. */
+static int g_hold_told;
+static void notify_hold(const wchar_t *title, const wchar_t *text) {
+    if (g_hold_told) return;
+    g_hold_told = 1;
+    g_notified_kind = ST_ERROR;
+    notify(title, text);
+}
+
 /* Partial mode entered (or entered again by a rescan): the streak and the
  * clock start over; a rescan for staleness that ends partial again makes
  * the next one wait longer (ctl_health). */
@@ -1278,7 +1291,7 @@ static void announce(int p, int score) {
             set_state_x(ST_ERROR, 0, SF_NO_RETRY, L"Başlatılamadı", L"TurkishDPI'ı kapatıp yeniden açın.");
             /* nothing retries this one (only a click): told once, also when
              * the window was never shown (--tray) */
-            notify_state(ST_ERROR, L"TurkishDPI başlatılamadı", L"TurkishDPI'ı kapatıp yeniden açın.");
+            notify_hold(L"TurkishDPI başlatılamadı", L"TurkishDPI'ı kapatıp yeniden açın.");
             return;
         }
         set_state_x(ST_SCANNING, PH_RESTART, 0, L"Yeniden başlatılıyor…", L"");
@@ -1287,6 +1300,7 @@ static void announce(int p, int score) {
         return;
     }
     g_announce_refused = 0;
+    g_hold_told = 0;                     /* a decision: the next click-only error is told again */
     /* 3.0.0: not while nothing is verifiable (reach.h): a "full" score then
      * proves nothing; not while a network change waits to be identified (it
      * would become the previous network's incumbent: ctl_may_record) */
@@ -5324,10 +5338,10 @@ static DWORD WINAPI controller(LPVOID unused) {
             default:
                 set_state_x(ST_ERROR, 0, SF_NO_RETRY, L"Motor sürekli kapanıyor",
                           L"Otomatik moda geçin ya da TurkishDPI'ı yeniden başlatın");
-                /* only a click retries: told once (notify_state), also with
-                 * the window never shown (--tray) */
-                notify_state(ST_ERROR, L"TurkishDPI motoru sürekli kapanıyor",
-                             L"Otomatik moda geçin ya da TurkishDPI'ı yeniden başlatın.");
+                /* only a click retries: told once per entry (notify_hold),
+                 * also with the window never shown (--tray) */
+                notify_hold(L"TurkishDPI motoru sürekli kapanıyor",
+                            L"Otomatik moda geçin ya da TurkishDPI'ı yeniden başlatın.");
                 break;
             }
             continue;
