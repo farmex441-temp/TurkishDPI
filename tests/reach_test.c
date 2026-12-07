@@ -3,8 +3,9 @@
  * Tests src/app/reach.c (3.0.0, plan section 2.5 item 5: unreachable built-in
  * targets). Pure: no Win32, no clock - every time is a parameter. Pinned here:
  * the verdict of one test (a "no such name" only with the control name
- * resolved in the same round, an IP block only with the link proven), the pair
- * rule (two agreeing verdicts at least 600 s apart, the 599/600 s boundary,
+ * resolved in the same round, an IP block only with the link proven), a
+ * "no such name" never hiding a target (S2: a forged NXDOMAIN), the pair
+ * rule (two IP verdicts at least 600 s apart, the 599/600 s boundary,
  * the 7-day limit), flapping verdicts never accumulating, the re-check schedule
  * (1 h, 6 h, 24 h, then every 3 days, each boundary), a target that opens
  * counting again at once, the clock going backwards (a day at most is a stall,
@@ -108,10 +109,25 @@ static void test_pair(void) {
     CHECK(r.state == REACH_OUT && r.since == T0 + 600 && r.next == T0 + 600 + 3600 && r.rechecks == 0,
           "out since T0+600, first re-check 1 h later");
     CHECK(!reach_counts(&r), "an out target does not count");
-    /* a NAME pair the same way */
+    /* S2: a NAME verdict never starts or completes a pair - a forged NXDOMAIN
+     * (plain UDP from the clean resolver, an ISP can answer in its place)
+     * must not hide a target. Repeated every 10 min for a week: still OK. */
     reach_init(&r);
-    reach_verdict(&r, REACH_V_NAME, T0);
-    CHECK(reach_verdict(&r, REACH_V_NAME, T0 + 600) == REACH_EV_OUT && r.kind == REACH_K_NAME, "name pair -> out");
+    for (long long t = T0; t <= T0 + REACH_PAIR_MAX_S; t += REACH_PAIR_MIN_S) {
+        int ev = reach_verdict(&r, REACH_V_NAME, t);
+        if (ev != REACH_EV_NONE || r.state != REACH_OK || !reach_counts(&r)) {
+            CHECK(0, "forged nxdomain at +%lld: ev %d state %d", t - T0, ev, r.state);
+            break;
+        }
+    }
+    CHECK(r.state == REACH_OK && r.kind == REACH_K_NONE && reach_counts(&r), "forged nxdomain for a week: counts");
+    /* nor on a pending IP pair: the pair is dropped, the target stays due */
+    reach_init(&r);
+    reach_verdict(&r, REACH_V_IP, T0);
+    CHECK(reach_verdict(&r, REACH_V_NAME, T0 + 600) == REACH_EV_CLEARED && r.state == REACH_OK && r.suspect &&
+          reach_counts(&r) && reach_due(&r, T0 + 600), "name on pending ip: pair dropped, suspect");
+    CHECK(reach_verdict(&r, REACH_V_IP, T0 + 1200) == REACH_EV_PENDING && r.first == T0 + 1200,
+          "the next ip verdict is a first one again");
     /* the seven-day limit: a first verdict older than that starts over */
     reach_init(&r);
     reach_verdict(&r, REACH_V_IP, T0);
@@ -132,12 +148,17 @@ static void test_pair(void) {
 static void test_flapping(void) {
     reach_t r;
     long long t = T0;
-    /* ip, name, ip, name ... ten minutes apart never makes a pair */
+    /* ip, name, ip, name ... ten minutes apart never makes a pair: each name
+     * drops the pending ip, each ip is a first verdict again */
     reach_init(&r);
     for (int k = 0; k < 20; k++, t += 700) {
         int ev = reach_verdict(&r, k % 2 ? REACH_V_NAME : REACH_V_IP, t);
-        CHECK(ev == REACH_EV_PENDING, "flapping kind %d: pending anew", k);
-        CHECK(r.state == REACH_PENDING && r.first == t, "flapping kind %d: the pair restarts", k);
+        if (k % 2) {
+            CHECK(ev == REACH_EV_CLEARED && r.state == REACH_OK && r.suspect, "flapping %d: name drops the pair", k);
+        } else {
+            CHECK(ev == REACH_EV_PENDING, "flapping %d: pending anew", k);
+            CHECK(r.state == REACH_PENDING && r.first == t, "flapping %d: the pair restarts", k);
+        }
     }
     /* ip, open, ip: the open in between clears it */
     reach_init(&r);
@@ -174,8 +195,13 @@ static void test_schedule(void) {
         CHECK(r.state == REACH_OUT && r.rechecks == k + 1 && r.since == T0 + REACH_PAIR_MIN_S, "re-check %d state", k);
         t = due;
     }
-    /* a re-check with another kind updates the kind, keeps the schedule */
-    CHECK(reach_verdict(&r, REACH_V_NAME, r.next) == REACH_EV_RECHECK && r.kind == REACH_K_NAME, "kind updated");
+    /* a NAME re-check is not evidence: nothing changes, the re-check stays due */
+    {
+        long long next = r.next;
+        int rc = r.rechecks;
+        CHECK(reach_verdict(&r, REACH_V_NAME, next) == REACH_EV_NONE && r.kind == REACH_K_IP && r.next == next &&
+              r.rechecks == rc && reach_due(&r, next), "name re-check: unchanged, still due");
+    }
     /* the re-check counter saturates */
     r.rechecks = REACH_RECHECK_CAP;
     CHECK(reach_verdict(&r, REACH_V_IP, r.next) == REACH_EV_RECHECK && r.rechecks == REACH_RECHECK_CAP,
@@ -195,7 +221,7 @@ static void test_back(void) {
     CHECK(reach_seen(&r, 1, T0 + 700) == REACH_EV_BACK, "seen open -> back");
     CHECK(r.state == REACH_OK && reach_counts(&r) && !r.suspect && r.rechecks == 0 && r.since == 0, "default again");
     /* also before its re-check is due, and through a test */
-    make_out(&r, REACH_V_NAME, T0);
+    make_out(&r, REACH_V_IP, T0);
     CHECK(reach_verdict(&r, REACH_V_OPEN, T0 + 601) == REACH_EV_BACK && reach_counts(&r), "open verdict -> back");
     /* a round that does not open it changes nothing */
     make_out(&r, REACH_V_IP, T0);
@@ -232,8 +258,8 @@ static void test_clock(void) {
     CHECK(reach_seen(&r, 0, T0 - REACH_BEHIND_MAX_S - 1) == REACH_EV_CLOCK, "more than a day back: clock event");
     CHECK(r.state == REACH_OK && reach_counts(&r) && r.hw == T0 - REACH_BEHIND_MAX_S - 1 && r.suspect,
           "forgotten, then this round's failure marks it suspect");
-    make_out(&r, REACH_V_NAME, T0);
-    CHECK(reach_verdict(&r, REACH_V_NAME, T0 - 2 * REACH_BEHIND_MAX_S) == REACH_EV_PENDING,
+    make_out(&r, REACH_V_IP, T0);
+    CHECK(reach_verdict(&r, REACH_V_IP, T0 - 2 * REACH_BEHIND_MAX_S) == REACH_EV_PENDING,
           "out, clock far back: forgotten, the verdict is a first one again");
     CHECK(reach_counts(&r), "and it counts");
     /* hostile times: clamped, no overflow */
@@ -291,7 +317,7 @@ static void test_score(void) {
     }
     /* every target out: nothing to verify */
     make_out(&r[0], REACH_V_IP, T0);
-    make_out(&r[2], REACH_V_NAME, T0);
+    make_out(&r[2], REACH_V_IP, T0);
     {
         int z[3] = { 0, 0, 0 }, o[3] = { 0, 0, 1 };
         CHECK(reach_score(z, r, 3, &req) == 3 && req == 0, "empty required set: n, required 0");
@@ -331,7 +357,7 @@ static void test_store(void) {
     /* a mix round-trips */
     make_out(&r[0], REACH_V_IP, T0);
     reach_verdict(&r[0], REACH_V_IP, r[0].next);   /* one re-check */
-    reach_verdict(&r[2], REACH_V_NAME, T0 + 50);
+    reach_verdict(&r[2], REACH_V_IP, T0 + 50);
     reach_seen(&r[1], 0, T0 + 60);                 /* suspect */
     len = reach_format_list(hosts, r, 3, text, REACH_TEXT_CAP);
     CHECK(len > 0 && wcslen(text) == len, "formatted");
@@ -363,8 +389,8 @@ static void test_store(void) {
     CHECK(back[0].state == REACH_OK && !back[0].suspect && back[2].state == REACH_OK, "others default");
     /* an eighth number is hw (texts of the first 3.0.0 builds), later fields
      * are ignored (a newer version's) */
-    CHECK(reach_parse_list(L"discord.com,1,2,0,100,0,0,0,100,42,abc", hosts, 3, back) == 1 && back[0].state == REACH_PENDING &&
-          back[0].kind == REACH_K_NAME && back[0].first == 100 && back[0].hw == 100, "extra fields ignored");
+    CHECK(reach_parse_list(L"discord.com,1,1,0,100,0,0,0,100,42,abc", hosts, 3, back) == 1 && back[0].state == REACH_PENDING &&
+          back[0].kind == REACH_K_IP && back[0].first == 100 && back[0].hw == 100, "extra fields ignored");
     CHECK(reach_parse_list(L"discord.com,2,1,0,0,5,6000,1,9000", hosts, 3, back) == 1 && back[0].state == REACH_OUT &&
           back[0].hw == 9000 && back[0].rechecks == 1, "an old text with hw: hw read");
     CHECK(reach_parse_list(L"discord.com,2,1,0,0,5,6000,1", hosts, 3, back) == 1 && back[0].state == REACH_OUT &&
@@ -375,6 +401,8 @@ static void test_store(void) {
             L"discord.com,2,1,0,0,5,6",                       /* one field short */
             L"discord.com,3,1,0,0,5,6,0,6",                   /* unknown state */
             L"discord.com,2,3,0,0,5,6,0,6",                   /* unknown kind */
+            L"discord.com,2,2,0,0,5,6,0,6",                   /* S2: out by name (earlier 3.0.0) */
+            L"discord.com,1,2,0,100,0,0,0,6",                 /* S2: pending by name (earlier 3.0.0) */
             L"discord.com,2,1,2,0,5,6,0,6",                   /* suspect not 0/1 */
             L"discord.com,2,1,0,0,0,0,0,6",                   /* out without since/next */
             L"discord.com,1,0,0,5,0,0,0,6",                   /* pending without kind */

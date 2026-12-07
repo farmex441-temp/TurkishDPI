@@ -475,6 +475,21 @@ const wchar_t *smart_network_id(void) {
     return g_net_id;
 }
 
+int smart_network_peek(wchar_t *out, size_t cap) {
+    learn_net_t net;
+    learn_net_memo_t memo = g_memo;   /* a copy: the real memo is identify's alone */
+    wchar_t id[LEARN_ID_CAP];
+    wchar_t name[64] = L"";
+    int src;
+    if (!out || !cap) return 0;
+    out[0] = 0;
+    detect(&net, name, 64);
+    src = learn_net_id(&net, &memo, id);
+    if (src == LEARN_SRC_UNKNOWN) return 0;
+    copy_w(out, cap, id);
+    return 1;
+}
+
 const wchar_t *smart_network_name(void) {
     return g_net_name;
 }

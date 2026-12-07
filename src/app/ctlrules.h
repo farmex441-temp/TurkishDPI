@@ -97,6 +97,88 @@ ctl_watch_act_t ctl_watch_running(ctl_watch_t *w, ctl_watch_act_t a, int running
  * into the previous network's statistics). */
 int ctl_record_confirmed_fail(int link_ok, int net_pending);
 
+/* ---------- a network change during a start (3.0.0) ---------- */
+/*
+ * smart_network_id() names the network identified last; an address-change
+ * event (any adapter: WSL, Hyper-V, Docker and VPN adapters too) only says
+ * that something changed. At a decision point app.c classifies a pending
+ * change (ctl_net_class) by peeking at the id the network would get now
+ * (smart_network_peek, no side effect):
+ *   NONE   no change pending;
+ *   SAME   a change is pending but the id is the identified one: the same
+ *          network, the same data - the start goes on and may record; the
+ *          change stays pending for the loop afterwards;
+ *   OTHER  another id, or none could be determined: results would go into
+ *          the previous network's data.
+ *   ctl_scan_go - may a start go on to its next step (a scan's next trial,
+ *     its DNS choice or block-page learning, its winner's announcement, a
+ *     fast start's verdict)? A queued command comes first (YIELD_CMD), then
+ *     OTHER (YIELD_NET). Both end the start through the one exit of an
+ *     interrupted scan; the loop then handles the command or the change, and
+ *     the change's own handling starts protection once on the network it
+ *     identifies (an interrupted start is no decision: ctl_idle_check).
+ *     The bound (ctl_net_bounded): after CTL_NET_YIELD_MAX network yields in
+ *     one start sequence (net_yields; app.c resets it when the controller is
+ *     idle with no interrupted start) OTHER no longer yields - a network that
+ *     keeps changing could otherwise keep protection from ever being decided.
+ *     That walk then records nothing (bounded, sticky for the walk), finishes
+ *     and announces; the change is handled after it.
+ *   ctl_may_record - may a result go into this network's data (a trial's
+ *     record, the incumbent, the fast start's success, a reduced record, the
+ *     health record, the block-page addresses and their time, the DNS
+ *     choice)? Only when the network's kind allows learning (learn_allowed),
+ *     something is to verify (required > 0; reach.h - callers storing what is
+ *     not about a method pass 1), the network is not OTHER (NONE or SAME: the
+ *     identified id is the network the result was measured on) and the walk
+ *     is not bounded.
+ */
+enum { CTL_NET_NONE = 0, CTL_NET_SAME, CTL_NET_OTHER };
+#define CTL_NET_YIELD_MAX 2
+typedef enum { CTL_GO, CTL_YIELD_CMD, CTL_YIELD_NET } ctl_go_t;
+int ctl_net_class(int pending, int peek_known, int peek_same);
+int ctl_net_bounded(int net, int net_yields);
+ctl_go_t ctl_scan_go(int cmd_pending, int net, int net_yields);
+int ctl_may_record(int learn_allowed, int required, int net, int bounded);
+
+/* ---------- a state without a decision in force (3.0.0) ---------- */
+/*
+ * What a network change (after its link check) and the watchdog do with the
+ * state the window shows (app.c maps g_ui.kind to CTL_SHOWN_*):
+ *   DECIDED  active / partial / standby: a decision is in force -> HEALTH
+ *            (its check: healthy keeps it, a failure starts; STANDBY's rule
+ *            - the targets open without the engine - is unchanged)
+ *   OFFLINE  nothing runs                                     -> START
+ *   ERROR    with retry_due (the controller retries by itself) -> START;
+ *            without it ("Motor sürekli kapanıyor", "Başlatılamadı" after
+ *            three refusals: app.h, "0 = only a click can")     -> HOLD,
+ *            for the watchdog and for a network change alike
+ *   BUSY     starting / scanning / the managed state of another network
+ *            while the controller idles: a leftover              -> START
+ *   aborted  a start was interrupted and nothing finished it (e.g. one that
+ *            ended for a pending network change, ctl_scan_go)  -> START
+ * A state without a running decision is never "healthy": targets that open
+ * without the engine say nothing about it - the start that follows decides.
+ */
+enum { CTL_SHOWN_DECIDED, CTL_SHOWN_OFFLINE, CTL_SHOWN_ERROR, CTL_SHOWN_BUSY };
+typedef enum { CTL_CHK_HEALTH, CTL_CHK_START, CTL_CHK_HOLD } ctl_chk_t;
+ctl_chk_t ctl_idle_check(int shown, int retry_due, int aborted);
+
+/* ---------- the managed state shown (3.0.0) ---------- */
+/*
+ * The controller loop's invariant between the window and the gate
+ * (netgate_managed: gm). view: CTL_VIEW_* of the state shown; idle: no
+ * command queued and no network change pending (the loop handles those
+ * next). 1 = wrong, a start puts it right (its prelude re-checks the gate):
+ *   "Bu ağda kapalı" (MANAGED) shown without a managed gate;
+ *   a managed gate behind a state that claims protection (PROTECTED: active,
+ *   partial, standby);
+ *   a managed gate behind a busy state (BUSY: scanning, starting) while the
+ *   controller idles - an interrupted start that nothing finished.
+ * Offline / error / paused with a managed gate are legitimate (OTHER).
+ */
+enum { CTL_VIEW_MANAGED, CTL_VIEW_PROTECTED, CTL_VIEW_BUSY, CTL_VIEW_OTHER };
+int ctl_managed_mismatch(int view, int gm, int idle);
+
 /* ---------- a scan trial that opened no built-in target ---------- */
 /*
  * ctl_on: control sites with the engine running (1 / 0); ctl_off: without

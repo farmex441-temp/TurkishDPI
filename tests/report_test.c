@@ -501,7 +501,29 @@ static void test_hostile_string(void) {
     }
 }
 
+/* bug hunt F9: rescans_1h counted every full scan (the start-up scan, the
+ * scan that finishes an interrupted one); only watchdog, network-change and
+ * user rescans count, and a continued scan never counts twice */
+static void test_rescan_counts(void) {
+    int got;
+    got = report_rescan_counts(REPORT_SCAN_OTHER, 0);
+    checks++; if (got) { fails++; printf("FAIL F9: the start-up scan counted\n"); }
+    got = report_rescan_counts(REPORT_SCAN_WATCHDOG, 0);
+    checks++; if (!got) { fails++; printf("FAIL F9: a watchdog rescan not counted\n"); }
+    got = report_rescan_counts(REPORT_SCAN_NETWORK, 0);
+    checks++; if (!got) { fails++; printf("FAIL F9: a network-change rescan not counted\n"); }
+    got = report_rescan_counts(REPORT_SCAN_USER, 0);
+    checks++; if (!got) { fails++; printf("FAIL F9: the user's rescan not counted\n"); }
+    for (int o = REPORT_SCAN_OTHER; o <= REPORT_SCAN_USER; o++) {
+        got = report_rescan_counts(o, 1);
+        checks++; if (got) { fails++; printf("FAIL F9: a scan finishing an interrupted one counted (%d)\n", o); }
+    }
+    got = report_rescan_counts(REPORT_SCAN_USER + 1, 0);
+    checks++; if (got) { fails++; printf("FAIL F9: an unknown origin counted\n"); }
+}
+
 int main(void) {
+    test_rescan_counts();
     test_selfcheck_cases();
     test_basic();
     test_golden();
