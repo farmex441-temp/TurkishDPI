@@ -5771,6 +5771,7 @@ static int g_press_release;                  /* inside the release (its WM_CAPTU
 static unsigned g_press_stale;               /* --sim-keys: releases that ran nothing (changed meanwhile) */
 static unsigned long long g_mpress_at;       /* B4: the last mouse press on a control (0 none) */
 static POINT g_mpress_pt;                    /* B4: where (screen) */
+static int g_mpress_last_ignored;            /* B4: that press was ignored (a triple click goes on) */
 static unsigned g_mpress_ignored;            /* B4 (--sim-keys DBL): presses ignored after a page change */
 
 static void press_note(int id) {
@@ -5847,11 +5848,16 @@ static LRESULT btn_proc_inner(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             unsigned long long now = GetTickCount64(), last = g_mpress_at;
             POINT lp0 = g_mpress_pt;
             ClientToScreen(h, &sp);
+            int was_ignored = g_mpress_last_ignored;
             g_mpress_at = now;
             g_mpress_pt = sp;
-            if (uictl_press_ignored(now, last, g_page_at, GetDoubleClickTime(), msg == WM_LBUTTONDBLCLK,
-                                    sp.x - lp0.x, sp.y - lp0.y, GetSystemMetrics(SM_CXDOUBLECLK),
-                                    GetSystemMetrics(SM_CYDOUBLECLK))) {
+            /* a triple click: each press within the time and rectangle of an
+             * ignored one is ignored too (last_ignored) */
+            g_mpress_last_ignored = uictl_press_ignored(now, last, was_ignored, g_page_at, GetDoubleClickTime(),
+                                                        msg == WM_LBUTTONDBLCLK, sp.x - lp0.x, sp.y - lp0.y,
+                                                        GetSystemMetrics(SM_CXDOUBLECLK),
+                                                        GetSystemMetrics(SM_CYDOUBLECLK));
+            if (g_mpress_last_ignored) {
                 g_mpress_ignored++;
                 return 0;              /* no capture, no pushed look: its button-up clicks nothing */
             }
@@ -6308,6 +6314,10 @@ static void report_held_tick(void) {
     KillTimer(g_wnd, TIMER_RPT_HELD);
     t = g_rpt_held;
     g_rpt_held = NULL;
+    if (g_rpt_wnd) {                   /* a newer report is already open: the held text is older */
+        if (t) HeapFree(GetProcessHeap(), 0, t);
+        return;
+    }
     report_arrived(t);
 }
 
@@ -7786,9 +7796,9 @@ void ui_restore_after_update(int show) {
  *                          blocked / certificate refused, HIDE / HIDEF / MIN
  *                          and SHOW / RESTORE: hidden to the tray / minimized
  *                          while still active, shown / restored again,
- *                          DBL<id>: a mouse double click on control id (the
- *                          second press goes to whatever control is then at
- *                          that point, as Windows delivers it),
+ *                          DBL<id> / TRIPLE<id>: a mouse double / triple click
+ *                          on control id (each later press goes to whatever
+ *                          control is then at that point, as Windows delivers it),
  *                          DPI<percent> (100-300): the monitor's scale changes,
  *                          WM_DPICHANGED through the real handler; logs the
  *                          scale, client size and tray icon frame),
@@ -9002,44 +9012,56 @@ static int preview_sim_keys(const char *keys, const char *out) {
             if (g_press_stale != s0) fprintf(f, "       press: STALE id=%d (changed while held, ran nothing)\n", cid);
             continue;
         }
-        if (!strncmp(k, "DBL", 3) && k[3] >= '0' && k[3] <= '9') {
-            /* B4: a double click in the middle of control id N as Windows
-             * delivers it: down / up on N; the second press goes to the
-             * control now at that point - a WM_LBUTTONDBLCLK if it is the
-             * same window, else a plain WM_LBUTTONDOWN - then its up */
-            int cid = atoi(k + 3);
+        if ((!strncmp(k, "DBL", 3) && k[3] >= '0' && k[3] <= '9') ||
+            (!strncmp(k, "TRIPLE", 6) && k[6] >= '0' && k[6] <= '9')) {
+            /* B4: a double (DBL) or triple (TRIPLE) click in the middle of
+             * control id N as Windows delivers it: each press goes to the
+             * control at that point then - a WM_LBUTTONDBLCLK if it is the
+             * window of the press before and that press was no double click,
+             * else a plain WM_LBUTTONDOWN - followed by its up */
+            int triple = k[0] == 'T', n = triple ? 3 : 2;
+            int cid = atoi(k + (triple ? 6 : 3));
             unsigned r0 = g_clicks_run, b0 = g_clicks_blocked, m0 = g_mpress_ignored;
             ctl_t *cc = uictl_known(cid) ? ctl(cid) : NULL;
             if (cc && ctl_up(cc->hwnd)) {
                 RECT cr;
                 POINT sp;
-                HWND second = NULL;
-                LPARAM at;
+                HWND prev = NULL, on[3] = { NULL, NULL, NULL };
+                int prev_dbl = 0, dbl[3] = { 0, 0, 0 };
                 GetClientRect(cc->hwnd, &cr);
                 sp.x = (cr.left + cr.right) / 2;
                 sp.y = (cr.top + cr.bottom) / 2;
-                at = MAKELPARAM(sp.x, sp.y);
                 ClientToScreen(cc->hwnd, &sp);
-                SendMessageW(cc->hwnd, WM_LBUTTONDOWN, MK_LBUTTON, at);
-                SendMessageW(cc->hwnd, WM_LBUTTONUP, 0, at);
-                pump_dlg();
-                for (int i = 0; i < NCTL && !second; i++) {
-                    RECT wr;
-                    if (!ctl_up(g_ctl[i].hwnd)) continue;
-                    GetWindowRect(g_ctl[i].hwnd, &wr);
-                    if (PtInRect(&wr, sp)) second = g_ctl[i].hwnd;
-                }
-                if (second) {
+                for (int p = 0; p < n; p++) {
+                    HWND w = NULL;
                     POINT cp = sp;
-                    ScreenToClient(second, &cp);
+                    LPARAM at;
+                    for (int i = 0; i < NCTL && !w; i++) {
+                        RECT wr;
+                        if (!ctl_up(g_ctl[i].hwnd)) continue;
+                        GetWindowRect(g_ctl[i].hwnd, &wr);
+                        if (PtInRect(&wr, sp)) w = g_ctl[i].hwnd;
+                    }
+                    if (p == 0) w = cc->hwnd;
+                    if (!w) { prev = NULL; prev_dbl = 0; continue; }
+                    ScreenToClient(w, &cp);
                     at = MAKELPARAM(cp.x, cp.y);
-                    SendMessageW(second, second == cc->hwnd ? WM_LBUTTONDBLCLK : WM_LBUTTONDOWN, MK_LBUTTON, at);
-                    SendMessageW(second, WM_LBUTTONUP, 0, at);
+                    dbl[p] = p > 0 && w == prev && !prev_dbl;
+                    on[p] = w;
+                    SendMessageW(w, dbl[p] ? WM_LBUTTONDBLCLK : WM_LBUTTONDOWN, MK_LBUTTON, at);
+                    SendMessageW(w, WM_LBUTTONUP, 0, at);
                     pump_dlg();
+                    prev = w;
+                    prev_dbl = dbl[p];
                 }
-                fprintf(f, "%-6s second press on id=%d (%s)%s\n", k, second ? GetDlgCtrlID(second) : 0,
-                        !second ? "nothing" : second == cc->hwnd ? "double click" : "plain press",
-                        g_mpress_ignored != m0 ? ", ignored after the page change" : "");
+                if (!triple)
+                    fprintf(f, "%-6s second press on id=%d (%s)%s\n", k, on[1] ? GetDlgCtrlID(on[1]) : 0,
+                            !on[1] ? "nothing" : on[1] == cc->hwnd ? "double click" : "plain press",
+                            g_mpress_ignored != m0 ? ", ignored after the page change" : "");
+                else
+                    fprintf(f, "%-6s presses on id=%d,%d,%d (%s,%s) ignored=%u\n", k, GetDlgCtrlID(on[0]),
+                            on[1] ? GetDlgCtrlID(on[1]) : 0, on[2] ? GetDlgCtrlID(on[2]) : 0,
+                            dbl[1] ? "dblclk" : "down", dbl[2] ? "dblclk" : "down", g_mpress_ignored - m0);
             } else {
                 fprintf(f, "%-6s nothing visible to click\n", k);
             }
@@ -9754,8 +9776,9 @@ static int preview_sim_paygate(const char *out) {
         unsigned long d0;
         HRGN rg = CreateRectRgn(0, 0, 0, 0);
         int rgn_after, pending;
+        UINT_PTR tm;
         g_pg_seen = g_pg_rgn = g_pg_hit = g_pg_vis = 0;
-        SetTimer(NULL, 0, 200, pg_timer);
+        tm = SetTimer(NULL, 0, 200, pg_timer);
         GetClientRect(sw, &r);
         if (i == 0) {
             PostMessageW(sw, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(r.right / 2, r.bottom / 2));
@@ -9764,6 +9787,7 @@ static int preview_sim_paygate(const char *out) {
             SendMessageW(sw, BM_CLICK, 0, 0);
         }
         sim_wait(1500);                               /* the posted click, the box, the timer's answer */
+        KillTimer(NULL, tm);                          /* no box (protection off): it must not answer a later one */
         rgn_after = rg ? GetWindowRgn(sw, rg) : -1;
         if (rg) DeleteObject(rg);
         pending = GetUpdateRect(sw, &ur, FALSE) != 0;
