@@ -91,6 +91,11 @@ static const char *few_bucket(long n) {        /* 0, 1, 2+ */
     return n == 1 ? "1" : "2+";
 }
 
+int report_rescan_counts(int origin, int continued) {
+    if (continued) return 0;
+    return origin == REPORT_SCAN_WATCHDOG || origin == REPORT_SCAN_NETWORK || origin == REPORT_SCAN_USER;
+}
+
 static const char *rescan_bucket(long n) {
     if (n <= 0) return "0";
     if (n == 1) return "1";

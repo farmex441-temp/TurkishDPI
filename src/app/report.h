@@ -210,6 +210,17 @@ typedef struct {
 int report_build(const report_in_t *in, char *out, size_t cap);
 
 /*
+ * Which full scans count for rescans_1h ("son 1 saatte yeniden tarama"):
+ * one started by the watchdog (a confirmed failure, a stale partial state),
+ * by a network change (or a wake from sleep), or by the user's "Yeniden
+ * tara". Not the start-up scan, a resume, a settings or site-test fallback,
+ * and never a scan that only finishes an interrupted one of the same
+ * sequence (continued != 0): that is the same rescan, not another.
+ */
+enum { REPORT_SCAN_OTHER = 0, REPORT_SCAN_WATCHDOG, REPORT_SCAN_NETWORK, REPORT_SCAN_USER };
+int report_rescan_counts(int origin, int continued);
+
+/*
  * The anonymity rules, applied to ANY text. Returns 0 when it passes, else:
  *   1 text is NULL
  *   2 a byte that is not allowed (allowed: [A-Za-z0-9 ._+<>()=,:%?-], CR LF

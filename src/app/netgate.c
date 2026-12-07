@@ -98,6 +98,28 @@ netgate_act_t netgate_result(netgate_t *g, int kind, int n_ok, int confirming) {
     }
 }
 
+netgate_act_t netgate_gap(netgate_t *g, netgate_act_t a, int engine_running, unsigned long long now_ms) {
+    if (a != NG_ACT_CONFIRM || !engine_running || !g->stop_valid) return a;
+    if (now_ms >= g->stop_at && now_ms - g->stop_at >= NETGATE_CONFIRM_GAP_MS) return a;
+    return to_idle(g, NG_ACT_DEFERRED);   /* the pending verdict is dropped */
+}
+
+void netgate_confirmed(netgate_t *g, netgate_act_t a, int kind, unsigned long long now_ms) {
+    /* only a conclusive "not managed" opens the gap: the internet works
+     * (OPEN) or a local filter explains the certificates (LOCAL_AV) */
+    if (a != NG_ACT_ENTER && (kind == NET_OPEN || kind == NET_INTERCEPT_LOCAL_AV)) {
+        g->stop_valid = 1;
+        g->stop_at = now_ms;
+        return;
+    }
+    if (a == NG_ACT_ENTER) {   /* managed now: a later first verdict is confirmed at once */
+        g->stop_valid = 0;
+        g->stop_at = 0;
+    }
+    /* UNKNOWN, a disagreeing managed kind, captive / clock: the gap is left as
+     * it was - none opened, an older one not extended */
+}
+
 int netgate_managed(const netgate_t *g) {
     return g->phase == NG_MANAGED && !g->override_on;
 }
@@ -137,6 +159,7 @@ const char *netgate_act_code(netgate_act_t a) {
     case NG_ACT_LEAVE_OFFLINE: return "leave_offline";
     case NG_ACT_NOTE:          return "note";
     case NG_ACT_OVERRIDDEN:    return "overridden";
+    case NG_ACT_DEFERRED:      return "deferred";
     default:                   return "?";
     }
 }

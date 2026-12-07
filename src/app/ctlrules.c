@@ -88,6 +88,40 @@ int ctl_record_confirmed_fail(int link_ok, int net_pending) {
     return link_ok > 0 && !net_pending;
 }
 
+int ctl_net_class(int pending, int peek_known, int peek_same) {
+    if (!pending) return CTL_NET_NONE;
+    return peek_known && peek_same ? CTL_NET_SAME : CTL_NET_OTHER;   /* unknown counts as another */
+}
+
+int ctl_net_bounded(int net, int net_yields) {
+    return net == CTL_NET_OTHER && net_yields >= CTL_NET_YIELD_MAX;
+}
+
+ctl_go_t ctl_scan_go(int cmd_pending, int net, int net_yields) {
+    if (cmd_pending) return CTL_YIELD_CMD;   /* a click first: it replaces or finishes the start */
+    if (net == CTL_NET_OTHER && !ctl_net_bounded(net, net_yields)) return CTL_YIELD_NET;
+    return CTL_GO;                            /* nothing, the same network, or the bound reached */
+}
+
+int ctl_may_record(int learn_allowed, int required, int net, int bounded) {
+    return learn_allowed && required > 0 && net != CTL_NET_OTHER && !bounded;
+}
+
+ctl_chk_t ctl_idle_check(int shown, int retry_due, int aborted) {
+    if (aborted) return CTL_CHK_START;                   /* a start nothing finished */
+    switch (shown) {
+    case CTL_SHOWN_DECIDED: return CTL_CHK_HEALTH;
+    case CTL_SHOWN_ERROR:   return retry_due ? CTL_CHK_START : CTL_CHK_HOLD;   /* only a click retries */
+    default:                return CTL_CHK_START;        /* offline, leftovers: no decision */
+    }
+}
+
+int ctl_managed_mismatch(int view, int gm, int idle) {
+    if (view == CTL_VIEW_MANAGED) return !gm;
+    if (!gm) return 0;
+    return view == CTL_VIEW_PROTECTED || (view == CTL_VIEW_BUSY && idle);
+}
+
 ctl_trial_t ctl_zero_trial(int ctl_on, int ctl_off) {
     if (ctl_on > 0) return CTL_TRIAL_RECORD;          /* the link works with the engine */
     if (ctl_off < 0) return CTL_TRIAL_CHECK_OFF;      /* engine or link: ask without it */

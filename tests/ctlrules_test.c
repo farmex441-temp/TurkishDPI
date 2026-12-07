@@ -334,6 +334,128 @@ static void test_records(void) {
     }
 }
 
+/* ---------- a network change during a start (3.0.0, bug hunt F1) ---------- */
+static void test_netchange_during_start(void) {
+    /* scenario: the address-change event fires while a scan's trial runs on
+     * the old network id - the walk ends before the next trial, and the
+     * trial's result is not recorded into the previous network's section */
+    int net = ctl_net_class(1, 1, 0);   /* another id */
+    CHECK(net == CTL_NET_OTHER, "F1: another id: OTHER");
+    CHECK(ctl_scan_go(0, net, 0) == CTL_YIELD_NET, "F1: real change during a trial: the walk ends");
+    CHECK(!ctl_may_record(1, 3, net, 0), "F1: real change during a trial: nothing recorded");
+    /* scenario: a click and a change together - the click first (it replaces
+     * or finishes the start; its prelude identifies the new network) */
+    CHECK(ctl_scan_go(1, CTL_NET_OTHER, 0) == CTL_YIELD_CMD, "F1: command and change: the command first");
+    CHECK(ctl_scan_go(1, CTL_NET_NONE, 0) == CTL_YIELD_CMD, "F1: command alone");
+    /* scenario: a quiet network - the walk goes on, results recorded */
+    CHECK(ctl_net_class(0, 0, 0) == CTL_NET_NONE && ctl_net_class(0, 1, 1) == CTL_NET_NONE, "nothing pending: NONE");
+    CHECK(ctl_scan_go(0, CTL_NET_NONE, 0) == CTL_GO, "F1: nothing pending: go on");
+    CHECK(ctl_may_record(1, 3, CTL_NET_NONE, 0), "F1: nothing pending: recorded");
+    /* scenario: the fast start's verified round while a real change waits -
+     * no smart_record_fast, no incumbent (same rule) */
+    CHECK(!ctl_may_record(1, 1, CTL_NET_OTHER, 0), "F1: fast start / incumbent / block pages: not for another id");
+    /* the rules that held before stay */
+    CHECK(!ctl_may_record(0, 3, CTL_NET_NONE, 0), "managed / captive network: no learning");
+    CHECK(!ctl_may_record(1, 0, CTL_NET_NONE, 0), "nothing to verify (every target unreachable): no record");
+    for (int l = 0; l <= 1; l++)
+    for (int r = -1; r <= 2; r++)
+    for (int n = CTL_NET_NONE; n <= CTL_NET_OTHER; n++)
+    for (int b = 0; b <= 1; b++)
+        CHECK(ctl_may_record(l, r, n, b) == (l && r > 0 && n != CTL_NET_OTHER && !b), "may_record %d %d %d %d", l, r,
+              n, b);
+}
+
+/* ---------- K4-A: which changes end a start, and the bound ---------- */
+static void test_net_yield(void) {
+    int yields = 0, net, bounded = 0;
+    /* scenario: a WSL / Hyper-V / Docker / VPN adapter flaps every ~30 s -
+     * the event fires, but the id the network would get is the identified
+     * one: the walk goes on and records (same id = same data); the change
+     * stays pending for the loop */
+    net = ctl_net_class(1, 1, 1);
+    CHECK(net == CTL_NET_SAME, "A: flapping adapter, same id: SAME");
+    for (int k = 0; k < 20; k++) {   /* every trial of a scan, every flap */
+        CHECK(ctl_scan_go(0, net, yields) == CTL_GO, "A: flapping adapter: trial %d goes on", k);
+        CHECK(ctl_may_record(1, 3, net, 0), "A: flapping adapter: trial %d recorded", k);
+    }
+    CHECK(ctl_scan_go(1, net, yields) == CTL_YIELD_CMD, "A: a click still comes first");
+    /* scenario: a real network change (another gateway): the walk ends */
+    net = ctl_net_class(1, 1, 0);
+    CHECK(ctl_scan_go(0, net, 0) == CTL_YIELD_NET, "A: real change: yield");
+    /* scenario: the id cannot be determined (no route right now): as another */
+    net = ctl_net_class(1, 0, 1);
+    CHECK(net == CTL_NET_OTHER, "A: id unknown: OTHER");
+    CHECK(ctl_scan_go(0, net, 0) == CTL_YIELD_NET && !ctl_may_record(1, 3, net, 0), "A: id unknown: yield, no record");
+    /* scenario: the bound - a network that keeps really changing: two
+     * yields, then the third walk of the sequence finishes without records */
+    net = CTL_NET_OTHER;
+    for (yields = 0; ctl_scan_go(0, net, yields) == CTL_YIELD_NET; yields++) {
+        CHECK(yields < 10, "A: the bound ends the yields");
+        if (yields >= 10) break;
+    }
+    CHECK(yields == CTL_NET_YIELD_MAX && CTL_NET_YIELD_MAX == 2, "A: exactly two network yields (%d)", yields);
+    CHECK(ctl_net_bounded(net, yields), "A: bound reached");
+    bounded = ctl_net_bounded(net, yields);
+    CHECK(!ctl_may_record(1, 3, net, bounded), "A: bound: nothing recorded");
+    /* the bounded walk stays without records even when the id comes back */
+    CHECK(!ctl_may_record(1, 3, CTL_NET_SAME, bounded) && !ctl_may_record(1, 3, CTL_NET_NONE, bounded),
+          "A: bound: sticky for the walk");
+    CHECK(ctl_scan_go(0, CTL_NET_OTHER, yields) == CTL_GO && ctl_scan_go(1, CTL_NET_OTHER, yields) == CTL_YIELD_CMD,
+          "A: bound: the walk goes on, a click still yields");
+    /* SAME / NONE never count toward the bound */
+    CHECK(!ctl_net_bounded(CTL_NET_SAME, 5) && !ctl_net_bounded(CTL_NET_NONE, 5) && !ctl_net_bounded(CTL_NET_OTHER, 1),
+          "A: bound only for another id after two yields");
+}
+
+/* ---------- a state without a decision in force (3.0.0, bug hunt F4 / F5) ---------- */
+static void test_idle_check(void) {
+    /* F4 scenario: offline shown, the link comes back with a network change
+     * and the unblocked targets open without the engine - before, that was
+     * "healthy" and offline stayed up to 30 s: now a start */
+    CHECK(ctl_idle_check(CTL_SHOWN_OFFLINE, 0, 0) == CTL_CHK_START, "F4: offline is never healthy");
+    /* F4 scenario: a driver error with an automatic retry (retry_due), the
+     * targets open without the engine - before, the watchdog's OK kept the
+     * error for good: now a start (the STANDBY rule decides there) */
+    CHECK(ctl_idle_check(CTL_SHOWN_ERROR, 1, 0) == CTL_CHK_START, "F4: retried error starts");
+    /* F4 scenario: "Bağlantı kontrol ediliyor…" left over while idle */
+    CHECK(ctl_idle_check(CTL_SHOWN_BUSY, 0, 0) == CTL_CHK_START, "F4: leftover busy state starts");
+    /* F1 scenario: a scan ended for the pending network change - the change
+     * starts it once (not zero: a healthy-looking round must not keep the
+     * scanning state; not two: the start clears the flag) */
+    for (int sh = CTL_SHOWN_DECIDED; sh <= CTL_SHOWN_BUSY; sh++)
+        for (int rd = 0; rd <= 1; rd++)
+            CHECK(ctl_idle_check(sh, rd, 1) == CTL_CHK_START, "F1: an interrupted start always starts (%d %d)", sh, rd);
+    /* F5 scenario: "Motor sürekli kapanıyor" / "Başlatılamadı" (retry_due 0,
+     * "only a click can"): neither the watchdog nor a network change retries */
+    CHECK(ctl_idle_check(CTL_SHOWN_ERROR, 0, 0) == CTL_CHK_HOLD, "F5: only a click retries");
+    /* a decision in force is checked as before (active / partial / standby) */
+    CHECK(ctl_idle_check(CTL_SHOWN_DECIDED, 0, 0) == CTL_CHK_HEALTH, "decided: health check");
+    CHECK(ctl_idle_check(CTL_SHOWN_DECIDED, 1, 0) == CTL_CHK_HEALTH, "decided: retry_due is an error's flag only");
+    CHECK(ctl_idle_check(CTL_SHOWN_BUSY + 1, 0, 0) == CTL_CHK_START, "an unknown class is no decision");
+}
+
+/* ---------- the managed state shown (3.0.0, bug hunt F2) ---------- */
+static void test_managed_mismatch(void) {
+    /* F2 scenario: managed -> rescan -> its re-check of the managed state is
+     * cancelled by a site test; the window says "Bağlantı kontrol ediliyor…"
+     * with no engine while the controller idles: wrong, a start follows */
+    CHECK(ctl_managed_mismatch(CTL_VIEW_BUSY, 1, 1), "F2: busy behind a managed gate while idle");
+    /* ... but not while a command or a network change is still to be handled */
+    CHECK(!ctl_managed_mismatch(CTL_VIEW_BUSY, 1, 0), "F2: busy while work is queued: not yet");
+    /* busy on an ordinary network is not this invariant's business */
+    CHECK(!ctl_managed_mismatch(CTL_VIEW_BUSY, 0, 1), "busy, no managed gate");
+    /* the rules that held before */
+    CHECK(ctl_managed_mismatch(CTL_VIEW_MANAGED, 0, 1), "managed shown without the gate");
+    CHECK(ctl_managed_mismatch(CTL_VIEW_MANAGED, 0, 0), "managed shown without the gate (queued work too)");
+    CHECK(!ctl_managed_mismatch(CTL_VIEW_MANAGED, 1, 1), "managed shown with the gate");
+    CHECK(ctl_managed_mismatch(CTL_VIEW_PROTECTED, 1, 0), "protection claimed behind a managed gate");
+    CHECK(!ctl_managed_mismatch(CTL_VIEW_PROTECTED, 0, 1), "protection on an ordinary network");
+    for (int idle = 0; idle <= 1; idle++) {
+        CHECK(!ctl_managed_mismatch(CTL_VIEW_OTHER, 1, idle), "offline / error with a managed gate: legitimate");
+        CHECK(!ctl_managed_mismatch(CTL_VIEW_OTHER, 0, idle), "offline / error, no gate");
+    }
+}
+
 /* ---------- A4 ---------- */
 static void test_slots(void) {
     for (int nreq = 0; nreq <= 8; nreq++)
@@ -1015,6 +1137,10 @@ int main(void) {
     test_watch();
     test_crash();
     test_records();
+    test_netchange_during_start();
+    test_net_yield();
+    test_idle_check();
+    test_managed_mismatch();
     test_slots();
     test_split();
     test_rows();
