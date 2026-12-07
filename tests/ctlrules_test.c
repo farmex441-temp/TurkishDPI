@@ -418,7 +418,22 @@ static void test_wd_deadline(void) {
     /* arithmetic */
     CHECK(ctl_wd_arm(0, 5000, I) == 5000 + I, "unarmed: now + interval");
     CHECK(ctl_wd_arm(9000, 5000, I) == 9000, "armed: kept");
-    CHECK(ctl_wd_arm(5000 + I + 1, 5000, I) == 5000 + I, "a shortened interval brings it forward");
+    CHECK(ctl_wd_arm(5000 + 2 * I + 1, 5000, I) == 5000 + I, "a shortened interval brings it forward");
+    CHECK(ctl_wd_arm(5000 + 2 * I, 5000, I) == 5000 + 2 * I, "up to two intervals kept (ctl_wd_next's phase)");
+    /* K4 round 4: the seam for a round run outside the schedule (A4) */
+    {
+        const unsigned long long now = 10000000ull;
+        CHECK(ctl_wd_next(now + 4 * 60000ull, now, I) == now + 4 * 60000ull + I,
+              "run early: the next due is old due + interval (the phase is kept)");
+        CHECK(ctl_wd_arm(ctl_wd_next(now + I, now, I), now, I) == now + 2 * I, "and the loop's wait keeps it");
+        CHECK(ctl_wd_next(now - 3 * 60000ull, now, I) == now + 7 * 60000ull, "old due in the past: still in phase");
+        CHECK(ctl_wd_next(now - I, now, I) == now + I && ctl_wd_next(now - 3 * I, now, I) == now + I,
+              "old due an interval or more in the past: one interval from now");
+        CHECK(ctl_wd_next(now + 200ull * 60000ull, now, I) == now + 2 * I,
+              "interval shortened: the old due counts as one interval from now");
+        CHECK(ctl_wd_next(0, now, I) == now + I, "no old due: one interval from now");
+        CHECK(ctl_wd_next(now + 60000ull, now, 0) == 0, "zero interval: nothing kept");
+    }
     CHECK(ctl_wd_left(9000, 5000) == 4000 && ctl_wd_left(9000, 9000) == 0 && ctl_wd_left(9000, 12000) == 0,
           "left");
     CHECK(ctl_wd_left(0xFFFFFFFFFFFull, 0) == 0xFFFFFFFEul, "never INFINITE");

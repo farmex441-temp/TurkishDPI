@@ -158,14 +158,26 @@ int ctl_net_yields_reset(int aborted);
  * address events (or anything else) arriving more often than the interval
  * kept the watchdog from ever running. The deadline is absolute instead:
  *   ctl_wd_arm  - the deadline to wait for: due as it is (0 = unarmed:
- *                 now + interval; a deadline later than now + interval - the
- *                 interval was shortened - comes forward);
- *   ctl_wd_left - ms until due (0 when reached; never INFINITE).
- * app.c keeps it in one place (wd_arm / wd_restart): armed while the loop
- * watches a decision, restarted when the watchdog runs and after a command
- * (as before), dropped while paused, offline or in the managed state; a
- * wake for a same-id network event does not move it. */
+ *                 now + interval; a deadline more than two intervals away -
+ *                 the interval was shortened - comes forward to one; up to
+ *                 two are kept for ctl_wd_next);
+ *   ctl_wd_left - ms until due (0 when reached; never INFINITE);
+ *   ctl_wd_next - the seam for a watchdog round run outside its schedule
+ *                 (3.1.0 A4's attention check; no caller yet): the round
+ *                 runs now and the next due is old_due + interval, i.e. the
+ *                 regular phase is kept. old_due later than one interval
+ *                 from now (interval shortened) counts as now + interval;
+ *                 a result not after now (old due long past) becomes
+ *                 now + interval; old_due 0 gives now + interval; interval
+ *                 0 gives 0 (armed afresh).
+ * app.c keeps it in one place (wd_arm / wd_restart / wd_ran / wd_drop, and
+ * g_wd_next for the seam): armed while the loop watches a decision,
+ * restarted by every announced decision (announce) and after a command,
+ * restarted when the watchdog runs (or kept in phase when g_wd_next is
+ * set), dropped while paused, offline or in the managed state; a wake for a
+ * same-id network event does not move it. */
 unsigned long long ctl_wd_arm(unsigned long long due, unsigned long long now, unsigned long interval_ms);
+unsigned long long ctl_wd_next(unsigned long long old_due, unsigned long long now, unsigned long interval_ms);
 unsigned long ctl_wd_left(unsigned long long due, unsigned long long now);
 /* What is left of a wait of total_ms begun at start (the watchdog's re-check
  * after a wake-up that does not end it): 0 when over. */

@@ -112,9 +112,18 @@ int ctl_net_yields_reset(int aborted) {
 }
 
 unsigned long long ctl_wd_arm(unsigned long long due, unsigned long long now, unsigned long interval_ms) {
-    unsigned long long latest = now + interval_ms;
-    if (!due || due > latest) return latest;   /* unarmed, or a shorter interval was set meanwhile */
-    return due;
+    if (!due) return now + interval_ms;                  /* unarmed */
+    if (due > now + 2ull * interval_ms) return now + interval_ms;   /* a shorter interval was set meanwhile */
+    return due;   /* up to two intervals: a round run early keeps the regular phase (ctl_wd_next) */
+}
+
+unsigned long long ctl_wd_next(unsigned long long old_due, unsigned long long now, unsigned long interval_ms) {
+    unsigned long long base, next;
+    if (!interval_ms) return 0;                          /* nothing to keep: armed afresh */
+    if (!old_due) return now + interval_ms;              /* no phase: one interval from now */
+    base = old_due > now + interval_ms ? now + interval_ms : old_due;   /* interval shortened */
+    next = base + interval_ms;
+    return next <= now ? now + interval_ms : next;       /* the old due long past: from now */
 }
 
 unsigned long ctl_wd_left(unsigned long long due, unsigned long long now) {
