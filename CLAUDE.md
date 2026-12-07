@@ -2273,7 +2273,8 @@ likewise first ran in CI only.
   Open for 3.0.0: rc2, runs of the published files, VirusTotal, the update
   rehearsal, version.h 3.0.0 and the release notes (draft:
   docs/RELEASE-NOTES-3.0.0.md). For 3.1.0: M1 and A4 (on dev/v31, not run on
-  the real line), H2, C1.
+  the real line), C1. H2 (scan timeouts) waits for data: H0 is read
+  (docs/GELISTIRME-PLANI-V3.md section 10) but there are only 8 EV lines.
 - Size and memory of the released v2.0.1 (measured 2026-11-14, idle): exe
   2.16 MB, x64 zip about 0.57 MB; app process 16 MB working set / 7 MB private,
   engine process 3 MB / 2 MB (README quotes these; do not quote older figures).
