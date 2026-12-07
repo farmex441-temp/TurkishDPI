@@ -379,7 +379,16 @@ foreach ($w in 'x64', 'x86') {
                          "^WAIT800 .*focus id=412 .*'Kald.r' .*un_ok_look=armed", 'click: ran id=412'), @()),
                      @('mysites-5', 'P2,CLICK220,WAIT800,SHOW,CLICK412',
                        @('^SHOW +page=5 focus id=411 .*un_ok_look=disabled', 'click: BLOCKED id=412 \(not armed yet\)'),
-                       @('click: ran id=412')))) {
+                       @('click: ran id=412')),
+                     # a long press (MOUSEX: a status update while the button is held)
+                     # runs only what the control meant at the press: home's slot
+                     # re-mapped from "Devam et" runs nothing; a trash button whose row
+                     # now shows another site removes nothing (controls: unchanged state)
+                     @('paused', 'P0,MOUSEX201=active', @('press: STALE id=201', '^MOUSEX +page=0 '), @('^MOUSEX +page=3 ')),
+                     @('active', 'P0,MOUSEX201=active', @('^MOUSEX +page=3 '), @('press: STALE')),
+                     @('mysites-5', 'P4,MOUSEX402=mysites-4,WAIT300',
+                       @('press: STALE id=402', '^WAIT300 .* rows=4 '), @('\(removing\)')),
+                     @('mysites-5', 'P4,MOUSEX403=mysites-5', @('\(removing\)'), @('press: STALE')))) {
         $out = Join-Path $shotDir ("keys-u3g-" + ($k[1] -replace '[^A-Z0-9]', '') + ".txt")
         $code = Invoke-Timed $exe "--ui-preview $($k[0]) --sim-keys $($k[1]) `"$out`"" 60 $null
         if ($code -ne 0 -or -not (Test-Path $out)) { Fail "${w}: --sim-keys $($k[1]) exit code $code"; continue }

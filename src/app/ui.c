@@ -749,17 +749,24 @@ static int ms_has(const ui_state_t *st, const wchar_t *host) {
     return 0;
 }
 
-/* host's removal is waiting for the controller (ends when the site is gone
- * from st, or the controller answered / went silent) */
-static int ms_removing(const ui_state_t *st, const wchar_t *host) {
-    int on = 0;
+/* the removals that are over end: the site is gone from st, or the
+ * controller answered / went silent. U3g: only on the update path (view_make:
+ * the timer, a status update, a click) - never while painting, so a row is
+ * painted "kaldırılıyor…" exactly while its button was laid out disabled */
+static void ms_pend_expire(const ui_state_t *st) {
     for (int k = 0; k < US_MS_MAX; k++) {
         ms_pend_t *m = &g_ms_pend[k];
-        if (!m->p.on) continue;
-        if (!ms_has(st, m->host) || pend_over(&m->p)) { m->p.on = 0; continue; }
-        if (!_wcsicmp(m->host, host)) on = 1;
+        if (m->p.on && (!ms_has(st, m->host) || pend_over(&m->p))) m->p.on = 0;
     }
-    return on;
+}
+
+/* host's removal is waiting for the controller (read only; ms_pend_expire
+ * ends the ones that are over) */
+static int ms_removing(const ui_state_t *st, const wchar_t *host) {
+    (void)st;
+    for (int k = 0; k < US_MS_MAX; k++)
+        if (g_ms_pend[k].p.on && !_wcsicmp(g_ms_pend[k].host, host)) return 1;
+    return 0;
 }
 
 static int ms_any_pending(void) {
@@ -2103,6 +2110,7 @@ static void view_make(view_t *v) {
     v->autostart_shown = ui_autostart();
     {
         int idx[US_MS_MAX], n = ms_rows(&v->st, idx);
+        ms_pend_expire(&v->st);    /* U3g: here, not in paint */
         for (int k = 0; k < n; k++)
             if (ms_removing(&v->st, v->st.target[idx[k]])) v->ms_removing |= 1 << k;
     }
@@ -5529,6 +5537,33 @@ static LRESULT CALLBACK btn_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     return r;
 }
 
+/* U3g (decision 16.27): what a press (mouse button-down, Space down) was on,
+ * for the controls whose meaning the controller can change while the button
+ * is held: home's action slots (a WM_STATUS can re-map "Devam et" to "Bir
+ * site açılmıyor mu?") and Sitelerim's trash buttons (another removal's
+ * answer can move a site into the row). The click at the release runs only
+ * if the control still means what it meant at the press (home_action,
+ * ms_remove), as the notice buttons check g_laid_action. A click without a
+ * press of its own (Enter) is taken as it is at that moment. */
+static int g_press_id;                       /* the control pressed; 0 none */
+static int g_press_act;                      /* ID_ACTION / ID_ACTION2: g_hout.act[k] at the press */
+static wchar_t g_press_host[UI_HOST_CAP];    /* ID_MS_DELk: the site its row was laid out for */
+static int g_press_release;                  /* inside the release (its WM_CAPTURECHANGED is part of it) */
+static unsigned g_press_stale;               /* --sim-keys: releases that ran nothing (changed meanwhile) */
+
+static void press_note(int id) {
+    g_press_id = id;
+    g_press_act = UH_A_NONE;
+    g_press_host[0] = 0;
+    if (id == ID_ACTION || id == ID_ACTION2) {
+        int k = id - ID_ACTION;
+        g_press_act = g_hout_valid && k < g_hout.nact ? g_hout.act[k] : UH_A_NONE;
+    } else if (id >= ID_MS_DEL0 && id <= ID_MS_DEL7) {
+        _snwprintf(g_press_host, UI_HOST_CAP - 1, L"%ls", g_ms_laid[id - ID_MS_DEL0]);
+        g_press_host[UI_HOST_CAP - 1] = 0;
+    }
+}
+
 /* hover tracking and hand cursor for the buttons, keys */
 static LRESULT btn_proc_inner(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     int id = GetDlgCtrlID(h);
@@ -5576,6 +5611,7 @@ static LRESULT btn_proc_inner(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
          * inside its WM_LBUTTONDBLCLK: that click is the mouse's (nav_cues) */
         LRESULT r;
         int mouse = msg == WM_LBUTTONDBLCLK && !g_in_bmclick;
+        press_note(id);                /* U3g: what the press is on */
         g_focus_by_mouse++;
         g_mouse_click += mouse;
         r = CallWindowProcW(g_btn_proc, h, msg, wp, lp);
@@ -5591,10 +5627,15 @@ static LRESULT btn_proc_inner(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
          * it opens hides the focus cues (nav_cues) */
         LRESULT r;
         const ctl_t *c = ctl(id);
-        int mouse = msg == WM_LBUTTONUP && !g_in_bmclick;
+        int mouse = msg == WM_LBUTTONUP && !g_in_bmclick, up = msg == WM_LBUTTONUP;
         g_mouse_click += mouse;
+        g_press_release += up;
         r = CallWindowProcW(g_btn_proc, h, msg, wp, lp);
+        g_press_release -= up;
         g_mouse_click -= mouse;
+        /* U3g: the press is over - released, or its capture lost without a
+         * release (a capture change inside the release is part of it) */
+        if (g_press_id == id && (up || !g_press_release)) g_press_id = 0;
         if (c && c->hwnd == h && ctl_scrolls(c) && GetFocus() == h) details_focus_fix(0);
         focus_apply(0);                /* a focus move the press held back (U3f) */
         return r;
@@ -5620,9 +5661,20 @@ static LRESULT btn_proc_inner(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         /* auto-repeat of Enter / Space never activates a button (Space only
          * clicks on its key-up after a key-down the button saw) */
         if ((wp == VK_RETURN || wp == VK_SPACE) && (lp & 0x40000000)) return 0;
+        if (wp == VK_SPACE) press_note(id);   /* U3g: Space clicks on its key-up */
         if (nav_key(msg, wp, lp)) return 0;
         if (details_key(h, wp)) return 0;   /* Page Up / Down, Home, End in Ayrıntılar' content */
         if (wp == VK_LEFT || wp == VK_RIGHT || wp == VK_UP || wp == VK_DOWN) return 0;
+        break;
+    case WM_KEYUP:
+        if (wp == VK_SPACE) {          /* U3g: the Space press's release (its click) */
+            LRESULT r;
+            g_press_release++;
+            r = CallWindowProcW(g_btn_proc, h, msg, wp, lp);
+            g_press_release--;
+            if (g_press_id == id) g_press_id = 0;
+            return r;
+        }
         break;
     case WM_SYSKEYDOWN:
         if (nav_key(msg, wp, lp)) return 0;
@@ -5897,6 +5949,14 @@ static void firstrun_answered(void) {
 /* home's action slot: what button k (0, 1) does */
 static void home_action(int k, const ui_state_t *st) {
     int a = g_hout_valid && k < g_hout.nact ? g_hout.act[k] : UH_A_NONE;
+    if (g_press_id == ID_ACTION + k && g_press_act != a) {
+        /* U3g: the slot was re-mapped while the button was held (a status
+         * update): what the user pressed is gone - show what is true now,
+         * run nothing */
+        g_press_stale++;
+        update_controls();
+        return;
+    }
     switch (a) {
     case UH_A_SITECHECK: nav_push(PG_SITE); return;
     }
@@ -6195,11 +6255,21 @@ static void ms_remove(int k) {
     if (k < 0 || k >= US_MS_MAX || k >= g_ms_n) return;
     host = g_ms_laid[k];
     if (!host[0]) return;
+    if (g_press_id == ID_MS_DEL0 + k && _wcsicmp(g_press_host, host)) {
+        /* U3g: another site moved into the row while the button was held
+         * (a removal's answer): only the site pressed would be removed, and
+         * it is no longer this row's - nothing is removed */
+        g_press_stale++;
+        g_ms_ignored++;
+        update_controls();
+        return;
+    }
     if (!us_click_armed(GetTickCount64(), g_ms_laid_at[k], GetDoubleClickTime())) {
         g_ms_ignored++;                /* the row moved under the pointer a moment ago */
         return;
     }
     snapshot(&st);
+    ms_pend_expire(&st);
     if (!ms_has(&st, host) || ms_removing(&st, host)) return;
     for (int j = 0; j < US_MS_MAX && slot < 0; j++)
         if (!g_ms_pend[j].p.on) slot = j;
@@ -7928,6 +7998,14 @@ static int preview_fill(const char *name) {
                 g_ms_pend[0].p.ticket = 0x7fffffffu;   /* never answered in a shot */
                 g_ms_pend[0].p.since = GetTickCount();
             }
+        } else if (!strcmp(v, "4")) {
+            /* U3g: mysites-5 after "pastebin.com" went - every row below moved up */
+            static const wchar_t *n4[] = { L"discord.com", L"www.roblox.com", L"www.wattpad.com",
+                                           L"bir-cok-uzun-alt-alan-adi.bir-baska-uzun-alan.ornek-site.com.tr",
+                                           L"imgur.com", L"cdn.discordapp.com", L"www.example.org" };
+            static const int ok4[] = { 1, 1, 1, 0, 1, -1, 1 }, ms4[] = { 148, 162, 139, -1, 1234, -1, 0 };
+            pv_targets(7, n4, ok4, ms4);
+            g_ui.nreq = 3;
         } else if (!strcmp(v, "untried")) {
             pv_targets(8, ms_names, ms_unk, NULL);          /* no result yet: the names alone */
             g_ui.nreq = 3;
@@ -8387,7 +8465,11 @@ static void sim_focus_line(FILE *f, const char *key) {
  * on its visible part, with a view refresh while the button is down: it keeps
  * the focus, does not scroll, and runs); MOUSEWHEEL<id> (the same click with
  * three wheel notches while the button is down: the focus stays until the
- * button-up, then is handed on if the control is no longer fully in view).
+ * button-up, then is handed on if the control is no longer fully in view);
+ * MOUSEX<id>=<scenario> (a long press: the mock state becomes the scenario's
+ * while the button is down, one double-click time passes, then the
+ * button-up; "press: STALE" when the click ran nothing because the control
+ * changed meaning meanwhile).
  * Wheel steps use 3 lines per notch unless --wheel-lines says otherwise.
  * After a key that ran do_click a line
  * "click: ran id=N" or "click: BLOCKED id=N (out of view)" follows. */
@@ -8451,6 +8533,39 @@ static int preview_sim_keys(const char *keys, const char *out) {
             if (cc && cc->hwnd) SetFocus(cc->hwnd);
             pump_dlg();
             sim_focus_line(f, k);
+            continue;
+        }
+        if (!strncmp(k, "MOUSEX", 6) && k[6] >= '0' && k[6] <= '9' && strchr(k, '=')) {
+            /* U3g: MOUSEX<id>=<scenario>: a long press on control id - while
+             * the button is down the mock controller changes to the
+             * scenario's state (a status update arrives) and one double-click
+             * time passes, then the button-up */
+            int cid = atoi(k + 6);
+            unsigned r0 = g_clicks_run, b0 = g_clicks_blocked, s0 = g_press_stale;
+            ctl_t *cc = uictl_known(cid) ? ctl(cid) : NULL;
+            if (cc && cc->hwnd && !ctl_scrolls(cc)) {
+                RECT cr;
+                LPARAM at;
+                int ok;
+                GetClientRect(cc->hwnd, &cr);
+                at = MAKELPARAM((cr.left + cr.right) / 2, (cr.top + cr.bottom) / 2);
+                SendMessageW(cc->hwnd, WM_LBUTTONDOWN, MK_LBUTTON, at);
+                EnterCriticalSection(&g_lock);
+                ok = preview_fill(strchr(k, '=') + 1);
+                g_ui.cmd_done = g_pv_ticket;
+                LeaveCriticalSection(&g_lock);
+                if (!ok) { fclose(f); return 2; }
+                ui_refresh();
+                sim_wait(GetDoubleClickTime() + 100);
+                SendMessageW(cc->hwnd, WM_LBUTTONUP, 0, at);
+                pump_dlg();
+            } else {
+                fprintf(f, "%-6s nothing to press\n", k);
+            }
+            sim_focus_line(f, "MOUSEX");
+            if (g_clicks_run != r0) fprintf(f, "       click: ran id=%d\n", g_click_last);
+            if (g_clicks_blocked != b0) fprintf(f, "       click: BLOCKED id=%d (%s)\n", g_click_last, g_click_why);
+            if (g_press_stale != s0) fprintf(f, "       press: STALE id=%d (changed while held, ran nothing)\n", cid);
             continue;
         }
         if ((!strncmp(k, "MOUSE", 5) && k[5] >= '0' && k[5] <= '9') ||
