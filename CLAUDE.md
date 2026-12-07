@@ -1620,6 +1620,27 @@ relabelled older build updates itself to the published release),
 `tools/measure.ps1` (start/pause/exit timings, diverted packets per connection,
 latency). They replace the old `tools/uia_e2e.ps1`. The UIA probe they use is
 built by hand (`tests/uia_probe.c`; the scripts never compile).
+`tools/e2e_v30.ps1` extras (2026-12-08; four safety review rounds, NOT run
+elevated yet): `-Published <folder>` runs every step with the zips of a GitHub
+release (sums, zip layout, WinDivert pins via `-WinDivertDir`, exe version =
+tag; pure helpers in `tools/e2e_v30_lib.ps1`) and needs
+`-AcceptInstalledReplace` when the release is newer than the installed copy
+(the Program Files copy is replaced during the run and restored by hash);
+always: site cases (`.invalid` name, unreachable address, a real method
+search) and measurements; optional: `-UiX86` (deletes and re-creates the logon
+task around a 32-bit window pass), `-AskNetworkChange` (asks the person to
+cut the network), `-PauseExpiry` (starts the copy in the update hand-over form
+with `--start-paused-for 1`; not the tray command), `-Uninstall` (last step:
+real uninstall with the test copy, then the two folders are re-created with
+the recorded security in one call - a folder that exists again is never
+adopted - and the files come back by hash). Before the installed app is
+started again an owner gate checks every entry of the data and Program Files
+folders (Administrators/SYSTEM; only paths this restore wrote are re-owned);
+on a problem the app is NOT started, the run folder is kept and the exact
+`-RestoreFrom` command is printed. uia_probe `--allow-uninstall <pid>` allows
+invoke-id 412 only for a copy inside an e2e run folder. The update rehearsal
+(`tools/e2e_updtest.ps1`, docs/E2E-UPDTEST.md) runs against the test
+repository farmex441-temp/TurkishDPI-updtest.
 
 ## Releasing
 
