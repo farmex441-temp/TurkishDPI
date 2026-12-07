@@ -104,7 +104,10 @@ on Ayrıntılar each focus line ends with
 `do_click` adds "click: ran id=N" or "click: BLOCKED id=N (<why>)" (why: out of
 view / not on this page, hidden or disabled / not armed yet); U3d (Ayarlar,
 Sitelerim, uninstall page) added `--page mysites|uninstall`, the `--sim-keys`
-keys `BKSP` (Backspace), `RBKSP` (a held Backspace: repeats only) and page jumps
+keys `BKSP` (Backspace), `RBKSP` (a held Backspace: repeats only; `RBACK` / `RESC`
+the same for Alt+Left / Esc, `DBL<id>` / `TRIPLE<id>` a double / triple click as
+Windows delivers it - B4/B5 of the 2026-12-07 hunt; `--sim-paygate` has a
+two-queued-clicks case for B3) and page jumps
 `P0`-`P5` (home, Ayrıntılar, Ayarlar, Site kontrolü, Sitelerim, uninstall), and the scenarios
 `autostart-on`, `autostart-off`, `settings-all-off`, `settings-upd-current`,
 `-checking`, `-downloading`, `-offer`, `-staged`, `-failed`, `-checkfail`,
@@ -1486,6 +1489,14 @@ unreachable built-in targets, reach.c).
   `autostart_enabled()` is tri-state (1 exists, 0 not, -1 not known yet:
   compare with `== 1`). The query runs on its own thread from the start;
   everything that changes the task waits for it.
+- **Window input rules from the 2026-12-07 hunt** (`uictl.h`, ui.c): every
+  arrival on the uninstall confirmation starts on Vazgeç; no page restores focus
+  to Kaldır or a Sitelerim trash button (`uictl_focus_returns`). The second and
+  third press of a multiple click that changed the page are ignored (window:
+  min(double-click time, 500 ms), `uictl_press_ignored`, `UICTL_DBL_CAP_MS`).
+  Held Esc and Alt+Left go back one page. A report that arrives during a
+  confirmation box waits for it (`TIMER_RPT_HELD`; dropped if a report window is
+  already open). A click queued before a box opened runs nothing.
 - **Accessibility and tray** (`ui.c`, `traypolicy.h`): switches are check boxes
   and tabs radio buttons whose state is set from what is shown (a click only
   posts: `WM_UI_CLICK`, so no modal box opens while a control's region is empty);
@@ -2253,8 +2264,16 @@ likewise first ran in CI only.
   other programs may use the WinDivert service (9495d8f); comments (the
   Türk Telekom block page and port-53 interception seen only on that ISP;
   decide.c's dropped-fragment cost).
-  Window findings B1-B5 of the window hunt: [PLACEHOLDER - lead fills in what
-  was fixed, on which branch, and how it was checked].
+  The five window findings (B1-B5) were real (each reproduced in preview mode
+  with simulated keys/clicks) and are fixed on wp/y1-window (239570c, 7306c23,
+  ce0f415, 4fcc969, 971305c; merged 03c4f84): see "Window input rules" in Key
+  behaviours. A second engineer reviewed them (GO; nits fixed in d15fe5a:
+  triple click, ignore window capped at 500 ms, a held report dropped when a
+  report window is open); 15 regression checks in smoke.ps1 (a477ded). NOT
+  tried in the real app, with a real mouse, real key auto-repeat, touch or a
+  screen reader. Local verification chain and CI for this head: [chain/CI
+  result]. Older behaviour kept: the tray `command()` still runs while a
+  confirmation box is open.
   The update/system hunt found no defect: by code reading and unit tests the
   2.1.0 -> 3.0 hand-over is compatible (hand-over core byte-identical to
   v2.1.0; `startplan_args` accepts every command line 2.1.0 writes); no

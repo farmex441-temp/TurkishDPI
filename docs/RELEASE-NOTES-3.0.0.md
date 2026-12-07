@@ -41,7 +41,7 @@ Ayrı bir 2.2.0 sürümü çıkmadı: 2.2.0 için yazılan değişiklikler (okul
 - "Bu ağda kapalı" metinleri, aynı kararın bilgisayardaki bir güvenlik/filtre programından da gelebileceğini söyler; *Yine de çalıştır* sorusu orada çalıştırmanın ne demek olduğunu açıklar.
 - Tanı raporu: "IPv6 yolu" (yalnızca yerel bir yol sorgusu, ağa bir şey gönderilmez) ve sahte DNS alanı dolduruldu; hiç ölçülmeyen sağlayıcı ve gecikme satırları kaldırıldı; 0 sekme uzaklıktaki sahte RST "yakın" sayılır.
 - Kaldırma sayfası WinDivert sürücü hizmetinin paylaşıldığını söyler.
-- *[rc2'ye kadar birleşen pencere düzeltmeleri yayından önce buraya yazılacak.]*
+- Pencerede beş düzeltme (hata avında bulundu, önizleme kipinde yeniden üretildi): kaldırma onay sayfasına geri dönüldüğünde odak hep *Vazgeç*'tedir (önceden *Kaldır*'da kalabiliyordu); sayfayı değiştiren bir çift ya da üçlü tıklamanın sonraki basışları yeni sayfada bir şey açmaz; basılı tutulan Esc ve Alt+Sol yalnızca bir sayfa geri gider; onay kutusu açıkken gelen tanı raporu kutu kapanınca açılır; kutu açılmadan önce yapılmış bir tıklama kutunun içinde çalışmaz (ödeme koruması anahtarına iki hızlı tıklama artık tek soru sorar). Gerçek uygulamada, gerçek fare, tuş tekrarı, dokunmatik ekran ya da ekran okuyucuyla denenmedi. *[Yerel doğrulama zinciri ve CI sonucu yayından önce buraya yazılacak.]*
 
 ### Teknik değişiklikler
 
