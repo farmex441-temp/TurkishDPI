@@ -2126,6 +2126,45 @@ static int trial_link_ok(void) {
     return 1;
 }
 
+/*
+ * What the check of one started preset p found (score s) may announce, by
+ * the one rule startplan_settle: a zero score asks about the link first
+ * (trial_link_ok) and is never announced as partial; no link: offline (shown
+ * by the check, nothing recorded); a partial score is kept only by the scan's
+ * own best partial decision (scan = 1) and in manual mode. Otherwise a
+ * restart runs the full scan here (in manual mode: the user's preset is
+ * re-checked), as restart_checked always did. Returns 0 only for scan = 1
+ * when its no-winner path must follow; 1 when settled (announced, offline,
+ * a full scan run, or interrupted - scan_interrupted_restart, where).
+ */
+static void auto_scan(void);
+static int settle_check(int p, int s, int scan, const char *where) {
+    int link = -1;
+    for (;;) {
+        switch (startplan_settle(s, g_ntargets, scan || !g_auto, link)) {
+        case SETTLE_ANNOUNCE:
+            if (scan) g_scan_announce = 1;   /* the scan's own decision (home's codes) */
+            announce(p, s);
+            return 1;
+        case SETTLE_CHECK_LINK:
+            link = trial_link_ok();
+            if (link == CANCELLED) {
+                scan_interrupted_restart(where, p);
+                return 1;
+            }
+            continue;
+        case SETTLE_OFFLINE:
+            return 1;
+        default:
+            log_line("%s: preset %d opened %d/%d at its check (code settle_fallback), %s", scan ? "scan" : "restart", p,
+                     s, g_ntargets, scan ? "no-winner path" : "full scan");
+            if (scan) return 0;
+            auto_scan();
+            return 1;
+        }
+    }
+}
+
 /* Records a trial's result unless it is the failure the watchdog has just
  * recorded for that preset (ctl_trial_record). */
 static int may_record(void);
@@ -2658,9 +2697,9 @@ static void scan_walk(int carry_valid) {
                 return;
             }
             if (!net_go("before announcing the best partial preset", -1)) return;
-            g_scan_announce = 1;
-            announce(best, s);
-            return;
+            /* startplan_settle: never announced at 0 (the link is asked;
+             * working, the no-winner way below decides) */
+            if (settle_check(best, s, 1, "link check of the best partial preset")) return;
         }
     }
     engine_stop();
@@ -3438,12 +3477,8 @@ static void restart_checked(int p, int crash) {
         scan_interrupted_restart(crash ? "check after a crash restart" : "check after the restart (finishing)", p);
         return;
     }
-    if (startplan_restart_kept(s, g_ntargets, g_auto)) {
-        announce(p, s);
-        return;
-    }
-    log_line("scan: restarted preset %d opened %d/%d, full scan", p, s, g_ntargets);
-    auto_scan();
+    /* startplan_settle (startplan_restart_kept, and a zero score asks about the link) */
+    settle_check(p, s, 0, crash ? "link check after a crash restart" : "link check after the restart (finishing)");
 }
 
 static void restart_redo(int p) {
@@ -3525,7 +3560,7 @@ static site_end_t site_test(const wchar_t *raw) {
         else if (prev >= 0 && (es = ENGINE_TRY(prev)) == ENGINE_START_OK) {
             int s = targets_score(NULL);           /* the real score, not an assumed one */
             if (s == CANCELLED) scan_interrupted_restart("check of the restored preset", prev);
-            else announce(prev, s);
+            else settle_check(prev, s, 0, "link check of the restored preset");   /* startplan_settle */
         } else if (es == ENGINE_START_CANCELLED)
             scan_interrupted_restart("engine start of the restored preset", prev);
         else
@@ -3566,7 +3601,7 @@ static void restart_running(int interrupted) {
             int s = targets_score(NULL);
             /* unverified: finished by restarting it again */
             if (s == CANCELLED) scan_interrupted_restart("check after the restart", p);
-            else announce(p, s);
+            else settle_check(p, s, 0, "link check after the restart");   /* startplan_settle */
         } else if (es == ENGINE_START_CANCELLED) {
             /* the engine is stopped: the queued command finishes the restart */
             scan_interrupted_restart("engine restart for the setting", p);
