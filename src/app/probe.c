@@ -1271,9 +1271,18 @@ static void sysdns_release(sysdns_job_t *j) {
     if (InterlockedDecrement(&j->refs) == 0) HeapFree(GetProcessHeap(), 0, j);
 }
 
+/* Tests only: stands in for system_dns_a in every sysdns_* job (NULL: the
+ * real query). Set and cleared only while no job runs. */
+static probe_sysdns_fn volatile g_sysdns_hook;
+
+void probe_test_sysdns(probe_sysdns_fn fn) {
+    g_sysdns_hook = fn;
+}
+
 static DWORD WINAPI sysdns_worker(LPVOID p) {
     sysdns_job_t *j = (sysdns_job_t *)p;
-    j->n = system_dns_a(j->name, j->flags, j->ips, 16);
+    probe_sysdns_fn hook = g_sysdns_hook;
+    j->n = hook ? hook(j->name, j->flags, j->ips, 16) : system_dns_a(j->name, j->flags, j->ips, 16);
     sysdns_release(j);
     return 0;
 }
@@ -1836,28 +1845,57 @@ int probe_collect_netkind(const wchar_t *const *ctl, int nctl, const char (*bloc
      * configured resolver sits on the local network: a router's cache answers
      * with the WAN down. And which control sites belong to one operator
      * (same last two labels). */
+    /* 3.1.0: every name asked at once on its own thread, the TCP queries
+     * first, then UDP for those whose TCP query failed, and all of it ends
+     * with the run's deadline: DnsQuery's own time-outs (10 s per UDP query
+     * to a silent resolver, more over TCP) no longer stretch the run while
+     * the engine is stopped. A query still running at the deadline is
+     * abandoned (it finishes on its own copy and frees it, as in reach) and
+     * counts as no answer: no dns_poison, no net_up. */
     int dns_proves_up = dns_servers_beyond_lan();
-    for (int i = 0; i < nctl && !cancelled; i++) {
-        char name[256];
-        unsigned long ip[16];
-        int n, bogus = 0;
-        out->ctl[i].op = i;
-        if (WideCharToMultiByte(CP_ACP, 0, ctl[i], -1, name, sizeof(name), NULL, NULL) <= 0) continue;
-        for (int k = 0; k < i; k++) {
-            char other[256];
-            if (WideCharToMultiByte(CP_ACP, 0, ctl[k], -1, other, sizeof(other), NULL, NULL) > 0 &&
-                netkind_same_operator(name, other)) {
-                out->ctl[i].op = out->ctl[k].op;
-                break;
+    {
+        char name[NETKIND_MAX_CTL][256];
+        unsigned long ip[NETKIND_MAX_CTL][16];
+        int n[NETKIND_MAX_CTL];
+        sysdns_job_t *dj[NETKIND_MAX_CTL];
+        HANDLE dth[NETKIND_MAX_CTL];
+        for (int i = 0; i < nctl; i++) {
+            out->ctl[i].op = i;
+            n[i] = SYSDNS_TIMED_OUT;                       /* not asked: no answer */
+            dj[i] = NULL;
+            if (WideCharToMultiByte(CP_ACP, 0, ctl[i], -1, name[i], sizeof(name[i]), NULL, NULL) <= 0) {
+                name[i][0] = 0;
+                continue;
             }
+            for (int k = 0; k < i; k++) {
+                if (name[k][0] && netkind_same_operator(name[i], name[k])) {
+                    out->ctl[i].op = out->ctl[k].op;
+                    break;
+                }
+            }
+            /* never inline: nothing could end a wait on this thread */
+            dj[i] = sysdns_begin_x(name[i], SYSDNS_TCP_ONLY, &dth[i], 0);
         }
-        n = system_dns_a_c(name, SYSDNS_TCP_ONLY, ip, 16);
-        if (n != PROBE_CANCELLED && n < 0) n = system_dns_a_c(name, 0, ip, 16);
-        if (n == PROBE_CANCELLED) { cancelled = 1; break; }
-        if (n > 0 && dns_proves_up) out->net_up = 1;
-        for (int k = 0; k < n; k++)
-            if (dnsw_bogus_ipv4((const unsigned char *)&ip[k]) || in_list(ip[k], block_ips, nblock)) bogus++;
-        out->ctl[i].dns_poison = n > 0 && bogus == n;
+        for (int pass = 0; pass < 2; pass++) {
+            for (int i = 0; i < nctl; i++) {
+                if (!dj[i]) continue;
+                n[i] = sysdns_end_x(dj[i], dth[i], cancelled ? 0 : ms_until(deadline), ip[i], 16, NULL);
+                dj[i] = NULL;
+                if (n[i] == PROBE_CANCELLED) cancelled = 1;
+            }
+            if (pass || cancelled) break;
+            for (int i = 0; i < nctl; i++)                 /* the resolver refused TCP: UDP */
+                if (n[i] == -1 && ms_until(deadline) > 0)
+                    dj[i] = sysdns_begin_x(name[i], 0, &dth[i], 0);
+        }
+        for (int i = 0; i < nctl && !cancelled; i++) {
+            int bogus = 0;
+            if (n[i] <= 0) continue;                       /* failed, timed out or empty */
+            if (dns_proves_up) out->net_up = 1;
+            for (int k = 0; k < n[i]; k++)
+                if (dnsw_bogus_ipv4((const unsigned char *)&ip[i][k]) || in_list(ip[i][k], block_ips, nblock)) bogus++;
+            out->ctl[i].dns_poison = bogus == n[i];
+        }
     }
 
     /* every job ends by itself at the deadline or on the cancel signal */

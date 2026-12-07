@@ -86,6 +86,13 @@ int  probe_test_id_source(int force_fallback);
 long probe_test_live_requests(void);
 /* Tests only: the port HTTPS probes connect to (default 443; 0 = 443). */
 void probe_test_https_port(unsigned short port);
+/* Tests only: replaces the system resolver look-up (DnsQuery_A, A records,
+ * cache bypassed; flags: DNS_QUERY_* bits) of every query that runs on its
+ * own thread (reach, network kind, site facts): returns the count written to
+ * ips (<= max) or -1. NULL restores the real one. Set it only while no probe
+ * runs and no abandoned query is still in flight. */
+typedef int (*probe_sysdns_fn)(const char *name, unsigned long flags, unsigned long *ips, int max);
+void probe_test_sysdns(probe_sysdns_fn fn);
 /* Tests only: undo probe_cancel_latch. */
 void probe_test_unlatch(void);
 /* Empties the WHOLE Windows DNS resolver cache (every name the user looked
@@ -163,8 +170,10 @@ int  probe_https_class(const wchar_t *host, DWORD timeout_ms, int *fail);
  * the adapters' DNS server list: a DNS answer sets net_up only when no
  * configured resolver is on the local network - DnsQuery does not say which
  * one answered, and a router's cache answers with the WAN down).
- * All of it in parallel under ONE deadline (timeout_ms); cancellable like
- * every probe (PROBE_CANCELLED: facts zeroed, nothing to record).
+ * All of it in parallel under ONE deadline (timeout_ms), the DNS queries
+ * included (3.1.0: one thread per name; a query still running at the
+ * deadline is abandoned and counts as no answer); cancellable like every
+ * probe (PROBE_CANCELLED: facts zeroed, nothing to record).
  *
  * What it never does: change any setting; use or detect a proxy (every
  * request is direct, WINHTTP_ACCESS_TYPE_NO_PROXY; no WPAD, no PAC download
