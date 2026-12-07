@@ -158,12 +158,18 @@ int ctl_net_yields_reset(int aborted);
  * address events (or anything else) arriving more often than the interval
  * kept the watchdog from ever running. The deadline is absolute instead:
  *   ctl_wd_arm  - the deadline to wait for: due as it is (0 = unarmed:
- *                 now + interval; a deadline more than two intervals away -
- *                 the interval was shortened - comes forward to one; up to
- *                 two are kept for ctl_wd_next);
+ *                 now + interval); a deadline more than one interval away
+ *                 (the interval was shortened: standby, a setting) comes
+ *                 forward to now + interval, except a KEPT one (kept != 0:
+ *                 the due ctl_wd_next set after a round pulled forward by
+ *                 the attention check, with the interval it was set with -
+ *                 app.c's g_wd_kept), which may lie up to two intervals
+ *                 away. A kept mark made with another interval is not a
+ *                 kept mark (app.c passes 0), so a shorter interval
+ *                 (standby) brings any deadline to one new interval;
  *   ctl_wd_left - ms until due (0 when reached; never INFINITE);
  *   ctl_wd_next - the seam for a watchdog round run outside its schedule
- *                 (3.1.0 A4's attention check; no caller yet): the round
+ *                 (3.1.0 A4's attention check, ctl_attention): the round
  *                 runs now and the next due is old_due + interval, i.e. the
  *                 regular phase is kept. old_due later than one interval
  *                 from now (interval shortened) counts as now + interval;
@@ -171,14 +177,63 @@ int ctl_net_yields_reset(int aborted);
  *                 now + interval; old_due 0 gives now + interval; interval
  *                 0 gives 0 (armed afresh).
  * app.c keeps it in one place (wd_arm / wd_restart / wd_ran / wd_drop, and
- * g_wd_next for the seam): armed while the loop watches a decision,
- * restarted by every announced decision (announce) and after a command,
- * restarted when the watchdog runs (or kept in phase when g_wd_next is
- * set), dropped while paused, offline or in the managed state; a wake for a
- * same-id network event does not move it. */
-unsigned long long ctl_wd_arm(unsigned long long due, unsigned long long now, unsigned long interval_ms);
+ * g_wd_next / g_wd_kept for the seam): armed while the loop watches a
+ * decision, restarted by every announced decision (announce) and after a
+ * command, restarted when the watchdog runs (or kept in phase when g_wd_next
+ * is set, which marks the result kept), dropped while paused, offline or in
+ * the managed state; a wake for a same-id network event does not move it.
+ * A restart or a drop clears the kept mark. */
+unsigned long long ctl_wd_arm(unsigned long long due, int kept, unsigned long long now, unsigned long interval_ms);
+/* The kept flag for ctl_wd_arm: due is the very due marked kept (kept_due,
+ * set by wd_ran from ctl_wd_next) and the interval is the one it was set
+ * with (kept_iv); 0 for an unarmed due or no mark. */
+int ctl_wd_is_kept(unsigned long long due, unsigned long long kept_due, unsigned long kept_iv,
+                   unsigned long interval_ms);
 unsigned long long ctl_wd_next(unsigned long long old_due, unsigned long long now, unsigned long interval_ms);
 unsigned long ctl_wd_left(unsigned long long due, unsigned long long now);
+
+/* ---------- the watchdog's interval (3.1.0 A4) ----------
+ * WatchdogMinutes (clamped 1..240) in ms; in standby (ST_STANDBY: no engine,
+ * a round is only the probes) at most 3 minutes, so a block that appears
+ * while standing by is noticed sooner. Every place that needs the watchdog
+ * interval (wd_arm, ctl_wd_next, ctl_attention) takes it from here. */
+#define CTL_STANDBY_WATCH_MIN 3
+unsigned long ctl_watch_interval_ms(int standby, int watchdog_min);
+
+/* ---------- the attention check (3.1.0 A4) ----------
+ * When the window is shown (ui_show_as -> app_attention -> g_attn_event)
+ * the NEXT scheduled watchdog round may be pulled forward: it runs now
+ * instead of at wd_due, and the one after it stays at wd_due + interval
+ * (ctl_wd_next), so the rounds per hour, the every-6th health record and
+ * partial mode's thresholds see the same number of rounds. Not an extra
+ * check. ctl_attention says whether it is pulled forward now:
+ * CTL_ATTN_ACCEPT, or the first reason (in this order) it is not. A refusal
+ * changes nothing (the deadline stays, nothing is logged). Ticks are
+ * GetTickCount64 values; a stamp later than now (a clock that seems to go
+ * back) counts as just now, i.e. refuses - the safe side (no traffic). */
+#define CTL_ATTN_ROUND_AGE_MS 120000ul   /* the last probe round at least this old */
+#define CTL_ATTN_DUE_SOON_MS  30000ul    /* the scheduled round coming anyway */
+typedef struct {
+    unsigned long long now;
+    unsigned long long wd_due;       /* the armed deadline; 0 = none */
+    unsigned long interval_ms;       /* ctl_watch_interval_ms */
+    unsigned long long round_tick;   /* the last probe round's end; 0 = none yet */
+    unsigned long long attn_last;    /* the last accepted attention; 0 = never */
+    int decided;                     /* shown state is active / partial / standby */
+    int paused;                      /* paused, a timed pause included */
+    int conflict;                    /* the conflicting-service question is open */
+    int net_pending;                 /* a network change waits */
+    int start_due;                   /* a start is due (g_start_due) */
+    int aborted;                     /* an interrupted start waits to be finished */
+    int managed;                     /* the managed-network state */
+    int required;                    /* built-in targets that count (0 = "Doğrulanamıyor") */
+} ctl_attn_t;
+typedef enum {
+    CTL_ATTN_ACCEPT = 0,
+    CTL_ATTN_PAUSED, CTL_ATTN_CONFLICT, CTL_ATTN_NET, CTL_ATTN_START, CTL_ATTN_BUSY, CTL_ATTN_MANAGED,
+    CTL_ATTN_STATE, CTL_ATTN_NOTHING, CTL_ATTN_UNARMED, CTL_ATTN_FRESH, CTL_ATTN_RECENT, CTL_ATTN_SOON
+} ctl_attn_r;
+ctl_attn_r ctl_attention(const ctl_attn_t *in);
 /* What is left of a wait of total_ms begun at start (the watchdog's re-check
  * after a wake-up that does not end it): 0 when over. */
 unsigned long ctl_wait_left(unsigned long long start, unsigned long total_ms, unsigned long long now);

@@ -3104,20 +3104,27 @@ static int watchdog_act(int act, const ctl_watch_t *w, int score, int phase) {
  * interval kept the watchdog from ever running); restarted, or kept in
  * phase, when the watchdog runs (wd_ran); dropped while paused, offline or
  * in the managed state. A network event (same id or not) does not move it.
- * g_wd_next: the seam for a round run outside the schedule (3.1.0 A4, no
- * caller yet): set to the due whose phase the next round keeps; wd_ran then
- * makes the next due ctl_wd_next(g_wd_next, now, interval) instead of now +
- * interval. Cleared after use, by a restart and by wd_drop. */
-static ULONGLONG g_wd_due, g_wd_next;
+ * g_wd_next: the seam for a round run outside the schedule (3.1.0 A4, the
+ * attention check): set to the due whose phase the next round keeps; wd_ran
+ * then makes the next due ctl_wd_next(g_wd_next, now, interval) instead of
+ * now + interval, and marks that due kept (g_wd_kept + the interval it was
+ * set with, g_wd_kept_iv): only a kept due may lie more than one interval
+ * away (ctl_wd_arm). Cleared after use, by a restart and by wd_drop. */
+static ULONGLONG g_wd_due, g_wd_next, g_wd_kept;
+static unsigned long g_wd_kept_iv;
 
+/* WatchdogMinutes; in standby at most 3 min (ctl_watch_interval_ms). The
+ * controller thread's own state (it is the only writer of g_ui.kind). */
 static unsigned long wd_interval(void) {
-    return (unsigned long)g_watchdog_min * 60000ul;
+    return ctl_watch_interval_ms(g_ui.kind == ST_STANDBY, g_watchdog_min);
 }
 
 /* The loop's wait while a decision is watched: ms until the deadline. */
 static DWORD wd_arm(void) {
     ULONGLONG now = GetTickCount64();
-    g_wd_due = ctl_wd_arm(g_wd_due, now, wd_interval());
+    unsigned long iv = wd_interval();
+    g_wd_due = ctl_wd_arm(g_wd_due, ctl_wd_is_kept(g_wd_due, g_wd_kept, g_wd_kept_iv, iv), now, iv);
+    if (g_wd_due != g_wd_kept) g_wd_kept = 0;   /* moved: no longer the kept due */
     return (DWORD)ctl_wd_left(g_wd_due, now);
 }
 
@@ -3125,12 +3132,16 @@ static DWORD wd_arm(void) {
 static void wd_restart(void) {
     g_wd_due = 0;
     g_wd_next = 0;
+    g_wd_kept = 0;
 }
 
 /* the watchdog runs now: the next run one interval later, or in the phase
- * g_wd_next asks for */
+ * g_wd_next asks for (that due is marked kept) */
 static void wd_ran(void) {
-    g_wd_due = g_wd_next ? ctl_wd_next(g_wd_next, GetTickCount64(), wd_interval()) : 0;
+    unsigned long iv = wd_interval();
+    g_wd_due = g_wd_next ? ctl_wd_next(g_wd_next, GetTickCount64(), iv) : 0;
+    g_wd_kept = g_wd_due;
+    g_wd_kept_iv = iv;
     g_wd_next = 0;
 }
 
@@ -3138,6 +3149,7 @@ static void wd_ran(void) {
 static void wd_drop(void) {
     g_wd_due = 0;
     g_wd_next = 0;
+    g_wd_kept = 0;
 }
 
 static int watchdog_check(void) {
