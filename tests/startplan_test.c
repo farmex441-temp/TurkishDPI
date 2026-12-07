@@ -214,6 +214,9 @@ int main(void) {
     SETTLE(startplan_settle(0, 3, 0, 2, -1) == SETTLE_CHECK_LINK, "B: partial before, 0 now: the link is asked");
     SETTLE(startplan_settle(0, 3, 0, 2, 1) == SETTLE_FALLBACK, "B: partial before, 0 now, link up: full scan");
     SETTLE(startplan_settle(0, 3, 1, 1, 1) == SETTLE_FALLBACK, "B: zero with everything kept: still fallback");
+    for (int pb = 1; pb <= 3; pb++)   /* partial before, zero now: the link is asked whatever it was */
+        SETTLE(startplan_settle(0, 3, 0, pb, -1) == SETTLE_CHECK_LINK &&
+               startplan_settle(0, 3, 1, pb, -1) == SETTLE_CHECK_LINK, "B: partial %d before, 0 now: link asked", pb);
     /* scenario: the scan's best partial preset opens nothing at its own
      * check: never announced as partial; link down -> offline, link up ->
      * the no-winner path (stand-by check, fallback) */

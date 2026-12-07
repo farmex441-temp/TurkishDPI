@@ -124,6 +124,14 @@ int ctl_record_confirmed_fail(int link_ok, int net_pending);
  *     keeps changing could otherwise keep protection from ever being decided.
  *     That walk then records nothing (bounded, sticky for the walk), finishes
  *     and announces; the change is handled after it.
+ *   Accepted limits (the check is made at decision points, not per packet):
+ *     (a) A -> B -> A inside one probe round: the round's score was partly
+ *         measured on B, the peek afterwards sees A again (SAME) and the
+ *         score is recorded into A. Rare (two changes within seconds) and
+ *         one record among many; accepted.
+ *     (b) the bounded walk on B runs with A's block-page list and DNS choice
+ *         (loaded when A was identified) for the seconds until
+ *         network_change identifies B and loads B's.
  *   ctl_may_record - may a result go into this network's data (a trial's
  *     record, the incumbent, the fast start's success, a reduced record, the
  *     health record, the block-page addresses and their time, the DNS
