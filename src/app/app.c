@@ -216,6 +216,10 @@ static void set_state_x(state_kind_t k, int phase, int flags, const wchar_t *sta
 typedef struct {
     state_kind_t kind;
     int phase, flags, new_method, first_run, net_note, scan_pos, scan_total, why;
+    /* an error's cause: engine_start clears both, so a state put back after a
+     * test whose engine start was interrupted keeps its driver headline */
+    long driver_err;
+    int app_err;
     unsigned long long pause_until;
     wchar_t status[128], detail[160];
 } ui_snap_t;
@@ -232,6 +236,8 @@ static void ui_snap_take(ui_snap_t *s) {
     s->scan_pos = g_ui.scan_pos;
     s->scan_total = g_ui.scan_total;
     s->why = g_ui.why;
+    s->driver_err = g_ui.driver_err;
+    s->app_err = g_ui.app_err;
     s->pause_until = g_ui.pause_until;
     memcpy(s->status, g_ui.status, sizeof(s->status));
     memcpy(s->detail, g_ui.detail, sizeof(s->detail));
@@ -249,6 +255,8 @@ static void ui_snap_put(const ui_snap_t *s) {
     if (s->why >= 0 && s->why <= WHY_PAUSE_TIMEOUT) set_reason((why_t)s->why);
     set_state_x(s->kind, s->phase, s->flags, s->status, s->detail);
     EnterCriticalSection(&g_lock);
+    g_ui.driver_err = s->driver_err;   /* as taken: set_state never derives them */
+    g_ui.app_err = s->app_err;
     if (s->kind == ST_ACTIVE || s->kind == ST_PARTIAL) g_ui.new_method = s->new_method;
     if (s->kind == ST_PAUSED) g_ui.pause_until = s->pause_until;
     if (s->kind == ST_OFFLINE) g_ui.net_note = s->net_note;
