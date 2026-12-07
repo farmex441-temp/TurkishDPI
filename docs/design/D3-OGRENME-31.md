@@ -11,13 +11,195 @@ Kaynak gösterme kuralı:
   **[belge]**: WinDivert belgesinden bildiğim, başlık dosyasında yalnızca adı geçen şey.
 - Hiçbir şey derlenmedi, çalıştırılmadı. `TurkishDPI.exe` hiç başlatılmadı.
 
-İçindekiler: 0 Karar özeti · 1 Bugünkü durum (koddan) · 2 Pasif sinyal · 3 Sağlayıcı ön bilgisi · 4 Yöntem listesi ·
-5 Gizlilik ve tehdit modeli · 6 Ayak izi · 7 Testler: birim testi ile gerçek hat · 8 Paketler ve sıra ·
-9 Sahibine açık sorular · 10 Hangi durumda yapmaya değmez · Ek A Ölçüm protokolleri · Ek B Varsayımlar listesi
+İçindekiler: 0 Eleştiriden sonra karar · 0.9 İlk öneri (eleştiriden önce) · 1 Bugünkü durum (koddan) ·
+2 Pasif sinyal (yapılmıyor) · 3 Sağlayıcı ön bilgisi (yapılmıyor) · 4 Yöntem listesi (bekletiliyor) ·
+5 Gizlilik ve tehdit modeli · 6 Ayak izi · 7 Testler · 8 Paketler ve sıra · 9 Sahibine açık sorular ·
+10 Hangi durumda yapmaya değmez · Ek A Ölçüm protokolleri · Ek B Varsayımlar · Ek C Aday tablosu (düzeltilmiş) ·
+Ek D Pasif sinyal yeniden ele alınırsa önce ölçülecekler
 
 ---
 
-## 0. Karar özeti
+## 0. Eleştiriden sonra karar (2026-12-07)
+
+Kim neye karar verdi:
+- **Yazar** (bu belgenin ilk hâli, `fd9bb84`): pasif sinyali küçültülmüş hâliyle yapmayı, sağlayıcı ön bilgisini
+  gölge ölçüme indirmeyi, yöntem listesinin tablosunu ve G1'i hemen, aramayı kanıttan sonra yapmayı önerdi
+  (bölüm 0.9).
+- **Bağımsız eleştirmen** ilk hâli koda karşı sınadı. İtirazları aşağıda; her birini kodda kendim yeniden okudum.
+- **Koordinatör** 3.1.0 için son kararı verdi. Bu bölüm o kararı ve gerekçelerini yazıyor.
+
+### 0.1 Ne yapılıyor, ne yapılmıyor
+
+| Paket | Karar |
+|---|---|
+| Pasif sinyal (`sitewatch`, gözlem süreci, `sites` boru satırı, `Site signal`, `EV type=passive`) | **Yapılmıyor** |
+| Yerine: A4, iki küçük denetleyici kuralı (0.3) | **Yapılıyor** (sonra, `dev/v31` üzerinde) |
+| Sağlayıcı ön bilgisi, gölge ölçüm dahil (`learn_vote`, `EV type=prior`) | **Yapılmıyor** |
+| Yöntem listesi: M-LIST (tablo + G1) ve M-SEARCH | **İkisi de bekletiliyor.** Birlikte, ancak gerçek bir rapor "bütün presetler başarısız + ad tabanlı engel + kurum ağı değil" gösterince yapılacak. Ölçüm o raporun sağlayıcısında yapılacak: en az 30 yaygın Türk sitesinden oluşan bir zarar kümesiyle ve önce eklenecek bir tuzak zararı sayacıyla. Düzeltilmiş aday tablosu Ek C'de |
+
+### 0.2 Gerekçeler ve gövdede düzeltilen hatalar
+
+**Pasif sinyal: neden yapılmıyor** (eleştirmenin itirazları; kodda doğruladım):
+1. **Nöbetçinin ulaşamayacağı bir sonucu değiştiremez.**
+   - Kullanıcının sitesi hiçbir karar vermez (A5, `config.c:21-24`).
+   - Tetiklenen kontrol ancak yerleşik hedefler de başarısızsa bir şey yapar. Ayrıca nöbetçinin kendi aralığıyla
+     sınırlıydı.
+   - Bekleme kipi yalnız yerleşikler motorsuz açılırken var (`app.c:2611-2617`). Gözlem süreci tam olarak harekete
+     geçemeyeceği durumu görürdü.
+   - Planın "30 sn" ölçüsü ölçü tablosundan çıkarılmıştı (plan satır 185). İlk hâlim (bölüm 2.1) onu hedef gibi
+     andı; yanlıştı. (Aynı satır "v3.1.0'da bekleme kipinde … ölçülecek" diyor; yani ölçüm niyeti duruyordu, kapı
+     değildi.)
+2. **Uygulamanın kendi yoklamaları sinyali tetikler.**
+   - Yoklamalar da aynı süzgeçten geçer; ağ katmanında süreç kimliği yok.
+   - Engelli bir Sitelerim sitesine yapılan 5 sn'lik yoklama (`targets_score` → `probe_https_many(..., 5000, ...)`,
+     `app.c:790`) Windows'un yeniden gönderimleriyle (yaklaşık 0,3 / 0,9 / 2,1 / 4,5 sn **[varsayım]**) kendi
+     başına 3 kopya üretir ve sessizlik penceresini harcar. Kullanıcının gerçek denemeleri hep bastırılırdı.
+     İlk hâlim bunu hiç düşünmemişti.
+3. **"Hiçbir şey kaydetmeyen nöbetçi kopyası" yanlıştı.**
+   - `watchdog_act`, `CTL_W_OK`'ta `health_record(1)` çağırır (`app.c:2795-2799`);
+   - her yolda `g_watch`'ı yazar (`app.c:2793`);
+   - `CTL_W_RECOVER`'da `announce` eder (`app.c:2805`);
+   - `ctl_watch_step` grace/hold'u FIRST aşamalı kontrollerde sayar (`ctlrules.h:20-25`, `:66`).
+
+   `watch_round` + `watchdog_act` kopyası kayıt yazar ve kısmi kip sayaçlarını yürütürdü.
+4. **Gizlilik:** tek siteli bir Sitelerim'de zaman damgalı `EV type=passive … res=fail` satırı, `idx` olmasa da
+   gezinti geçmişidir. Plan bunu yasaklıyor. Benim bölüm 5.1'deki "kalan risk" notum bunu küçümsüyordu.
+5. **Kapsam abartılmıştı.**
+   - Büyük (kuantum sonrası) ClientHello'larda ad ikinci segmente düşebilir. Süzgeç yalnız kayıt başlığıyla
+     başlayan segmentleri yönlendirir (`policy.c:85-89`), ikinci segment motora hiç gelmez.
+   - ECH'de yalnız genel ad görünür (`policy.c:139`).
+   - (Chrome'un uzantı sırasını karıştırdığı, yani adın konumunun bağlantıdan bağlantıya değiştiği **[varsayım]**.)
+6. **Gözlem süreci:**
+   - VPN kullanıcılarının düştüğü yerde (bekleme kipi) sürekli çalışan yükseltilmiş bir dinleyici olurdu;
+   - güncelleme devri/geri alma yaşam döngüsü tanımsızdı;
+   - tek bir sahte görünen RST tetiklerdi.
+
+Pasif sinyal için gövdede (bölüm 2) düzeltilen olgular:
+- **Bölüm 2.6:** IP engelli ya da çökmüş bir site ClientHello göndermez, çünkü SYN başarısız olur. Yavaş bir sunucu
+  ClientHello'yu hemen onaylar (çekirdek ACK'i). Kopya yalnız TLS'i duran kurulu bir bağlantıda olur.
+- **Bölüm 2.2:** planın kaldırılmış 30 sn ölçüsü hedef diye anılmıştı.
+- **Ek A.1.3** benim hattımda yapılamaz: bekleme kipi yerleşiklerin motorsuz açılmasını ister, TT'de engelliler.
+- **Ek A.1.1** (iki gün normal kullanım) yapıyı sahibin günlük uygulaması olarak kurmak demekti.
+- Eleştirmenin önerdiği dört ölçüm **Ek D**'de, yalnız konu yeniden açılırsa diye.
+
+**Sağlayıcı ön bilgisi: neden gölge ölçüm de yok.** Veriyi toplayacak tek makine (sahibinki) tek sağlayıcının
+ağlarını görüyor, yani gölge satırın cevaplayacağı soru o makinede hiç oluşmaz.
+
+Bölüm 3.2'de düzeltilen olgu:
+- "195.175.254.2 bütün sağlayıcılarda ortak" iddiası yalnız `dns.c:76-77`'deki yoruma dayanıyor ve doğrulanmadı.
+  195.175.0.0/16 düpedüz Türk Telekom'un adres alanı olabilir.
+- Eleştirmenin çıkardığı sonuç: diğer sağlayıcılar kendi engel sayfalarıyla yanıt veriyorsa, ağ başına öğrenilen
+  `b0..b7` sağlayıcıyı **üçüncü tarafa hiçbir şey sormadan** etiketler. Bu yalnız diğer sağlayıcılardan gelen tanı
+  raporları farklı engel sayfası adresleri gösterirse yeniden ele alınır.
+
+**Yöntem listesi: düzeltmeler** (Ek C'de uygulandı):
+- **c07:** IPv4'te seqovl dalı `cut4`'ten önce döner (`desync.c:152-173`). `--split disorder --split-pos 2` IPv4'te
+  yok sayılır: tuzak + 2 baytlık örtüşmeyle başlayan **tek, kesilmemiş** gerçek bölüm gider. IPv6'da seqovl yoktur;
+  orada tuzak + ters bayt 2 kesmesi gider. İlk tabloda yazdığım buydu ama açık değildi.
+- **c10'un gerekçesi kodla çelişiyordu.** Her tuzağın TCP sağlama toplamı bilerek bozuk (`desync.c:61-62`, son
+  argüman `1`; `tcpdpi.c:336-339`; `tcpdpi.h:83-89`), sunucu onu atar. "TTL 5'li tuzak sunucuya ulaşıp bağlantıyı
+  bozar" yanlış. (Projenin kendi tuzak zararı gözcüsü, `decide.c:370-378`, bunun yine de bir yerde olabileceğini
+  varsayıyor; ama c10'u haklı çıkarmaz.)
+- **Sıralama kendi ilkelerimi çiğniyordu:**
+  - c03 (ad içi kesme, ölçülüp güvenilmez bulundu) 3. sıradaydı;
+  - c04 (tlsrec, her iki yönde her IPv4 443 bölümünü yönlendirir, `policy.c:84`, `:116`) 4. sıradaydı;
+  - c03/c13/c14/c15 zayıf ölçülen aileleri yeniden kullanıyordu;
+  - 16 adayın 7'si (c09-c15) yalnız TTL'de ya da TTL kaynağında farklıydı. Bu, planın reddettiği koordinat araması.
+
+  Liste **8 ayrı hipoteze** indi (Ek C). Planın 15-25 aralığının altında; dürüst sayı bu.
+- **Kapsanmayan zarar:** motor her yeniden gönderimi aynı şekilde yeniden kurar (`decide.c:442-486`). Bir sunucuyu
+  bozan aday, o bağlantıyı her kopyada yeniden asılı bırakır. Bu yüzden zarar kümesi gerekiyor.
+- **G1 kimliği** sabitlenmiş bir davranış özeti değil:
+  - çıktı `d->ipid`'ye, tuzak adı tablosuna ve onun dönüşüne (`proto.c:117-146`; `--decoy-name` sonraki adaylar
+    için de kalır, `proto_decoy_names_reset` çağrılmadıkça), rawscope/atlama tablolarına ve sağlama toplamlarına
+    bağlı;
+  - her motor düzeltmesi bütün özetleri kırardı.
+
+  Kimlik = normalleştirilmiş ayrıştırılmış yapılandırma (`desync_cfg`, `no_decoy`, süzgeç seçenekleri, tuzak adları).
+  Bir derlem üzerinde çıktıların çift çift farklı olduğu sabitlemeden denetlenir (bölüm 4.3 düzeltildi).
+- **G1'in yasak kelime testi çıkarıldı:** yasak adları depoya koyardı.
+- **Ek A.2:** "tuzağın sunucuya ulaştığını gösteren TLS uyarısı yok" ölçütü gözlenemez. Tuzak zararı gözcüsü ne not
+  satırı ne STATS alanı üretiyor (STATS alanları `engine.c:101`). Ölçümden önce bir sayaç eklenmeli.
+
+### 0.3 Yapılan: A4, iki denetleyici kuralı (uygulayıcı özeti)
+
+Bugünkü durum (`dd4b77c`):
+- Nöbetçi, denetleyici döngüsünün beklemesi zaman aşımına uğrayınca çalışır (`app.c:4697`, nöbetçi bloğu `:4976-5040`).
+- Zaman aşımı her döngü turunda yeniden kurulur. Yani bir komut, ağ olayı ya da başka bir uyanış aralığı baştan
+  başlatır.
+- M1'in DoH teması döngünün başında, beklemeden önce koşulları tutarsa çalışır (`app.c:4664-4672`, `dev/v31`).
+
+**(a) Dikkat kontrolü.** Pencere gösterildiğinde (tepsi, ikinci başlatma, balon, menü: hepsi `ui_show_as`'tan
+geçer, `ui.c:6737`) ve son yoklama turu yaklaşık 2 dakikadan eskiyse, sıradaki nöbetçi turu öne çekilir. Bu yeni
+bir kontrol değil, **zamanlanmış kontrolün kendisidir**.
+
+Uygulama:
+- **UI tarafı:**
+  - `ui_show_as` başarıyla gösterdiğinde (`return 1`'den önce) `app_attention()` çağırır. Bu yalnız
+    `SetEvent(g_attn_event)` yapar (oto-reset, `app_main`'de kurulur).
+  - `g_lock` tutulmaz, beklenmez.
+  - Tembel pencere (H5): ilk gösterim `ui_realize`'dan sonra aynı yoldan geçer. Ek bir şey gerekmez. Açılış henüz
+    sürüyorsa kapı reddeder (aşağıda).
+- **Döngü:** `g_attn_event` bekleme listesine en sona eklenir; komut, ağ ve devam olayları önce gelir.
+- **Yeni durum:**
+  - `g_wd_due` (ULONGLONG tick): sıradaki nöbetçi turunun zamanı;
+  - `g_wd_keep`: bu tur `g_wd_due` yeniden kurulmasın.
+  - Döngü başında `if (!g_wd_keep) g_wd_due = now + interval; g_wd_keep = 0;`. Nöbetçi zaman aşımı
+    `g_wd_due - now` olur (0'a kırpılır). Böylece bugünkü "her uyanış aralığı baştan başlatır" davranışı aynen kalır.
+- **Uyanış `g_attn_event` ile olursa** yeni saf işlev `ctl_attention(const ctl_attn_t *in)` (`ctlrules.c/.h`) sorulur.
+  Girdiler: now, `g_wd_due`, interval, son yoklama turu, son öne çekme, durum türü, `g_paused`, `g_conflict_wait`,
+  `g_net_pending`/`network_change_pending()`, `g_start_due`, `netgate_managed`, `g_in_scan`/meşguliyet,
+  `reach_required()`.
+  - **Reddet**, eğer:
+    - duraklatılmış (süreli duraklatma dahil);
+    - çakışma sorusu bekliyor;
+    - ağ değişimi bekliyor (4 sn/20 sn'lik yatıştırma `network_change` içinde sürer; sonra zaten bir başlangıç
+      gelir);
+    - bir başlangıç vadesi gelmiş;
+    - kurum ağı durumu;
+    - durum `ST_ACTIVE`, `ST_PARTIAL`, `ST_STANDBY` dışında (OFFLINE'ın kendi 30 sn'si var; STARTING/SCANNING
+      meşgul);
+    - `reach_required() == 0` ("Doğrulanamıyor": doğrulanacak bir şey yok);
+    - son yoklama turu 120 sn'den yeni;
+    - son öne çekme bir aralıktan yeni;
+    - `g_wd_due - now < 30 sn` (zaten geliyor).
+
+    Ret: `g_wd_keep = 1; continue;` (vade değişmez).
+  - **Kabul:** `old = g_wd_due`; döngü nöbetçi bloğuna düşer (bugünkü `watchdog_check`, FIRST aşaması). Sonra
+    `g_wd_due = old + interval; g_wd_keep = 1; g_attn_last = now`. Öne çekilen tur, `old`'daki turun **yerine**
+    geçer. Saatteki tur sayısı değişmez.
+  - Bu yüzden `health_record`'un 6'da 1 sayımı, kısmi kipin seri/geri çekilme eşikleri ve grace/hold (FIRST
+    aşamalı turları sayar) aynı sayıda tur görür. Kısmi kipte de izin var.
+- **"Son yoklama turu":** `round_keep` (`app.c:476`) içinde `g_round_tick = GetTickCount64()`. `targets_score` ve
+  `fast_round` oradan geçer.
+- **M1:** öne çekilen tur `continue` ile döngü başına döner. DoH teması bugünkü koşullarla orada değerlendirilir.
+  Aç kalmaz, çift olmaz; `g_dohm_due` mantığına dokunulmaz.
+- **Günlük:** yeni satır yok. Turun kendi `EV type=watch` satırı bugünkü gibi yazılır.
+- **Güvenlik:** sahte bir `WM_TRAY` pencereyi yalnız simgeye gerçek tıklamada gösterir (`tray_click_genuine`).
+  Gösterse bile aralık başına en çok bir öne çekme olur, ek trafik doğmaz.
+
+**(b) Bekleme kipinde kısa aralık.**
+- `ST_STANDBY`'de nöbetçi aralığı `min(WatchdogMinutes, 3)` dakika.
+- Yeni saf işlev `ctl_watch_interval_ms(int standby, int watchdog_min)`; (a)'daki `interval` da bu.
+- Bekleme kipinde motor yok. Tur ~8 HTTPS bağlantısı; `health_record` motor yokken bir şey yazmaz
+  (`app.c:2659`, `g_running_preset >= 0`). İki başarısız tur bugünkü gibi yeniden taramaya götürür.
+
+**Testler:**
+- `tests/ctlrules_test.c`: `ctl_attention`'ın her ret koşulu, kabul, sınırlar (119/120 sn, vade 29/30 sn), aralık
+  başına bir; `ctl_watch_interval_ms` (1..240, bekleme kipi kırpması); vade aritmetiği (`old + interval`, tick
+  sarması).
+- `app.c` akışı için günlük senaryoları:
+  - `--tray` başlangıcından sonra ilk gösterim;
+  - duraklatılmışken gösterim;
+  - ağ değişimi sırasında gösterim;
+  - kısmi kipte gösterim, tur sayısının değişmediği;
+  - DoH teması bekliyorken gösterim.
+
+**Bilerek dışarıda:** pencere görünür kaldıkça tekrar yok; Sitelerim'e özel bir şey yok; ini anahtarı yok; ayar yok.
+
+---
+
+## 0.9 İlk öneri (eleştiriden önce; bölüm 0 bunun yerini alır)
 
 | Paket | Öneri | Bir cümlelik gerekçe |
 |---|---|---|
@@ -93,6 +275,9 @@ Plandan iki bilinçli sapma var. Eleştirmen bunları özellikle sınamalı:
 
 ## 2. Pasif sinyal
 
+> **Yapılmıyor (bölüm 0).** Bu bölüm ilk önerinin kaydı olarak kalıyor. Bölüm 0.2'deki düzeltmeler burada da
+> geçerli; olgu hataları aşağıda yerinde işaretlendi.
+
 ### 2.1 Amaç ve sınır (plandan)
 
 Yalnız Sitelerim. Motor ad ya da ad özeti değil, sıra numarası bildirir. Pasif tetik en çok 10 dakikada bir, yalnız
@@ -105,15 +290,16 @@ Bugün ne kazandırır, dürüstçe:
 - Tetiklenen kontrol yerleşik hedefleri de yokluyor. Yöntem herkes için bozulmuşsa ikinci vuruşla yeniden tarama
   başlar (bugünkü nöbetçi kuralı). Yalnız kullanıcının sitesi açılmıyorsa sonuç yalnız o sitenin satırını günceller:
   A5 kuralı gereği kullanıcının sitesi karar veremez.
-- Bekleme kipinde motor olmadığı için bugün hiçbir pasif sinyal yok. Planın ölçü tablosundaki "yeni engelin 30 sn'de
-  fark edilmesi … bekleme kipinde ölçülecek" hedefi (plan bölüm 3) ancak bekleme kipinde bir dinleyiciyle
-  karşılanabilir.
+- Bekleme kipinde motor olmadığı için bugün hiçbir pasif sinyal yok. **[Düzeltme]** "Yeni engelin 30 sn'de fark
+  edilmesi" planın ölçü tablosunda değil, oradan çıkarılanlar arasında (plan satır 185). Hedef diye anılması
+  yanlıştı.
 
 ### 2.2 İkinci tutamak gerekiyor mu?
 
 **Etkin kip (motor çalışıyor): hayır.** Gerekçe:
 - Mevcut tutamak, Sitelerim'den bir ada giden her ClientHello'yu ve onun her yeniden gönderimini görüyor
-  (bölüm 1.1). Aynı 4'lü + aynı sıra numarasıyla ikinci ve üçüncü kopya, sunucunun ClientHello'yu hiç onaylamadığı
+  (bölüm 1.1). **[Düzeltme]** Uygulamanın kendi yoklamalarınınkileri de görüyor: ağ katmanında süreç kimliği yok
+  (bölüm 0.2 madde 2). Ayrıca yalnız adı ilk segmentte olanları görüyor (`policy.c:85-89`). Aynı 4'lü + aynı sıra numarasıyla ikinci ve üçüncü kopya, sunucunun ClientHello'yu hiç onaylamadığı
   anlamına geliyor. Bu, kullanıcının gördüğü "site açılmıyor" durumunun ta kendisi.
 - Mevcut tutamak, o bağlantıya gelen sahte RST'yi de görüyor ve düşürüyor (`decide.c:362`).
 - Süzgeç değişmiyor. Yeni yönlendirilen paket sayısı **sıfır**. "Her yönlendirilen paket iki bağlam geçişi" kuralı
@@ -264,7 +450,14 @@ Kontrol şu koşulların hepsi tutarsa yapılır, yoksa sinyal atılır:
 
 Ağ değişiminde durum sıfırlanır ve hiçbir şey diske yazılmaz.
 
-**Kontrolün kendisi:** yeni `passive_check()` (`app.c`), `watchdog_check`'in (`app.c:2822-2871`) kayıtsız bir kopyası:
+**Kontrolün kendisi:** yeni `passive_check()` (`app.c`), `watchdog_check`'in (`app.c:2822-2871`) kayıtsız bir kopyası.
+
+**[Düzeltme]** Bu tarif yanlıştı:
+- `watch_round` + `watchdog_act` `health_record(1)` çağırır, `g_watch`'ı yazar ve `announce` edebilir
+  (`app.c:2793-2805`);
+- kayıtsız bir kopya ayrı bir eylem işlevi isterdi ve kısmi kip sayaçları yine yürürdü (bölüm 0.2 madde 3).
+
+İlk tarif:
 - `watch_round(CTL_PHASE_FIRST)`, başarısızsa 20 sn bekleme, `watch_round(CTL_PHASE_FAIL_RECHECK)`.
 - Doğrulanmış başarısızlıkta ve `control_ok()` geçerse: `set_reason(WHY_PASSIVE)` (yeni neden kodu), sonra
   `auto_scan()` ya da elle kipte `manual_start(g_preset)`.
@@ -289,13 +482,14 @@ Ağ değişiminde durum sıfırlanır ve hiçbir şey diske yazılmaz.
 
 | Durum | Ne olur | Bedeli |
 |---|---|---|
-| Site çökmüş, yavaş ya da IP engelli | Yeniden gönderimler → kontrol. Yerleşikler açılır, yalnız sitenin satırı "açılmadı" olur | Bir yoklama turu (~5 sn, ~10 HTTPS bağlantısı), en çok 10 dk'da bir |
+| ~~Site çökmüş, yavaş ya da IP engelli~~ **[Düzeltme]** | IP engelli ya da çökmüş site ClientHello göndermez (SYN başarısız). Yavaş sunucu ClientHello'yu hemen onaylar (çekirdek ACK'i). Kopya yalnız TLS'i duran kurulu bir bağlantıda olur | — |
+| Uygulamanın kendi yoklaması, engelli bir Sitelerim sitesine (5 sn) **[eleştiriden]** | Kendi başına 3 kopya → tetik; sessizlik penceresi harcanır | Kullanıcının gerçek denemeleri bastırılır |
 | Kullanıcı sekmeyi kapattı | Windows kopyaları göndermeyi bırakır, eşiğe ulaşılmaz | Yok |
 | Kayıplı Wi-Fi | Aynı ClientHello 20 sn içinde 3 kez gidebilir → gereksiz kontrol | Aynı; sıklığı **[ÖLÇ]** |
 | tlsrec yöntemlerinde kısmi yeniden gönderim | `sitewatch_resent` sayar; `seq` kayıttakiyle aynı olmalı | Yok sayılır, sorun olmaz |
 | IPv6 | `decide` IPv6 TCP'yi işliyor; uzantı başlıklı paketler ayrıştırılmıyor (`decide.c:53`) | O bağlantılar kaçar |
 | ECH | Görünen ad `cloudflare-ech.com`, Sitelerim'le eşleşmez | Sessizce kaçar |
-| Ad ilk segmentte değil (büyük PQ ClientHello) | `proto_inspect` adı bulamaz | Kaçar. v2.0.2 ölçümünde en büyük ilk segment 1412 bayttı (CLAUDE.md) |
+| Ad ilk segmentte değil (büyük PQ ClientHello) | **[Düzeltme]** Adı taşıyan ikinci segment kayıt başlığıyla başlamadığı için hiç yönlendirilmez (`policy.c:85-89`). Adın konumu uzantı sırasına bağlı **[varsayım]** | Kaçar. Payı ölçülmedi (Ek D) |
 | QUIC, etkin kip | Motor Initial'ı düşürür, tarayıcı TCP'ye döner | Görülür |
 | QUIC, gözlem kipi | Gözlem motoru düşürmez (düşüremez). HTTP/3 bağlantıları hiç görünmez; tarayıcı TCP'ye dönerse görünür | Bekleme kipinde kısmi kapsam; dürüstçe belgelenir |
 | Ödeme korumasındaki bir site | Sayılmaz | Kaçar, bilerek |
@@ -331,6 +525,8 @@ Ağ değişiminde durum sıfırlanır ve hiçbir şey diske yazılmaz.
 
 ## 3. Sağlayıcı ön bilgisi
 
+> **Yapılmıyor, gölge ölçüm dahil (bölüm 0).**
+
 ### 3.1 Soru
 
 Yeni bir ağda ilk denemenin sırasını "bu sağlayıcıda ne çalışıyor" bilgisine göre değiştirmek. Kısıtlar: üçüncü tarafa
@@ -340,7 +536,7 @@ hiçbir şey gönderilmeyecek, kullanıcı tanımlanmayacak, bir ağ tek oy.
 
 | Aday | Sonuç | Kanıt |
 |---|---|---|
-| Öğrenilen engel sayfası adresleri | **Ayırt etmez.** 195.175.254.2, motorun yorumuna göre bütün Türk sağlayıcılarının yanıtı (BTK) | `dns.c:76-80` (yorum; diğer sağlayıcılarda ölçülmedi **[varsayım]**) |
+| Öğrenilen engel sayfası adresleri | ~~Ayırt etmez~~ **[Düzeltme] Bilinmiyor.** "Bütün sağlayıcılarda ortak" iddiası yalnız `dns.c:76-77`'deki yoruma dayanıyor; 195.175.0.0/16 Türk Telekom'un adres alanı olabilir. Öyleyse diğer sağlayıcılar kendi engel sayfalarıyla yanıt verir ve ağ başına öğrenilen `b0..b7` sağlayıcıyı üçüncü tarafa hiçbir şey sormadan etiketler. Diğer sağlayıcılardan farklı adres gösteren tanı raporları gelirse yeniden ele alınır | `dns.c:76-77`, `app.c:890-1014` |
 | Sistem çözücüsünün adresi | Evlerin çoğunda yönlendiricinin LAN adresi (192.168.x.1); sağlayıcıyı söylemez. Yalnız doğrudan PPPoE'de (`LEARN_SRC_IFACE`, `learn.h:225`) sağlayıcının çözücüsüdür; o zaman da adres → sağlayıcı tablosu gerekir | Bu makinede ölçülmedi **[varsayım]** |
 | M1'in DoH sonuçları (`du`, `dd`) | Sağlayıcı değil, ağın DNS davranışı. Ayırt etmez | `m1.h:15-22` |
 | Bağdaştırıcının DNS soneki | DHCP'den gelir; ev yönlendiricilerinde boş ya da "home"/"lan" **[varsayım]** | Kodda okunmuyor |
@@ -348,7 +544,7 @@ hiçbir şey gönderilmeyecek, kullanıcı tanımlanmayacak, bir ağ tek oy.
 | Sahte RST'nin izi (IP kimliği penceresi, TTL) | Sağlayıcıyı değil engelleyicinin cihazını tanır. Ama ancak bir deneme başarısız olduktan sonra görülür; ilk denemenin sırasını belirleyemez | `policy.c:120-123`, `decide.c:347-358` |
 | Kullanıcıya sormak | Mümkün ama ne yapılacağını söyleyecek bir tablo yok | — |
 
-**Sonuç:** Sağlayıcı ancak sezgisel bir izle (ilk genel atlamanın öneki) ve elle yazılmış bir önek tablosuyla
+**Sonuç** (ilk hâl; engel sayfası satırı yukarıda düzeltildi): Sağlayıcı ancak sezgisel bir izle (ilk genel atlamanın öneki) ve elle yazılmış bir önek tablosuyla
 etiketlenebilir. Elimizdeki kanıt **tek bir sağlayıcının tek bir hattı** (Türk Telekom, 2026-11-08 ve 2026-11-14
 ölçümleri, CLAUDE.md). O hatta indeks sırası (preset 0 önce) zaten doğru. Gömülü bir "sağlayıcı → yöntem" tablosunun
 dolu tek satırı, bugünkü indeks sırasıyla aynı olurdu.
@@ -382,6 +578,8 @@ Sağlayıcıyı bilmeden de bir ön bilgi kurulabilir: "bu makinenin daha önce 
 
 ### 3.5 Öneri: gölge ölçüm (yalnız günlük)
 
+> **Reddedildi (bölüm 0):** veriyi toplayacak tek makine tek sağlayıcının ağlarını görüyor; soru orada oluşmaz.
+
 - Yeni saf işlev `learn_vote(const learn_rec_t *const *nets, int nnet, int npreset, int today, int *votes, int *voters)`
   (`learn.c`). `tests/learn_test.c` tablo testleriyle sınanır: eşitlik, tek oy, bayat kayıt, `FAILED` sınıfı.
 - `smart.c`: bölümleri okurken oyları sayar; diske yazmaz, yalnız bellekte tutar.
@@ -395,6 +593,9 @@ Sağlayıcıyı bilmeden de bir ön bilgi kurulabilir: "bu makinenin daha önce 
 ---
 
 ## 4. Yöntem listesi
+
+> **Bekletiliyor (bölüm 0).** M-LIST ve M-SEARCH birlikte, ancak kapı koşulunu gösteren gerçek bir rapordan
+> sonra yapılır. Aday tablosu Ek C'ye taşındı ve düzeltildi; 4.3 (G1) düzeltildi.
 
 ### 4.1 Gerçek seçenek uzayı (`engine_args.c:59-119`, `desync.c`)
 
@@ -429,45 +630,10 @@ Presetlerin kapladığı noktalar (`presets.h:22-52`), kanonik hâlde:
 - ad içinden kesme güvenilmez (roblox 1/5), **sona yakın**;
 - ölçülen TTL'li tuzak + gerçek veri ~300 ms ekliyor, **sona yakın**.
 
-### 4.2 Aday listesi (gözden geçirilmiş, sıralı, ölçülmemiş)
+### 4.2 Aday listesi
 
-Sıralama ilkesi:
-1. tuzaksız ve dar süzgeçli olanlar önce (en ucuz, en az olağan dışı trafik);
-2. sonra sabit TTL'li tuzaklar;
-3. sonra tlsrec (bütün IPv4 443 trafiğini yönlendirir);
-4. sonra ölçülen TTL ve ad içi kesme (TT'de zayıf bulundu);
-5. en sonda yalnız-DNS (plan 2.5 madde 5: "sıradan bir aday").
-
-Hepsine `--drop-rst 1 {DNS}` eklenir. Kimlikler kalıcıdır: kaldırılan bir kimlik bir daha kullanılmaz.
-
-| Sıra | Kimlik | Argümanlar | Hipotez (neden listede) |
-|---|---|---|---|
-| 1 | c01 | `--desync none --split on --split-pos 2` | Preset 0'ın sıralı hâli. Sırasız bölümleri düşüren ya da bekleten bir ara cihaz preset 0'ı bozar; sıralı kesme yine 2 baytlık bir ilk parça verir |
-| 2 | c02 | `--desync none --split disorder --split-pos 5` | İlk parça tam olarak 5 baytlık kayıt başlığı, ikinci parça başlıksız gövde. Bayt 2'nin işe yaradığı varsayım ("çok kısa parça + başlıksız parça") başka bir eşikle denenir |
-| 3 | c03 | `--desync none --split disorder` | Ad içinden ters kesme, tuzaksız (preset 6'nın tuzaksız hâli). Üç parça; yalnız iki bölümü birleştiren bir DPI'a karşı |
-| 4 | c04 | `--desync none --tlsrec 1` | Yalnız TLS kaydı bölme, tuzaksız. TCP akışını birleştirip yalnız ilk kaydı okuyan DPI'a karşı; TTL'e bağlı değil |
-| 5 | c05 | `--desync fake --split off --autottl 0 --fake-ttl 5` | Yalnız tuzak, asıl ClientHello bölünmeden. Akış başına yalnız ilk ClientHello'yu okuyan DPI'a karşı. Okumayı sürdüren bir DPI'da hızla başarısız olur |
-| 6 | c06 | `--desync fake --split disorder --split-pos 2 --autottl 0 --fake-ttl 5 --decoy-name <izinli ad>` | Preset 1, ama tuzak izinli bir ad taşır. Akışı ilk gördüğü ada göre beyaz listeye alan DPI'a karşı. Ad bölüm 9 S6'da |
-| 7 | c07 | `--desync fake --split disorder --split-pos 2 --autottl 0 --fake-ttl 5 --seqovl 2` | IPv4'te gerçek bölüm 2 baytlık örtüşmeyle başlar (DPI akışın başını `00 00` görür); IPv6'da preset 1'e düşer |
-| 8 | c08 | `--desync fakedsplit --split-pos 2 --autottl 0 --fake-ttl 5` | Sıralı, sahte parça sınırda. Presetlerde yalnız ters hâli var |
-| 9 | c09 | `--desync fakeddisorder --split-pos 2 --autottl 0 --fake-ttl 5` | Preset 2'nin sabit TTL'li hâli. SYN-ACK'tan ölçülen uzaklık yanıltıcıysa (anycast CDN) sabit TTL doğru olabilir |
-| 10 | c10 | `--desync fake --split disorder --split-pos 2 --autottl 0 --fake-ttl 3` | Preset 1, TTL 3. Sağlayıcı içi CDN düğümü 4-5 atlamadaysa TTL 5'li tuzak sunucuya ulaşıp bağlantıyı bozar |
-| 11 | c11 | `--desync fake --split disorder --split-pos 2 --autottl 0 --fake-ttl 8` | Preset 1, TTL 8. Engelleyici daha uzaksa (uzun mobil yol, CGNAT) TTL 5'li tuzak ona ulaşmaz |
-| 12 | c12 | `--desync fake --tlsrec 1 --autottl 0 --fake-ttl 5` | Preset 4'ün sabit TTL'li hâli |
-| 13 | c13 | `--desync fake --split disorder --split-pos 2 --autottl 1 --fake-ttl 5` | Preset 1'in ölçülen TTL'li hâli. TT'de ~300 ms ekleyen aile, bu yüzden geç sırada |
-| 14 | c14 | `--desync fake --split on --autottl 0 --fake-ttl 5` | Preset 5'in sabit TTL'li hâli (ad içi kesme, TT'de zayıf) |
-| 15 | c15 | `--desync fakeddisorder --autottl 0 --fake-ttl 5` | Preset 6'nın sabit TTL'li hâli (ad içi, TT'de zayıf) |
-| 16 | c16 | `--desync none --split off` | Yalnız DNS. Preset 0'dan kesin olarak daha azını yapıyor; ancak kesmenin kendisi bir şeyi bozuyorsa işe yarar. Bu yüzden en sonda |
-
-Bilerek dışarıda bırakılanlar:
-- **Bayt 1 kesmesi:** ölçülüp başarısız bulundu.
-- **Bayt 3/4 kesmeleri:** bayt 2'den ayrı bir hipotez taşımıyor. Bu bir koordinat araması olurdu.
-- **tlsrec + disorder:** `desync.c:115-133` bölme ayarını yok sayıyor, c04 ile davranışça aynı. G1 bunu yakalamalı.
-- **`--drop-rst 0`:** kazancı yok.
-- **DNS yönlendirmesiz kopyalar:** kapı "ad tabanlı engel" istiyor ve presetlerde zaten 3 tane var.
-
-16 aday, planın 15-25 aralığında. **Liste ölçülmedi.** Gerekçeler hipotezdir; hiçbir aday için başka bir
-sağlayıcıda çalıştığına dair kanıt yok.
+Eleştiriden sonra Ek C'ye taşındı ve düzeltildi: 16 aday yerine 8 ayrı hipotez. İlk tablodan çıkarılan adaylar
+orada nedenleriyle listeleniyor; ilk tablo bu dosyanın git geçmişinde (fd9bb84).
 
 ### 4.3 G1: kimlik ve geçerlilik aracı
 
@@ -478,23 +644,31 @@ G1 şunları kanıtlar; herhangi biri tutmazsa CI kırılır:
 1. **Kimlik biçimi:** her kimlik `c[0-9][0-9]`, tabloda tek; `RETIRED_IDS` içindekilerle çakışmıyor.
 2. **Ayrışma:** `{DNS}` her temiz çözücüyle, hibrit açık/kapalı, ödeme koruması açık/kapalı yerleştirilir.
    `engine_args_parse` 0 döner, `policy_build_filter` sığar (`presets_test.c`'nin yaptığı gibi).
-3. **Davranış kimliği:** her aday ve preset 0-6 için sabit bir derlem `decide_packet_ck`'den geçirilir. Derlem:
+3. **Kimlik = normalleştirilmiş yapılandırma** (eleştiriden sonra). Ayrıştırılmış `desync_cfg`, `no_decoy`,
+   süzgeç seçenekleri (`policy_filter_opts`) ve tuzak adları alınır. Etkisiz alanlar sabit bir değere indirilir:
+   - tuzaksızken TTL alanları;
+   - tlsrec'te bölme ayarı (`desync.c:115-133`);
+   - IPv4'te seqovl varken bölme ayarı (`desync.c:152-173`; IPv6'da bölme etkili kalır).
+
+   Her (preset ∪ aday) çiftinin kimliği farklı olmalı.
+   **Ek denetim, sabitleme olmadan:** her aday ve preset 0-6 için aynı derlem `decide_packet_ck`'den geçirilir. Derlem:
    - IPv4 ve IPv6 ClientHello'lar: ad segmentte, ad segmentte değil, 1 baytlık ad, 1800 baytlık büyük segment;
    - bir HTTP isteği;
    - sabit saat, sabit IP kimliği.
 
-   Çıktılardan (paket sayısı, uzunluklar, baytlar, sahte bayrakları) ve süzgeç metninden 64 bitlik bir
-   **davranış özeti** hesaplanır. Bu özet her (preset ∪ aday) çifti için farklı olmalı. Argümanları farklı ama
-   davranışı aynı iki aday (örneğin tlsrec + `--split disorder` ile c04) böylece yakalanır.
-4. **Kararlılık:** her adayın beklenen davranış özeti testin tablosunda sabittir. Motor kodundaki bir değişiklik bir
-   adayın çıktısını değiştirirse test kırılır ve bir gözden geçiren karar verir:
-   - aday kimliğini korur (değişiklik amaçlıysa ve aynı hipotezi taşıyorsa);
-   - ya da kimlik emekliye ayrılır, aday yeni bir kimlik alır. Saklanmış kayıtlar eski kimliğe bağlı.
+   Her çalıştırmadan önce `decide_reset` ve `proto_decoy_names_reset` çağrılır. Tuzak adı tablosu süreç genelidir
+   ve `--decoy-name` bir sonraki ayrıştırmada da kalır (`proto.c:117-146`). İki aday derlemin en az bir paketinde
+   farklı çıktı vermeli. Çıktılar **sabitlenmez**: ilk hâldeki sabitlenmiş davranış özeti `d->ipid`'ye, tuzak adı
+   dönüşüne, rawscope/atlama tablolarına ve sağlama toplamlarına bağlıydı. Her motor düzeltmesi bütün özetleri
+   kırardı.
+4. **Kararlılık:** kimlik tablodaki kimlik dizgisidir (`c01`…). Bir adayın normalleştirilmiş yapılandırması
+   değişirse (argüman metni ya da ayrıştırıcı değişti) test kırılır. Gözden geçiren ya kimliği korur ya da emekliye
+   ayırır.
 5. **WinDivert derleyicisi:** smoke işinde (`.github/scripts/smoke.ps1`) her aday için
    `TurkishDPI.exe --engine <args> --check-args` çalışır ve 0 döner. Bu gerçek DLL'in süzgeç derleyicisidir.
    (Bu belgenin yazarı `.github/`'a dokunmuyor; dosyayı paket değiştirir.)
-6. **Yasak kelimeler:** argüman metinleri ve adlar GoodbyeDPI seçenek adlarını içermez. Test, bilinen bir yasak
-   listesine karşı arar (liste test dosyasında, yorumsuz).
+6. ~~Yasak kelimeler~~ **Çıkarıldı** (eleştiriden sonra): böyle bir test yasak adları depoya koyardı. Bu kural
+   gözden geçirmeyle korunur.
 
 ### 4.4 Kapı (üç koşul + işletim koşulları)
 
@@ -646,6 +820,14 @@ Telemetri yok. Hiçbir paket dışarı veri göndermiyor. Yöntem araması yaln�
 
 ## 7. Testler: birim testi ile gerçek hat
 
+> **Eleştiriden sonra:** 3.1.0'da yalnız A4'ün testleri geçerli:
+> - `tests/ctlrules_test.c`: `ctl_attention`'ın her ret koşulu; 119/120 sn ve 29/30 sn sınırları; `g_wd_due`
+>   hesabı ve tik taşması; `ctl_watch_interval_ms`;
+> - günlük senaryoları (bölüm 0.3).
+>
+> Aşağıdaki tablo ilk önerinin tablosu. Pasif sinyal ve ön bilgi satırları geçersiz. Yöntem satırları ancak M-LIST ve
+> M-SEARCH birlikte açılırsa geçerli; G1 satırı bölüm 4.3'teki düzeltilmiş hâliyle.
+
 | Ne | Birim testi (CI, yönetici izni yok) | Yalnız gerçek hatta |
 |---|---|---|
 | Ad eşleşmesi, tablo, yeniden gönderim sayımı, RST, süre dolması, rapor kuralı, satır ayrıştırma | `tests/sitewatch_test.c` (Linux ASan/UBSan dahil) + fuzz hedefi `sitewatch_parse_line` | — |
@@ -662,6 +844,17 @@ Telemetri yok. Hiçbir paket dışarı veri göndermiyor. Yöntem araması yaln�
 ---
 
 ## 8. Paketler ve sıra
+
+> **Eleştiriden sonra:** 3.1.0'da tek paket var: **A4**.
+> - Dosyalar: `src/app/ctlrules.c/.h` (`ctl_attention`, `ctl_watch_interval_ms`), `src/app/app.c` (bekleme listesi,
+>   `g_wd_due`), `src/app/ui.c` (`ui_show_as` içinde `app_attention()`), `src/app/app.h` (prototip),
+>   `tests/ctlrules_test.c`.
+> - Motor değişmez; `--selftest` yeniden ölçümü gerekmez.
+> - E-PASSIVE, A-PASSIVE ve PRIOR-SHADOW yapılmıyor.
+> - M-LIST ile M-SEARCH bekletiliyor ve ancak birlikte yapılır. Sahipsiz bir tablo kimseye bir şey kazandırmaz ve
+>   ölçülmemiş adayları kalıcı kimliklere bağlar.
+>
+> Aşağıdaki tablo ilk önerinin tablosu.
 
 Dosyaların ayrık kalması için (`app.c` en çok çekişilen dosya):
 
@@ -681,6 +874,13 @@ Her paket ayrı dalda, ayrı bir Opus ajanınca bağımsız incelenir. E-PASSIVE
 
 ## 9. Sahibine açık sorular (varsayılan uygulanıyor, beklenmiyor)
 
+> **Eleştiriden sonra:**
+> - S1-S4 ve S7 konusuz kaldı.
+> - S5, S6 ve S8 yöntem paketleri açılırsa yeniden sorulur. S8'in yanıtı artık bir karar: kanıt gelmeden hayır.
+> - S6'nın varsayılanı yanlış gerekçeliydi: tuzak sunucuya ulaşsa da sağlama toplamı bozuk olduğu için atılır (Ek C).
+>
+> A4 için soru yok: kullanıcıya görünen bir şey değişmiyor.
+
 | # | Soru | Varsayılan |
 |---|---|---|
 | S1 | Pasif sinyal Ayarlar'da kapatılabilsin mi? | Hayır, ayrı anahtar yok. Sitelerim boşsa hiçbir şey çalışmıyor; siteyi silmek kapatmak demek |
@@ -695,6 +895,15 @@ Her paket ayrı dalda, ayrı bir Opus ajanınca bağımsız incelenir. E-PASSIVE
 ---
 
 ## 10. Hangi durumda yapmaya değmez
+
+> **Eleştiriden sonra:**
+> - Pasif sinyal ve ön bilgi için bu ölçütler gereksiz kaldı: ikisi de yapılmıyor.
+>   - Pasif sinyali yeniden açmanın önkoşulu Ek D'deki dört ölçüm.
+>   - Ön bilgiyi yeniden açmanın önkoşulu, başka sağlayıcılardan farklı engel sayfası adresleri gösteren raporlar.
+> - M-LIST'in tek başına yapılabileceği önerisi (son madde) reddedildi; M-LIST ve M-SEARCH birlikte bekliyor.
+> - **A4'e değmez:** pencere açılırken alınan kontroller hiçbir zaman sonuç değiştirmiyorsa. Bunu günlükteki `watch:`
+>   satırlarının zamanları söyler: bir pencere gösterimine yakın düşen kontrollerin kaçı `res=rescan`.
+>   Maliyet zaten sıfıra yakın: kontrol sayısı aynı kalıyor.
 
 - **Pasif sinyal:**
   - Ek A.1'de normal gezintide saatte birden fazla gereksiz kontrol çıkarsa ve eşik (3 kopya, 20 sn) bunu
@@ -719,6 +928,13 @@ Her paket ayrı dalda, ayrı bir Opus ajanınca bağımsız incelenir. E-PASSIVE
 
 ## Ek A - Ölçüm protokolleri (sonra, yönetici izniyle, sahip yapar)
 
+> **Eleştiriden sonra:** A.1 geçersiz (pasif sinyal yapılmıyor) ve zaten yürütülemezdi:
+> - A.1.1 iki günlük kullanım, yapıyı sahibin günlük uygulaması olarak kurmak demekti; kurulu kopyaya dokunmak
+>   yasak.
+> - A.1.3'te bekleme kipi TT hattında hiç oluşmuyor: engel var ve preset 0 çalışıyor.
+>
+> A.2 düzeltildi; aşağıdaki **[Düzeltme]** notlarına bakın.
+
 ### A.1 Pasif sinyal
 
 1. **Yanlış tetik:** iki gün normal kullanım, Sitelerim'de 3 site (biri engelli, ikisi engelsiz). Günlükten:
@@ -738,7 +954,11 @@ Her paket ayrı dalda, ayrı bir Opus ajanınca bağımsız incelenir. E-PASSIVE
 
 ### A.2 Yöntem adayları
 
-Türk Telekom hattında yalnız **zarar** ve **maliyet** ölçülebilir. Engelli siteler preset 0 ile zaten açılıyor; bir
+**[Düzeltme]** Ölçüm, kanıtı getiren raporun sağlayıcısında yapılır; TT hattında yalnız bir ön deneme olur.
+Zarar kümesi en az 30 yaygın Türk sitesidir: haber, alışveriş, devlet, video, CDN arkasındaki siteler. İki kontrol
+sitesi yetmez.
+
+İlk metin: Türk Telekom hattında yalnız **zarar** ve **maliyet** ölçülebilir. Engelli siteler preset 0 ile zaten açılıyor; bir
 adayın başka bir sağlayıcıda işe yarayıp yaramadığı bu hatta ölçülemez.
 
 1. **Kurulum:** uygulama kapalı. Her aday için motor tek başına, uygulamanın kuracağı argümanlarla (hibrit DNS + o
@@ -753,6 +973,12 @@ adayın başka bir sağlayıcıda işe yarayıp yaramadığı bu hatta ölçüle
    - kontrol siteleri 10/10;
    - kontrol sitelerinde ortanca süre ≤ preset 0 + 50 ms;
    - tuzağın sunucuya ulaştığını gösteren TLS uyarısı yok.
+
+   **[Düzeltme]** Bu ölçüt bugün gözlenemez:
+   - `STATS` alanları (`engine.c:101`) tuzak zararını taşımıyor;
+   - tuzak zararı gözcüsü (`decide.c:370-378`, `422-423`) hiçbir satır yazmıyor.
+
+   Önce bir sayaç eklenir (Ek C).
 
    Engelli sitelerin sonucu bilgi amaçlıdır, geçme ölçütü değildir. TT'de 0/20 açan bir aday listeden çıkmaz ama
    gerekçesi yeniden okunur.
@@ -774,7 +1000,7 @@ adayın başka bir sağlayıcıda işe yarayıp yaramadığı bu hatta ölçüle
 5. Bir sürecin komut satırı, yükseltilmemiş başka bir süreçten okunabilir (`PROCESS_QUERY_LIMITED_INFORMATION` ile).
 6. Yükseltilmiş belirtecin varsayılan DACL'i, `CreatePipe(NULL)` borusunu aynı kullanıcının yükseltilmemiş süreçlerine
    kapatır. Doğrulanmadı; bu yüzden açık DACL öneriliyor.
-7. 195.175.254.2'yi bütün Türk sağlayıcıları kullanır (`dns.c:76-80` yorumu). Yalnız TT'de görüldü.
+7. 195.175.254.2'yi bütün Türk sağlayıcıları kullanır (`dns.c:76-77` yorumu). Yalnız TT'de görüldü. Eleştiriden sonra: TT'nin kendi adres alanı olabilir (bölüm 3.2).
 8. Ev yönlendiricileri DNS soneki olarak sağlayıcıyı söyleyen bir şey vermez; bağdaştırıcının DNS sunucusu çoğu
    evde yönlendiricidir.
 9. Mobil/CGNAT hatlarında TTL sınırlı ICMP'ye yanıt gelmez.
@@ -784,3 +1010,69 @@ adayın başka bir sağlayıcıda işe yarayıp yaramadığı bu hatta ölçüle
 13. Etkin kipte bir yöntem başarısız olduğunda TT'nin DPI'ı yalnız RST mi enjekte ediyor (motor düşürür, bağlantı
     yaşayabilir), yoksa sonraki paketleri de mi düşürüyor? Bilinmiyor. Pasif sinyalin hangi durumda geleceği buna
     bağlı.
+
+---
+
+## Ek C - Aday tablosu (düzeltilmiş, ölçülmemiş, bekletiliyor)
+
+Bu tablo ancak bölüm 0'daki kanıt koşulu gerçekleşince kullanılır.
+
+Ölçüm o raporun sağlayıcısında yapılır:
+- zarar kümesi: en az 30 yaygın Türk sitesi (bankalar hariç; ödeme koruması onlara dokunmuyor);
+- önce motora bir **tuzak zararı sayacı** eklenir: STATS'a bir alan ya da bir not satırı. Bugün tuzak zararı
+  gözcüsü (`decide.c:370-378`, `422-423`) hiçbir çıktı üretmiyor.
+
+Hepsine `--drop-rst 1 {DNS}` eklenir. Kimlikler ilk tablodaki gibi kalır; çıkarılanlar bir daha kullanılmaz.
+
+Sıralama ilkesi:
+1. tuzaksız ve dar süzgeçli;
+2. sabit TTL'li tuzak (sağlama toplamı bozuk; sunucu atar);
+3. bütün IPv4 443 trafiğini iki yönde yönlendiren tlsrec;
+4. en sonda yalnız-DNS.
+
+| Sıra | Kimlik | Argümanlar | Gerçekte gönderilen (koddan) | Hipotez |
+|---|---|---|---|---|
+| 1 | c01 | `--desync none --split on --split-pos 2` | Bayt 2'den sıralı iki parça | Sırasız bölümleri düşüren/bekleten bir ara cihaz preset 0'ı bozar |
+| 2 | c02 | `--desync none --split disorder --split-pos 5` | Önce gövde, sonra 5 baytlık kayıt başlığı | Sınıflandırma eşiği 2 değil de "tam başlık" ise |
+| 3 | c05 | `--desync fake --split off --autottl 0 --fake-ttl 5` | Tuzak, sonra bölünmemiş asıl ClientHello | Akış başına yalnız ilk ClientHello'yu okuyan DPI |
+| 4 | c06 | `--desync fake --split disorder --split-pos 2 --autottl 0 --fake-ttl 5 --decoy-name <izinli ad>` | Preset 1, tuzak izinli adı taşır | Akışı ilk gördüğü ada göre beyaz listeye alan DPI |
+| 5 | c08 | `--desync fakedsplit --split-pos 2 --autottl 0 --fake-ttl 5` | Gerçek 1, sahte, gerçek 2 (sıralı) | Sahte parçayı akışa katan, sırayı izleyen DPI (presetlerde yalnız ters hâli var) |
+| 6 | c07 | `--desync fake --autottl 0 --fake-ttl 5 --seqovl 2 --split disorder --split-pos 2` | **IPv4:** tuzak + 2 bayt örtüşmeyle başlayan **tek, kesilmemiş** gerçek bölüm; bölme ayarı yok sayılır (`desync.c:152-173`). **IPv6:** seqovl yok; tuzak + ters bayt 2 kesmesi (= preset 1) | Akışın başını örtüşen baytlardan okuyan DPI |
+| 7 | c04 | `--desync none --tlsrec 1` | IPv4 443, ad segmentteyse: iki TLS kaydı, sıralı. Her IPv4 443 bölümü iki yönde yönlendirilir (`policy.c:84`, `:116`) | Akışı birleştirip yalnız ilk kaydı okuyan DPI |
+| 8 | c16 | `--desync none --split off` | Paket değişmez, yalnız DNS | Kesmenin kendisi bir şeyi bozuyorsa |
+
+**Dürüst sayı: 8 ayrı hipotez.** Planın 15-25 aralığının altında. Daha fazlası TTL ya da kesme konumu taraması olurdu.
+
+Her aday için kapsanan zarar: motor her yeniden gönderimi aynı şekilde yeniden kurar (`decide.c:442-486`). Bir
+sunucuyu bozan aday, o bağlantıyı her kopyada yeniden asılı bırakır. Zarar kümesi bu yüzden gerekli.
+
+İlk tablodan çıkarılanlar ve nedenleri:
+- c03 (ad içi ters, tuzaksız): ad içi kesme TT'de güvenilmez ölçüldü ve 3. sıradaydı.
+- c09, c12 (preset 2 ve 4'ün sabit TTL'li hâli), c10, c11 (TTL 3/8), c13 (ölçülen TTL): yalnız TTL ya da TTL kaynağı
+  farklı. Bu, planın reddettiği koordinat araması.
+  - c10'un gerekçesi ayrıca yanlıştı: tuzağın TCP sağlama toplamı bozuk (`desync.c:61-62`, `tcpdpi.c:336-339`,
+    `tcpdpi.h:83-89`), sunucu onu atar.
+- c14, c15 (preset 5/6'nın sabit TTL'li hâli): zayıf ölçülen ad içi aile + TTL varyasyonu.
+
+---
+
+## Ek D - Yeniden ele alınırsa önce ölçülecekler
+
+Pasif sinyal yeniden önerilirse, tasarıma dönmeden önce şu dört ölçüm yapılır (eleştirmenin listesi).
+
+1. **Adı taşıyan ilk segmentlerin payı.** Yönlendirilen ilk segmentlerin kaçında `proto_inspect` bir ad buluyor?
+   - Geçici bir `STATS` sayacı gerekir.
+   - Ad ikinci segmentteyse o segment hiç yönlendirilmez (`policy.c:85-89`). Pasif sinyal o bağlantıları göremez.
+2. **Bilinen başarısız bir yapılandırmada sinyal.** Bilerek çalışmayan bir yapılandırmayla, Sitelerim'deki engelli bir
+   site 10 kez yüklenir. Ölçülenler:
+   - bağlantı başına ClientHello kopyası;
+   - sahte görünen RST sayısı.
+
+   Gerçek arızada sinyalin gelip gelmediğini bu söyler.
+3. **Çalışan preset 0 ile kopya sayısı.** Aynı ölçüm, çalışan yapılandırmayla. Bu yanlış tetik tabanıdır: normal
+   gezintide kendiliğinden kaç kopya oluyor?
+4. **Kendi kendini tetikleme.** Sitelerim'de engelli bir site varken bir bekçi turu. Uygulamanın kendi yoklaması
+   (5 sn) eşiği tek başına aşıyor mu? Eleştirinin bölüm 0.2 madde 2'deki iddiası budur.
+
+Dördü de yönetici izni ister; sahip yapar. 3 ve 4 TT hattında yapılabilir. 2 için bilerek bozuk bir yapılandırma
+gerekir; örneğin hibrit DNS kapalıyken DNS engelli bir site.
