@@ -111,10 +111,64 @@ int ctl_net_yields_reset(int aborted) {
     return !aborted;
 }
 
-unsigned long long ctl_wd_arm(unsigned long long due, unsigned long long now, unsigned long interval_ms) {
+unsigned long long ctl_wd_arm(unsigned long long due, int kept, unsigned long long now, unsigned long interval_ms) {
+    unsigned long long limit = (kept ? 2ull : 1ull) * interval_ms;
     if (!due) return now + interval_ms;                  /* unarmed */
-    if (due > now + 2ull * interval_ms) return now + interval_ms;   /* a shorter interval was set meanwhile */
-    return due;   /* up to two intervals: a round run early keeps the regular phase (ctl_wd_next) */
+    /* one interval at most (a shorter interval was set meanwhile: standby, a
+     * setting); a kept due (ctl_wd_next after a pulled-forward round, the
+     * same interval) up to two, so the regular phase survives the wait */
+    if (due > now + limit) return now + interval_ms;
+    return due;
+}
+
+int ctl_wd_is_kept(unsigned long long due, unsigned long long kept_due, unsigned long kept_iv,
+                   unsigned long interval_ms) {
+    return due != 0 && due == kept_due && kept_iv == interval_ms;
+}
+
+unsigned long long ctl_wd_kept_shift(unsigned long long due, unsigned long long ran_at, unsigned long long now,
+                                     unsigned long interval_ms) {
+    unsigned long long d = now > ran_at ? now - ran_at : 0;
+    if (d > interval_ms) d = interval_ms;
+    return due ? due + d : 0;
+}
+
+unsigned long ctl_watch_interval_ms(int standby, int backoff, int watchdog_min) {
+    int m = watchdog_min < 1 ? 1 : watchdog_min > 240 ? 240 : watchdog_min;
+    if (standby && !backoff && m > CTL_STANDBY_WATCH_MIN) m = CTL_STANDBY_WATCH_MIN;
+    return (unsigned long)m * 60000ul;
+}
+
+int ctl_standby_backoff(int flag, int ev, int from_standby_rescan) {
+    switch (ev) {
+    case CTL_SB_STANDBY:  return from_standby_rescan != 0;   /* standby again after its own rescan */
+    case CTL_SB_ROUND_OK: return 0;
+    case CTL_SB_RESTART:  return 0;
+    default:              return flag != 0;
+    }
+}
+
+ctl_attn_r ctl_attention(const ctl_attn_t *in) {
+    unsigned long long now = in->now;
+    if (in->paused) return CTL_ATTN_PAUSED;
+    if (in->conflict) return CTL_ATTN_CONFLICT;
+    if (in->net_pending) return CTL_ATTN_NET;          /* a start follows the change anyway */
+    if (in->start_due) return CTL_ATTN_START;
+    if (in->aborted) return CTL_ATTN_BUSY;             /* a start waits to be finished */
+    if (in->managed) return CTL_ATTN_MANAGED;
+    if (!in->decided) return CTL_ATTN_STATE;           /* offline has its own poll; busy states are busy */
+    if (in->required <= 0) return CTL_ATTN_NOTHING;    /* "Doğrulanamıyor": nothing to verify */
+    if (!in->wd_due || !in->interval_ms) return CTL_ATTN_UNARMED;
+    /* a show from before the last round: left over, not a look now */
+    if (!in->show_tick || (in->round_tick && in->show_tick <= in->round_tick)) return CTL_ATTN_STALE;
+    /* a stamp after now (the clock seems to have gone back) counts as now */
+    if (in->round_tick && (in->round_tick >= now || now - in->round_tick < CTL_ATTN_ROUND_AGE_MS))
+        return CTL_ATTN_FRESH;
+    if (in->attn_last && (in->attn_last >= now || now - in->attn_last < in->interval_ms))
+        return CTL_ATTN_RECENT;                        /* at most one per interval */
+    if (in->wd_due <= now || in->wd_due - now < CTL_ATTN_DUE_SOON_MS)
+        return CTL_ATTN_SOON;                          /* the scheduled round comes anyway */
+    return CTL_ATTN_ACCEPT;
 }
 
 unsigned long long ctl_wd_next(unsigned long long old_due, unsigned long long now, unsigned long interval_ms) {
