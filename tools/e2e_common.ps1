@@ -1043,9 +1043,9 @@ function Write-Summary([string]$Title, [string]$JsonFile, $Extra) {
     $nt = @($script:Results | ForEach-Object { @($_.Evidence) } | Where-Object { [string]$_ -like 'NOT TESTED:*' }).Count
     Out-Line ("   PASS=$pass FAIL=$fail SKIP=$skip" + $(if ($warn) { " WARN=$warn" } else { '' }) + $(if ($nt) { " (checks NOT TESTED: $nt, listed in the steps)" } else { '' }))
     if ($JsonFile) {
-        $obj = @{ title = $Title; finished = (Get-Date -Format s); pass = $pass; fail = $fail; skip = $skip; warn = $warn; not_tested = $nt
-                  steps = @($script:Results | ForEach-Object { @{ name = $_.Name; status = $_.Status; seconds = $_.Seconds; reason = $_.Error; evidence = @($_.Evidence) } }) }
-        if ($Extra) { foreach ($k in $Extra.Keys) { $obj[$k] = $Extra[$k] } }
+        $obj = @{ title = (Hide-Sensitive "$Title"); finished = (Get-Date -Format s); pass = $pass; fail = $fail; skip = $skip; warn = $warn; not_tested = $nt
+                  steps = @($script:Results | ForEach-Object { @{ name = $_.Name; status = $_.Status; seconds = $_.Seconds; reason = $(if ($_.Error) { Hide-Sensitive "$($_.Error)" } else { $_.Error }); evidence = @($_.Evidence) } }) }
+        if ($Extra) { foreach ($k in $Extra.Keys) { $obj[$k] = $(if ($Extra[$k] -is [string]) { Hide-Sensitive $Extra[$k] } else { $Extra[$k] }) } }
         try { $obj | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $JsonFile -Encoding UTF8 } catch { Out-Line "   could not write $JsonFile" }
     }
     return $fail
