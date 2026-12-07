@@ -1276,6 +1276,9 @@ static void announce(int p, int score) {
         engine_stop();
         if (g_announce_refused >= 3) {   /* never a loop of starts */
             set_state_x(ST_ERROR, 0, SF_NO_RETRY, L"Başlatılamadı", L"TurkishDPI'ı kapatıp yeniden açın.");
+            /* nothing retries this one (only a click): told once, also when
+             * the window was never shown (--tray) */
+            notify_state(ST_ERROR, L"TurkishDPI başlatılamadı", L"TurkishDPI'ı kapatıp yeniden açın.");
             return;
         }
         set_state_x(ST_SCANNING, PH_RESTART, 0, L"Yeniden başlatılıyor…", L"");
@@ -5238,6 +5241,10 @@ static DWORD WINAPI controller(LPVOID unused) {
             default:
                 set_state_x(ST_ERROR, 0, SF_NO_RETRY, L"Motor sürekli kapanıyor",
                           L"Otomatik moda geçin ya da TurkishDPI'ı yeniden başlatın");
+                /* only a click retries: told once (notify_state), also with
+                 * the window never shown (--tray) */
+                notify_state(ST_ERROR, L"TurkishDPI motoru sürekli kapanıyor",
+                             L"Otomatik moda geçin ya da TurkishDPI'ı yeniden başlatın.");
                 break;
             }
             continue;
