@@ -210,6 +210,7 @@ src/app/            the app (controller, UI, probes, learning)
                     agreeing runs, re-check intervals, leaving, captive/clock
                     note, per-network override, proxy scrub, report issuer
                     groups; tests/netgate_test.c)
+  statsline.c/.h    pure: parser of the engine's STATS line (tests/statsline_test.c)
   evline.c/.h       pure: formatter of the log's `EV ` lines (printable ASCII,
                     <= 200 chars, sanitised keys/values; tests/evline_test.c);
                     the format is documented in app.h
@@ -525,7 +526,7 @@ src/engine/         the packet engine
   syslib.h          load_system_dll / load_dll_path: System32-only loading
                     that also works on Windows 7 without KB2533623
 tests/              unit tests (no admin), listed in .github/scripts/build-tests.sh
-                    (37, reach_test is the newest): core/test_{proto,tcpdpi,udpdpi,rawscope}.c (Shroudly's,
+                    (38, statsline_test is the newest): core/test_{proto,tcpdpi,udpdpi,rawscope}.c (Shroudly's,
                     strategy parts removed), exclude, dns, dnswire, diag, learn,
                     startplan, ctlrules (named controller scenarios), netkind
                     (verdict tables, parsers), netgate (gate state machine),
@@ -1552,8 +1553,8 @@ follow; releases never use it, and the CI tag guard reads the unchanged
 `-fdata-sections` (GNU ld then stored ~0.9 MB of zeros in `.data`).
 
 Unit tests: the one list of tests lives in `.github/scripts/build-tests.sh`
-(37 on dev/v30: the 31 of the 2.2.0 work plus motion, uihome, uidetails, uisite,
-uisettings and reach; `<exe>|<sources>|<flags>|<libs>` per line, `-Wall -Wextra
+(38 on dev/v30: the 31 of the 2.2.0 work plus motion, uihome, uidetails, uisite,
+uisettings, reach and statsline; `<exe>|<sources>|<flags>|<libs>` per line, `-Wall -Wextra
 -Werror`, the same script for the native, cross (-static, x64/x86) and
 sanitizer builds; the Linux sanitizer job's `TEST_ONLY` in build.yml lists the
 tests without Windows headers - add a new pure test there too):
@@ -1573,6 +1574,20 @@ for one). It needs no admin and writes only `build\msvc`. Release exes link with
 `-Wl,-S` (drops only the DWARF debug info that the static MinGW libraries bring,
 so the exe is smaller); never `-s`: the symbol table stays on purpose (AV
 hygiene, see the v1.1.0-rc3 and VirusTotal notes in Status).
+
+Exe size (3.0.0): after the link the Makefile removes only the per-function
+section symbols (`.text$*`, `.xdata$*`, `.pdata$*` - three per function with GNU
+ld and `-ffunction-sections`, about 180 KB) with `$(CPREFIX)objcopy`;
+`tools/symtrim_check.py` fails the build unless the headers (except
+NumberOfSymbols/CheckSum), every section byte and every other symbol are
+unchanged, so function and variable names stay. lld writes no such symbols (a
+no-op locally); CI sets `SYMTRIM_REQUIRE=1` so a pattern that stops matching
+fails the build. The exe build therefore needs Python 3 (`make PYTHON=...`).
+The window code (ui, uihome, uisite, uisettings, uidetails, motion) is compiled
+with `-Os`, everything else `-O2`. No scanf in the exe: the engine's STATS line
+is parsed by the pure `src/app/statsline.c` (stricter than the old `sscanf`:
+signs, extra spaces and values over 32 bits are rejected), `--workarea WxH` by
+`parse_wxh` in ui.c.
 
 Fuzzing (`tests/fuzz/README.md`): 10 libFuzzer targets over the byte parsers;
 Linux/clang runs 7 of them, MSVC the 3 that include Windows headers (dns,

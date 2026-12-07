@@ -25,6 +25,7 @@ This script proves that nothing else changed and fails (exit 1) otherwise:
 Pure Python, standard library only, no Win32: runs in CI (Ubuntu) and locally.
 """
 import collections
+import os
 import re
 import struct
 import sys
@@ -136,6 +137,10 @@ def main(argv):
     fb = sum(1 for s in b['syms'] if is_func(s))
     if fa != fb or fa == 0:
         fail('function symbols %d -> %d' % (fa, fb))
+    # CI sets SYMTRIM_REQUIRE=1: with GNU ld there must be something to remove,
+    # otherwise the pattern stopped matching and the trim silently saves nothing.
+    if os.environ.get('SYMTRIM_REQUIRE') == '1' and not removed:
+        fail('no .text$/.xdata$/.pdata$ symbol was found (SYMTRIM_REQUIRE=1)')
     print('symtrim_check: ok: %d section symbols removed, %d function names kept, '
           '%d -> %d bytes' % (sum(removed.values()), fb, a['size'], b['size']))
     return 0

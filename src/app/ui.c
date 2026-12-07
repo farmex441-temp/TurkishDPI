@@ -10282,7 +10282,6 @@ static int lr_report(FILE *f, const char *scenario, const char *theme) {
     return found;
 }
 
-/* --page / --from's page names; "status" is home's 2.x name; -1 unknown */
 /* "--workarea WxH": two decimal numbers of 1..6 digits joined by 'x', nothing
  * else (no sign, no spaces). Hand-parsed so the scanf family is not linked. */
 static int parse_wxh(const char *s, int *w, int *h) {
@@ -10302,6 +10301,7 @@ static int parse_wxh(const char *s, int *w, int *h) {
     return 1;
 }
 
+/* --page / --from's page names; "status" is home's 2.x name; -1 unknown */
 static int page_by_name(const char *p) {
     if (!strcmp(p, "home") || !strcmp(p, "status")) return PG_HOME;
     if (!strcmp(p, "details")) return PG_DETAILS;
