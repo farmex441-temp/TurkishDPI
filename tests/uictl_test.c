@@ -83,6 +83,47 @@ int main(void) {
         if (D[i].kind == K_ICON)
             CHECK(D[i].w == 40 && D[i].h == 40, "%s: icon buttons have a 40 px hit area", D[i].name);
     }
+    /* B1: a page arrived at again never gets the focus back on a destructive
+     * control; the uninstall confirmation always starts on "Vazgeç" (its
+     * first control), whatever had the focus when it was left */
+    for (int id = ID_BACK; id < ID_U3D_END; id++) {
+        int destructive = id == ID_UN_OK || (id >= ID_MS_DEL0 && id <= ID_MS_DEL7);
+        CHECK(!uictl_focus_returns(PG_UNINSTALL, id), "uninstall confirmation restores id %d", id);
+        for (int p = 0; p < PG_COUNT; p++)
+            if (p != PG_UNINSTALL)
+                CHECK(uictl_focus_returns(p, id) == !destructive, "page %d, id %d: restore %d", p, id,
+                      uictl_focus_returns(p, id));
+    }
+    /* B4: the second press of a double click whose first click changed the
+     * page is ignored; without a page change, later, or elsewhere it counts.
+     * Double-click time 500 ms, rectangle 4 x 4 px. */
+    CHECK(!uictl_press_ignored(1000, 0, 0, 900, 500, 0, 0, 0, 4, 4), "first press ever");
+    CHECK(!uictl_press_ignored(1200, 1000, 0, 900, 500, 1, 0, 0, 4, 4), "double click, no page change: a double click");
+    CHECK(!uictl_press_ignored(1200, 1000, 0, 900, 500, 0, 0, 0, 4, 4), "no page change since the press");
+    CHECK(uictl_press_ignored(1200, 1000, 0, 1080, 500, 1, 0, 0, 4, 4), "double click across a page change (same control)");
+    CHECK(uictl_press_ignored(1200, 1000, 0, 1080, 500, 0, 2, -2, 4, 4), "plain press at the same spot after a page change");
+    CHECK(uictl_press_ignored(1200, 1000, 0, 1000, 500, 0, 0, 0, 4, 4), "page changed in the press's own tick");
+    CHECK(!uictl_press_ignored(1200, 1000, 0, 1080, 500, 0, 3, 0, 4, 4), "another spot (x)");
+    CHECK(!uictl_press_ignored(1200, 1000, 0, 1080, 500, 0, 0, -3, 4, 4), "another spot (y)");
+    CHECK(uictl_press_ignored(1500, 1000, 0, 1080, 500, 0, 0, 0, 4, 4), "just within the double-click time");
+    CHECK(!uictl_press_ignored(1501, 1000, 0, 1080, 500, 0, 0, 0, 4, 4), "after the double-click time");
+    CHECK(!uictl_press_ignored(1501, 1000, 0, 1080, 500, 1, 0, 0, 4, 4), "a double click message after the time");
+    CHECK(!uictl_press_ignored(900, 1000, 0, 1080, 500, 0, 0, 0, 4, 4), "clock behind: counts (never stuck)");
+    /* a triple click: press 3 follows the ignored press 2 (no page change
+     * since press 2) and is ignored too; a press after an ignored one but
+     * later or elsewhere counts */
+    CHECK(uictl_press_ignored(1400, 1200, 1, 1080, 500, 1, 0, 0, 4, 4), "triple click: dblclk after an ignored press");
+    CHECK(uictl_press_ignored(1400, 1200, 1, 1080, 500, 0, 1, 1, 4, 4), "triple click: press after an ignored press");
+    CHECK(!uictl_press_ignored(1400, 1200, 0, 1080, 500, 1, 0, 0, 4, 4), "after a counted press: a double click");
+    CHECK(!uictl_press_ignored(1800, 1200, 1, 1080, 500, 0, 0, 0, 4, 4), "after an ignored press, later: counts");
+    CHECK(!uictl_press_ignored(1400, 1200, 1, 1080, 500, 0, 5, 0, 4, 4), "after an ignored press, elsewhere: counts");
+    /* the window is at most UICTL_DBL_CAP_MS (500), whatever the system's
+     * double-click time (up to 5 s) */
+    CHECK(UICTL_DBL_CAP_MS == 500, "cap is 500 ms");
+    CHECK(uictl_press_ignored(1500, 1000, 0, 1080, 5000, 0, 0, 0, 4, 4), "5 s setting: 500 ms still ignored");
+    CHECK(!uictl_press_ignored(1501, 1000, 0, 1080, 5000, 0, 0, 0, 4, 4), "5 s setting: capped at 500 ms");
+    CHECK(!uictl_press_ignored(3000, 1000, 0, 1080, 5000, 1, 0, 0, 4, 4), "5 s setting: a late dblclk counts");
+    CHECK(!uictl_press_ignored(1300, 1000, 0, 1080, 200, 0, 0, 0, 4, 4), "a shorter setting is kept (200 ms)");
     printf("uictl_test: %d checks, %d failures\n", checks, fails);
     return fails != 0;
 }

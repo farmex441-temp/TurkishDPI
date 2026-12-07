@@ -149,4 +149,36 @@ static inline int uictl_on_page(int cp, int p) {
     return cp == p || cp == PG_ALL || (cp == PG_PUSHED && p != PG_HOME);
 }
 
+/* 1 if page p, arrived at again (back, Esc, Alt+Left, a shortcut down the
+ * stack), may get the focus back on control id - the one that had it when p
+ * was left. Never on the uninstall confirmation (every arrival starts on
+ * "Vazgeç") and never on a destructive control: "Kaldır", or a Sitelerim
+ * trash button (its row may show another site by then); those pages start
+ * on their first control instead. */
+static inline int uictl_focus_returns(int p, int id) {
+    if (p == PG_UNINSTALL || id == ID_UN_OK) return 0;
+    return !(id >= ID_MS_DEL0 && id <= ID_MS_DEL7);
+}
+
+/* B4: 1 if a mouse press on a control (at now) is a later press of a double
+ * (or triple) click whose first click came before a page change, so it must
+ * be ignored: the page changed at or after the previous press (last, 0:
+ * none) or that press was itself ignored (last_ignored: a triple click), and
+ * the press comes within the double-click time - at most
+ * UICTL_DBL_CAP_MS, so a long system setting does not leave the new page
+ * dead - and is a double click message (dblclk: the same control was under
+ * both presses) or lies within the double-click rectangle cx x cy around the
+ * previous press (dx, dy: its distance; Windows sends another control a
+ * plain press then). */
+#define UICTL_DBL_CAP_MS 500u
+static inline int uictl_press_ignored(unsigned long long now, unsigned long long last, int last_ignored,
+                                      unsigned long long page_at, unsigned dbl, int dblclk, int dx, int dy,
+                                      int cx, int cy) {
+    unsigned w = dbl < UICTL_DBL_CAP_MS ? dbl : UICTL_DBL_CAP_MS;
+    if (!last || (page_at < last && !last_ignored)) return 0;   /* no page change since that press */
+    if (now < last || now - last > w) return 0;
+    if (dblclk) return 1;
+    return 2 * (dx < 0 ? -dx : dx) <= cx && 2 * (dy < 0 ? -dy : dy) <= cy;
+}
+
 #endif
