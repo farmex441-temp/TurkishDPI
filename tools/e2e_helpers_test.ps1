@@ -368,6 +368,15 @@ Is (-not (Find-PublishedSet $pub).Ok) 'published folder: zips of two tags are re
 Remove-Item (Join-Path $pub 'TurkishDPI-v3.0.1-x86.zip'); Remove-Item (Join-Path $pub 'SHA256SUMS.txt')
 Is (@((Find-PublishedSet $pub).Problems | Where-Object { $_ -match 'SHA256SUMS.txt missing' }).Count -eq 1) 'published folder: no SHA256SUMS.txt is refused'
 
+# owner check before the restart, pending renames under the two folders
+$op = @(Get-OwnerProblems @(@{ Path = 'C:\D\a.ini'; Sid = 'S-1-5-32-544' }, @{ Path = 'C:\D\b.log'; Sid = 'S-1-5-18' }, @{ Path = 'C:\D\c'; Sid = 'S-1-5-21-1-2-3-1000' }, @{ Path = 'C:\D\d'; Sid = '' }, $null))
+Is ($op.Count -eq 2 -and $op[0] -match 'c: owner S-1-5-21-.*not Administrators or SYSTEM' -and $op[1] -match 'd: owner unreadable') "owner check: Administrators / SYSTEM pass, a user SID and an unreadable owner fail ($($op -join ' / '))"
+Is (@(Get-OwnerProblems @()).Count -eq 0) 'owner check: nothing to check is fine'
+$pv = @('\??\C:\Program Files\TurkishDPI\WinDivert64.sys.123.old', '', '\??\C:\Other\x.tmp', '', '\??\C:\ProgramData\TurkishDPI2\y', '\??\C:\ProgramData\TurkishDPI2\z', '!\??\C:\Temp\a', '\??\C:\ProgramData\TurkishDPI\b')
+$ph = @(Select-PendingUnder $pv @('C:\Program Files\TurkishDPI', 'C:\ProgramData\TurkishDPI\'))
+Is ($ph.Count -eq 2 -and $ph[0] -match 'WinDivert64.sys.123.old -> \(delete\)' -and $ph[1] -match 'C:\\Temp\\a -> C:\\ProgramData\\TurkishDPI\\b') "pending renames: entries under the folders (source or target), not a look-alike folder ($($ph -join ' / '))"
+Is (@(Select-PendingUnder @() @('C:\X')).Count -eq 0 -and @(Select-PendingUnder @('\??\c:\program files\turkishdpi', '') @('C:\Program Files\TurkishDPI')).Count -eq 1) 'pending renames: empty list; the folder itself, any case'
+
 # --- e2e_updtest_lib.ps1 (update rehearsal against the test repo; updtest/v3.0 branch only)
 $lib = Join-Path $Tools 'e2e_updtest_lib.ps1'
 if (Test-Path -LiteralPath $lib) {

@@ -900,6 +900,17 @@ function Restore-State($s) {
         Out-Line '   !!! the installed app is NOT started: the stage folder / data folder could not be verified (see PROBLEM lines) !!!'
         return $problems
     }
+    # optional gate of the caller ($s.StartGate, set only by tools\e2e_v30.ps1): returns the reasons the
+    # installed app must NOT be started (empty = start it). Absent: behaviour unchanged.
+    if ($s.ContainsKey('StartGate') -and $s.StartGate) {
+        $sg = @()
+        try { $sg = @(& $s.StartGate) } catch { $sg = @("the start check threw: $($_.Exception.Message)") }
+        if ($sg.Count -gt 0) {
+            $problems += ('THE INSTALLED APP WAS NOT STARTED: ' + ($sg -join '; ') + '. Fix this, then run <script> -RestoreFrom "' + $s.RunDir + '" from an elevated console.')
+            Out-Line '   !!! the installed app is NOT started (see PROBLEM lines) !!!'
+            return $problems
+        }
+    }
     # the app that was running, started again the way it was, checked by path
     $procs0 = @($s.Procs)
     if ($procs0.Count -gt 0 -and $procs0[0].Path) {
@@ -1257,7 +1268,7 @@ function Invoke-RestoreFromFolder([string]$Dir, [string]$Work, [bool]$DryRun, [h
     Show-State $s 'recorded state'
     # the test builds of THAT run (any exe below the run folder) are ours: Restore-State stops them, app first
     $script:RunRoot = $Dir
-    if ($Hooks) { foreach ($k in 'PreRestart', 'PostRestart') { if ($Hooks.ContainsKey($k)) { $s[$k] = $Hooks[$k] } } }
+    if ($Hooks) { foreach ($k in 'PreRestart', 'PostRestart', 'StartGate') { if ($Hooks.ContainsKey($k)) { $s[$k] = $Hooks[$k] } } }
     if ($s.ContainsKey('UpdateRehearsal') -and $s.UpdateRehearsal) { Write-Host "update rehearsal run folder: the stage folder $($script:StageDir) is emptied and verified; the installed app starts only if stage, ini and data files are verified" }
     if ($DryRun) { Write-Host 'dry run: nothing restored'; return 0 }
     Assert-Elevated $false

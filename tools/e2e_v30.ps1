@@ -40,7 +40,8 @@
     exit            exit through the tray menu (the window's "Cikis" if the menu cannot be opened);
                     no process left; seconds from the exit command to the process end
     pause-expiry    only with -PauseExpiry: a one-minute timed pause (hand-over form) ends by itself
-    ui-x86          the x86 copy: window walk, pause/resume, measure, exit (logon task held aside)
+    ui-x86          only with -UiX86: the x86 copy: window walk, pause/resume, measure, exit (logon
+                    task held aside)
     uninstall       only with -Uninstall, last: the TEST copy uninstalls for real; the restore
                     re-creates folders (recorded permissions), files, task and ini (docs\E2E-V30.md)
     restore         ALWAYS when anything was stopped: Program Files files, ini, logon task put back
@@ -112,6 +113,7 @@ param(
     [switch]$AskNetworkChange,
     [int]$NetChangeSec = 180,
     [switch]$PauseExpiry,
+    [switch]$UiX86,
     [switch]$Uninstall,
     [switch]$DryRun
 )
@@ -167,7 +169,7 @@ $AllSteps = @('preflight', 'h0', 'stop-installed', 'selftest-x64', 'selftest-x86
 $UiSteps = @('window-walk', 'site-check', 'site-cases', 'pause', 'settings', 'report', 'net-change', 'measure', 'exit',
              'pause-expiry', 'ui-x86', 'uninstall')
 # steps that run only when their switch is given (otherwise SKIP "not asked")
-$OptSteps = @{ 'net-change' = 'AskNetworkChange'; 'pause-expiry' = 'PauseExpiry'; 'uninstall' = 'Uninstall' }
+$OptSteps = @{ 'net-change' = 'AskNetworkChange'; 'pause-expiry' = 'PauseExpiry'; 'ui-x86' = 'UiX86'; 'uninstall' = 'Uninstall' }
 Assert-StepNames $Only $AllSteps '-Only'
 Assert-StepNames $Skip $AllSteps '-Skip'
 
@@ -1611,9 +1613,11 @@ function Step-PauseExpiry {
 # autostart_migrate (every UI start while the task exists) would install a copy there and re-point the task.
 # Put back right after the step (Restore-Task, normalised XML compared); the final restore checks it again.
 function Step-UiX86 {
+    if (-not $UiX86) { Skip-Step 'not asked (-UiX86)' }
     if (-not ($cand -and $cand['x86'])) { Skip-Step 'no x86 build' }
     [void](Stop-AllApp)
     if (Get-LogonTask) {
+        Show-RestoreBanner 'the logon task is deleted for the x86 pass (put back right after it)'
         & "$env:SystemRoot\System32\schtasks.exe" /Delete /F /TN $TaskName 2>&1 | Out-Null
         Chk (-not (Get-LogonTask)) 'logon task deleted for the x86 pass (put back after it)'
         if (Get-LogonTask) { throw 'the logon task could not be deleted: no x86 UI start (it would install into Program Files (x86))' }
@@ -1711,6 +1715,40 @@ function Set-OwnerBa([string]$Path) {
     if ($a.GetOwner([Security.Principal.SecurityIdentifier]) -eq $SidBaObj) { return }
     $a.SetOwner($SidBaObj); Set-Acl -LiteralPath $Path -AclObject $a
 }
+# Printed right before a change that only the restore undoes (logon task deleted, real uninstall): if the run
+# dies now, this command is still on the screen.
+function Show-RestoreBanner([string]$What) {
+    $cmd = "powershell -NoProfile -ExecutionPolicy Bypass -File `"$PSCommandPath`" -RestoreFrom `"$($script:RunRoot)`""
+    foreach ($l in @('', ('#' * 100), "#  NEXT: $What", '#  DO NOT CLOSE THIS CONSOLE. If this run dies or is stopped, run this from an elevated console:',
+                     "#     $cmd", (Tr '#  Bu konsolu KAPATMAYIN. \u00c7al\u0131\u015fma yar\u0131da kal\u0131rsa y\u00f6netici konsolunda yukar\u0131daki komutu \u00e7al\u0131\u015ft\u0131r\u0131n.'),
+                     ('#' * 100), '')) { Write-Host $l -ForegroundColor Yellow }
+    Ev "restore command shown before '$What': -RestoreFrom <run folder>"
+}
+
+# Owners of a folder, itself and everything below (links are not followed): @{ Path; Sid } ('' = unreadable)
+function Get-TreeOwners([string]$Dir) {
+    if (-not (Test-Path -LiteralPath $Dir)) { return @() }
+    $items = @((Get-Item -LiteralPath $Dir -Force)) + @(Get-ChildItem -LiteralPath $Dir -Recurse -Force -ErrorAction SilentlyContinue)
+    return @($items | ForEach-Object {
+        $sid = ''
+        try { $sid = (Get-Acl -LiteralPath $_.FullName).GetOwner([Security.Principal.SecurityIdentifier]).Value } catch { }
+        @{ Path = $_.FullName; Sid = $sid } })
+}
+# The start gate of every restore (Restore-State's StartGate, after the files / ini / task are back and before
+# schtasks /Run): the ini a restore copied back carries the elevated token's default owner, so it is given
+# to Administrators; then EVERY entry of the data folder and the Program Files folder must be owned by
+# Administrators or SYSTEM (the installed app deletes other data-folder entries at its start). Returns the
+# reasons not to start (empty = start).
+function Invoke-OwnerGate {
+    $why = @()
+    if (Test-Path -LiteralPath $IniFile) {
+        try { Set-OwnerBa $IniFile } catch { $why += "the ini's owner could not be set to Administrators: $($_.Exception.Message)" }
+    }
+    foreach ($d in @($DataDir, $PfDir)) { $why += @(Get-OwnerProblems (Get-TreeOwners $d)) }
+    if ($why.Count) { Out-Line '   owner check before the restart: FAILED' } else { Out-Line '   owner check before the restart: every entry of the data and Program Files folders is owned by Administrators or SYSTEM' }
+    return $why
+}
+
 # Re-creates the folders the uninstall removed with the recorded owner and permissions, puts the Program
 # Files files and the data files back (hash-checked, owner Administrators: the app removes data-folder
 # entries that SYSTEM or Administrators do not own). The ini, the task and the restart are left to the
@@ -1768,10 +1806,14 @@ function Step-Uninstall {
     $script:Uninstalled = $true   # from here on the finally re-creates whatever is missing BEFORE the normal restore
     Ensure-App
     $pi = @(Get-AllTdpi | Where-Object { $_.ProcessId -eq $script:AppPid })
-    Chk ($pi.Count -and $pi[0].ExecutablePath -like "$($script:RunRoot)\*") "the test copy of the run folder is the one that uninstalls (pid $($script:AppPid))"
+    if (-not ($pi.Count -and $pi[0].ExecutablePath -and $pi[0].ExecutablePath -like "$($script:RunRoot)\*")) {
+        throw "the process that would uninstall (pid $($script:AppPid), $(if ($pi.Count) { $pi[0].ExecutablePath } else { 'gone' })) is not the test copy of this run folder: Kaldir NOT pressed"
+    }
+    Ev "the test copy of the run folder uninstalls (pid $($script:AppPid))"
     Need-Page 'uninstall'
     $f = Wait-FocusId '411'
     Chk ($f -and $f.Id -eq '411') "the uninstall page is open, focus on 'Vazgec' (got $(if ($f) { $f.Id } else { 'none' }))"
+    Show-RestoreBanner 'REAL UNINSTALL of TurkishDPI (Program Files copy, logon task, data folder, WinDivert service); the restore re-creates them'
     $r = Uia @('invoke-id', '412') -Opts @('--allow-uninstall', "$($script:AppPid)")
     $r.Out | ForEach-Object { Ev "probe: $_" }
     Chk ($r.Rc -eq 0) "'Kaldir' (412) pressed for the test copy (probe rc $($r.Rc))"
@@ -1795,9 +1837,23 @@ function Step-Uninstall {
     if (Test-Path -LiteralPath $PfDir) { Ev "note: $PfDir still exists: $((Get-ChildItem -LiteralPath $PfDir -Force -ErrorAction SilentlyContinue | ForEach-Object { $_.Name }) -join ', ')" }
     Chk (-not (Get-LogonTask)) 'logon task removed'
     Chk (-not (Test-Path -LiteralPath $DataDir)) 'data folder removed'
-    $q = & "$env:SystemRoot\System32\sc.exe" query WinDivert 2>&1; $rc = $LASTEXITCODE
-    Ev "sc query WinDivert: exit $rc $(($q | Where-Object { $_ -match 'STATE|1060|1072' }) -join ' ')"
-    Chk ($rc -eq 1060 -or ($q -join ' ') -match '1072|marked for deletion') 'WinDivert service deleted (1060) or marked for deletion (1072)'
+    # the WinDivert service must be GONE (1060); "marked for deletion" (1072) after 30 s means the installed
+    # app cannot load the driver again until Windows restarts
+    $rc = -1; $q = @()
+    $gone = Wait-Until { $script:ScOut = @(& "$env:SystemRoot\System32\sc.exe" query WinDivert 2>&1); $LASTEXITCODE -eq 1060 } 30 1000
+    $q = $script:ScOut
+    Ev "sc query WinDivert: $(if ($gone) { 'exit 1060 (no such service)' } else { ($q | Where-Object { $_ -match 'STATE|10\d\d|FAILED' }) -join ' ' })"
+    Chk $gone 'WinDivert service deleted (sc query 1060) within 30 s'
+    if (-not $gone) {
+        $l = Tr 'D\u0130KKAT: WinDivert s\u00fcr\u00fcc\u00fc hizmeti silinmek \u00fczere i\u015faretli (1072) ya da h\u00e2l\u00e2 var. Kurulu uygulama s\u00fcr\u00fcc\u00fcy\u00fc ancak Windows yeniden ba\u015flat\u0131ld\u0131ktan sonra y\u00fckleyebilir: Windows''u yeniden ba\u015flat\u0131n.'
+        Write-Host $l -ForegroundColor Red; Ev "FAIL: $l"; $script:Cur.Failed = $true
+    }
+    # pending renames / deletes at reboot under the two folders would act on restored files
+    $pend = @()
+    try { $pend = @((Get-ItemProperty -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager' -Name 'PendingFileRenameOperations' -ErrorAction Stop).PendingFileRenameOperations) } catch { }
+    $hits = @(Select-PendingUnder $pend @($PfDir, $DataDir))
+    foreach ($h in $hits) { Ev "pending at reboot: $h" }
+    Chk ($hits.Count -eq 0) "no rename / delete at reboot is pending under $PfDir or $DataDir ($($hits.Count) found)"
 }
 
 # ======================================================================
@@ -1855,6 +1911,12 @@ if ($script:IsPreview) {
 # ======================================================================
 if ($RestoreFrom) {
     if (-not $Work) { $Work = Join-Path $env:ProgramData 'TurkishDPI-e2e' }
+    # a work folder with exactly one run-* folder is resolved to it HERE (before the uninstall check below);
+    # with several, Invoke-RestoreFromFolder lists them and refuses
+    if ((Split-Path -Leaf $RestoreFrom.TrimEnd('\')) -notlike 'run-*') {
+        $rf = Get-RunFolders $RestoreFrom
+        if ($rf.Ok -and @($rf.Runs).Count -eq 1) { $RestoreFrom = @($rf.Runs)[0].Dir; Write-Host "the only run folder: $RestoreFrom" }
+    }
     # a run folder of an -Uninstall run: the removed folders and files come back first (recorded owner and
     # permissions, hash-checked files), then the normal restore (ini, task, restart)
     if ((Split-Path -Leaf $RestoreFrom.TrimEnd('\')) -like 'run-*' -and (Test-Path -LiteralPath (Join-Path (Get-UnDir $RestoreFrom) 'acl.json') -ErrorAction SilentlyContinue)) {
@@ -1870,7 +1932,7 @@ if ($RestoreFrom) {
             if ($up.Count) { Write-Host "the uninstall was NOT fully undone; nothing else restored; the folder is kept: $($rs.RunDir)"; exit 1 }
         }
     }
-    exit (Invoke-RestoreFromFolder $RestoreFrom $Work ([bool]$DryRun))
+    exit (Invoke-RestoreFromFolder $RestoreFrom $Work ([bool]$DryRun) @{ StartGate = { Invoke-OwnerGate } })
 }
 if (-not $WinDivertDir) { $WinDivertDir = Join-Path $Repo 'third_party\WinDivert' }
 if (-not $Work) { $Work = Join-Path $env:ProgramData 'TurkishDPI-e2e' }
@@ -2048,7 +2110,7 @@ if ($DryRun) {
         'measure'        = "x64: app + engine private bytes / working set with protection active and the window shown, again after $IdleSec s idle (window hidden); exe (and zip) sizes -> measure-x64.txt"
         'exit'           = 'exit via tray menu (window fallback); no process left; seconds from the exit command to the app / engine process end'
         'pause-expiry'   = 'x64 started with --tray --updated-from <its version> --start-paused-for 1 (the hand-over form: the only way to set a timed pause at start); "pause timer ran out: resumed" + EV act=timeout about 60 s later, then a decision and an engine; stopped again (about 2.5 min)'
-        'ui-x86'         = 'logon task deleted for the pass (a 32-bit start would install into Program Files (x86)); x86 copy: window walk, pause/resume by the window, measure (x86), exit (timed); task put back and compared'
+        'ui-x86'         = 'only with -UiX86: logon task deleted for the pass (the -RestoreFrom command is shown first) (a 32-bit start would install into Program Files (x86)); x86 copy: window walk, pause/resume by the window, measure (x86), exit (timed); task put back and compared'
         'uninstall'      = 'LAST: Kaldir on the confirmation page of the TEST copy (probe --allow-uninstall <pid>, only for an exe in an e2e run folder); checks Program Files copy, logon task, data folder and WinDivert service are gone; then the full restore re-creates them (see docs\E2E-V30.md "Uninstall")'
     }
     Write-Host 'planned steps:'
@@ -2351,6 +2413,7 @@ finally {
         foreach ($c in $script:Cmp) { Out-Line "   $c" }
         if (@($script:UnProblems).Count) { throw ('the uninstall was NOT fully undone: ' + ($script:UnProblems -join '; ')) }
     }
+    $before.StartGate = { Invoke-OwnerGate }   # every run: owners checked before schtasks /Run
     $before.PostRestart = {
         $sw = [Diagnostics.Stopwatch]::StartNew()
         $ok = Wait-Until { (@(Select-LogSince $script:RestartMark 'decision: ').Count -gt 0) -or (@(Get-AllTdpi | Where-Object { $_.ExecutablePath -ieq $script:PfExe -and $_.CommandLine -match '--engine' }).Count -gt 0) } 90 1000

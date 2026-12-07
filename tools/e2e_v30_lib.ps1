@@ -132,6 +132,42 @@ function Test-PubPackage([string]$PkgDir, [string]$Arch, [string]$TagVersion, [s
     return $r
 }
 
+# Owner check before the installed app starts again: the app's sys_secure_dir DELETES data-folder entries
+# that are not owned by Administrators or SYSTEM. $Entries: @{ Path; Sid } (Sid '' = unreadable).
+# Returns one problem line per entry that fails (empty = fine).
+function Get-OwnerProblems($Entries) {
+    $bad = @()
+    foreach ($e in @($Entries | Where-Object { $null -ne $_ })) {
+        if (-not $e.Sid) { $bad += "$($e.Path): owner unreadable"; continue }
+        if ($e.Sid -notin @('S-1-5-32-544', 'S-1-5-18')) { $bad += "$($e.Path): owner $($e.Sid), not Administrators or SYSTEM" }
+    }
+    return $bad
+}
+
+# PendingFileRenameOperations (REG_MULTI_SZ: source, destination pairs; an empty destination = delete at
+# reboot) -> the entries whose source or destination lies in one of $Dirs (case-insensitive), as
+# "<source> -> <destination or (delete)>".
+function Select-PendingUnder([string[]]$Values, [string[]]$Dirs) {
+    $hits = @()
+    $roots = @($Dirs | Where-Object { $_ } | ForEach-Object { $_.TrimEnd('\') + '\' })
+    $v = @($Values | ForEach-Object {
+        $p = [string]$_
+        if ($p.StartsWith('!')) { $p = $p.Substring(1) }
+        if ($p.StartsWith('\??\')) { $p = $p.Substring(4) }
+        $p
+    })
+    for ($i = 0; $i -lt $v.Count; $i += 2) {
+        $src = $v[$i]
+        $dst = $(if ($i + 1 -lt $v.Count) { $v[$i + 1] } else { '' })
+        $in = $false
+        foreach ($r in $roots) {
+            foreach ($p in @($src, $dst)) { if ($p -and ($p + '\').StartsWith($r, [StringComparison]::OrdinalIgnoreCase)) { $in = $true } }
+        }
+        if ($in) { $hits += "$src -> $(if ($dst) { $dst } else { '(delete)' })" }
+    }
+    return $hits
+}
+
 # One line per file for the result file: "<arch> <name> sha256 <hex>"
 function Format-PubFiles([string]$Arch, $All) {
     return @($All.Keys | ForEach-Object { '{0} {1} sha256 {2}' -f $Arch, $_, $All[$_] })
