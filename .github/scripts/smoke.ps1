@@ -425,6 +425,35 @@ foreach ($w in 'x64', 'x86') {
         if ($bad) { Fail "${w}: --sim-tray $($t[0]): menu not as V3-SPEC section 10 says"; $lines | Write-Host }
         else { Write-Host "ok  $w sim-tray $($t[0])" }
     }
+    # U3h: a DPI change (WM_DPICHANGED through the real handlers) re-picks the
+    # tray icon's frame and rescales the "Tani raporu" window (fonts, controls);
+    # while the report's modal loop runs, tray clicks, a second start, the tray
+    # menu and a second report bring it forward (no second window, no page
+    # behind it), an exit closes it first. Per case: argument line, wanted patterns.
+    foreach ($d in @(@("--sim-keys DPI150,DPI200,DPI100", 'dpi-keys.txt',
+                       @('^DPI150 +scale=1\.50 .*tray_px=24$', '^DPI200 +scale=2\.00 .*tray_px=32$',
+                         '^DPI100 +scale=1\.00 client=400x520 tray_px=16$')),
+                     @("--sim-report", 'report-modal.txt',
+                       @('^report at 96 dpi +scale=1\.00 font=12 .*edit=16,52 568x328 close=480,394 104x30$',
+                         '^report WM_DPICHANGED 144 +scale=1\.50 font=18 .*edit=24,78 852x492 close=720,591 156x45$',
+                         '^report WM_DPICHANGED 192 +scale=2\.00 font=24 .*edit=32,104 1136x656 close=960,788 208x60$',
+                         '^report WM_DPICHANGED 96 +scale=1\.00 font=12 .*edit=16,52 568x328 close=480,394 104x30$',
+                         '^tray click +reports=1 main_enabled=0 page=0 fronted=1$',
+                         '\(ui_show\) +reports=1 main_enabled=0 page=0 fronted=2$',
+                         'kontrol et +reports=1 main_enabled=0 page=0 fronted=3$',
+                         '^tray menu over the modal report: shown=1 command=0$',
+                         '^tray menu closed with Esc +reports=1 main_enabled=0 page=0 fronted=4$',
+                         '^second report \(WM_REPORT\) +reports=1 ',
+                         '^exit request +reports=0 main_enabled=1 ', '^modal loop returned +reports=0 main_enabled=1 ')))) {
+        $out = Join-Path $shotDir $d[1]
+        $code = Invoke-Timed $exe "--ui-preview active $($d[0]) `"$out`"" 60 $null
+        if ($code -ne 0 -or -not (Test-Path $out)) { Fail "${w}: $($d[0]) exit code $code"; continue }
+        $lines = @(Get-Content $out -Encoding UTF8)
+        $bad = 0
+        foreach ($m in $d[2]) { if (-not ($lines -match $m)) { $bad++; Write-Host "missing: $m" } }
+        if ($bad) { Fail "${w}: $($d[0]): DPI change / report window not as V3-SPEC 16.28 says"; $lines | Write-Host }
+        else { Write-Host "ok  $w $($d[0])" }
+    }
 
     # H5 (lazy window): a --tray start builds the page only on its first show.
     # --lazy builds the preview that way after feeding the mock state while
