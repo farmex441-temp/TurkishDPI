@@ -114,6 +114,7 @@ function Hide-Sensitive([string]$s) {
     $s = [regex]::Replace($s, '(?i)\bnet_[0-9A-Fa-f]{6,}\b', 'net_****')
     $s = [regex]::Replace($s, '(?i)\b[0-9a-f]{2}([:-])[0-9a-f]{2}(\1[0-9a-f]{2}){4}\b', 'xx:xx:xx:xx:xx:xx')
     $s = [regex]::Replace($s, '(?i)\b[0-9a-f]{12}\b', '************')   # a MAC without separators (network id); evidence hashes are printed with 16 or 64 characters, never 12
+    $s = Hide-Addresses $s   # every IPv4 / IPv6 address -> <ip>; user profile paths -> <user> (e2e_common.ps1)
     $s = [regex]::Replace($s, $script:NetLineRx, '${1}<network>')   # "Ag: <name>" of Ayrintilar, whatever the name
     foreach ($m in $script:MaskWords) { $s = [regex]::Replace($s, [regex]::Escape($m[0]), $m[1], 'IgnoreCase') }
     return $s
@@ -758,14 +759,26 @@ function Close-TrayFlyout {
 }
 # Opens the tray menu (right click on OUR verified icon) and chooses the item starting with $Label: Down until
 # the MENU reports that item highlighted, then Enter (probe "menu key"; otherwise Esc only, nothing chosen).
-# Always returns @{ Ok; Items; Why }: Ok only when the item was chosen (with -DumpOnly: when the menu was read).
-# The hidden-icons flyout is closed afterwards in every case.
+# Always returns @{ Ok; Refused; Items; Why }. Ok: the item was chosen AND the menu is gone afterwards (with
+# -DumpOnly: the menu was read). The hidden-icons flyout is closed afterwards in every case.
+# What is a FAIL and what is NOT TESTED (Refused = $true, the callers then write NOT TESTED lines):
+#   FAIL        no icon named TurkishDPI (trayclick rc 7), window not found (rc 3), the menu does not open,
+#               the menu cannot be read, the asked item is not in the menu or is grayed, "menu key" rc 4
+#               (not found), the menu still open after Enter, any other probe code
+#   NOT TESTED  trayclick rc 13 (our icon could not be VERIFIED: nothing clicked), "menu key" rc 9 (our menu
+#               not in the foreground: no key sent) or rc 11 (the menu did not confirm the item highlighted,
+#               the highlight moved before Enter, or it was grayed: Esc only)
 function Use-TrayMenu([string]$Label, [switch]$DumpOnly) {
-    $res = New-Object PSObject -Property @{ Ok = $false; Items = @(); Why = '' }
-    if ($script:IsPreview) { $res.Why = 'preview: no tray icon'; return $res }
+    $res = New-Object PSObject -Property @{ Ok = $false; Refused = $false; Items = @(); Why = '' }
+    if ($script:IsPreview) { $res.Why = 'preview: no tray icon'; $res.Refused = $true; return $res }
     $r = Uia @('trayclick', 'right')
     $r.Out | ForEach-Object { Ev "trayclick right: $_" }
-    if ($r.Rc -ne 0) { $res.Why = "tray right click not done (probe rc $($r.Rc))"; Ev $res.Why; Close-TrayFlyout; return $res }
+    if ($r.Rc -ne 0) {
+        $res.Why = "tray right click not done (probe rc $($r.Rc))"
+        if ($r.Rc -eq 13) { $res.Refused = $true; $res.Why += ': our icon could not be verified, nothing was clicked'; Ev $res.Why }
+        else { Chk $false "a right click on our tray icon can be made ($($res.Why))" }
+        Close-TrayFlyout; return $res
+    }
     if (-not (Wait-Until { Test-MenuOpen } 4 100)) {
         $res.Why = 'the tray menu did not open within 4 s'
         Chk $false 'a right click on our verified tray icon opens our menu (#32768 of the app) within 4 s'
@@ -776,25 +789,44 @@ function Use-TrayMenu([string]$Label, [switch]$DumpOnly) {
     if ($d.Rc -ne 0) { Ev "menu dump: probe rc $($d.Rc) $($d.Out -join ' | ')" }
     $res.Items = @($d.Out | ForEach-Object { ConvertFrom-Tsv $_ } | Where-Object { $_ -and $_.Type -eq 'MenuItem' })
     Ev ('tray menu: ' + (@($res.Items | ForEach-Object { $_.Name + $(if ($_.Flags -match 'disabled') { ' (grayed)' } else { '' }) }) -join ' | '))
-    if ($DumpOnly) { Close-TrayMenu; $res.Ok = ($d.Rc -eq 0 -and @($res.Items).Count -gt 0); if (-not $res.Ok) { $res.Why = 'the menu could not be read' }; return $res }
+    $read = ($d.Rc -eq 0 -and @($res.Items).Count -gt 0)
+    if (-not $read) { $res.Why = 'the menu could not be read'; Chk $false "the open tray menu can be read (menu dump rc $($d.Rc))"; Close-TrayMenu; return $res }
+    if ($DumpOnly) { Close-TrayMenu; $res.Ok = $true; return $res }
+    # the asked item must be in the menu, enabled, in the current state: otherwise a FAIL of the app, no key is sent
+    $hit = @($res.Items | Where-Object { ([string]$_.Name).StartsWith($Label) })
+    Chk ($hit.Count -gt 0) "tray menu lists '$Label'"
+    if ($hit.Count -gt 0) { Chk ($hit[0].Flags -notmatch 'disabled') "tray menu item '$Label' is enabled" }
+    if ($hit.Count -eq 0 -or $hit[0].Flags -match 'disabled') { $res.Why = "the item '$Label' is not in the menu or is grayed"; Close-TrayMenu; return $res }
     $k = Uia @('menu', 'key', $Label) -Class ''
     Ev ("tray menu '" + $Label + "': rc $($k.Rc) " + ($k.Out -join ' | '))
     if ($k.Rc -ne 0) {
-        $res.Why = "the item '$Label' was not chosen (probe rc $($k.Rc)$(if ($k.Rc -eq 11) { ': the menu did not report it highlighted, Esc only' } elseif ($k.Rc -eq 9) { ': our menu was not in the foreground, no key' }))"
-        Ev $res.Why
+        $res.Why = "the item '$Label' was not chosen (probe rc $($k.Rc)$(if ($k.Rc -eq 11) { ': the menu did not confirm it highlighted, Esc only' } elseif ($k.Rc -eq 9) { ': our menu was not in the foreground, no key' }))"
+        if ($k.Rc -in @(9, 11)) { $res.Refused = $true; Ev $res.Why } else { Chk $false $res.Why }
         if (Test-MenuOpen) { Close-TrayMenu } else { Close-TrayFlyout }
         return $res
     }
-    [void](Wait-Until { -not (Test-MenuOpen) } 2 100)
+    $gone = Wait-Until { -not (Test-MenuOpen) } 2 100
+    Chk $gone "the tray menu closed after Enter on '$Label'"
+    if (-not $gone) { $res.Why = 'the menu stayed open after Enter'; Close-TrayMenu; return $res }
     Close-TrayFlyout
     $res.Ok = $true
     return $res
+}
+# the checks that depend on a tray choice that was not made: NOT TESTED when the choice was refused (input
+# not delivered / not confirmed); when the choice FAILED (FAIL line above) they are only noted as not made
+function Skip-TrayDependent($tm, [string]$What) {
+    if ($tm.Refused) { NotTested $What $tm.Why } else { Ev "not checked: $What (the tray choice failed: $($tm.Why))" }
 }
 # the tooltip of OUR verified icon (same verification as the click); $null when it cannot be verified
 function Get-TrayTip {
     if ($script:IsPreview) { return $null }
     $r = Uia @('traytip')
-    if ($r.Rc -ne 0) { Ev "traytip: rc $($r.Rc) $($r.Out -join ' | ')"; return $null }
+    if ($r.Rc -ne 0) {
+        Ev "traytip: rc $($r.Rc) $($r.Out -join ' | ')"
+        # rc 13: our icon could not be VERIFIED (the caller writes NOT TESTED); anything else: no icon / no tip = FAIL
+        if ($r.Rc -ne 13) { Chk $false "the tooltip of our tray icon can be read (traytip rc $($r.Rc))" }
+        return $null
+    }
     $l = @($r.Out | Where-Object { $_ -match "^tip='" })
     if ($l.Count -eq 0) { return $null }
     if ($l[0] -match "^tip='(.*)'$") { return $Matches[1] }
@@ -984,7 +1016,7 @@ function Step-SiteCheck {
             Ev "focus: $(if ($f) { "$($f.Type) id=$($f.Id)" })"
         } else {
             Ev "tray item could not be chosen: $($tm.Why)"
-            NotTested 'tray "Bir siteyi kontrol et..." shows the window on Site kontrolu' $tm.Why
+            Skip-TrayDependent $tm 'tray "Bir siteyi kontrol et..." shows the window on Site kontrolu'
         }
         # whatever happened above: the window is shown again (tray click or second start) before Sitelerim
         Ensure-App
@@ -1120,12 +1152,12 @@ function Step-PauseBody {
             else { Chk ($tip -notmatch (Tr 'Duraklat\u0131ld\u0131')) 'tooltip no longer says paused' }
         } else {
             Ev "tray item could not be chosen: $($tm2.Why)"
-            NotTested 'tray "Devam et": log "resumed", engine running again, tooltip' $tm2.Why
+            Skip-TrayDependent $tm2 'tray "Devam et": log "resumed", engine running again, tooltip'
         }
     } else {
         Ev "tray item could not be chosen: $($tm.Why)"
-        NotTested 'tray "Duraklat": log "paused", engine stopped, tooltip "Duraklatildi"' $tm.Why
-        NotTested 'tray "Devam et": log "resumed", engine running again, tooltip' 'the tray pause was not done'
+        Skip-TrayDependent $tm 'tray "Duraklat": log "paused", engine stopped, tooltip "Duraklatildi"'
+        Skip-TrayDependent $tm 'tray "Devam et": log "resumed", engine running again, tooltip (the tray pause was not done)'
     }
 
     # --- 1 saat duraklat (the resume itself is NOT waited for: checked by its log line, menu and tooltip)
@@ -1153,13 +1185,13 @@ function Step-PauseBody {
             }
             Chk ($info.Count -eq 1 -and ($info[0].Flags -match 'disabled')) 'tray menu shows the grayed "Saat ss:dd olunca devam eder"'
             Chk $okAt 'the resume time is about 60 minutes from now'
-        } else { NotTested 'tray menu shows the grayed "Saat ss:dd olunca devam eder" at about 60 minutes from now' $dm.Why }
+        } else { Skip-TrayDependent $dm 'tray menu shows the grayed "Saat ss:dd olunca devam eder" at about 60 minutes from now' }
         $tip = Get-TrayTip; Ev "tooltip: $tip"
         if ($null -eq $tip) { NotTested 'tooltip carries the resume time' 'our icon could not be verified for the tooltip' }
         else { Chk ($tip -match (Tr 'Saat \d\d:\d\d olunca devam eder')) 'tooltip carries the resume time' }
     } else {
         Ev "tray item could not be chosen: $($tm.Why)"
-        NotTested 'timed pause: log lines, engine stopped, menu line and tooltip with the resume time' $tm.Why
+        Skip-TrayDependent $tm 'timed pause: log lines, engine stopped, menu line and tooltip with the resume time'
     }
     Ev 'NOT checked: the timed resume itself (nobody waits an hour); src/app/ctlrules.c ctl_pause_due is unit tested'
     # resume through the window DURING the timed pause: pressed only when the toggle was read as "Devam et"

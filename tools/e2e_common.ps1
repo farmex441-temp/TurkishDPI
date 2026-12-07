@@ -75,10 +75,25 @@ function Get-LongPath([string]$Path) {
 # ---------- output ----------
 $script:OutFile = $null
 # result files must not carry network identity: [net_<id>] ini section names and MAC addresses are masked
+# Every IPv4 and IPv6 address becomes <ip> (a port after it stays; no allowlist), and a path under a user
+# profile or holding the user name gets <user> for that part. Called by every Hide-Sensitive AFTER the MAC
+# masking (a MAC would otherwise look like an IPv6 address). Not touched: times (17:29:50: two colons, no
+# "::"), versions with three parts (2.0.99, 10.0.26300). A four-part version (1.2.3.4) IS masked: no allowlist.
+function Hide-Addresses([string]$s) {
+    if (-not $s) { return $s }
+    $s = [regex]::Replace($s, '(?<![\d.])(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(?!\.?\d)', '<ip>')
+    # IPv6 with "::" (2620:119:53::53, ::1, fe80::1%12) and the full eight-group form
+    $s = [regex]::Replace($s, '(?<![\w:.])(?=[0-9A-Fa-f:]*::)[0-9A-Fa-f]{0,4}(?::[0-9A-Fa-f]{0,4}){2,7}(?:%\w+)?(?![\w:])', '<ip>')
+    $s = [regex]::Replace($s, '(?<![\w:.])[0-9A-Fa-f]{1,4}(?::[0-9A-Fa-f]{1,4}){7}(?:%\w+)?(?![\w:])', '<ip>')
+    $s = [regex]::Replace($s, '(?i)(\\Users\\)[^\\/\r\n\t"'':*?<>|]+', '${1}<user>')
+    $s = [regex]::Replace($s, '(?i)(/Users/|/home/)[^\\/\r\n\t"'':*?<>|]+', '${1}<user>')
+    if ($env:USERNAME -and $env:USERNAME.Length -ge 3) { $s = [regex]::Replace($s, [regex]::Escape($env:USERNAME), '<user>', 'IgnoreCase') }
+    return $s
+}
 function Hide-Sensitive([string]$s) {
     $s = [regex]::Replace($s, '\[net_[0-9A-Za-z]+\]', '[net_****]')
     $s = [regex]::Replace($s, '(?i)\b[0-9a-f]{2}([:-])[0-9a-f]{2}(\1[0-9a-f]{2}){4}\b', 'xx:xx:xx:xx:xx:xx')
-    return $s
+    return (Hide-Addresses $s)
 }
 function Out-Line([string]$s) {
     $s = Hide-Sensitive $s

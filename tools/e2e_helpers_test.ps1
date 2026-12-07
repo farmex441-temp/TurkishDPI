@@ -221,6 +221,25 @@ Is (@(Get-LogSince $m).Count -ge 1) 'tunnelled rotation (same creation time, sho
 # --- N7: masking
 Is ((Hide-Sensitive 'x [net_A1B2C3D4E5F6] y 00:1a:2B:3c:4d:5e z') -eq 'x [net_****] y xx:xx:xx:xx:xx:xx z') 'network ids and MAC addresses are masked'
 Is ((Hide-Sensitive 'decision: preset 0 (3/3) reason=startup') -eq 'decision: preset 0 (3/3) reason=startup') 'ordinary log lines are untouched'
+# addresses and user paths in the masked output (log lines, engine command lines)
+$cases = @(
+    @('2026-12-07 17:29:50 [app] DNS -> 208.67.220.220:443', '2026-12-07 17:29:50 [app] DNS -> <ip>:443'),
+    @('starting engine: preset 0: --dns-block-ip 195.175.254.2 --split-pos 2', 'starting engine: preset 0: --dns-block-ip <ip> --split-pos 2'),
+    @('--dnsv6-addr 2620:119:53::53 --dnsv6-port 443', '--dnsv6-addr <ip> --dnsv6-port 443'),
+    @('[2620:119:35::35]:443 and ::1 and fe80::1c2b:3a4d%12', '[<ip>]:443 and <ip> and <ip>'),
+    @('full 2001:0db8:0000:0000:0000:ff00:0042:8329 end', 'full <ip> end'),
+    @(('engine: started from C:\Users\' + $env:USERNAME + '\Desktop\TurkishDPI\build\TurkishDPI.exe'), 'engine: started from C:\Users\<user>\Desktop\TurkishDPI\build\TurkishDPI.exe'),
+    @('cmd "C:\Users\someone else\AppData\Local\x.exe" --tray', 'cmd "C:\Users\<user>\AppData\Local\x.exe" --tray'),
+    @('2026-12-07 17:29:50 [app] decision: preset 0 (3/3) at 17:29:50.123', '2026-12-07 17:29:50 [app] decision: preset 0 (3/3) at 17:29:50.123'),
+    @('TurkishDPI 2.0.99 on Windows 10.0.26300, installed 2.1.0', 'TurkishDPI 2.0.99 on Windows 10.0.26300, installed 2.1.0'),
+    @('mac 00:1a:2B:3c:4d:5e, net [net_A1B2C3D4E5F6]', 'mac xx:xx:xx:xx:xx:xx, net [net_****]'),
+    @('sha 4AE6A813577975028B12B5B0689E891A6E81C191B37C76CC02818154DEAC745D', 'sha 4AE6A813577975028B12B5B0689E891A6E81C191B37C76CC02818154DEAC745D')
+)
+foreach ($c in $cases) {
+    $got = Hide-Sensitive $c[0]
+    "   mask: $got"
+    Is ($got -ceq $c[1]) ("masking: expected '" + $c[1] + "'")
+}
 $rf1 = New-ResultFile 'helpertest'
 $rd = Split-Path $rf1
 Is ((Test-Path $rf1) -and (Test-Path ([IO.Path]::ChangeExtension($rf1, '.json')))) ("result files created uniquely under TEMP: $rd")
@@ -247,13 +266,13 @@ Is (-not $threw) 'Assert-NoneIn: no process, no refusal'
 # Get-EngineOf: a real child process whose command line carries --engine, found through a FUNCTION that
 # returns one CimInstance (as Get-EngineOf does: Select-EngineOf over Get-AllTdpi)
 function Get-EngineOfT([int]$AppPid) { return (Select-EngineOf @(Get-CimInstance Win32_Process -Filter "ParentProcessId=$AppPid") $AppPid) }
-$child = Start-Process -FilePath "$env:SystemRoot\System32\cmd.exe" -ArgumentList '/c', 'ping -n 6 127.0.0.1 >nul & rem --engine' -WindowStyle Hidden -PassThru
+$child = Start-Process -FilePath "$env:SystemRoot\System32\cmd.exe" -ArgumentList '/c', 'ping -n 3 127.0.0.1 >nul & rem --engine' -WindowStyle Hidden -PassThru
 Start-Sleep -Milliseconds 400
 "note old form: (Get-EngineOfT `$PID).Count -gt 0 = $(((Get-EngineOfT $PID).Count -gt 0))"
 Is (Test-AnyIn { Get-EngineOfT $PID }) 'engine check (Test-AnyIn { Get-EngineOf }): one engine child (CimInstance) is seen'
 Is ((Get-CountOf { Get-EngineOfT $PID }) -eq 1) 'engine count: exactly one'
 Is (-not (Test-AnyIn { Get-EngineOfT ($PID + 1) })) 'engine check: another parent pid sees none'
-Stop-Process -Id $child.Id -Force -ErrorAction SilentlyContinue
+& "$env:SystemRoot\System32\taskkill.exe" /PID $child.Id /T /F 2>&1 | Out-Null   # the whole tree (cmd and its ping)
 Is (-not (Test-AnyIn { Select-EngineOf @((& $onePso)) 1 })) 'Select-EngineOf: a child without --engine is not an engine'
 Is (Test-AnyIn { Select-EngineOf @(New-Object PSObject -Property @{ ProcessId = 7; ParentProcessId = 5; CommandLine = '"C:\x\TurkishDPI.exe" --engine --stop-on-stdin-eof' }) 5 }) 'Select-EngineOf: one PSCustomObject engine of parent 5'
 # Get-PageEls: ONE element on the page (a PSCustomObject from a function), first element's name

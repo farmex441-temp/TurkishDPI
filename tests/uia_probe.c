@@ -1059,10 +1059,11 @@ static void menu_text(HMENU hm, int pos, wchar_t *t, int n) {
  * menu bar while a popup menu runs, not the item). Returns its position (text in
  * t), -1 when no item is highlighted, -2 when the menu cannot be read. With
  * print, every item is listed. */
-static int menu_hilite(HWND m, wchar_t *t, int n, int print) {
+static int menu_hilite(HWND m, wchar_t *t, int n, int print, int *grayed) {
     HMENU hm = (HMENU)SendMessageW(m, MN_GETHMENU, 0, 0);
     int cnt, hit = -1;
     t[0] = 0;
+    if (grayed) *grayed = 0;
     if (!hm || !IsMenu(hm)) { if (print) puts("menu handle not readable (MN_GETHMENU)"); return -2; }
     cnt = GetMenuItemCount(hm);
     if (cnt <= 0) { if (print) puts("menu has no items"); return -2; }
@@ -1077,6 +1078,7 @@ static int menu_hilite(HWND m, wchar_t *t, int n, int print) {
                  (st & MF_CHECKED) ? L" checked" : L"");
         if ((st & MF_HILITE) && !(st & MF_SEPARATOR) && hit < 0) {
             hit = i;
+            if (grayed) *grayed = (st & (MF_GRAYED | MF_DISABLED)) != 0;
             _snwprintf(t, (size_t)n - 1, L"%ls", it);
             t[n - 1] = 0;
         }
@@ -1131,13 +1133,13 @@ static int menu_cmd(IUIAutomationTreeWalker *w, int argc, wchar_t **argv) {
              * while the highlighted item is the one asked for; otherwise the menu
              * is closed with Esc and nothing is chosen (rc 11). */
             wchar_t hl[256];
-            int presses = 0, hp = -1, limit = n + 2, ok = 0;
+            int presses = 0, hp = -1, limit = n + 2, ok = 0, hgray = 0;
             size_t plen = wcslen(argv[3]);
             for (; presses < limit && !rc; presses++) {
                 if (fg_pid() != g_pid) { puts("the foreground changed: no further key sent"); rc = 9; break; }
                 key_press(0, VK_DOWN);
                 Sleep(80);
-                hp = menu_hilite(m, hl, 256, 0);
+                hp = menu_hilite(m, hl, 256, 0, &hgray);
                 if (hp == -2) break;
                 if (hp >= 0 && !wcsncmp(hl, argv[3], plen)) { ok = 1; presses++; break; }
             }
@@ -1146,13 +1148,18 @@ static int menu_cmd(IUIAutomationTreeWalker *w, int argc, wchar_t **argv) {
                     outf(L"refused: the menu does not report '%ls' as highlighted after %d Down presses (highlighted: %ls%ls%ls)\n",
                          argv[3], presses, hp >= 0 ? L"'" : L"", hp >= 0 ? hl : (hp == -2 ? L"menu unreadable" : L"none"),
                          hp >= 0 ? L"'" : L"");
-                    (void)menu_hilite(m, hl, 256, 1);
+                    (void)menu_hilite(m, hl, 256, 1, NULL);
+                    if (fg_pid() == g_pid) { key_press(0, VK_ESCAPE); puts("Esc sent, nothing chosen"); }
+                    rc = 11;
+                } else if (hgray) {
+                    /* a grayed item does nothing on Enter: refused so that the caller does not take it as chosen */
+                    outf(L"refused: the highlighted item '%ls' is grayed: Enter not sent\n", hl);
                     if (fg_pid() == g_pid) { key_press(0, VK_ESCAPE); puts("Esc sent, nothing chosen"); }
                     rc = 11;
                 } else if (fg_pid() != g_pid) {
                     puts("the foreground changed: Enter not sent");
                     rc = 9;
-                } else if (menu_hilite(m, hl, 256, 0) != hp || wcsncmp(hl, argv[3], plen)) {
+                } else if (menu_hilite(m, hl, 256, 0, &hgray) != hp || hgray || wcsncmp(hl, argv[3], plen)) {
                     /* read once more right before the key */
                     puts("refused: the highlight moved right before Enter");
                     if (fg_pid() == g_pid) { key_press(0, VK_ESCAPE); puts("Esc sent, nothing chosen"); }
@@ -1167,7 +1174,7 @@ static int menu_cmd(IUIAutomationTreeWalker *w, int argc, wchar_t **argv) {
     } else if (argc >= 3 && !wcscmp(argv[2], L"state")) {
         /* read only: every item with its highlight / grayed / checked state */
         wchar_t hl[256];
-        int hp = menu_hilite(m, hl, 256, 1);
+        int hp = menu_hilite(m, hl, 256, 1, NULL);
         if (hp >= 0) outf(L"highlighted: %d '%ls'\n", hp, hl);
         else puts(hp == -2 ? "highlighted: menu unreadable" : "highlighted: none");
         rc = hp == -2 ? 5 : 0;
