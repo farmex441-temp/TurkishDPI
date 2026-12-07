@@ -25,6 +25,25 @@ line remains - do not reintroduce it.
    hidden, reads its stdout through a pipe, stops it by closing its stdin
    (`--stop-on-stdin-eof`) and kills it via a job object if the app dies.
 
+The command line is decided by `startplan_args` (startplan.c; the valid forms
+and their callers are listed there and in tests/startplan_test.c; 3.0.0 work in
+progress, H5). Words (arguments that do not start with `-` or `/`) are ignored,
+as always: the logon task's `<Command>` is an unquoted path, and a split one or
+a file dropped on the exe still starts the app. `--engine` and `--ui-preview`
+count only as argv[1]; `--help`/`-h`/`/?` and `--selftest` only as the first
+option, and `--selftest` takes no other option. Anything else - an unknown
+option (the preview's flags without `--ui-preview` first), an option whose value
+does not parse, a known option where it is not valid - is refused silently:
+exit 2, one line on stderr, no message box, before the data folder, window or
+engine. Residual case: an unquoted, split exe path whose folder name contains
+` -` (`D:\Apps -x\...\TurkishDPI.exe --tray`) looks like an option and is
+refused; the logon task always runs the `%ProgramFiles%\TurkishDPI` copy and the
+updater quotes its path, so this needs a relocated Program Files with such a
+name. `--selftest` is a lazy (quiet) start: its PASS no longer shows that
+GDI+, the fonts and the controls can be built (the smoke job's `--ui-preview`
+runs cover that). `--ui-preview --lazy [--realize-delay MS] [--realize-report]
+[--tree out.txt]` builds the preview the way a `--tray` start does.
+
 Other modes: `--selftest` (scan, verify payment pass-through, write `SELFTEST …`
 lines to the log, exit; exits 3 if another instance runs), `--help`,
 `--engine --check-args ARGS` (parse the options, build the filter, compile it
@@ -300,7 +319,21 @@ src/app/            the app (controller, UI, probes, learning)
                     read status, details, site results and the banner; tray
                     icon (NOTIFYICON_VERSION_4); the modal "Tanı raporu"
                     window (WM_REPORT, "Panoya kopyala"); --ui-preview; never
-                    blocks on the controller. 3.0.0 WIP (U3a): dark and light
+                    blocks on the controller. 3.0.0 WIP (H5): a quiet start
+                    (`--tray`, `--selftest`) builds only the window handle and
+                    the tray; GDI+, fonts, controls, mirrors and tooltips are
+                    built by `ui_realize` on the first show. When gdiplus.dll
+                    cannot be loaded, every explicit request to show the
+                    window says "TurkishDPI penceresi açılamadı: …" in a box,
+                    one box at a time, and the app keeps running in the tray;
+                    a start that shows its window at once says "TurkishDPI
+                    açılamadı: …" and exits. `WM_SHOWWINDOW` builds the
+                    content first, or hides the window again. Preview
+                    measurement (x64 median, `--ui-preview --lazy`, not the
+                    real app): tray-only 25 modules / about 2.7 MB private /
+                    9.8 MB working set, ready in 2.6 ms, against 32 modules /
+                    3.1 MB / 13.2 MB / about 55 ms with the window built.
+                    3.0.0 WIP (U3a): dark and light
                     palettes from ui_tokens.h (Windows app mode, re-checked on
                     WM_SETTINGCHANGE "ImmersiveColorSet", show and activation;
                     high contrast wins), one 16 ms motion timer only while
@@ -1955,9 +1988,14 @@ likewise first ran in CI only.
   unit tests), Windows 7/8.1 not at all.
   The controller-side bookkeeping in app.c (site codes, cancel paths,
   `site_remove_command`) has no unit test; it was checked by review only.
-  Open: L2 (diagnosis -> decisions, a "Doğrulanamıyor" state) under
-  integration, D1 reduced to measurement (M1), H5, H2, C1; elevated
-  end-to-end tests of 2.2.0 and 3.0.0; the release decisions (owner).
+  Merged after that: L2 (unreachable built-in targets, method-change
+  diagnosis, the "Doğrulanamıyor" state, a block-page list per network) and H5
+  (lazy window on a quiet start, the argument check `startplan_args`); H5's
+  real `--tray` start, the logon task and the update hand-over with the new
+  argument check were NOT run (preview and unit tests only).
+  Open: focus/visual polish (U3f, in review), M1 (DoH measurement, on dev/v31
+  for 3.1.0), H2, C1; elevated end-to-end tests of 2.2.0 and 3.0.0; the release
+  decisions (owner).
 - Size and memory of the released v2.0.1 (measured 2026-11-14, idle): exe
   2.16 MB, x64 zip about 0.57 MB; app process 16 MB working set / 7 MB private,
   engine process 3 MB / 2 MB (README quotes these; do not quote older figures).
