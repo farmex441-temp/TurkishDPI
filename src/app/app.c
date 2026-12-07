@@ -3153,9 +3153,9 @@ static int watchdog_act(int act, const ctl_watch_t *w, int score, int phase) {
  * wd_drop. */
 static ULONGLONG g_wd_due, g_wd_next, g_wd_kept;
 static unsigned long g_wd_kept_iv;
-/* when the pulled-forward round began (wd_ran with g_wd_next), until the
- * first wait after it moves the kept due by the round's length
- * (ctl_wd_kept_shift); 0 none */
+/* when the pulled-forward round began (wd_ran with g_wd_next); consumed by
+ * the first wait after it, which moves the kept due by the round's length
+ * only if the due is still kept (ctl_wd_arm_step); 0 none */
 static ULONGLONG g_wd_ran_at;
 
 /* WatchdogMinutes; in standby at most 3 min (ctl_watch_interval_ms). The
@@ -3168,14 +3168,8 @@ static unsigned long wd_interval(void) {
 static DWORD wd_arm(void) {
     ULONGLONG now = GetTickCount64();
     unsigned long iv = wd_interval();
-    int kept = ctl_wd_is_kept(g_wd_due, g_wd_kept, g_wd_kept_iv, iv);
-    if (kept && g_wd_ran_at) {   /* the first wait after the pulled-forward round: add its length */
-        g_wd_due = g_wd_kept = ctl_wd_kept_shift(g_wd_due, g_wd_ran_at, now, iv);
-        g_wd_ran_at = 0;
-    }
-    g_wd_due = ctl_wd_arm(g_wd_due, kept, now, iv);
-    if (g_wd_due != g_wd_kept) g_wd_kept = 0;   /* moved: no longer the kept due */
-    return (DWORD)ctl_wd_left(g_wd_due, now);
+    /* shift a kept due by the pulled round's length, arm, consume g_wd_ran_at */
+    return (DWORD)ctl_wd_arm_step(&g_wd_due, &g_wd_kept, g_wd_kept_iv, &g_wd_ran_at, now, iv);
 }
 
 /* a decision was announced / a command came: the next run one interval later */
@@ -4882,6 +4876,10 @@ static int network_change(OVERLAPPED *ov, HANDLE *notify_h) {
     }
     if (h == CANCELLED) { log_line("network change: check interrupted by a command, still pending"); return 1; }
     net_handled();
+    /* 3.1.0 A4: a standby that stays standby after the check (another
+     * network included) is the one exit without a decision: its success
+     * brings the short standby interval back, as a good watchdog round does */
+    if (h) g_sb_backoff = ctl_standby_backoff(g_sb_backoff, CTL_SB_ROUND_OK, 0);
     if (!h) { if (g_auto) auto_start(wake ? WHY_WAKE : WHY_NETWORK); else manual_start(g_preset); }
     return 1;
 }
@@ -5514,7 +5512,9 @@ static DWORD WINAPI controller(LPVOID unused) {
         if (g_net_pending) {
             cancel_reset_if_idle();
             set_activity("network check");
-            g_sb_backoff = ctl_standby_backoff(g_sb_backoff, CTL_SB_RESTART, 0);   /* 3.1.0 A4 */
+            /* the standby back-off is not touched here: what network_change
+             * ends in clears it (a start's announce / standby decision, a
+             * successful health check; see ctl_standby_backoff) */
             if (!network_change(&ov, &notify_h)) return 0;
             continue;
         }

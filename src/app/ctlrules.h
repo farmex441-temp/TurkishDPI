@@ -198,6 +198,15 @@ int ctl_wd_is_kept(unsigned long long due, unsigned long long kept_due, unsigned
  * now adds nothing. */
 unsigned long long ctl_wd_kept_shift(unsigned long long due, unsigned long long ran_at, unsigned long long now,
                                      unsigned long interval_ms);
+/* The loop's arm in one step (app.c wd_arm): *due, *kept_due and *ran_at
+ * are app.c's g_wd_due / g_wd_kept / g_wd_ran_at, kept_iv g_wd_kept_iv. A
+ * kept due is first moved by the round's length (ctl_wd_kept_shift); then
+ * ctl_wd_arm; a due that moved loses the kept mark. ran_at is consumed by
+ * EVERY arm - used when the due is kept, dropped otherwise (the interval
+ * changed, the mark is gone) - so a later kept due never gets a stale
+ * round length. Returns the ms to wait (ctl_wd_left). */
+unsigned long ctl_wd_arm_step(unsigned long long *due, unsigned long long *kept_due, unsigned long kept_iv,
+                              unsigned long long *ran_at, unsigned long long now, unsigned long interval_ms);
 unsigned long long ctl_wd_next(unsigned long long old_due, unsigned long long now, unsigned long interval_ms);
 unsigned long ctl_wd_left(unsigned long long due, unsigned long long now);
 
@@ -217,9 +226,15 @@ unsigned long ctl_watch_interval_ms(int standby, int backoff, int watchdog_min);
  *   CTL_SB_STANDBY  standby was decided (set_state's entry): set when the
  *                   scan that decided it was a watchdog rescan begun in
  *                   standby (from_standby_rescan), else cleared;
- *   CTL_SB_ROUND_OK a watchdog round succeeded: cleared;
- *   CTL_SB_RESTART  a command, an announced decision, a network change:
- *                   cleared. */
+ *   CTL_SB_ROUND_OK a watchdog round, or network_change's health check,
+ *                   succeeded: cleared;
+ *   CTL_SB_RESTART  a command, an announced decision: cleared.
+ * A network event by itself does not touch it (no look-up of its own):
+ * network_change ends in a start whose decision clears it (announce ->
+ * wd_restart, or standby -> wd_standby_entered outside the standby
+ * rescan), in a successful health check (ROUND_OK), or in a state other
+ * than standby (offline, error, managed), where the flag does not change
+ * the interval and the next standby decision clears it. */
 enum { CTL_SB_STANDBY = 1, CTL_SB_ROUND_OK, CTL_SB_RESTART };
 int ctl_standby_backoff(int flag, int ev, int from_standby_rescan);
 
