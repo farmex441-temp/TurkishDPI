@@ -2269,10 +2269,11 @@ likewise first ran in CI only.
   ce0f415, 4fcc969, 971305c; merged 03c4f84): see "Window input rules" in Key
   behaviours. A second engineer reviewed them (GO; nits fixed in d15fe5a:
   triple click, ignore window capped at 500 ms, a held report dropped when a
-  report window is open); 15 regression checks in smoke.ps1 (a477ded). NOT
+  report window is open); 16 new preview runs in smoke.ps1 (a477ded). NOT
   tried in the real app, with a real mouse, real key auto-repeat, touch or a
-  screen reader. Local verification chain and CI for this head: [chain/CI
-  result]. Older behaviour kept: the tray `command()` still runs while a
+  screen reader. Local verification chain on a477ded (37 unit tests x64/x86, both
+  exes 0 warnings, token checks, MSVC check): all good; the CI result for
+  the head is in PR 8. Older behaviour kept: the tray `command()` still runs while a
   confirmation box is open.
   The update/system hunt found no defect: by code reading and unit tests the
   2.1.0 -> 3.0 hand-over is compatible (hand-over core byte-identical to
