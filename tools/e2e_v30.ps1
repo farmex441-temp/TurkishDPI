@@ -967,7 +967,7 @@ function Step-Pause {
     Chk ($tip -match (Tr 'Saat \d\d:\d\d olunca devam eder')) 'tooltip carries the resume time'
     Ev 'NOT checked: the timed resume itself (nobody waits an hour); src/app/ctlrules.c ctl_pause_due is unit tested'
     # resume through the window
-    [void](Show-ByTray)
+    Ensure-App   # shown (tray click or second start) and checked visible: a hidden window ignores Invoke
     [void](Go-Page 'home')
     $m = Get-LogMark
     Chk ((Invoke-Id '206') -eq 0) 'window: "Devam et" pressed during the timed pause'
