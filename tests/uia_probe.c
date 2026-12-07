@@ -26,24 +26,36 @@
  *                                   <prefix> exists (rc 0) or <ms> passed (rc 8)
  *   uia_probe wait-id <id> <ms>     the same for an automation id
  *   uia_probe gone-id <id> <ms>     waits until no visible element has that id
- *   uia_probe keys K,K,...          real key presses (SendInput) into the window: it is
- *                                   brought to the front first and every key is sent only
- *                                   while it is still the foreground window (rc 9 when it
- *                                   is not); after each key the focused element is printed.
+ *   uia_probe setvalue-id <id> [text]
+ *                                   ValuePattern.SetValue on that element (the site field:
+ *                                   no keystrokes), the value read back must equal it (rc 5)
+ *   uia_probe keys K,K,...          real key presses into the window: it is brought to the
+ *                                   front first; each key or chord (and each T=text) is ONE
+ *                                   SendInput call; the window (class + pid) must be in front
+ *                                   right before (rc 9: not sent) and right after (rc 12)
+ *                                   every key; after each key the focused element is printed.
+ *                                   ENTER / SPACE only with --expect-focus <id> and only while
+ *                                   that automation id of this window has the focus (rc 11).
  *                                   Keys: TAB STAB ENTER SPACE ESC BKSP ALTLEFT CTRLK
  *                                   CTRLCOMMA CTRLA F5 UP DOWN LEFT RIGHT HOME END PGUP
- *                                   PGDN WAIT (one second) T=text (types the text)
- *                                   ALTSPACE (the window's system menu: lets the menu
- *                                   commands below be tried on a --ui-preview window)
+ *                                   PGDN WAIT (one second) T=text (types the text, at most
+ *                                   128 characters) ALTSPACE (the window's system menu: lets
+ *                                   the menu commands below be tried on a --ui-preview window)
  *   uia_probe trayclick left|right|double
- *                                   a real mouse click (SendInput) on the centre of our
- *                                   notification icon; the pointer is put back afterwards
- *   uia_probe traytip               the name (= tooltip) the shell's notification area
- *                                   gives a button whose name starts with "TurkishDPI"
+ *                                   a real mouse click (SendInput) on the centre of OUR
+ *                                   notification icon (needs --pid; refused for a preview).
+ *                                   Verified first: the pointer passes over every button named
+ *                                   "TurkishDPI..." (icons of killed processes vanish), then
+ *                                   exactly one must be left and Shell_NotifyIconGetRect of
+ *                                   the --pid window's icon must contain its centre - looked up
+ *                                   again right before the click. Otherwise nothing is clicked
+ *                                   (rc 13). The pointer is put back after a left click.
+ *   uia_probe traytip               the name (= tooltip) of that same verified icon
  *   uia_probe menu dump             the open popup menu (class #32768) of --pid
  *   uia_probe menu invoke <prefix>  UI Automation Invoke on its item
- *   uia_probe menu key <prefix>     Down arrow up to the item, then Enter (SendInput,
- *                                   only while the menu's process holds the foreground)
+ *   uia_probe menu key <prefix>     Down arrow up to the item, then Enter (SendInput; the
+ *                                   menu's process must hold the foreground before every key,
+ *                                   and Enter only while that item is highlighted, rc 11)
  *   uia_probe menu close            Esc into the menu (same foreground rule)
  *   uia_probe windows               top-level windows of --pid (class, visible, title)
  *
@@ -59,6 +71,7 @@
  *   --verbose        dump/focus also print the automation id, enabled state,
  *                    keyboard focus, selection, value and live setting
  *   --key-delay <ms> pause after each key of "keys" (default 300)
+ *   --expect-focus <id>  "keys": the automation id that must have the focus for ENTER / SPACE
  *   --tsv            every element line (dump, focus, keys, wait, invoke, menu dump) as
  *                    depth TAB type TAB automation id TAB name TAB flags TAB value (tabs
  *                    and line breaks in texts become spaces): for scripts
@@ -69,7 +82,10 @@
  *
  * Exit codes: 0 ok, 2 usage / no UI Automation, 3 window not found, 4 element not
  * found, 5 pattern call failed, 6 no invoke/toggle/select pattern, 7 tray icon or
- * tooltip not found, 8 timeout, 9 the window is not in the foreground, 10 refused.
+ * tooltip not found, 8 timeout, 9 the window is not in the foreground (key not sent),
+ * 10 refused, 11 the focus is not on the expected element (ENTER / SPACE not sent),
+ * 12 the foreground changed right after a key, 13 the tray icon could not be verified
+ * (nothing clicked).
  *
  * Build: x86_64-w64-mingw32-gcc -O1 -municode tests/uia_probe.c -lole32 -loleaut32 -luuid -o build/uia_probe.exe
  */
@@ -88,6 +104,7 @@ static const wchar_t *g_class;     /* --class */
 static DWORD g_pid;                /* --pid (0: any process) */
 static int g_verbose;              /* --verbose */
 static DWORD g_key_delay = 300;    /* --key-delay */
+static const wchar_t *g_expect_focus;   /* --expect-focus: ENTER / SPACE only while this automation id has the focus */
 
 #define UN_OK_ID L"412"            /* src/app/uictl.h ID_UN_OK: never pressed by this probe */
 
@@ -570,39 +587,47 @@ static int bring_front(HWND win, IUIAutomationElement *winel) {
     return fg_root() == win;
 }
 
-static void key_event(WORD vk, int up) {
-    INPUT in;
-    ZeroMemory(&in, sizeof(in));
-    in.type = INPUT_KEYBOARD;
-    in.ki.wVk = vk;
-    in.ki.dwFlags = up ? KEYEVENTF_KEYUP : 0;
+static UINT add_key(INPUT *in, UINT n, WORD vk, int up) {
+    ZeroMemory(&in[n], sizeof(INPUT));
+    in[n].type = INPUT_KEYBOARD;
+    in[n].ki.wVk = vk;
+    in[n].ki.dwFlags = up ? KEYEVENTF_KEYUP : 0;
     if (vk == VK_LEFT || vk == VK_RIGHT || vk == VK_UP || vk == VK_DOWN || vk == VK_HOME || vk == VK_END ||
         vk == VK_PRIOR || vk == VK_NEXT)
-        in.ki.dwFlags |= KEYEVENTF_EXTENDEDKEY;
-    SendInput(1, &in, sizeof(in));
+        in[n].ki.dwFlags |= KEYEVENTF_EXTENDEDKEY;
+    return n + 1;
 }
 
-static void key_press(WORD mod, WORD vk) {
-    if (mod) key_event(mod, 0);
-    key_event(vk, 0);
-    key_event(vk, 1);
-    if (mod) key_event(mod, 1);
+/* one key or chord as ONE SendInput call (nothing of another program's input
+ * can come between its parts); 1 sent */
+static int key_press(WORD mod, WORD vk) {
+    INPUT in[4];
+    UINT n = 0;
+    if (mod) n = add_key(in, n, mod, 0);
+    n = add_key(in, n, vk, 0);
+    n = add_key(in, n, vk, 1);
+    if (mod) n = add_key(in, n, mod, 1);
+    return SendInput(n, in, sizeof(INPUT)) == n;
 }
 
-static void type_text(const wchar_t *s) {
-    for (; *s; s++) {
-        INPUT in[2];
-        ZeroMemory(in, sizeof(in));
-        in[0].type = in[1].type = INPUT_KEYBOARD;
-        in[0].ki.wScan = in[1].ki.wScan = *s;
-        in[0].ki.dwFlags = KEYEVENTF_UNICODE;
-        in[1].ki.dwFlags = KEYEVENTF_UNICODE | KEYEVENTF_KEYUP;
-        SendInput(2, in, sizeof(INPUT));
-        Sleep(10);
+/* the whole text as ONE SendInput call (at most 128 characters); 1 sent */
+static int type_text(const wchar_t *s) {
+    INPUT in[256];
+    UINT n = 0;
+    size_t len = wcslen(s);
+    if (len > 128) return 0;
+    for (size_t i = 0; i < len; i++) {
+        ZeroMemory(&in[n], 2 * sizeof(INPUT));
+        in[n].type = in[n + 1].type = INPUT_KEYBOARD;
+        in[n].ki.wScan = in[n + 1].ki.wScan = s[i];
+        in[n].ki.dwFlags = KEYEVENTF_UNICODE;
+        in[n + 1].ki.dwFlags = KEYEVENTF_UNICODE | KEYEVENTF_KEYUP;
+        n += 2;
     }
+    return n == 0 || SendInput(n, in, sizeof(INPUT)) == n;
 }
 
-/* the key named k: 1 sent, 0 unknown name */
+/* the key named k: 1 sent, 0 unknown name, -1 SendInput failed / text too long */
 static int send_named_key(const wchar_t *k) {
     static const struct { const wchar_t *name; WORD mod, vk; } t[] = {
         { L"TAB", 0, VK_TAB }, { L"STAB", VK_SHIFT, VK_TAB }, { L"ENTER", 0, VK_RETURN }, { L"SPACE", 0, VK_SPACE },
@@ -612,9 +637,9 @@ static int send_named_key(const wchar_t *k) {
         { L"RIGHT", 0, VK_RIGHT }, { L"HOME", 0, VK_HOME }, { L"END", 0, VK_END }, { L"PGUP", 0, VK_PRIOR },
         { L"PGDN", 0, VK_NEXT }, { L"ALTSPACE", VK_MENU, VK_SPACE },
     };
-    if (!wcsncmp(k, L"T=", 2)) { type_text(k + 2); return 1; }
+    if (!wcsncmp(k, L"T=", 2)) return type_text(k + 2) ? 1 : -1;
     for (size_t i = 0; i < sizeof(t) / sizeof(t[0]); i++)
-        if (!wcscmp(k, t[i].name)) { key_press(t[i].mod, t[i].vk); return 1; }
+        if (!wcscmp(k, t[i].name)) return key_press(t[i].mod, t[i].vk) ? 1 : -1;
     return 0;
 }
 
@@ -639,35 +664,67 @@ static int focused_is_un_ok(HWND win) {
     return r;
 }
 
-/* keys K,K,... into win */
+/* 1 when the element with the keyboard focus lies in win and its automation id is id */
+static int focused_is(HWND win, const wchar_t *id, wchar_t *got, int got_n) {
+    IUIAutomationElement *f = NULL;
+    BSTR aid = NULL;
+    UIA_HWND nh = 0;
+    int r = 0;
+    got[0] = 0;
+    IUIAutomation_GetFocusedElement(g_uia, &f);
+    if (!f) return 0;
+    IUIAutomationElement_get_CurrentAutomationId(f, &aid);
+    IUIAutomationElement_get_CurrentNativeWindowHandle(f, &nh);
+    if (aid) { _snwprintf(got, (size_t)got_n - 1, L"%ls", aid); got[got_n - 1] = 0; }
+    r = aid && !wcscmp(aid, id) && nh && GetAncestor((HWND)nh, GA_ROOT) == win;
+    SysFreeString(aid);
+    IUIAutomationElement_Release(f);
+    return r;
+}
+
+/* keys K,K,... into win: the foreground (win = class + pid) is checked right
+ * before and right after every key; ENTER / SPACE only with --expect-focus and
+ * only while that automation id has the focus */
 static int send_keys(HWND win, IUIAutomationElement *winel, const wchar_t *list) {
     wchar_t *copy = _wcsdup(list), *k, *next;
     int rc = 0;
     if (!copy) return 2;
     if (!bring_front(win, winel)) { out(L"the window could not be brought to the front: no key sent\n"); free(copy); return 9; }
     for (k = copy; k && *k && !rc; k = next) {
+        int confirm, s;
         next = wcschr(k, L',');
         if (next) *next++ = 0;
         if (!wcscmp(k, L"WAIT")) { Sleep(1000); out(L"WAIT\n"); continue; }
-        if (fg_root() != win) { out(L"the window is no longer in front: stopped before "); out(k); out(L"\n"); rc = 9; break; }
-        if ((!wcscmp(k, L"ENTER") || !wcscmp(k, L"SPACE")) && focused_is_un_ok(win)) {
-            out(L"refused: ENTER / SPACE on the uninstall confirmation's button\n");
-            rc = 10;
-            break;
+        confirm = !wcscmp(k, L"ENTER") || !wcscmp(k, L"SPACE");
+        if (fg_root() != win) { out(L"the window is not in front: not sent: "); out(k); out(L"\n"); rc = 9; break; }
+        if (confirm) {
+            wchar_t got[64];
+            if (!g_expect_focus) { out(L"refused: ENTER / SPACE need --expect-focus <automation id>\n"); rc = 11; break; }
+            if (focused_is_un_ok(win)) { out(L"refused: ENTER / SPACE on the uninstall confirmation's button\n"); rc = 10; break; }
+            if (!focused_is(win, g_expect_focus, got, 64)) {
+                out(L"refused: the focus is on '"); out(got); out(L"', not on '"); out(g_expect_focus); out(L"': not sent\n");
+                rc = 11;
+                break;
+            }
+            if (fg_root() != win) { out(L"the window is not in front: not sent: "); out(k); out(L"\n"); rc = 9; break; }
         }
-        if (!send_named_key(k)) { out(L"unknown key: "); out(k); out(L"\n"); rc = 2; break; }
+        s = send_named_key(k);
+        if (!s) { out(L"unknown key: "); out(k); out(L"\n"); rc = 2; break; }
+        if (s < 0) { out(L"SendInput failed (or text over 128 characters): "); out(k); out(L"\n"); rc = 5; break; }
+        if (fg_root() != win) { out(L"the foreground changed right after the key: "); out(k); out(L"\n"); rc = 12; break; }
         Sleep(g_key_delay);
         {
             wchar_t p[160];
             _snwprintf(p, 159, L"key %ls -> focus: ", wcsncmp(k, L"T=", 2) ? k : L"T=...");
             p[159] = 0;
             if (fg_root() == win) print_focus(p);
-            else { out(p); out(L"(another window is in front)\n"); }
+            else { out(p); out(L"(another window is in front)\n"); rc = 12; }
         }
     }
     free(copy);
     return rc;
 }
+
 
 /* ---------- notification area ---------- */
 static HWND icon_owner(void) {
@@ -704,17 +761,22 @@ static void mouse_at(int x, int y, DWORD flags) {
  * button of a window ("TurkishDPI - ... running window") is a different class. */
 static const wchar_t *const k_overflow_cls[] = { L"TopLevelWindowForOverflowXamlIsland", L"NotifyIconOverflowWindow" };
 
-static int shell_button(HWND host, const wchar_t *aid, const wchar_t *cls, const wchar_t *name_prefix, RECT *r,
-                        wchar_t *name_out, int name_n) {
+#define MAX_ICONS 8
+typedef struct { RECT r; wchar_t name[256]; } icon_t;
+
+/* every visible descendant of host with automation id aid (and class cls); stores
+ * up to max of them in out, returns how many there are */
+static int shell_buttons(HWND host, const wchar_t *aid, const wchar_t *cls, const wchar_t *name_prefix, icon_t *outv,
+                         int max) {
     IUIAutomationElement *e = elem_of(host);
     IUIAutomationCondition *all = NULL;
     IUIAutomationElementArray *a = NULL;
-    int n = 0, hit = 0;
+    int n = 0, hits = 0;
     if (!e) return 0;
     IUIAutomation_CreateTrueCondition(g_uia, &all);
     if (SUCCEEDED(IUIAutomationElement_FindAll(e, TreeScope_Descendants, all, &a)) && a) {
         IUIAutomationElementArray_get_Length(a, &n);
-        for (int k = 0; k < n && !hit; k++) {
+        for (int k = 0; k < n; k++) {
             IUIAutomationElement *c = NULL;
             BSTR id = NULL, ec = NULL, name = NULL;
             IUIAutomationElementArray_GetElement(a, k, &c);
@@ -727,12 +789,12 @@ static int shell_button(HWND host, const wchar_t *aid, const wchar_t *cls, const
                 RECT b;
                 if (SUCCEEDED(IUIAutomationElement_get_CurrentBoundingRectangle(c, &b)) && b.right > b.left &&
                     b.bottom > b.top) {
-                    *r = b;
-                    if (name_out && name_n > 0) {
-                        _snwprintf(name_out, (size_t)name_n - 1, L"%ls", name ? name : L"");
-                        name_out[name_n - 1] = 0;
+                    if (hits < max) {
+                        outv[hits].r = b;
+                        _snwprintf(outv[hits].name, 255, L"%ls", name ? name : L"");
+                        outv[hits].name[255] = 0;
                     }
-                    hit = 1;
+                    hits++;
                 }
             }
             SysFreeString(id);
@@ -744,7 +806,16 @@ static int shell_button(HWND host, const wchar_t *aid, const wchar_t *cls, const
     }
     if (all) IUIAutomationCondition_Release(all);
     IUIAutomationElement_Release(e);
-    return hit;
+    return hits;
+}
+
+static int shell_button(HWND host, const wchar_t *aid, const wchar_t *cls, const wchar_t *name_prefix, RECT *r,
+                        wchar_t *name_out, int name_n) {
+    icon_t one;
+    if (shell_buttons(host, aid, cls, name_prefix, &one, 1) < 1) return 0;
+    *r = one.r;
+    if (name_out && name_n > 0) { _snwprintf(name_out, (size_t)name_n - 1, L"%ls", one.name); name_out[name_n - 1] = 0; }
+    return 1;
 }
 
 static HWND overflow_window(void) {
@@ -762,29 +833,18 @@ static void click_at(int x, int y, int right) {
     mouse_at(x, y, right ? MOUSEEVENTF_RIGHTUP : MOUSEEVENTF_LEFTUP);
 }
 
-/* our icon's button (visible area, else the overflow opened by the chevron);
- * *opened: the probe opened the flyout. 1 found. */
-static int find_icon_button(const wchar_t *prefix, RECT *r, wchar_t *name, int name_n, int *opened) {
-    HWND tray = find_top(L"Shell_TrayWnd", 0, 0), ov;
-    RECT ch;
-    *opened = 0;
-    if (tray && shell_button(tray, L"NotifyItemIcon", NULL, prefix, r, name, name_n)) return 1;
-    ov = overflow_window();
-    if (ov && shell_button(ov, L"NotifyItemIcon", NULL, prefix, r, name, name_n)) return 1;
-    if (!tray || !shell_button(tray, L"SystemTrayIcon", L"SystemTray.NormalButton", NULL, &ch, NULL, 0)) return 0;
-    {
-        POINT old;
-        GetCursorPos(&old);
-        click_at((ch.left + ch.right) / 2, (ch.top + ch.bottom) / 2, 0);
-        SetCursorPos(old.x, old.y);
-    }
-    *opened = 1;
-    for (int i = 0; i < 20; i++) {
-        Sleep(100);
-        ov = overflow_window();
-        if (ov && shell_button(ov, L"NotifyItemIcon", NULL, prefix, r, name, name_n)) return 1;
-    }
-    return 0;
+/* the notification-area buttons named "TurkishDPI..." (taskbar and open flyout) */
+static int collect_icons(icon_t *ic, int max) {
+    HWND tray = find_top(L"Shell_TrayWnd", 0, 0), ov = overflow_window();
+    int n1 = 0, n2 = 0, kept;
+    if (tray) n1 = shell_buttons(tray, L"NotifyItemIcon", NULL, L"TurkishDPI", ic, max);
+    kept = n1 < max ? n1 : max;
+    if (ov) n2 = shell_buttons(ov, L"NotifyItemIcon", NULL, L"TurkishDPI", ic + kept, max - kept);
+    return n1 + n2;
+}
+
+static int rect_has(const RECT *r, int x, int y) {
+    return x >= r->left && x < r->right && y >= r->top && y < r->bottom;
 }
 
 /* closes the flyout the probe opened (the chevron toggles it) */
@@ -799,30 +859,86 @@ static void close_overflow(void) {
     SetCursorPos(old.x, old.y);
 }
 
+/* OUR icon, verified: the window of --pid owns an icon (Shell_NotifyIconGetRect
+ * of window + uID 1 succeeds), exactly ONE shell button is named "TurkishDPI..."
+ * after the pointer passed over every candidate (icons of killed processes vanish
+ * when hovered), and the shell's rectangle of our icon contains that button's
+ * centre. A hidden icon is looked for in the flyout (opened by the chevron;
+ * *opened). 0 verified, 7 no icon, 13 not verifiable (nothing is clicked). */
+static int find_our_icon(RECT *r, wchar_t *name, int name_n, int *opened) {
+    icon_t ic[MAX_ICONS];
+    RECT sr;
+    POINT old;
+    int n, cx, cy;
+    *opened = 0;
+    n = collect_icons(ic, MAX_ICONS);
+    if (n == 0) {
+        HWND tray = find_top(L"Shell_TrayWnd", 0, 0);
+        RECT ch;
+        if (tray && shell_button(tray, L"SystemTrayIcon", L"SystemTray.NormalButton", NULL, &ch, NULL, 0)) {
+            GetCursorPos(&old);
+            click_at((ch.left + ch.right) / 2, (ch.top + ch.bottom) / 2, 0);
+            SetCursorPos(old.x, old.y);
+            *opened = 1;
+            for (int i = 0; i < 20 && n == 0; i++) { Sleep(100); n = collect_icons(ic, MAX_ICONS); }
+        }
+    }
+    if (n == 0) { puts("no notification icon named TurkishDPI..."); return 7; }
+    GetCursorPos(&old);
+    for (int i = 0; i < n && i < MAX_ICONS; i++) {
+        mouse_at((ic[i].r.left + ic[i].r.right) / 2, (ic[i].r.top + ic[i].r.bottom) / 2, 0);
+        Sleep(250);
+    }
+    SetCursorPos(old.x, old.y);
+    Sleep(400);
+    n = collect_icons(ic, MAX_ICONS);
+    for (int i = 0; i < n && i < MAX_ICONS; i++)
+        printf("candidate %d: '%ls' at %ld,%ld-%ld,%ld\n", i, ic[i].name, ic[i].r.left, ic[i].r.top, ic[i].r.right,
+               ic[i].r.bottom);
+    if (n != 1) { printf("%d notification icons are named TurkishDPI...: not verified, nothing clicked\n", n); return n ? 13 : 7; }
+    if (tray_rect(&sr) != 0) { puts("Shell_NotifyIconGetRect gives no rectangle for our window's icon: not verified"); return 13; }
+    cx = (ic[0].r.left + ic[0].r.right) / 2;
+    cy = (ic[0].r.top + ic[0].r.bottom) / 2;
+    printf("Shell_NotifyIconGetRect %ld,%ld-%ld,%ld\n", sr.left, sr.top, sr.right, sr.bottom);
+    if (!rect_has(&sr, cx, cy)) { puts("our icon's shell rectangle does NOT contain the button: not verified, nothing clicked"); return 13; }
+    *r = ic[0].r;
+    _snwprintf(name, (size_t)name_n - 1, L"%ls", ic[0].name);
+    name[name_n - 1] = 0;
+    return 0;
+}
+
+static int tray_owner_ok(void) {
+    wchar_t c[64];
+    HWND h;
+    if (!g_pid) { puts("trayclick / traytip need --pid"); return 2; }
+    h = icon_owner();
+    if (!h) { puts("window not found"); return 3; }
+    if (GetClassNameW(h, c, 64) && !wcscmp(c, L"TurkishDPI_preview")) { puts("refused: a --ui-preview window has no tray icon"); return 10; }
+    return 0;
+}
+
 static int tray_click(const wchar_t *how) {
     RECT r, sr;
     POINT old;
     wchar_t name[256] = L"";
-    int x, y, right = !wcscmp(how, L"right"), dbl = !wcscmp(how, L"double"), opened = 0, have_sr;
+    int x, y, rc, right = !wcscmp(how, L"right"), dbl = !wcscmp(how, L"double"), opened = 0;
     if (!right && !dbl && wcscmp(how, L"left")) { puts("trayclick left|right|double"); return 2; }
-    if (!icon_owner()) { puts("window not found"); return 3; }
-    have_sr = tray_rect(&sr) == 0;
-    /* the shell's button (Windows 11, also in the overflow); else the rectangle
-     * Shell_NotifyIconGetRect gives (older shells) */
-    if (!find_icon_button(L"TurkishDPI", &r, name, 256, &opened)) {
-        if (!have_sr) { if (opened) close_overflow(); puts("tray icon not found"); return 7; }
-        r = sr;
-    }
+    if ((rc = tray_owner_ok()) != 0) return rc;
+    if ((rc = find_our_icon(&r, name, 256, &opened)) != 0) { if (opened) close_overflow(); return rc; }
     x = (r.left + r.right) / 2;
     y = (r.top + r.bottom) / 2;
     out(L"icon button '"); out(name); out(L"'\n");
-    if (have_sr) printf("Shell_NotifyIconGetRect %ld,%ld-%ld,%ld%s\n", sr.left, sr.top, sr.right, sr.bottom,
-                        (x >= sr.left - 4 && x < sr.right + 4 && y >= sr.top - 4 && y < sr.bottom + 4) ? " (contains the click)"
-                                                                                                  : " (does NOT contain the click)");
     if (opened) puts("(the hidden-icons flyout was opened for the click)");
     GetCursorPos(&old);
     mouse_at(x, y, 0);
     Sleep(60);
+    /* looked up again right before the buttons go down */
+    if (tray_rect(&sr) != 0 || !rect_has(&sr, x, y)) {
+        SetCursorPos(old.x, old.y);
+        if (opened) close_overflow();
+        puts("our icon moved or vanished right before the click: nothing clicked");
+        return 13;
+    }
     for (int i = 0; i < (dbl ? 2 : 1); i++) {
         mouse_at(x, y, right ? MOUSEEVENTF_RIGHTDOWN : MOUSEEVENTF_LEFTDOWN);
         mouse_at(x, y, right ? MOUSEEVENTF_RIGHTUP : MOUSEEVENTF_LEFTUP);
@@ -830,20 +946,21 @@ static int tray_click(const wchar_t *how) {
     }
     printf("clicked %ls at %d,%d (icon %ld,%ld-%ld,%ld)\n", how, x, y, r.left, r.top, r.right, r.bottom);
     /* a right click opens a menu at the pointer: the pointer stays there until
-     * the menu is gone (moving it would not close the menu, but it is the
-     * user's pointer: put back by the caller with "menu close" / after) */
+     * the menu is gone (put back by the caller's "menu close" / after) */
     if (!right) { Sleep(100); SetCursorPos(old.x, old.y); }
     return 0;
 }
 
+/* the tooltip (= the shell button's name) of OUR verified icon */
 static int tray_tip(void) {
     RECT r;
     wchar_t name[256] = L"";
-    int opened = 0, ok = find_icon_button(L"TurkishDPI", &r, name, 256, &opened);
-    if (ok) { out(L"tip='"); out(name); out(L"'\n"); }
-    else puts("tooltip not found (no notification icon named TurkishDPI...)");
+    int opened = 0, rc = tray_owner_ok();
+    if (rc) return rc;
+    rc = find_our_icon(&r, name, 256, &opened);
+    if (!rc) { out(L"tip='"); out(name); out(L"'\n"); }
     if (opened) { puts("(the hidden-icons flyout was opened to read it, and closed)"); close_overflow(); }
-    return ok ? 0 : 7;
+    return rc;
 }
 
 /* ---------- popup menu (#32768) of --pid ---------- */
@@ -888,9 +1005,30 @@ static int menu_cmd(IUIAutomationTreeWalker *w, int argc, wchar_t **argv) {
         if (idx < 0) { out(L"not found: "); out(argv[3]); out(L"\n"); rc = 4; }
         else if (fg_pid() != g_pid) { puts("the menu's process is not in the foreground: no key sent"); rc = 9; }
         else {
-            for (int k = 0; k <= idx; k++) { key_press(0, VK_DOWN); Sleep(80); }
-            if (fg_pid() != g_pid) { puts("the foreground changed: Enter not sent"); rc = 9; }
-            else { key_press(0, VK_RETURN); printf("item %d chosen with Down x%d + Enter\n", idx, idx + 1); }
+            /* the menu's process is checked before every key; Enter only while
+             * the highlighted (focused) item is the one asked for */
+            for (int k = 0; k <= idx && !rc; k++) {
+                if (fg_pid() != g_pid) { puts("the foreground changed: no further key sent"); rc = 9; break; }
+                key_press(0, VK_DOWN);
+                Sleep(80);
+            }
+            if (!rc) {
+                IUIAutomationElement *f = NULL;
+                int on_item = 0;
+                IUIAutomation_GetFocusedElement(g_uia, &f);
+                if (f) { on_item = elem_match(f, argv[3], 0); IUIAutomationElement_Release(f); }
+                if (!on_item) {
+                    print_focus(L"refused: the highlighted item is not the one asked for: ");
+                    if (fg_pid() == g_pid) key_press(0, VK_ESCAPE);
+                    rc = 11;
+                } else if (fg_pid() != g_pid) {
+                    puts("the foreground changed: Enter not sent");
+                    rc = 9;
+                } else {
+                    key_press(0, VK_RETURN);
+                    printf("item %d chosen with Down x%d + Enter\n", idx, idx + 1);
+                }
+            }
         }
     } else if (argc >= 3 && !wcscmp(argv[2], L"close")) {
         if (fg_pid() != g_pid) { puts("the menu's process is not in the foreground: no key sent"); rc = 9; }
@@ -950,6 +1088,9 @@ int wmain(int argc, wchar_t **argv) {
             argv += 2; argc -= 2;
         } else if (!wcscmp(argv[1], L"--key-delay") && argc >= 3) {
             g_key_delay = (DWORD)wcstoul(argv[2], NULL, 10);
+            argv += 2; argc -= 2;
+        } else if (!wcscmp(argv[1], L"--expect-focus") && argc >= 3) {
+            g_expect_focus = argv[2];
             argv += 2; argc -= 2;
         } else if (!wcscmp(argv[1], L"--tsv")) {
             g_tsv = 1;
@@ -1040,6 +1181,28 @@ int wmain(int argc, wchar_t **argv) {
             }
             SysFreeString(name);
             SysFreeString(help);
+            IUIAutomationElement_Release(e);
+        }
+    } else if (argc >= 3 && !wcscmp(argv[1], L"setvalue-id")) {
+        /* ValuePattern.SetValue (the site field: no keystrokes), then the value read back */
+        IUIAutomationElement *e = find_elem(w, win, argv[2], 1);
+        const wchar_t *text = argc >= 4 ? argv[3] : L"";
+        if (!e) { out(L"not found: "); out(argv[2]); out(L"\n"); rc = 4; }
+        else {
+            IUnknown *p = NULL;
+            if (SUCCEEDED(IUIAutomationElement_GetCurrentPattern(e, UIA_ValuePatternId, &p)) && p) {
+                BSTR v = SysAllocString(text), got = NULL;
+                rc = FAILED(IUIAutomationValuePattern_SetValue((IUIAutomationValuePattern *)p, v)) ? 5 : 0;
+                IUIAutomationValuePattern_get_CurrentValue((IUIAutomationValuePattern *)p, &got);
+                out(L"value: "); out(got ? got : L""); out(L"\n");
+                if (!rc && (!got || wcscmp(got, text))) { out(L"the value read back differs\n"); rc = 5; }
+                SysFreeString(v);
+                SysFreeString(got);
+                IUnknown_Release(p);
+            } else {
+                out(L"no value pattern\n");
+                rc = 6;
+            }
             IUIAutomationElement_Release(e);
         }
     } else if (argc >= 3 && !wcscmp(argv[1], L"keys")) {

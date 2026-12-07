@@ -436,31 +436,52 @@ function Save-State([string]$RunDir) {
             if (-not $s.TaskNormSha) { $s.Errors += 'task.xml is not parsable XML' }
         }
     }
-    Save-Ini $s
+    [void](Save-Ini $s 'prestop')
     return $s
 }
-# (re)copies the ini into the backup; called again after the app is stopped (no torn copy)
-function Save-Ini($s) {
-    $s.IniBackup = Join-Path $s.BackupDir 'TurkishDPI.ini'
-    $s.IniExisted = Test-Path -LiteralPath $script:IniFile
-    $s.IniSha = $null
-    if ($s.IniExisted) {
-        # the app may write the ini while it runs: copy until the source and the copy agree (3 tries)
-        $sha = $null
-        for ($i = 0; $i -lt 3 -and -not $sha; $i++) {
-            try { [IO.File]::Copy($script:IniFile, $s.IniBackup, $true) } catch { $s.Errors += "cannot copy the ini: $($_.Exception.Message)"; break }
-            $c = Get-FileSha $s.IniBackup
-            if ($c -and $c -eq (Get-FileSha $script:IniFile)) { $sha = $c }
-        }
-        if (-not $sha) { $s.Errors += 'the ini could not be copied consistently (is the app still writing it?)' }
-        $s.IniSha = $sha
+# Copies the ini into the backup: the first time before anything is stopped ('prestop'), again after
+# the app stopped ('afterstop': no torn copy). Every copy gets its OWN file (TurkishDPI.ini.<tag>), a
+# good earlier copy is never overwritten. The restore uses the newest GOOD copy ($s.IniBackup,
+# $s.IniSha); when two good copies differ, both are kept and that is said. Returns $true when this
+# copy is good (also when there is no ini at all).
+function Save-Ini($s, [string]$Tag = '') {
+    if (-not $s.ContainsKey('IniCopies')) { $s.IniCopies = @() }
+    if (-not $Tag) { $Tag = 'copy' + ($s.IniCopies.Count + 1) }
+    $file = Join-Path $s.BackupDir ("TurkishDPI.ini.$Tag")
+    if (Test-Path -LiteralPath $file) { $file = Join-Path $s.BackupDir ("TurkishDPI.ini.$Tag-" + [guid]::NewGuid().ToString('N').Substring(0, 6)) }
+    $exists = Test-Path -LiteralPath $script:IniFile
+    if ($s.IniCopies.Count -eq 0 -and -not $s.ContainsKey('IniSha')) { $s.IniExisted = $exists; $s.IniSha = $null; $s.IniBackup = $null }
+    if (-not $exists) {
+        if ($s.IniExisted) { $s.Errors += "the ini vanished before the $Tag copy"; return $false }
+        return $true
     }
+    if (-not $s.IniExisted) { $s.Errors += "the ini appeared after the first copy ($Tag): not restored"; return $false }
+    # the app may write the ini while it runs: copy until the source and the copy agree (3 tries)
+    $sha = $null
+    for ($i = 0; $i -lt 3 -and -not $sha; $i++) {
+        try { [IO.File]::Copy($script:IniFile, $file, $true) } catch { $s.Errors += "cannot copy the ini ($Tag): $($_.Exception.Message)"; break }
+        $c = Get-FileSha $file
+        if ($c -and $c -eq (Get-FileSha $script:IniFile)) { $sha = $c }
+    }
+    if (-not $sha) {
+        $s.Errors += "the ini could not be copied consistently ($Tag; is the app still writing it?)"
+        if ($s.IniBackup) { Out-Line "   the $Tag copy of the ini failed: the restore keeps the earlier good copy $(Split-Path -Leaf $s.IniBackup)" }
+        return $false
+    }
+    if ($s.IniSha -and $s.IniSha -ne $sha) {
+        Out-Line "   the ini changed between $(Split-Path -Leaf $s.IniBackup) and the $Tag copy: both are kept, the restore uses the $Tag copy"
+    }
+    $s.IniCopies += @{ Tag = $Tag; File = $file; Sha = $sha }
+    $s.IniBackup = $file
+    $s.IniSha = $sha
+    return $true
 }
 function Save-Manifest($s) {
     $pf = @{}
     foreach ($k in $s.Pf.Keys) { $pf[$k] = @{ dir = $s.Pf[$k].Dir; existed = $s.Pf[$k].Existed; files = $s.Pf[$k].Files } }
     $m = @{ pf = $pf; pfVersion = $s.PfVersion; taskPresent = $s.TaskPresent; taskDesc = $s.TaskDesc
             taskXmlSha = $s.TaskXmlSha; taskNormSha = $s.TaskNormSha; iniExisted = $s.IniExisted; iniSha = $s.IniSha
+            iniBackupName = $(if ($s.IniBackup) { Split-Path -Leaf $s.IniBackup } else { $null })
             procs = @($s.Procs | ForEach-Object { @{ path = $_.Path; cmd = $_.Cmd } }); saved = (Get-Date -Format s) }
     $file = Join-Path $s.RunDir 'manifest.json'
     try {
@@ -471,10 +492,11 @@ function Save-Manifest($s) {
 }
 # the in-memory state of a run folder written by Save-Manifest (for -RestoreFrom)
 function Read-Manifest([string]$RunDir) {
+    if ((Split-Path -Leaf $RunDir) -notlike 'run-*') { throw "$RunDir is not a run-* folder" }
     $why = Test-ProtectedDir $RunDir
     if ($why) { throw "$RunDir is not a protected run folder: $why" }
     $j = Get-Content -LiteralPath (Join-Path $RunDir 'manifest.json') -Raw | ConvertFrom-Json
-    $s = @{ RunDir = $RunDir; BackupDir = (Join-Path $RunDir 'backup'); Errors = @(); Touched = $true }
+    $s = @{ RunDir = $RunDir; BackupDir = (Join-Path $RunDir 'backup'); Errors = @(); Touched = $true; Saved = [string]$j.saved }
     $s.Pf = @{}
     foreach ($p in $j.pf.PSObject.Properties) {
         $e = @{ Dir = [string]$p.Value.dir; Existed = [bool]$p.Value.existed; Files = @{} }
@@ -483,7 +505,10 @@ function Read-Manifest([string]$RunDir) {
     }
     $s.PfVersion = $j.pfVersion; $s.TaskPresent = [bool]$j.taskPresent; $s.TaskDesc = [string]$j.taskDesc
     $s.TaskXmlSha = $j.taskXmlSha; $s.TaskNormSha = $j.taskNormSha; $s.TaskXmlFile = Join-Path $s.BackupDir 'task.xml'
-    $s.IniExisted = [bool]$j.iniExisted; $s.IniSha = $j.iniSha; $s.IniBackup = Join-Path $s.BackupDir 'TurkishDPI.ini'
+    $s.IniExisted = [bool]$j.iniExisted; $s.IniSha = $j.iniSha
+    $bn = $(if ($j.iniBackupName) { [string]$j.iniBackupName } else { 'TurkishDPI.ini' })   # older run folders: one copy named TurkishDPI.ini
+    if ($bn -match '[\\/]' -or $bn -notlike 'TurkishDPI.ini*') { throw "manifest names an odd ini backup: $bn" }
+    $s.IniBackup = Join-Path $s.BackupDir $bn
     $s.Procs = @($j.procs | Where-Object { $_ } | ForEach-Object { @{ Path = [string]$_.path; Cmd = [string]$_.cmd } })
     return $s
 }
@@ -627,15 +652,27 @@ function Restore-State($s) {
     $problems = @()
     foreach ($p in $s.Procs) { if ($p.Path) { $script:KnownExes += $p.Path } }
     if (-not (Stop-AllApp)) { $problems += 'could not stop all our TurkishDPI processes' }
+    # nothing is restored while any other TurkishDPI app or engine runs (previews excepted): it could hold the
+    # instance mutex, rewrite the restored ini, or be raised by schtasks /Run instead of the installed copy
+    $left = @(Get-AllTdpi | Where-Object { -not (Test-PreviewProc $_) })
+    if ($left.Count -gt 0) {
+        $problems += ('refusing to restore while TurkishDPI processes that are not ours run: ' + (($left | ForEach-Object { "$($_.ProcessId) $(if ($_.ExecutablePath) { $_.ExecutablePath } else { '(path unreadable)' })" }) -join '; ') + ' - stop them, then run -RestoreFrom again')
+        return $problems
+    }
     # Program Files copies (64-bit and, for an x86 candidate, Program Files (x86)): put back every file that
     # changed or vanished (never deletes there)
     foreach ($set in $script:PfSets) {
         $e = $s.Pf[$set.Key]
         if (-not $e) { continue }
+        if ($e.Existed -and -not (Test-Path -LiteralPath $set.Dir)) {
+            # never re-created here: a folder made by this script would inherit Program Files' permissions
+            # instead of the protected ones the app gives it - reinstall from the release instead
+            $problems += "$($set.Dir) has vanished: NOT re-created (its files are in $($s.BackupDir)\$($set.Key); reinstall from the release, or start the release exe and turn autostart on)"
+            continue
+        }
         foreach ($name in @($e.Files.Keys)) {
             $dst = Join-Path $set.Dir $name
             if ((Get-FileSha $dst) -ne $e.Files[$name]) {
-                if (-not (Test-Path -LiteralPath $set.Dir)) { New-Item -ItemType Directory -Path $set.Dir -Force | Out-Null }
                 $r = Restore-File (Join-Path $s.BackupDir "$($set.Key)\$name") $dst $e.Files[$name]
                 if ($r) { $problems += $r } else { Out-Line "   restored: $dst" }
             }
@@ -650,6 +687,8 @@ function Restore-State($s) {
         if ($r) { $problems += $r } else { Out-Line '   restored: TurkishDPI.ini' }
     }
     $pr = @(); Restore-Task $s ([ref]$pr); $problems += $pr
+    # optional hook of the caller: compare the restored state BEFORE the installed app starts and writes again
+    if ($s.ContainsKey('PreRestart') -and $s.PreRestart) { try { & $s.PreRestart } catch { $problems += "pre-restart check threw: $($_.Exception.Message)" } }
     # the app that was running, started again the way it was, checked by path
     if ($s.Procs.Count -gt 0 -and $s.Procs[0].Path) {
         $want = $s.Procs[0].Path
@@ -667,6 +706,7 @@ function Restore-State($s) {
         if ($ok) { Out-Line ('   app running again: ' + ((Get-OurApps | Where-Object { $_.ExecutablePath -ieq $want } | ForEach-Object { "$($_.ProcessId) $($_.ExecutablePath)" }) -join '; ')) }
         else { $problems += "the app that was running before ($want) is not running again" }
     }
+    if ($s.ContainsKey('PostRestart') -and $s.PostRestart) { try { & $s.PostRestart } catch { Out-Line "   post-restart check threw: $($_.Exception.Message)" } }
     return $problems
 }
 
@@ -768,7 +808,29 @@ function Remove-RunFolder([string]$Path, [string]$Base) {
     $p = (Resolve-Path -LiteralPath $Path).Path.TrimEnd('\')
     $b = (Resolve-Path -LiteralPath $Base).Path.TrimEnd('\')
     if ($p.Length -le $b.Length -or -not $p.StartsWith($b + '\', [StringComparison]::OrdinalIgnoreCase)) { Out-Line "   not removing $p (outside the work folder)"; return }
-    Remove-Item -LiteralPath $p -Recurse -Force -ErrorAction SilentlyContinue
+    $why = Remove-TreeNoLinks $p
+    if ($why) { Out-Line "   not removing ${p}: $why" }
+}
+# Deletes a folder tree WITHOUT ever following a link: the whole tree is listed first (a directory is
+# entered only when it is not a reparse point) and nothing is deleted when any entry is a link (junction,
+# symlink, mount point). Then files and folders one by one, deepest first. '' or the reason.
+function Remove-TreeNoLinks([string]$Root) {
+    $top = New-Object IO.DirectoryInfo $Root
+    if (-not $top.Exists) { return '' }
+    if ($top.Attributes -band [IO.FileAttributes]::ReparsePoint) { return 'it is a link itself' }
+    $files = New-Object Collections.ArrayList; $dirs = New-Object Collections.ArrayList
+    $todo = New-Object Collections.Stack; $todo.Push($top)
+    while ($todo.Count -gt 0) {
+        $d = $todo.Pop(); [void]$dirs.Add($d)
+        foreach ($e in $d.GetFileSystemInfos()) {
+            if ($e.Attributes -band [IO.FileAttributes]::ReparsePoint) { return "it holds a link ($($e.FullName)): nothing deleted" }
+            if ($e -is [IO.DirectoryInfo]) { $todo.Push($e) } else { [void]$files.Add($e) }
+        }
+    }
+    foreach ($f in $files) { try { $f.Attributes = 'Normal'; $f.Delete() } catch { } }
+    for ($i = $dirs.Count - 1; $i -ge 0; $i--) { try { $dirs[$i].Delete($false) } catch { } }
+    if (Test-Path -LiteralPath $Root) { return 'some entries could not be deleted' }
+    return ''
 }
 
 # ---------- steps: named checks with PASS / FAIL / SKIP and evidence ----------
@@ -819,12 +881,13 @@ function Write-Summary([string]$Title, [string]$JsonFile, $Extra) {
     $pass = @($script:Results | Where-Object { $_.Status -eq 'PASS' }).Count
     $fail = @($script:Results | Where-Object { $_.Status -eq 'FAIL' }).Count
     $skip = @($script:Results | Where-Object { $_.Status -eq 'SKIP' }).Count
+    $warn = @($script:Results | Where-Object { $_.Status -eq 'WARN' }).Count
     Out-Line ''
     Out-Line "== summary: $Title"
     foreach ($r in $script:Results) { Out-Line ('   {0,-5} {1}{2}' -f $r.Status, $r.Name, $(if ($r.Status -eq 'SKIP') { '  (' + $r.Error + ')' } else { '' })) }
-    Out-Line "   PASS=$pass FAIL=$fail SKIP=$skip"
+    Out-Line ("   PASS=$pass FAIL=$fail SKIP=$skip" + $(if ($warn) { " WARN=$warn" } else { '' }))
     if ($JsonFile) {
-        $obj = @{ title = $Title; finished = (Get-Date -Format s); pass = $pass; fail = $fail; skip = $skip
+        $obj = @{ title = $Title; finished = (Get-Date -Format s); pass = $pass; fail = $fail; skip = $skip; warn = $warn
                   steps = @($script:Results | ForEach-Object { @{ name = $_.Name; status = $_.Status; seconds = $_.Seconds; reason = $_.Error; evidence = @($_.Evidence) } }) }
         if ($Extra) { foreach ($k in $Extra.Keys) { $obj[$k] = $Extra[$k] } }
         try { $obj | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $JsonFile -Encoding UTF8 } catch { Out-Line "   could not write $JsonFile" }
@@ -872,10 +935,27 @@ function Test-DeletableRunFolder([string]$Dir) {
     if (-not (Test-Path -LiteralPath (Join-Path $Dir 'manifest.json'))) { return 'it holds no manifest.json' }
     return ''
 }
+# $Dir: a run-* folder, or the work folder (then its NEWEST run-* folder with a manifest is taken).
 function Invoke-RestoreFromFolder([string]$Dir, [string]$Work, [bool]$DryRun) {
     $Dir = (Resolve-Path -LiteralPath $Dir -ErrorAction Stop).Path.TrimEnd('\')
+    if ((Split-Path -Leaf $Dir) -notlike 'run-*') {
+        $runs = @(Get-ChildItem -LiteralPath $Dir -Directory -Filter 'run-*' -ErrorAction SilentlyContinue |
+                  Where-Object { Test-Path -LiteralPath (Join-Path $_.FullName 'manifest.json') } | Sort-Object Name)
+        if ($runs.Count -eq 0) { Write-Host "ERROR: $Dir is not a run-* folder and holds none with a manifest"; return 2 }
+        foreach ($r in $runs) {
+            $info = '(manifest unreadable)'
+            try { $j = Get-Content -LiteralPath (Join-Path $r.FullName 'manifest.json') -Raw | ConvertFrom-Json; $info = "saved $($j.saved), installed version then $($j.pfVersion), task: $($j.taskDesc)" } catch { }
+            Write-Host "   $($r.Name): $info"
+        }
+        $Dir = $runs[-1].FullName
+        Write-Host "taking the NEWEST: $Dir"
+        if ($runs.Count -gt 1) { Write-Host 'NOTE: more than one run folder is kept - each was kept because its restore was incomplete. A later snapshot may have been taken AFTER an earlier failed run changed the machine: compare the versions/tasks above and name the right run-* folder if the newest is not the original state.' }
+    }
     $s = Read-Manifest $Dir
+    Write-Host "manifest saved at $($s.Saved); installed version then: $($s.PfVersion)"
     Show-State $s 'recorded state'
+    # the test builds of THAT run (any exe below the run folder) are ours: Restore-State stops them, app first
+    $script:RunRoot = $Dir
     if ($DryRun) { Write-Host 'dry run: nothing restored'; return 0 }
     Assert-Elevated $false
     $problems = @(Restore-State $s)

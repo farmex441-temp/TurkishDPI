@@ -36,15 +36,21 @@
     exit            exit through the tray menu (the window's "Cikis" if the menu cannot be opened);
                     no process left
     restore         ALWAYS when anything was stopped: Program Files files, ini, logon task put back
-                    (hash-checked), the installed app started again with schtasks /Run on its task,
-                    hashes compared, summary.txt
+                    (hash-checked), compared (SAME/DIFF) BEFORE the installed app is started again
+                    with schtasks /Run on its task; "installed-protecting": a decision line or an
+                    engine within 90 s; summary.txt
 
   What it changes and how it is restored: see docs\E2E-V30.md. In short: the installed app is
   stopped and started again through its logon task; the test builds run from copies in a protected
   run folder (%ProgramData%\TurkishDPI-e2e\run-<time>); they share %ProgramData%\TurkishDPI with
   the installed copy, so TurkishDPI.ini is backed up and restored (the log keeps the test run's
-  lines); a test build may replace the Program Files copy or re-register the logon task
-  (autostart_migrate) - both are backed up and put back by hash. All in try/finally.
+  lines); the test builds must carry a LOWER version label than the installed copy (make ...
+  VERSION=2.0.99; refused otherwise) so sys_install_copy never replaces it; autostart_migrate may
+  re-register the logon task - it is backed up and put back by normalised XML. The ini gets
+  AutoUpdate=0 / CheckUpdates=0 for the run. All in try/finally. The real run needs
+  -ExpectSha <x64 exe>,<x86 exe>,<probe> (sha256; -DryRun prints the line). Unmasked copies go to
+  %ProgramData%\TurkishDPI-e2e\out-<time> (admin-only); the output folder and console are masked.
+  -RestoreFrom <run folder | work folder>: the restore alone (work folder: its newest run-*).
 
   Modes without elevation:
     -DryRun          every step and every precondition, nothing is stopped or started
@@ -77,6 +83,7 @@ param(
     [string]$PreviewScenario = 'active',
     [string[]]$H0From = @(),
     [string]$RestoreFrom = '',
+    [string[]]$ExpectSha = @(),
     [switch]$DryRun
 )
 $ErrorActionPreference = 'Continue'
@@ -84,7 +91,39 @@ $ErrorActionPreference = 'Continue'
 $Repo = Split-Path -Parent $PSScriptRoot
 $WindowClassArg = $WindowClass
 . (Join-Path $PSScriptRoot 'e2e_common.ps1')
-$Only = Split-List $Only; $Skip = Split-List $Skip; $H0From = Split-List $H0From
+$Only = Split-List $Only; $Skip = Split-List $Skip; $H0From = Split-List $H0From; $ExpectSha = Split-List $ExpectSha
+
+# Everything this script writes OUTSIDE the admin-only folder (console, e2e-log.txt, summaries, CSVs, UIA
+# dumps) goes through Hide-Sensitive. It replaces e2e_common's version (same name: Out-Line / Ev use it):
+# network ids and MAC addresses as there, plus the site names (the -*Site parameters and every host of
+# the ini's Sites= / Targets=), the network name shown in Ayrintilar, the user / computer / domain name.
+$script:MaskWords = New-Object Collections.ArrayList
+$script:NetLineRx = (Tr '(A\u011f: )[^\t\r\n]+')
+function Add-MaskWord([string]$Word, [string]$Label) {
+    if (-not $Word -or $Word.Length -lt 3) { return }
+    foreach ($m in $script:MaskWords) { if ($m[0] -eq $Word) { return } }
+    [void]$script:MaskWords.Add(@($Word, $Label))
+    # longest first: "www.example.com" before "example.com"
+    $sorted = @($script:MaskWords | Sort-Object { - $_[0].Length })
+    $script:MaskWords.Clear(); foreach ($x in $sorted) { [void]$script:MaskWords.Add($x) }
+}
+function Hide-Sensitive([string]$s) {
+    if (-not $s) { return $s }
+    $s = [regex]::Replace($s, '\[net_[0-9A-Za-z]+\]', '[net_****]')
+    $s = [regex]::Replace($s, '(?i)\bnet_[0-9A-Fa-f]{6,}\b', 'net_****')
+    $s = [regex]::Replace($s, '(?i)\b[0-9a-f]{2}([:-])[0-9a-f]{2}(\1[0-9a-f]{2}){4}\b', 'xx:xx:xx:xx:xx:xx')
+    $s = [regex]::Replace($s, '(?i)\b[0-9a-f]{12}\b', '************')   # a MAC without separators (network id)
+    $s = [regex]::Replace($s, $script:NetLineRx, '${1}<network>')   # "Ag: <name>" of Ayrintilar, whatever the name
+    foreach ($m in $script:MaskWords) { $s = [regex]::Replace($s, [regex]::Escape($m[0]), $m[1], 'IgnoreCase') }
+    return $s
+}
+Add-MaskWord $BlockedSite '<blocked-site>'
+Add-MaskWord $OpenSite '<open-site>'
+Add-MaskWord $SeedSite '<seed-site>'
+Add-MaskWord $SlowSite '<slow-site>'
+Add-MaskWord $env:USERNAME '<user>'
+Add-MaskWord $env:COMPUTERNAME '<computer>'
+if ($env:USERDOMAIN -ne $env:COMPUTERNAME) { Add-MaskWord $env:USERDOMAIN '<domain>' }
 
 $AllSteps = @('preflight', 'h0', 'stop-installed', 'selftest-x64', 'selftest-x86', 'quiet-start', 'window-walk',
               'site-check', 'pause', 'settings', 'report', 'exit')
@@ -99,7 +138,23 @@ $script:ReportCls = $(if ($script:Cls -eq 'TurkishDPI_preview') { 'TurkishDPI_pr
 $script:AppPid = 0
 $script:AppExe = $null
 $script:NetName = ''
+$script:KnownVersions = @()   # file versions of the test builds and the installed copy (not IPs in the report check)
+$script:WantSeed = $false; $script:IniBackedUp = $false
+$script:Cmp = $null           # the post-restore comparison (made inside Restore-State, before schtasks /Run)
 $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
+
+# Invoke-Step plus a visible WARN: a step that passed but recorded "WARN: ..." evidence (a check that could
+# not be made, a fallback that was used) is listed as WARN in the summary, never as a plain PASS.
+function Invoke-V30Step([string]$Name, [scriptblock]$Body) {
+    $n = $script:Results.Count
+    Invoke-Step $Name $Body $Only $Skip $false
+    if ($script:Results.Count -gt $n) {
+        $r = $script:Results[$script:Results.Count - 1]
+        if ($r.Status -eq 'PASS' -and @($r.Evidence | Where-Object { $_ -like 'WARN:*' }).Count -gt 0) {
+            $r.Status = 'WARN'; Out-Line '   -> WARN (passed, but see the WARN lines above: a check was not made or a fallback was used)'
+        }
+    }
+}
 
 # ======================================================================
 # Expectations (data). Ids: src/app/uictl.h; names: what the window gives UI Automation (V3-SPEC
@@ -156,7 +211,10 @@ $script:Expect = [ordered]@{
 # Focus on entry / after back (V3-SPEC section 7): page -> automation id
 $script:FocusOnEntry = @{ details = '200'; settings = '200'; mysites = '200'; uninstall = '411'; site = '100' }
 # Keyboard walk: key, page expected afterwards, focus id expected ('' = not checked). TABTO:<id> presses Tab
-# until that id has the focus (at most 14 times). ENTER is only sent after the focus was checked.
+# until that id has the focus (at most 14 times). SET=<text> puts text into the focused site field with
+# ValuePattern.SetValue (no keystrokes). ENTER is sent only with the probe's --expect-focus <id of the step
+# before>: the probe reads the focused element right before the key and refuses otherwise. Any step that
+# does not reach its page or focus THROWS: the step fails and no further key of the walk is sent.
 $script:KeyWalk = @(
     @('CTRLCOMMA', 'settings', '200'),
     @('TABTO:400', 'settings', '400'),
@@ -164,7 +222,7 @@ $script:KeyWalk = @(
     @('BKSP', 'settings', '400'),
     @('ALTLEFT', 'home', ''),
     @('CTRLK', 'site', '100'),
-    @('T=abc', 'site', '100'),
+    @('SET=abc', 'site', '100'),
     @('BKSP', 'site', '100'),
     @('ESC', 'home', ''),
     @('TABTO:207', 'home', '207'),
@@ -236,9 +294,15 @@ function Format-Stat($vals, [string]$unit) {
     $m = $a | Measure-Object -Minimum -Maximum
     return ('n={0} median={1}{4} min={2}{4} max={3}{4}' -f $a.Count, (Get-Median $a), $m.Minimum, $m.Maximum, $unit)
 }
-function Write-OutFile([string]$Name, $Lines) {
-    $f = Join-Path $script:Out $Name
-    [IO.File]::WriteAllLines($f, [string[]]@($Lines | ForEach-Object { [string]$_ }), (New-Object Text.UTF8Encoding($false)))
+# a file in the output folder (user-readable): masked. -Private: into the admin-only folder, as it is.
+function Write-OutFile([string]$Name, $Lines, [switch]$Private) {
+    $dir = $(if ($Private) { $script:Private } else { $script:Out })
+    if (-not $dir) { $dir = $script:Out }
+    $f = Join-Path $dir $Name
+    $sub = Split-Path -Parent $f
+    if (-not (Test-Path -LiteralPath $sub)) { New-Item -ItemType Directory -Force $sub | Out-Null }
+    $l = @($Lines | ForEach-Object { if ($Private) { [string]$_ } else { Hide-Sensitive ([string]$_) } })
+    [IO.File]::WriteAllLines($f, [string[]]$l, (New-Object Text.UTF8Encoding($false)))
     return $f
 }
 
@@ -335,7 +399,7 @@ function Invoke-H0([string[]]$Lines, [string]$Dir, [string]$Label) {
         if ($s.phases.Contains('verified')) { $s.active_ms = $s.phases['verified']; $s.active_from = 'start: verified' }
         elseif ($s.first_decision -and $s.phases.Contains('decided')) { $s.active_ms = $s.phases['decided']; $s.active_from = 'start: decided' }
     }
-    $toCsv = { param($list, $name) if ($list.Count -gt 0) { @($list | ForEach-Object { $row = [ordered]@{}; foreach ($k in $_.Keys) { $v = $_[$k]; if ($v -is [datetime]) { $v = $v.ToString('s') }; $row[$k] = $v }; New-Object PSObject -Property $row }) | Export-Csv -LiteralPath (Join-Path $Dir $name) -NoTypeInformation -Encoding UTF8 } }
+    $toCsv = { param($list, $name) if ($list.Count -gt 0) { @($list | ForEach-Object { $row = [ordered]@{}; foreach ($k in $_.Keys) { $v = $_[$k]; if ($v -is [datetime]) { $v = $v.ToString('s') }; if ($v -is [string]) { $v = Hide-Sensitive $v }; $row[$k] = $v }; New-Object PSObject -Property $row }) | Export-Csv -LiteralPath (Join-Path $Dir $name) -NoTypeInformation -Encoding UTF8 } }
     $sessRows = @($sessions | ForEach-Object {
         $s = $_
         [ordered]@{ session = $s.n; start = $(if ($s.start) { $s.start.ToString('s') } else { '' }); version = $s.version; kind = $s.kind
@@ -351,7 +415,7 @@ function Invoke-H0([string[]]$Lines, [string]$Dir, [string]$Label) {
     if ($evs.Count -gt 0) {
         $keys = New-Object Collections.ArrayList
         foreach ($e in $evs) { foreach ($k in $e.Keys) { if (-not $keys.Contains($k)) { [void]$keys.Add($k) } } }
-        @($evs | ForEach-Object { $row = [ordered]@{}; foreach ($k in $keys) { $row[$k] = $(if ($_.Contains($k)) { $_[$k] } else { '' }) }; New-Object PSObject -Property $row }) |
+        @($evs | ForEach-Object { $row = [ordered]@{}; foreach ($k in $keys) { $row[$k] = $(if ($_.Contains($k)) { Hide-Sensitive ([string]$_[$k]) } else { '' }) }; New-Object PSObject -Property $row }) |
             Export-Csv -LiteralPath (Join-Path $Dir 'h0-ev.csv') -NoTypeInformation -Encoding UTF8
     }
     $apps = @($sessions | Where-Object { $_.kind -eq 'app' -and $_.start })
@@ -410,10 +474,11 @@ if ($H0From.Count -gt 0) {
 # probe and window
 # ======================================================================
 function Uia {
-    param([string[]]$A, [string]$Class = $script:Cls, [int]$TimeoutMs = 20000, [switch]$NoPid)
+    param([string[]]$A, [string]$Class = $script:Cls, [int]$TimeoutMs = 20000, [switch]$NoPid, [string[]]$Opts = @())
     $al = @('--tsv')
     if ($Class) { $al += '--class', $Class }
     if (-not $NoPid -and $script:AppPid -gt 0) { $al += '--pid', "$($script:AppPid)" }
+    $al += $Opts
     $al += $A
     $psi = New-Object Diagnostics.ProcessStartInfo
     $psi.FileName = $script:ProbeExe
@@ -481,21 +546,38 @@ function Go-Page([string]$page) {
     foreach ($id in $path) { [void](Invoke-Id $id); Start-Sleep -Milliseconds 450 }
     return ((Find-PageName (Get-PageEls)) -eq $page)
 }
-# one key (probe "keys"); returns the focused element after it (or $null). Refuses anything but
-# ESC / BKSP / ALTLEFT on the uninstall page, and ENTER / SPACE while id 412 has the focus.
-function Send-Key([string]$k) {
-    $els = Get-PageEls
-    $page = Find-PageName $els
+# One key through the probe; returns the focused element after it. Rules (B2 / item 9 of the review):
+#  - ENTER / SPACE only with -ExpectFocus <automation id>: the probe reads the focused element of OUR window
+#    (class + pid) right before the key and refuses (rc 11) when it is another one; never for id 412;
+#  - on the uninstall page only ESC / BKSP / ALTLEFT;
+#  - each key or chord is one SendInput call, the window is checked in front right before and right after.
+# rc 9 (nothing sent: another window was in front) is tried once more; every other failure THROWS, so the
+# step fails and no further key of it is sent.
+function Send-Key([string]$k, [string]$ExpectFocus = '') {
+    $page = Find-PageName (Get-PageEls)
     if ($page -eq 'uninstall' -and $k -notin @('ESC', 'BKSP', 'ALTLEFT')) { throw "refusing key $k on the uninstall page" }
-    $f = @($els | Where-Object { $_.Focus })
-    if ($k -in @('ENTER', 'SPACE') -and $f.Count -gt 0 -and $f[0].Id -eq '412') { throw "refusing ${k}: the uninstall button has the focus" }
-    $r = Uia @('keys', $k)
-    if ($r.Rc -eq 9) { Start-Sleep -Milliseconds 700; $r = Uia @('keys', $k) }   # another window held the foreground: once more
+    $opts = @()
+    if ($k -in @('ENTER', 'SPACE')) {
+        if (-not $ExpectFocus) { throw "refusing ${k}: no expected focus given" }
+        if ($ExpectFocus -eq '412') { throw "refusing ${k}: never on the uninstall button" }
+        $opts = @('--expect-focus', $ExpectFocus)
+    }
+    $r = Uia @('keys', $k) -Opts $opts
+    if ($r.Rc -eq 9) { Start-Sleep -Milliseconds 700; $r = Uia @('keys', $k) -Opts $opts }
     $script:LastKeyRc = $r.Rc
+    if ($r.Rc -ne 0) {
+        Ev "keys ${k}: probe rc $($r.Rc) $($r.Out -join ' | ')"
+        $why = @{ 9 = 'not sent, the window was not in front'; 10 = 'refused (uninstall button)'; 11 = 'not sent, the focus was not on the expected element'; 12 = 'the foreground changed right after the key' }[[int]$r.Rc]
+        throw "key ${k}: probe rc $($r.Rc) ($why) - nothing further is sent in this step"
+    }
     $line = @($r.Out | Where-Object { $_ -match '-> focus: ' } | Select-Object -Last 1)
-    if ($r.Rc -ne 0) { Ev "keys ${k}: probe rc $($r.Rc) $($r.Out -join ' | ')" }
     if ($line.Count -eq 0) { return $null }
     return (ConvertFrom-Tsv ($line[0] -replace '^.*-> focus: ', ''))
+}
+# puts $Text into the field $Id with ValuePattern.SetValue (no keystrokes); throws unless the value read back is $Text
+function Set-FieldValue([string]$Id, [string]$Text) {
+    $r = Uia @('setvalue-id', $Id, $Text)
+    if ($r.Rc -ne 0) { throw "setting the value of $Id failed: probe rc $($r.Rc) $($r.Out -join ' | ')" }
 }
 function Get-FocusEl {
     $r = Uia @('focus')
@@ -534,8 +616,21 @@ function Get-ResUse([int]$ProcId) {
 function Format-Res($r) { if (-not $r) { return '(process gone)' }; return ('modules {0}, gdiplus.dll loaded {1}, private {2} MB, working set {3} MB, GDI {4}, USER {5}' -f $r.Modules, $r.Gdiplus, $r.PrivateMB, $r.WorkingSetMB, $r.Gdi, $r.User) }
 function Get-IniStr([string]$Key) { return (Get-IniString $Key) }
 
-# Starts a test build from the protected run folder. -Tray: the quiet start. Returns the process.
+# -SeedSite goes into the ini's Sites= once, before the first start of the test app for the UI steps
+# (only when site-check runs; never before the selftests); the ini is restored at the end.
+$script:Seeded = $false
+function Seed-SitesOnce {
+    if ($script:Seeded -or $script:IsPreview -or -not $script:WantSeed) { return }
+    if ((Get-AppProcs).Count -gt 0) { throw 'refusing to seed Sites= while one of our TurkishDPI processes runs' }
+    if (-not $script:IniBackedUp) { throw 'refusing to change the ini: no good backup of it' }
+    $sites = Get-IniStr 'Sites'
+    if ($sites -notmatch [regex]::Escape($SeedSite)) { Set-IniValue 'Sites' $(if ($sites) { "$sites,$SeedSite" } else { $SeedSite }) }
+    $script:Seeded = $true
+    Out-Line "   ini Sites= seeded with $SeedSite (restored with the ini at the end)"
+}
+# Starts a test build from the protected run folder (never a selftest). -Tray: the quiet start.
 function Start-Candidate([string]$Exe, [switch]$Tray) {
+    Seed-SitesOnce
     $sp = @{ FilePath = $Exe; PassThru = $true; WorkingDirectory = (Split-Path $Exe) }
     if ($Tray) { $sp.ArgumentList = '--tray' }
     $p = Start-Process @sp
@@ -555,20 +650,25 @@ function Ensure-App {
     if (-not (Test-Shown)) { Show-ByTray | Out-Null }
     if (-not (Wait-Until { Test-Shown } 8 200)) { throw 'the window could not be shown' }
 }
-# shows the window with a real click on the tray icon; falls back to a second start (shows the running window)
+# shows the window with a real click on OUR verified tray icon (probe: exactly one candidate, inside the
+# shell's rectangle of our window's icon); when the icon cannot be verified (rc 13) or the click does not
+# show the window, a second start of the same exe shows the running window instead - both are logged
 function Show-ByTray {
+    if ($script:IsPreview) { return 'none' }   # a --ui-preview window has no tray icon (the probe refuses too)
     $r = Uia @('trayclick', 'left')
     $r.Out | ForEach-Object { Ev "trayclick: $_" }
     if ($r.Rc -eq 0 -and (Wait-Until { Test-Shown } 5 100)) { return 'tray' }
-    if ($script:IsPreview) { return 'none' }
+    Ev "WARN: the tray click did not show the window (probe rc $($r.Rc)$(if ($r.Rc -eq 13) { ': our icon could not be verified, nothing was clicked' })); a second start shows it instead"
     $p2 = Start-Process -FilePath $script:AppExe -PassThru; [void]$p2.WaitForExit(15000)
     if (Wait-Until { Test-Shown } 5 200) { return 'second-start' }
     return 'none'
 }
-# opens the tray menu (right click) and chooses the item starting with $Label (keyboard: Down + Enter)
+# opens the tray menu (right click on OUR verified icon) and chooses the item starting with $Label (Down + Enter,
+# Enter only while that item is highlighted); $null when the menu could not be used
 function Use-TrayMenu([string]$Label, [switch]$DumpOnly) {
+    if ($script:IsPreview) { return $null }
     $r = Uia @('trayclick', 'right')
-    if ($r.Rc -ne 0) { Ev "tray right click failed: rc $($r.Rc) $($r.Out -join ' | ')"; return $null }
+    if ($r.Rc -ne 0) { Ev "tray right click not done: rc $($r.Rc) $($r.Out -join ' | ')"; return $null }
     if (-not (Wait-Until { [E2EV30.W]::Find('#32768', [uint32]$script:AppPid) -ne [IntPtr]::Zero } 4 100)) { Ev 'the tray menu did not open'; return $null }
     Start-Sleep -Milliseconds 300
     $d = Uia @('menu', 'dump') -Class ''
@@ -577,11 +677,14 @@ function Use-TrayMenu([string]$Label, [switch]$DumpOnly) {
     if ($DumpOnly) { [void](Uia @('menu', 'close') -Class ''); return $items }
     $k = Uia @('menu', 'key', $Label) -Class ''
     Ev ("tray menu '" + $Label + "': rc $($k.Rc) " + ($k.Out -join ' | '))
-    if ($k.Rc -ne 0) { [void](Uia @('menu', 'close') -Class '') }
+    if ($k.Rc -ne 0) { [void](Uia @('menu', 'close') -Class ''); return $null }
     return $items
 }
+# the tooltip of OUR verified icon (same verification as the click); $null when it cannot be verified
 function Get-TrayTip {
-    $r = Uia @('traytip') -Class '' -NoPid
+    if ($script:IsPreview) { return $null }
+    $r = Uia @('traytip')
+    if ($r.Rc -ne 0) { Ev "traytip: rc $($r.Rc) $($r.Out -join ' | ')"; return $null }
     $l = @($r.Out | Where-Object { $_ -match "^tip='" })
     if ($l.Count -eq 0) { return $null }
     if ($l[0] -match "^tip='(.*)'$") { return $Matches[1] }
@@ -648,31 +751,42 @@ function Step-WindowWalk {
         if ($pg -eq $s[1]) { Test-Expect $pg $els 'invoke' }
         if ($pg -eq 'details') {
             $net = @($els | Where-Object { $_.Type -eq 'Text' -and $_.Name -match (Tr '^A\u011f: (.+?)\.?$') })
-            if ($net.Count -and $net[0].Name -match (Tr '^A\u011f: (.+?)\.?$')) { $script:NetName = $Matches[1] }
+            if ($net.Count -and $net[0].Name -match (Tr '^A\u011f: (.+?)\.?$')) { $script:NetName = $Matches[1]; Add-MaskWord $script:NetName '<network>' }
         }
         $f = Get-FocusEl
         if ($f) { Ev "   focus after invoke: $($f.Type) id=$($f.Id) '$($f.Name)'" }
     }
     # --- keyboard only
     [void](Go-Page 'home')
+    $prevFocus = ''
     foreach ($s in $script:KeyWalk) {
         $k = $s[0]; $want = $s[1]; $wantFocus = $s[2]
         $f = $null
         if ($k -like 'TABTO:*') {
             $target = $k.Substring(6)
             for ($i = 0; $i -lt 14; $i++) { $f = Send-Key 'TAB'; if ($f -and $f.Id -eq $target) { break } }
+            if (-not ($f -and $f.Id -eq $target)) {
+                Chk $false "Tab reaches id $target within 14 presses (last focus: $(if ($f) { "$($f.Type) id=$($f.Id)" } else { 'none' }))"
+                throw "the keyboard walk stops: Tab never reached id $target, so no Enter is sent"
+            }
+        } elseif ($k -like 'SET=*') {
+            Set-FieldValue $wantFocus $k.Substring(4)
+        } elseif ($k -in @('ENTER', 'SPACE')) {
+            $f = Send-Key $k -ExpectFocus $prevFocus
         } else { $f = Send-Key $k }
         Start-Sleep -Milliseconds 400
-        if ($wantFocus -and -not ($f -and $f.Id -eq $wantFocus)) {   # the page may move the focus after the key; re-read up to 2 s
-            for ($i = 0; $i -lt 8; $i++) { $f2 = Get-FocusEl; if ($f2) { $f = $f2 }; if ($f -and $f.Id -eq $wantFocus) { break }; Start-Sleep -Milliseconds 250 }
-        }
+        if ($wantFocus -and -not ($f -and $f.Id -eq $wantFocus)) { $f = Wait-FocusId $wantFocus }   # the page may move the focus after the key
         $els = Get-PageEls; $pg = Find-PageName $els
-        Chk ($pg -eq $want) "key $k -> page $want (got $pg)"
-        if ($wantFocus) { Chk ($f -and $f.Id -eq $wantFocus) "key $k -> focus id $wantFocus (got $(if ($f) { "$($f.Type) id=$($f.Id) '$($f.Name)'" } else { 'none' }))" }
+        $okPage = ($pg -eq $want)
+        $okFocus = (-not $wantFocus) -or ($f -and $f.Id -eq $wantFocus)
+        Chk $okPage "key $k -> page $want (got $pg)"
+        if ($wantFocus) { Chk $okFocus "key $k -> focus id $wantFocus (got $(if ($f) { "$($f.Type) id=$($f.Id) '$($f.Name)'" } else { 'none' }))" }
         elseif ($f) { Ev "   focus after ${k}: $($f.Type) id=$($f.Id) '$($f.Name)'" }
+        if (-not ($okPage -and $okFocus)) { throw "the keyboard walk stops after ${k}: page or focus not as expected, no further key is sent" }
+        $prevFocus = $wantFocus
     }
-    # the field typed into by the walk is emptied again
-    if (Go-Page 'site') { [void](Uia @('setfocus-id', '100')); [void](Send-Key 'CTRLA'); [void](Send-Key 'BKSP') }
+    # the field written by the walk is emptied again (no keystrokes)
+    if (Go-Page 'site') { Set-FieldValue '100' '' }
     [void](Go-Page 'home')
 }
 
@@ -683,13 +797,17 @@ function Get-SiteCard {
     foreach ($e in $els) { if ($e.Id -eq '222') { $after = $true; continue }; if ($after -and $e.Type -eq 'Text' -and $e.Name) { $t += $e.Name } }
     return @{ Text = ($t -join ' / '); Busy = [bool](@($els | Where-Object { $_.Id -eq '231' }).Count) }
 }
+# the site goes into the field by ValuePattern.SetValue; Enter only after the field (id 100) was read to
+# have the focus and to hold exactly $Site (and the probe checks the focus again right before the key)
 function Start-SiteCheck([string]$Site) {
-    if (-not (Go-Page 'site')) { return $false }
+    if (-not (Go-Page 'site')) { throw 'Site kontrolu could not be opened' }
+    Set-FieldValue '100' $Site
     [void](Uia @('setfocus-id', '100'))
-    [void](Send-Key 'CTRLA'); [void](Send-Key 'BKSP')
-    [void](Send-Key ("T=" + $Site))
-    [void](Send-Key 'ENTER')
-    if ($script:LastKeyRc -ne 0) { Ev "Enter could not be sent (rc $($script:LastKeyRc)): 'Kontrol et' (id 222) invoked instead"; return ((Invoke-Id '222') -eq 0) }
+    $f = Wait-FocusId '100'
+    if (-not ($f -and $f.Id -eq '100')) { throw "the site field (id 100) does not have the focus (focus: $(if ($f) { "$($f.Type) id=$($f.Id)" } else { 'none' })): Enter not sent" }
+    $v = @(Get-PageEls | Where-Object { $_.Id -eq '100' })
+    if ($v.Count -eq 0 -or $v[0].Value -ne $Site) { throw "the site field does not hold '$Site' (it holds '$(if ($v.Count) { $v[0].Value })'): Enter not sent" }
+    [void](Send-Key 'ENTER' -ExpectFocus '100')
     return $true
 }
 function Step-SiteCheck {
@@ -737,9 +855,9 @@ function Step-SiteCheck {
             [void](Send-Key 'ESC')
             Chk ((Uia @('gone-id', '231', '3000')).Rc -eq 0) 'Esc cancels the running check'
             Chk ((Find-PageName (Get-PageEls)) -eq 'site') 'the first Esc keeps Site kontrolu open (V3-SPEC 7)'
-        } else { Ev 'note: the second slow check was not busy long enough for the Esc variant' }
+        } else { Ev 'WARN: the second slow check was not busy long enough: the Esc cancel was NOT exercised' }
     } else {
-        Ev "SKIP-part: the check of $SlowSite was never seen busy (ended too fast?): cancel not exercised; card: $((Get-SiteCard).Text)"
+        Ev "WARN: the check of $SlowSite was never seen busy (ended too fast?): cancel NOT exercised; card: $((Get-SiteCard).Text)"
     }
     # tray item "Bir siteyi kontrol et..." opens the window on Site kontrolu
     if (-not $script:IsPreview) {
@@ -868,13 +986,22 @@ function Step-Settings {
         param([string]$answer)
         $m = $(if ($script:IsPreview) { $null } else { Get-LogMark })
         $before = (@(Get-PageEls | Where-Object { $_.Id -eq '213' })[0]).Toggle
-        [void](Invoke-Id '213')
+        # if UIA Invoke should block while the confirmation box is modal, the probe is given up after 6 s
+        # (the box is then answered below all the same)
+        $ir = Uia @('invoke-id', '213') -TimeoutMs 6000
+        if ($ir.Rc -ne 0) { Ev "invoke of the payment switch: probe rc $($ir.Rc) $($ir.Out -join ' | ')" }
         if ($before -eq 'on' -and -not $script:IsPreview) {
             $box = Wait-Until { [E2EV30.W]::Find($boxCls, [uint32]$script:AppPid) -ne [IntPtr]::Zero } 5 100
             Chk $box 'turning it OFF asks first (message box of our process)'
             if ($box) {
                 $d = Uia @('dump') -Class $boxCls
-                Ev ('box: ' + (($d.Out | ForEach-Object { (ConvertFrom-Tsv $_) } | Where-Object { $_ -and $_.Type -in 'Text', 'Button' } | ForEach-Object { $_.Name }) -join ' | '))
+                $texts = @($d.Out | ForEach-Object { (ConvertFrom-Tsv $_) } | Where-Object { $_ -and $_.Type -in 'Text', 'Button' } | ForEach-Object { $_.Name })
+                Ev ('box: ' + ($texts -join ' | '))
+                # only OUR question is answered: its text names the switch ("Banka sitelerine dokunma", ASCII)
+                if (-not (($texts -join ' ') -match 'Banka sitelerine dokunma')) {
+                    $script:Abort = $true
+                    throw 'a message box of our process that is NOT the payment confirmation is open: not answered; the remaining steps are skipped and the restore runs'
+                }
                 $id = $(if ($answer -eq 'yes') { '6' } else { '7' })   # IDYES / IDNO
                 $r = Uia @('invoke-id', $id) -Class $boxCls
                 Chk ($r.Rc -eq 0) "box answered '$answer' (button id $id)"
@@ -940,9 +1067,11 @@ function Step-Settings {
     Test-Expect 'uninstall' $els 'invoke'
     $f = Wait-FocusId '411'
     Chk ($f -and $f.Id -eq '411') "focus on 'Vazgec' (id 411) on entry (got $(if ($f) { $f.Id } else { 'none: window not in the foreground?' }))"
-    $f = Send-Key 'ESC'
+    if (-not ($f -and $f.Id -eq '411')) { throw 'the focus is not on Vazgec: no key is sent on the uninstall page' }
+    [void](Send-Key 'ESC')
     Start-Sleep -Milliseconds 400
     Chk ((Find-PageName (Get-PageEls)) -eq 'settings') 'Esc returns to Ayarlar'
+    $f = Wait-FocusId '220'
     Chk ($f -and $f.Id -eq '220') "focus back on 'Kaldir...' (got $(if ($f) { $f.Id }))"
     [void](Invoke-Id '220'); Start-Sleep -Milliseconds 500
     Chk ((Invoke-Id '411') -eq 0) "'Vazgec' (id 411) pressed"
@@ -963,14 +1092,24 @@ function Step-Report {
     Test-Expect 'report' $els 'report'
     $r = Uia @('text-id', '102') -Class $script:ReportCls
     $text = (($r.Out | Where-Object { $_ -notmatch '^(name|help): ' -and $_ -notmatch '^(value|text):$' }) -join "`n")
-    [void](Write-OutFile 'report.txt' @($text))
-    Chk ($text.Length -gt 200) "report text read through UIA ($($text.Length) characters, saved as report.txt)"
+    [void](Write-OutFile 'report.txt' @($text) -Private)
+    Chk ($text.Length -gt 200) "report text read through UIA ($($text.Length) characters, saved as report.txt in the admin-only folder)"
     $bad = @()
     $words = @($BlockedSite, $OpenSite, $SeedSite, $SlowSite, 'discord', 'roblox', 'wattpad', $env:USERNAME, $env:COMPUTERNAME, $env:USERDOMAIN, $script:NetName)
     foreach ($w in $words) { if ($w -and $w.Length -ge 3 -and $text -match [regex]::Escape($w)) { $bad += "names '$w'" } }
     if ($text -match '(?i)\b[a-z]:\\') { $bad += 'contains a drive path' }
     if ($text -match '(?i)\\users\\|\\programdata\\|%[a-z]+%') { $bad += 'contains a profile/data path' }
-    if ($text -match '\b(?:\d{1,3}\.){3}\d{1,3}\b') { $bad += "contains an IPv4 address ($($Matches[0]))" }
+    # IPv4: four dotted numbers 0-255 that are not part of a longer dotted run and not a version number
+    # (preceded by a version word or 'v', or equal to a file version of the test / installed exe)
+    $vers = @($script:KnownVersions | Where-Object { $_ })
+    foreach ($mm in [regex]::Matches($text, '(?<![\d.])((?:\d{1,3}\.){3}\d{1,3})(?![\d.]*\d)')) {
+        $ip = $mm.Groups[1].Value
+        if (@($ip.Split('.') | Where-Object { [int]$_ -gt 255 }).Count) { continue }
+        $pre = $text.Substring([Math]::Max(0, $mm.Index - 16), [Math]::Min(16, $mm.Index))
+        if ($pre -match (Tr '(?i)(s\u00fcr\u00fcm|version|ver\.?|v)\s*$') -or $vers -contains $ip) { continue }
+        $bad += "contains an IPv4 address ($ip)"
+        break
+    }
     if ($text -match '(?i)\b[0-9a-f]{2}([:-])[0-9a-f]{2}(\1[0-9a-f]{2}){4}\b') { $bad += 'contains a MAC address' }
     if ($text -match '(?i)\b[0-9a-f]{1,4}(:[0-9a-f]{0,4}){3,7}\b' -and $text -match '(?i)[0-9a-f]+::?[0-9a-f]+:[0-9a-f]+') { $bad += 'may contain an IPv6 address' }
     Chk ($bad.Count -eq 0) ('report holds no site / user / computer / network name, path or address' + $(if ($bad.Count) { ': ' + ($bad -join '; ') } else { '' }))
@@ -1007,6 +1146,13 @@ function Step-Exit {
 # ======================================================================
 # mode: preview trial (no elevation, never the real app)
 # ======================================================================
+function Write-NoTouch {
+    Out-Line ''
+    Out-Line '!! DO NOT TOUCH KEYBOARD OR MOUSE UNTIL THE SUMMARY: the next steps send keys and clicks to the TurkishDPI window.'
+    Out-Line '!! (A key goes out only while that window is in front and the expected control has the focus; if anything'
+    Out-Line '!!  else comes to the front, the step FAILS instead of typing into it.)'
+    Out-Line ''
+}
 function Find-ProbeExe {
     $c = Find-Probe $Probe $Repo
     if (-not $c) { $c2 = Join-Path $Repo 'build\e2e-kit\uia_probe.exe'; if (Test-Path -LiteralPath $c2) { $c = $c2 } }
@@ -1029,11 +1175,12 @@ if ($script:IsPreview) {
     [void](Wait-Until { (Get-Hwnd) -ne [IntPtr]::Zero } 15 200)
     Start-Sleep -Milliseconds 800
     $steps = @('window-walk', 'site-check', 'pause', 'settings', 'report', 'exit')
+    Write-NoTouch
     try {
         foreach ($s in $steps) {
             $body = @{ 'window-walk' = { Step-WindowWalk }; 'site-check' = { Step-SiteCheck }; 'pause' = { Step-Pause }
                        'settings' = { Step-Settings }; 'report' = { Step-Report }; 'exit' = { Step-Exit } }[$s]
-            Invoke-Step $s $body $Only $Skip $false
+            Invoke-V30Step $s $body
         }
     } finally {
         if (Test-AppAlive) { Stop-Process -Id $script:AppPid -Force -ErrorAction SilentlyContinue }
@@ -1065,6 +1212,38 @@ if ($needStop -or $wantSteps -contains 'selftest-x64') { if (-not $pkgs.x64.Ok) 
 if ($wantSteps -contains 'selftest-x86' -and -not $pkgs.x86.Ok) { $problems += $pkgs.x86.Problems }
 if (-not $script:ProbeExe) { $problems += 'a prebuilt uia_probe.exe is needed (-Probe; build: see tests\uia_probe.c header)' }
 if (-not (Test-Path -LiteralPath $DataDir)) { $problems += "$DataDir does not exist" }
+# The test builds must carry a version LOWER than the installed copy: the app's sys_install_copy keeps a
+# Program Files copy that is newer than the running exe, so a test build started by this kit never
+# replaces the installed one (autostart_migrate runs on every UI start while the logon task exists).
+$instVer = Get-FileVer $PfExe
+$script:KnownVersions = @($instVer)
+$verLines = @()
+foreach ($a in 'x64', 'x86') {
+    if (-not $pkgs[$a].Ok) { continue }
+    $tv = Get-FileVer $pkgs[$a].Files['TurkishDPI.exe']
+    $script:KnownVersions += $tv
+    $lower = $false; try { $lower = ([version]$tv -lt [version]$instVer) } catch { }
+    $verLines += "test build ${a}: version $tv, installed $instVer -> $(if ($lower) { 'lower: OK' } else { 'NOT lower' })"
+    $used = ($a -eq 'x64' -and $needStop) -or ($wantSteps -contains "selftest-$a")
+    if ($used -and -not $lower) {
+        $problems += "the $a test build has version $tv, which is not lower than the installed $instVer$(if (-not $instVer) { ' (installed version unreadable)' }): the app could replace the installed copy with it. Build it with a lower label, e.g. make ARCH=$(if ($a -eq 'x64') { 'x86_64' } else { 'i686' }) OUT=build/v30-$a VERSION=2.0.99"
+    }
+}
+# -ExpectSha <x64 exe>,<x86 exe>,<probe>: the elevated run uses exactly the files the owner looked at
+function Get-ShaTriple {
+    return @($(if ($pkgs.x64.Ok) { Get-FileSha $pkgs.x64.Files['TurkishDPI.exe'] } else { 'none' }),
+             $(if ($pkgs.x86.Ok) { Get-FileSha $pkgs.x86.Files['TurkishDPI.exe'] } else { 'none' }),
+             $(if ($script:ProbeExe) { Get-FileSha $script:ProbeExe } else { 'none' }))
+}
+$shaNow = Get-ShaTriple
+$shaLine = '-ExpectSha ' + ($shaNow -join ',')
+if (-not $DryRun) {
+    if ($ExpectSha.Count -ne 3) { $problems += "-ExpectSha <x64 exe sha256>,<x86 exe sha256>,<probe sha256> is required for the real run (-DryRun prints the line to copy)" }
+    else {
+        $names = @('x64 TurkishDPI.exe', 'x86 TurkishDPI.exe', 'uia_probe.exe')
+        for ($i = 0; $i -lt 3; $i++) { if ($ExpectSha[$i] -ne $shaNow[$i]) { $problems += "$($names[$i]) sha256 is $($shaNow[$i]), -ExpectSha says $($ExpectSha[$i])" } }
+    }
+}
 
 function Write-Preflight([bool]$Elevated) {
     $o = New-Object Collections.ArrayList
@@ -1103,13 +1282,18 @@ if ($DryRun) {
     $adm = Test-Admin
     if (-not $adm) { Write-Host 'NOTE: not elevated - a real run refuses here (exit 2); process paths of elevated processes, the log and the ini are not readable now' }
     Write-Preflight $adm | ForEach-Object { Write-Host "   $_" }
-    Write-Host "output folder (a real run creates it): $OutDir  (+ admin-only 'private' subfolder for the ini/log copies)"
-    Write-Host "protected run folder: $Work\run-<time> (backups: Program Files files, task XML, ini)"
+    $verLines | ForEach-Object { Write-Host "   $_" }
+    Write-Host "output folder (a real run creates it; masked, no site/network/user names): $OutDir"
+    Write-Host "admin-only folder for the unmasked copies (log, ini, report text): $Work\out-<time>"
+    Write-Host "protected run folder: $Work\run-<time> (backups: Program Files files, task XML, ini copies)"
+    Write-Host 'the run seeds AutoUpdate=0 and CheckUpdates=0 into the ini (restored with the ini)'
+    Write-Host 'for the real run, add this (checked against the files then; any change refuses the run):'
+    Write-Host "   $shaLine"
     Write-Host "sites: blocked $BlockedSite, open $OpenSite, slow (cancel) $SlowSite, seeded into Sites= $SeedSite; window class $($script:Cls)"
     $plan = [ordered]@{
         'preflight'      = 'record builds, probe, installed hashes, task, processes; task round-trip (throwaway task, deleted)'
-        'h0'             = 'copy TurkishDPI.log(+.old) to private\, extract start timings -> h0\'
-        'stop-installed' = 'stop the installed app (app first, then its engine), wait for none left; re-copy the ini' + $(if ($wantSteps -contains 'site-check') { "; add $SeedSite to Sites= in the ini" } else { '' })
+        'h0'             = 'copy TurkishDPI.log(+.old) to the admin-only out-<time> folder, extract start timings (masked) -> h0\'
+        'stop-installed' = 'stop the installed app (app first, then its engine), wait for none left; second ini copy (own file); AutoUpdate=0, CheckUpdates=0' + $(if ($wantSteps -contains 'site-check') { "; $SeedSite goes into Sites= right before the first UI start (not before the selftests)" } else { '' })
         'selftest-x64'   = 'TurkishDPI.exe --selftest (x64 copy in the run folder); SELFTEST lines'
         'selftest-x86'   = 'TurkishDPI.exe --selftest (x86 copy)'
         'quiet-start'    = 'x64 copy with --tray: tray time, modules/memory/GDI before show, tray click, first show, UIA tree'
@@ -1125,7 +1309,7 @@ if ($DryRun) {
         $sel = ($s -eq 'preflight') -or ($wantSteps -contains $s) -or ($s -eq 'stop-installed' -and $needStop)
         Write-Host ("   {0,-15} {1,-13} {2}" -f $s, $(if ($sel) { 'will run' } else { 'not selected' }), $plan[$s])
     }
-    Write-Host '   restore         always when anything was stopped: Program Files files, ini, logon task (hash-checked); schtasks /Run; hashes compared; summary.txt'
+    Write-Host '   restore         always when anything was stopped: Program Files files, ini, logon task (hash-checked); SAME/DIFF compared; THEN schtasks /Run; "installed app protecting again" (decision line or engine within 90 s); summary.txt'
     if ($problems.Count -gt 0) { Write-Host 'PRECONDITION PROBLEMS:'; $problems | ForEach-Object { Write-Host "   $_" }; exit 2 }
     Write-Host 'preconditions: OK'
     exit 0
@@ -1141,8 +1325,6 @@ try {
     [void][IO.Directory]::CreateDirectory($OutDir)
     if ((Get-Item -LiteralPath $OutDir -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "$OutDir is a link" }
     New-Item -ItemType Directory -Force (Join-Path $OutDir 'uia') | Out-Null
-    $Private = Join-Path $OutDir 'private'
-    New-ProtectedDir $Private
 } catch { Write-Host "ERROR: output folder: $($_.Exception.Message)"; exit 2 }
 $script:Out = $OutDir
 $script:OutFile = Join-Path $OutDir 'e2e-log.txt'
@@ -1153,12 +1335,19 @@ if ($whyWork) { Write-Host "ERROR: -Work: $whyWork"; exit 2 }
 try {
     Get-ProtectedDir $Work
     $Work = Get-LongPath $Work
+    # unmasked copies (log, ini, report text) live in an admin-only folder next to the run folders, never in the repo
+    $Private = Join-Path $Work "out-$stamp"
+    New-ProtectedDir $Private
+    $script:Private = $Private
     $run = Join-Path $Work "run-$stamp"
     New-ProtectedDir $run
     $script:RunRoot = $run
     $script:ProbeExe = Copy-Probe $script:ProbeExe $run
     $cand = @{}
     foreach ($a in 'x64', 'x86') { if ($pkgs[$a].Ok) { $cand[$a] = Copy-Pkg $pkgs[$a] (Join-Path $run $a) } }
+    # the copies that will run are the files -ExpectSha names
+    $got = @($(if ($cand['x64']) { Get-FileSha $cand['x64'] } else { 'none' }), $(if ($cand['x86']) { Get-FileSha $cand['x86'] } else { 'none' }), (Get-FileSha $script:ProbeExe))
+    for ($i = 0; $i -lt 3; $i++) { if ($got[$i] -ne $ExpectSha[$i]) { throw "the copy in the run folder does not match -ExpectSha (item $($i + 1))" } }
     $script:AppExe = $cand['x64']
     $before = Save-State $run
     if ($before.Errors.Count -eq 0 -and -not (Save-Manifest $before)) { $before.Errors += 'manifest.json could not be written and read back' }
@@ -1173,7 +1362,37 @@ if ($before.Errors.Count -gt 0) {
 function Get-DataList { return @(Get-ChildItem -LiteralPath $DataDir -Recurse -Force -File -ErrorAction SilentlyContinue | Where-Object { $_.Name -notmatch '^TurkishDPI\.log(\.old)?$' } | ForEach-Object { "{0} {1}" -f $_.FullName.Substring($DataDir.Length), (Get-FileSha $_.FullName) }) }
 $dataBefore = Get-DataList
 $logStart = Get-LogMark
+foreach ($k in 'Sites', 'Targets') { foreach ($h in ((Get-IniStr $k) -split '[,;\s]+')) { Add-MaskWord $h.Trim() '<site>' } }
+$script:WantSeed = ($wantSteps -contains 'site-check')
 Show-State $before 'state before the test'
+
+# the installation against the snapshot: Program Files hashes, logon task, ini, the data folder's other files
+function Get-RestoreCompare {
+    $cmp = New-Object Collections.ArrayList
+    foreach ($k in $before.Pf.Keys) {
+        $e = $before.Pf[$k]
+        foreach ($n in $e.Files.Keys) {
+            $now = Get-FileSha (Join-Path $e.Dir $n)
+            [void]$cmp.Add(('{0,-5} {1} before {2} after {3}' -f $(if ($now -eq $e.Files[$n]) { 'SAME' } else { 'DIFF' }), (Join-Path $e.Dir $n), $e.Files[$n].Substring(0, 16), $(if ($now) { $now.Substring(0, 16) } else { '(missing)' })))
+        }
+        if (Test-Path -LiteralPath $e.Dir) {
+            foreach ($f in (Get-ChildItem -LiteralPath $e.Dir -File -ErrorAction SilentlyContinue)) { if (-not $e.Files.Contains($f.Name)) { [void]$cmp.Add("NEW   $($f.FullName) (not there before; NOT deleted)") } }
+        }
+    }
+    $taskNow = Get-CurrentTaskNorm
+    [void]$cmp.Add(('{0,-5} logon task (normalised XML)' -f $(if ((-not $before.TaskPresent -and -not $taskNow) -or ($taskNow -eq $before.TaskNormSha)) { 'SAME' } else { 'DIFF' })))
+    $iniNow = Get-FileSha $IniFile
+    [void]$cmp.Add(('{0,-5} {1}' -f $(if ((-not $before.IniExisted -and -not $iniNow) -or $iniNow -eq $before.IniSha) { 'SAME' } else { 'DIFF' }), $IniFile))
+    if (@($before.IniCopies).Count -gt 1 -and @($before.IniCopies | ForEach-Object { $_.Sha } | Select-Object -Unique).Count -gt 1) {
+        [void]$cmp.Add("NOTE  the ini changed between the pre-stop and the after-stop copy: the after-stop copy was restored; both are in the run folder's backup\")
+    }
+    $dataAfter = Get-DataList
+    foreach ($d in (Compare-Object -ReferenceObject @($dataBefore) -DifferenceObject @($dataAfter) -ErrorAction SilentlyContinue)) {
+        [void]$cmp.Add(('NOTE  data folder {0} {1}' -f $(if ($d.SideIndicator -eq '=>') { 'now:' } else { 'before:' }), $d.InputObject))
+    }
+    [void]$cmp.Add("NOTE  TurkishDPI.log keeps the test run's lines (unmasked copy: $Private\test-run-log.txt)")
+    return $cmp
+}
 
 $finished = $false
 try {
@@ -1197,7 +1416,7 @@ try {
             Copy-Item -LiteralPath $f -Destination (Join-Path $Private ('installed-' + (Split-Path -Leaf $f))) -Force
             $lines += Read-SharedLines $f
         }
-        Ev "copied to private\: $(($files | ForEach-Object { Split-Path -Leaf $_ }) -join ', ') ($($lines.Count) lines)"
+        Ev "copied to the admin-only out-$stamp folder: $(($files | ForEach-Object { Split-Path -Leaf $_ }) -join ', ') ($($lines.Count) lines)"
         $r = Invoke-H0 $lines (Join-Path $OutDir 'h0') 'installed app log before the test'
         $r.Summary | ForEach-Object { Ev $_ }
         Chk (@($r.Sessions | Where-Object { $_.start }).Count -gt 0) 'at least one start found'
@@ -1207,24 +1426,32 @@ try {
         Invoke-Step 'stop-installed' {
             $before.Touched = $true
             Get-ProcInfo | ForEach-Object { Ev ("before: pid {0} {1} {2}" -f $_.Pid, $_.Path, $_.Cmd) }
-            Chk (Stop-AllApp) 'the installed app and then its engine are stopped (app first)'
-            Chk (Wait-Until { (Get-AppProcs).Count -eq 0 } 15 500) 'no TurkishDPI process of ours is left'
-            Save-Ini $before
-            Chk ($before.Errors.Count -eq 0) 'ini copied again after the app stopped'
+            $stopped = Stop-AllApp
+            Chk $stopped 'the installed app and then its engine are stopped (app first)'
+            $none = Wait-Until { (Get-AppProcs).Count -eq 0 } 15 500
+            Chk $none 'no TurkishDPI process of ours is left'
+            if (-not ($stopped -and $none)) { throw 'the installed app did not stop cleanly: the ini is neither copied again nor changed' }
+            # second copy into its OWN file (the pre-stop copy is never overwritten); nothing in the ini changes
+            # unless this copy is good - the restore then uses this copy (taken after a clean stop)
+            $okIni = Save-Ini $before 'afterstop'
+            Chk $okIni 'ini copied again after the app stopped (own file; the pre-stop copy is kept)'
+            if (-not $okIni) { throw 'the after-stop copy of the ini failed: nothing in the ini is changed' }
+            Ev ('ini copies: ' + (($before.IniCopies | ForEach-Object { "$($_.Tag) $($_.Sha.Substring(0, 12))" }) -join ', ') + "; the restore uses $(Split-Path -Leaf $before.IniBackup)")
             Chk (Save-Manifest $before) 'manifest written'
+            $script:IniBackedUp = $true
+            # no update check or automatic update while the test builds run (decision 5a); restored with the ini
+            Set-IniValue 'AutoUpdate' '0'
+            Set-IniValue 'CheckUpdates' '0'
+            Chk ((Get-IniStr 'AutoUpdate') -eq '0' -and (Get-IniStr 'CheckUpdates') -eq '0') 'ini seeded with AutoUpdate=0 and CheckUpdates=0 for the run'
+            # every host the ini names is masked in everything written outside the admin-only folder
+            foreach ($k in 'Sites', 'Targets') { foreach ($h in ((Get-IniStr $k) -split '[,;\s]+')) { Add-MaskWord $h.Trim() '<site>' } }
             Ev ('WinDivert: ' + (Get-WinDivertInfo))
-            if ($wantSteps -contains 'site-check') {
-                $sites = Get-IniStr 'Sites'
-                $new = $(if ($sites) { "$sites,$SeedSite" } else { $SeedSite })
-                if ($sites -notmatch [regex]::Escape($SeedSite)) { Set-IniValue 'Sites' $new }
-                Ev "ini Sites= seeded with $SeedSite (restored with the ini at the end)"
-            }
         } $Only $Skip $false $true
     }
 
     foreach ($a in 'x64', 'x86') {
         $stArch = $a
-        Invoke-Step "selftest-$stArch" {
+        Invoke-V30Step "selftest-$stArch" {
             if (-not $cand.ContainsKey($stArch)) { Skip-Step "no $stArch build" }
             $r = Invoke-Selftest $cand[$stArch] 240
             Chk ($r.Exit -eq 0) "exit code 0 (was $($r.Exit))"
@@ -1236,10 +1463,11 @@ try {
             if ($t.Count -and $t[0] -match 'targets=(\d+)/(\d+)') { Chk ($Matches[1] -eq $Matches[2] -and [int]$Matches[2] -gt 0) "all blocked targets open ($($Matches[1])/$($Matches[2]))" } else { Chk $false 'targets line present' }
             $p = @($r.Lines | Where-Object { $_ -match 'excluded_after=(\d+)' })
             if ($p.Count -and $p[0] -match 'excluded_after=(\d+)') { Chk ([int]$Matches[1] -gt 0) "payment sites left alone (excluded_after=$($Matches[1]))" } else { Chk $false 'payment line present' }
-        } $Only $Skip $false
+        }
     }
 
-    Invoke-Step 'quiet-start' {
+    if (@($wantSteps | Where-Object { $_ -eq 'quiet-start' -or $UiSteps -contains $_ }).Count) { Write-NoTouch }
+    Invoke-V30Step 'quiet-start' {
         [void](Stop-AllApp)
         $m = Get-LogMark
         $sw = [Diagnostics.Stopwatch]::StartNew()
@@ -1266,7 +1494,8 @@ try {
         Ev ('after the decision, never shown: ' + (Format-Res $r2) + "; window visible $vis; child windows $kids")
         Chk (-not $vis) 'the window stayed hidden'
         Chk ($kids -eq 0) 'no child window before the first show (content not built: H5)'
-        Chk ($r2 -and -not $r2.Gdiplus) 'gdiplus.dll not loaded before the first show (H5)'
+        Chk ($r2 -and $r2.Modules -gt 0) "the module list of the test app was read ($(if ($r2) { $r2.Modules } else { 0 }) modules)"
+        Chk ($r2 -and $r2.Modules -gt 0 -and -not $r2.Gdiplus) 'gdiplus.dll not loaded before the first show (H5; an empty module list counts as not checked)'
         $h0 = Invoke-H0 ([string[]]@(Get-LogSince $m)) (Join-Path $OutDir 'quiet-start-h0') 'test build --tray start'
         foreach ($s in @($h0.Sessions | Where-Object { $_.start })) { Ev ('start phases (ms): ' + (($s.phases.Keys | ForEach-Object { "$_ $($s.phases[$_])" }) -join '; ') + "; active $($s.active_ms) ms ($($s.active_from))") }
         # first show through a real click on the tray icon
@@ -1274,31 +1503,44 @@ try {
         $tc = Uia @('trayclick', 'left')
         $tClick = $sw2.ElapsedMilliseconds
         $tc.Out | ForEach-Object { Ev "trayclick: $_" }
-        $shown = Wait-Until { (Test-Shown) -and ([E2EV30.W]::Children((Get-Hwnd)) -gt 0) } 10 20
-        $tShow = $sw2.ElapsedMilliseconds
+        $viaTray = ($tc.Rc -eq 0)
+        if ($viaTray) {
+            $shown = Wait-Until { (Test-Shown) -and ([E2EV30.W]::Children((Get-Hwnd)) -gt 0) } 10 20
+            $tShow = $sw2.ElapsedMilliseconds
+            Chk $shown "window shown with its content $tShow ms after the click began (includes the probe's start-up)"
+        } else {
+            # rc 13: more than one candidate or the click point is not inside the shell's rectangle of OUR icon:
+            # nothing was clicked. The first show then comes from a second start (timing not comparable).
+            Chk ($tc.Rc -eq 13) "the probe found exactly our icon or said why not (rc 13); rc $($tc.Rc) means no usable icon"
+            Ev "WARN: our tray icon could not be verified (probe rc $($tc.Rc)): nothing was clicked, the tray timing is not measured; a second start shows the window"
+            $p2 = Start-Process -FilePath $script:AppExe -PassThru; [void]$p2.WaitForExit(15000)
+            $shown = Wait-Until { (Test-Shown) -and ([E2EV30.W]::Children((Get-Hwnd)) -gt 0) } 10 20
+            $tShow = $sw2.ElapsedMilliseconds
+            Chk $shown 'window shown with its content after a second start (fallback)'
+        }
         $w207 = (Uia @('wait-id', '207', '10000')).Rc -eq 0
         $tUi = $sw2.ElapsedMilliseconds
-        Chk ($tc.Rc -eq 0) "tray icon clicked (probe rc $($tc.Rc); the probe call itself took $tClick ms)"
-        Chk $shown "window shown with its content $tShow ms after the click began (includes the probe's start-up)"
         Chk $w207 "home's buttons visible to UI Automation after $tUi ms"
-        if (-not $shown) { Ev ("fallback: " + (Show-ByTray)) }
         $r3 = Get-ResUse $p.Id
         Ev ('after the first show: ' + (Format-Res $r3))
         $els = Get-Els; Save-Dump 'quiet-start-first-show' $els
         Ev "UIA tree saved: uia\quiet-start-first-show.tsv ($($els.Count) elements)"
         $f = Get-FocusEl
-        Chk ($f -and $f.Id -eq '207') "focus on 'Ayrintilar' when shown from the tray (decision 16.22; got $(if ($f) { "$($f.Type) id=$($f.Id)" } else { 'none' }))"
-        $tip = Get-TrayTip; Ev "tooltip: $tip"
-        Chk ($tip -match (Tr 'TurkishDPI \u00b7 ')) 'tooltip has the 3.0 form "TurkishDPI - {durum}..."'
-        [void](Write-OutFile 'quiet-start.txt' @("window_ms=$tWnd", "tray_ms=$tTray", "res_after_icon=$(Format-Res $r1)", "res_before_show=$(Format-Res $r2)", "click_probe_ms=$tClick", "first_show_ms=$tShow", "ui_ready_ms=$tUi", "res_after_show=$(Format-Res $r3)"))
-    } $Only $Skip $false
+        $fdesc = $(if ($f) { "$($f.Type) id=$($f.Id)" } else { 'none' })
+        if ($viaTray) { Chk ($f -and $f.Id -eq '207') "focus on 'Ayrintilar' when shown from the tray (decision 16.22; got $fdesc)" }
+        else { Ev "WARN: focus after the tray show not checked (shown by a second start; focus $fdesc)" }
+        $tip = Get-TrayTip
+        if ($null -eq $tip) { Ev 'WARN: tooltip not checked: our tray icon could not be verified' }
+        else { Ev "tooltip: $tip"; Chk ($tip -match (Tr 'TurkishDPI \u00b7 ')) 'tooltip has the 3.0 form "TurkishDPI - {durum}..."' }
+        [void](Write-OutFile 'quiet-start.txt' @("window_ms=$tWnd", "tray_ms=$tTray", "res_after_icon=$(Format-Res $r1)", "res_before_show=$(Format-Res $r2)", "shown_by=$(if ($viaTray) { 'tray click' } else { 'second start (icon not verified)' })", "click_probe_ms=$tClick", "first_show_ms=$tShow", "ui_ready_ms=$tUi", "res_after_show=$(Format-Res $r3)"))
+    }
 
-    Invoke-Step 'window-walk' { Step-WindowWalk } $Only $Skip $false
-    Invoke-Step 'site-check' { Step-SiteCheck } $Only $Skip $false
-    Invoke-Step 'pause' { Step-Pause } $Only $Skip $false
-    Invoke-Step 'settings' { Step-Settings } $Only $Skip $false
-    Invoke-Step 'report' { Step-Report } $Only $Skip $false
-    Invoke-Step 'exit' { Step-Exit } $Only $Skip $false
+    Invoke-V30Step 'window-walk' { Step-WindowWalk }
+    Invoke-V30Step 'site-check' { Step-SiteCheck }
+    Invoke-V30Step 'pause' { Step-Pause }
+    Invoke-V30Step 'settings' { Step-Settings }
+    Invoke-V30Step 'report' { Step-Report }
+    Invoke-V30Step 'exit' { Step-Exit }
     $finished = $true
 }
 finally {
@@ -1310,28 +1552,30 @@ finally {
             [IO.File]::WriteAllLines((Join-Path $Private 'test-run-log.txt'), [string[]]@(Get-LogSince $logStart), (New-Object Text.UTF8Encoding($false)))
         }
     } catch { Out-Line "   could not copy the test run's ini/log: $($_.Exception.Message)" }
+    # Restore-State calls these: the comparison runs after the files / task / ini are back and BEFORE
+    # schtasks /Run (the installed app writes its ini and log again once it runs); the second waits for the
+    # restarted installed app to protect again and records that as its own result.
+    $before.PreRestart = {
+        $script:Cmp = Get-RestoreCompare
+        $script:RestartMark = Get-LogMark
+        foreach ($c in $script:Cmp) { Out-Line "   $c" }
+    }
+    $before.PostRestart = {
+        $sw = [Diagnostics.Stopwatch]::StartNew()
+        $ok = Wait-Until { (@(Select-LogSince $script:RestartMark 'decision: ').Count -gt 0) -or (@(Get-AllTdpi | Where-Object { $_.ExecutablePath -ieq $script:PfExe -and $_.CommandLine -match '--engine' }).Count -gt 0) } 90 1000
+        $eng = @(Get-AllTdpi | Where-Object { $_.ExecutablePath -ieq $script:PfExe -and $_.CommandLine -match '--engine' }).Count
+        $dec = @(Select-LogSince $script:RestartMark 'decision: ' | Select-Object -Last 1)
+        $r = New-Object PSObject -Property @{ Name = 'installed-protecting'; Status = $(if ($ok) { 'PASS' } else { 'FAIL' }); Evidence = (New-Object Collections.ArrayList); Failed = (-not $ok); Seconds = [Math]::Round($sw.Elapsed.TotalSeconds, 1); Error = '' }
+        if ($ok) { [void]$r.Evidence.Add("ok: installed app protecting again after $($r.Seconds) s (engine processes $eng; decision line: $(if ($dec.Count) { 'yes' } else { 'not yet' }))") }
+        else { [void]$r.Evidence.Add('FAIL: installed app protecting again: no decision line and no engine of the installed copy within 90 s') }
+        foreach ($d in $dec) { [void]$r.Evidence.Add('log: ' + (Hide-Sensitive $d)) }
+        Out-Line "   installed app protecting again: $($r.Status) ($($r.Seconds) s)"
+        [void]$script:Results.Add($r)
+    }
     $script:ExitCode = Complete-Run $before 'e2e_v30' (Join-Path $OutDir 'summary.json') $Work $finished $false @{ out = $OutDir }
-    # after the restore: hashes against the snapshot, task, running app, data folder
+    if ($null -eq $script:Cmp) { $script:Cmp = Get-RestoreCompare }   # nothing was restored: compare now
     $cmp = New-Object Collections.ArrayList
-    foreach ($k in $before.Pf.Keys) {
-        $e = $before.Pf[$k]
-        foreach ($n in $e.Files.Keys) {
-            $now = Get-FileSha (Join-Path $e.Dir $n)
-            [void]$cmp.Add(('{0,-5} {1} before {2} after {3}' -f $(if ($now -eq $e.Files[$n]) { 'SAME' } else { 'DIFF' }), (Join-Path $e.Dir $n), $e.Files[$n].Substring(0, 16), $(if ($now) { $now.Substring(0, 16) } else { '(missing)' })))
-        }
-        if (Test-Path -LiteralPath $e.Dir) {
-            foreach ($f in (Get-ChildItem -LiteralPath $e.Dir -File -ErrorAction SilentlyContinue)) { if (-not $e.Files.Contains($f.Name)) { [void]$cmp.Add("NEW   $($f.FullName) (not there before; NOT deleted)") } }
-        }
-    }
-    $taskNow = Get-CurrentTaskNorm
-    [void]$cmp.Add(('{0,-5} logon task (normalised XML)' -f $(if ((-not $before.TaskPresent -and -not $taskNow) -or ($taskNow -eq $before.TaskNormSha)) { 'SAME' } else { 'DIFF' })))
-    $iniNow = Get-FileSha $IniFile
-    [void]$cmp.Add(('{0,-5} {1}' -f $(if ($iniNow -eq $before.IniSha) { 'SAME' } else { 'DIFF' }), $IniFile))
-    $dataAfter = Get-DataList
-    foreach ($d in (Compare-Object -ReferenceObject @($dataBefore) -DifferenceObject @($dataAfter) -ErrorAction SilentlyContinue)) {
-        [void]$cmp.Add(('NOTE  data folder {0} {1}' -f $(if ($d.SideIndicator -eq '=>') { 'now:' } else { 'before:' }), $d.InputObject))
-    }
-    [void]$cmp.Add("NOTE  TurkishDPI.log keeps the test run's lines (copy: private\test-run-log.txt)")
+    foreach ($c in $script:Cmp) { [void]$cmp.Add($c) }
     $apps = @(Get-OurApps | ForEach-Object { "$($_.ProcessId) $($_.ExecutablePath) $($_.CommandLine)" })
     [void]$cmp.Add("app running after the restore: $(if ($apps.Count) { $apps -join '; ' } else { 'NONE' })")
     $sum = New-Object Collections.ArrayList
@@ -1339,11 +1583,11 @@ finally {
     [void]$sum.Add('')
     [void]$sum.Add('step             status   time  first failure / skip reason')
     foreach ($r in $script:Results) {
-        $why = $(if ($r.Status -eq 'SKIP') { $r.Error } else { @($r.Evidence | Where-Object { $_ -like 'FAIL:*' } | Select-Object -First 1) -join '' })
-        [void]$sum.Add(('{0,-16} {1,-6} {2,6} s  {3}' -f $r.Name, $r.Status, $r.Seconds, $why))
+        $why = $(if ($r.Status -eq 'SKIP') { $r.Error } elseif ($r.Status -eq 'WARN') { @($r.Evidence | Where-Object { $_ -like 'WARN:*' } | Select-Object -First 1) -join '' } else { @($r.Evidence | Where-Object { $_ -like 'FAIL:*' } | Select-Object -First 1) -join '' })
+        [void]$sum.Add(('{0,-20} {1,-6} {2,6} s  {3}' -f $r.Name, $r.Status, $r.Seconds, $why))
     }
     [void]$sum.Add('')
-    [void]$sum.Add('installation after the restore:')
+    [void]$sum.Add('installation after the restore (compared before the installed app was started again):')
     $cmp | ForEach-Object { [void]$sum.Add("   $_") }
     [void]$sum.Add('')
     [void]$sum.Add("exit code: $($script:ExitCode) (0 all good, 1 a step failed or the restore did not match, 2 aborted)")
