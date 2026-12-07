@@ -7088,6 +7088,7 @@ static int ui_show_as(int say) {
     SetForegroundWindow(g_wnd);
     focus_want(page_safe(g_page));       /* already active: no WM_ACTIVATE; else on the activation */
     PostMessageW(g_wnd, WM_STATUS, 0, 0);
+    if (!g_ui_preview) app_attention();  /* 3.1.0 A4: may pull the next watchdog round forward */
     return 1;
 }
 
