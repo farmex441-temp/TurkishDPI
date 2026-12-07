@@ -90,7 +90,9 @@
  *
  * Safety (e2e): on a TurkishDPI_main (or _preview) window the uninstall confirmation's "Kaldır"
  * (automation id 412) is never invoked, toggled or selected, and "keys" refuses
- * ENTER / SPACE while it has the focus (rc 10).
+ * ENTER / SPACE while it has the focus (rc 10). One exception: --allow-uninstall <pid>
+ * (equal to --pid) lets invoke-id 412 press it for that process only, and only when its
+ * image lies in an e2e run folder ("\TurkishDPI-e2e\run-", never Program Files).
  *
  * Exit codes: 0 ok, 2 usage / no UI Automation, 3 window not found, 4 element not
  * found, 5 pattern call failed, 6 no invoke/toggle/select pattern, 7 tray icon or
@@ -118,6 +120,7 @@ static DWORD g_pid;                /* --pid (0: any process) */
 static int g_verbose;              /* --verbose */
 static DWORD g_key_delay = 300;    /* --key-delay */
 static const wchar_t *g_expect_focus;   /* --expect-focus: ENTER / SPACE only while this automation id has the focus */
+static DWORD g_allow_un_pid;       /* --allow-uninstall <pid>: see uninstall_allowed */
 
 #define UN_OK_ID L"412"            /* src/app/uictl.h ID_UN_OK: never pressed by this probe */
 
@@ -443,6 +446,31 @@ static IUIAutomationElement *find_prefix(IUIAutomationTreeWalker *w, IUIAutomati
     return find_elem(w, e, pre, 0);
 }
 
+/* --allow-uninstall <pid>: the ONE exception to the rule below, for the e2e kit's optional last step
+ * (tools/e2e_v30.ps1 -Uninstall). Allowed only when that pid equals --pid, the window belongs to that
+ * process, and the process's image lies in an e2e run folder ("\TurkishDPI-e2e\run-") - never the
+ * installed copy, never an exe anywhere else. Invoke only ("keys" still refuses Enter / Space on it). */
+static int uninstall_allowed(HWND win) {
+    DWORD wp = 0, n = 0;
+    wchar_t img[1024];
+    HANDLE h;
+    int ok = 0;
+    if (!g_allow_un_pid || g_allow_un_pid != g_pid) return 0;
+    GetWindowThreadProcessId(win, &wp);
+    if (wp != g_allow_un_pid) return 0;
+    h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, wp);
+    if (!h) return 0;
+    n = 1023;
+    if (QueryFullProcessImageNameW(h, 0, img, &n) && n > 0 && n < 1023) {
+        img[n] = 0;
+        CharLowerW(img);
+        ok = wcsstr(img, L"\\turkishdpi-e2e\\run-") != NULL && wcsstr(img, L"\\program files") == NULL;
+    }
+    CloseHandle(h);
+    if (ok) out(L"note: --allow-uninstall: the uninstall confirmation of a test copy in an e2e run folder\n");
+    return ok;
+}
+
 /* the uninstall confirmation's "Kaldır" of the real app */
 static int is_un_ok(HWND win, IUIAutomationElement *e) {
     BSTR aid = NULL;
@@ -458,7 +486,7 @@ static int is_un_ok(HWND win, IUIAutomationElement *e) {
 static int act_on(HWND win, IUIAutomationElement *winel, IUIAutomationElement *e) {
     IUnknown *p = NULL;
     int rc;
-    if (is_un_ok(win, e)) { out(L"refused: the uninstall confirmation is never pressed by this probe\n"); return 10; }
+    if (is_un_ok(win, e) && !uninstall_allowed(win)) { out(L"refused: the uninstall confirmation is never pressed by this probe\n"); return 10; }
     describe(e, 0);
     /* BM_CLICK (behind Invoke) can be dropped while the window is not
      * active, e.g. under a full-screen game: bring it to the front first */
@@ -1239,6 +1267,9 @@ int wmain(int argc, wchar_t **argv) {
             argv += 2; argc -= 2;
         } else if (!wcscmp(argv[1], L"--expect-focus") && argc >= 3) {
             g_expect_focus = argv[2];
+            argv += 2; argc -= 2;
+        } else if (!wcscmp(argv[1], L"--allow-uninstall") && argc >= 3) {
+            g_allow_un_pid = (DWORD)wcstoul(argv[2], NULL, 10);
             argv += 2; argc -= 2;
         } else if (!wcscmp(argv[1], L"--tsv")) {
             g_tsv = 1;

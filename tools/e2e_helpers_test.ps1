@@ -284,7 +284,7 @@ Is (-not (Test-FirstIs { Get-PageElsT | Where-Object { $_.Id -eq '999' } } 'Name
 Is ((Get-CountOf { Get-PageElsT }) -eq 1) 'Get-CountOf: one page element = 1'
 # the scripts hold no ".Count" taken directly on a call's output any more
 $bad = @()
-foreach ($sf in @('e2e_v30.ps1', 'e2e_common.ps1', 'e2e_updtest.ps1', 'e2e_updtest_lib.ps1') | Where-Object { Test-Path -LiteralPath (Join-Path $Tools $_) }) {
+foreach ($sf in @('e2e_v30.ps1', 'e2e_v30_lib.ps1', 'e2e_common.ps1', 'e2e_updtest.ps1', 'e2e_updtest_lib.ps1') | Where-Object { Test-Path -LiteralPath (Join-Path $Tools $_) }) {
     $n = 0
     foreach ($line in [IO.File]::ReadAllLines((Join-Path $Tools $sf))) {
         $n++
@@ -309,6 +309,96 @@ $script:Results = $saveRes
 # the process listing has one line per TurkishDPI.exe or says none
 $lst = @(Get-TdpiListing)
 Is ($lst.Count -ge 1 -and ($lst[0] -match '^TurkishDPI process') ) ("Get-TdpiListing: $($lst[0])")
+
+# --- e2e_v30_lib.ps1: published-files mode (-Published)
+. (Join-Path $Tools 'e2e_v30_lib.ps1')
+Is ((Get-PubTagVersion 'v3.0.0') -eq '3.0.0' -and (Get-PubTagVersion 'v3.0.0-rc2') -eq '3.0.0' -and (Get-PubTagVersion 'v03.10.7') -eq '3.10.7') 'tag version: vX.Y.Z and a -rcN suffix (ignored)'
+Is ($null -eq (Get-PubTagVersion '3.0.0') -and $null -eq (Get-PubTagVersion 'v3.0') -and $null -eq (Get-PubTagVersion 'v3.0.0-') -and $null -eq (Get-PubTagVersion 'v3.0.0/x')) 'tag version: no v, two parts, empty suffix, odd characters refused'
+Is ((ConvertTo-Ver3 '3.0.0') -eq '3.0.0' -and (ConvertTo-Ver3 '3.0.0.0') -eq '3.0.0' -and $null -eq (ConvertTo-Ver3 '3.0.0.1') -and $null -eq (ConvertTo-Ver3 '10.0.26100.1 (WinBuild)') -and $null -eq (ConvertTo-Ver3 '')) 'file version: X.Y.Z(.0) only'
+$hA = 'A' * 64; $hB = 'b' * 64
+$ps = Read-PubSums "$hA  TurkishDPI-v3.0.0-x64.zip`r`n$hB *TurkishDPI-v3.0.0-x86.zip`n`n"
+Is ($ps.Problems.Count -eq 0 -and $ps.Map['TurkishDPI-v3.0.0-x86.zip'] -eq $hB.ToUpper() -and $ps.Map.Count -eq 2) 'sums: CI format and "*name", upper-case'
+$ps = Read-PubSums "$hA  x.zip`n$hB  x.zip`ngarbage"
+Is ($ps.Problems.Count -eq 2) "sums: a name twice with different sums and an unreadable line are problems ($($ps.Problems -join ' / '))"
+# a fake release folder: zips like CI's (one top folder), pins in a separate folder
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+$pub = Join-Path $t 'pub'; $pin = Join-Path $t 'pin'; New-Item -ItemType Directory -Force $pub, (Join-Path $pin 'x64'), (Join-Path $pin 'x86') | Out-Null
+$drv = @{ 'WinDivert.dll' = [byte[]](1..50); 'WinDivert64.sys' = [byte[]](51..90); 'WinDivert32.sys' = [byte[]](91..99) }
+foreach ($n in $drv.Keys) { [IO.File]::WriteAllBytes((Join-Path (Join-Path $pin 'x86') $n), $drv[$n]); if ($n -ne 'WinDivert32.sys') { [IO.File]::WriteAllBytes((Join-Path (Join-Path $pin 'x64') $n), $drv[$n]) } }
+function New-TestZip([string]$Path, [hashtable]$Entries) {
+    $z = [IO.Compression.ZipFile]::Open($Path, 'Create')
+    try { foreach ($k in $Entries.Keys) { $e = $z.CreateEntry($k); $s = $e.Open(); try { $s.Write($Entries[$k], 0, $Entries[$k].Length) } finally { $s.Dispose() } } } finally { $z.Dispose() }
+}
+$exeBytes = [IO.File]::ReadAllBytes((Join-Path $env:SystemRoot 'System32\where.exe'))
+foreach ($a in 'x64', 'x86') {
+    $d = "TurkishDPI-v3.0.0-$a"
+    $en = @{ "$d/TurkishDPI.exe" = $exeBytes; "$d/LICENSE.txt" = [byte[]](65, 66); "$d/WinDivert.dll" = $drv['WinDivert.dll']; "$d/WinDivert64.sys" = $drv['WinDivert64.sys'] }
+    if ($a -eq 'x86') { $en["$d/WinDivert32.sys"] = $drv['WinDivert32.sys'] }
+    New-TestZip (Join-Path $pub "$d.zip") $en
+}
+$sl = @('x64', 'x86' | ForEach-Object { "$((Get-FileHash -Algorithm SHA256 (Join-Path $pub "TurkishDPI-v3.0.0-$_.zip")).Hash.ToLower())  TurkishDPI-v3.0.0-$_.zip" })
+[IO.File]::WriteAllLines((Join-Path $pub 'SHA256SUMS.txt'), [string[]]$sl)
+$set = Find-PublishedSet $pub
+Is ($set.Ok -and $set.Tag -eq 'v3.0.0' -and $set.Version -eq '3.0.0' -and $set.Zips.Count -eq 2) "published folder: one tag, both zips, sums match ($($set.Problems -join ' / '))"
+$pk = Expand-PubZip $set.Zips['x86'] (Join-Path $t 'ex86')
+$tp = Test-PubPackage $pk 'x86' '3.0.0' $pin
+Is (@($tp.Problems).Count -eq 1 -and $tp.Problems[0] -match 'file version' -and $tp.Files.Count -eq 4 -and $tp.All.Count -eq 5) "package: WinDivert files equal the pins; only the (system exe's) version is refused ($($tp.Problems -join ' / '))"
+Is (@(Format-PubFiles 'x86' $tp.All).Count -eq 5 -and (Format-PubFiles 'x86' $tp.All)[0] -match '^x86 \S+ sha256 [0-9A-F]{64}$') 'package: one result line per file with its SHA-256'
+[IO.File]::WriteAllBytes((Join-Path (Join-Path $pin 'x86') 'WinDivert64.sys'), [byte[]](1, 2, 3))
+$tp = Test-PubPackage $pk 'x86' '3.0.0' $pin
+Is (@($tp.Problems | Where-Object { $_ -match 'WinDivert64.sys SHA-256 .* differs from the pinned' }).Count -eq 1) 'package: a WinDivert file that differs from the pin is refused'
+$pk64 = Expand-PubZip $set.Zips['x64'] (Join-Path $t 'ex64')
+Remove-Item (Join-Path $pk64 'WinDivert64.sys')
+$tp = Test-PubPackage $pk64 'x64' '3.0.0' $pin
+Is (@($tp.Problems | Where-Object { $_ -match 'WinDivert64.sys missing' }).Count -eq 1) 'package: a missing driver is refused'
+$thrown = ''; try { [void](Expand-PubZip $set.Zips['x64'] (Join-Path $t 'ex64')) } catch { $thrown = $_.Exception.Message }
+Is ($thrown -match 'not empty') 'extract: a non-empty destination is refused'
+# hostile entry names and two top folders
+foreach ($bad in @(@{ 'a/../x.exe' = [byte[]](1) }, @{ 'a/b/c.exe' = [byte[]](1) }, @{ 'x.exe' = [byte[]](1) }, @{ 'a/x.exe' = [byte[]](1); 'b/y.exe' = [byte[]](1) }, @{ 'a/x y.exe' = [byte[]](1) })) {
+    $bz = Join-Path $t ('bad' + [guid]::NewGuid().ToString('N').Substring(0, 6) + '.zip'); New-TestZip $bz $bad
+    $thrown = ''; try { [void](Expand-PubZip $bz (Join-Path $t ('xb' + [guid]::NewGuid().ToString('N').Substring(0, 6)))) } catch { $thrown = $_.Exception.Message }
+    Is ($thrown -match 'unexpected entry|more than one top folder') "extract: refused $(@($bad.Keys) -join ', ') ($thrown)"
+}
+# folder problems: a changed zip, a second tag, a missing sums file
+[IO.File]::AppendAllText($set.Zips['x64'], 'x')
+$set2 = Find-PublishedSet $pub
+Is (-not $set2.Ok -and @($set2.Problems | Where-Object { $_ -match 'x64.zip has SHA-256' }).Count -eq 1) 'published folder: a zip that does not match SHA256SUMS.txt is refused'
+Copy-Item $set.Zips['x86'] (Join-Path $pub 'TurkishDPI-v3.0.1-x86.zip')
+Is (-not (Find-PublishedSet $pub).Ok) 'published folder: zips of two tags are refused'
+Remove-Item (Join-Path $pub 'TurkishDPI-v3.0.1-x86.zip'); Remove-Item (Join-Path $pub 'SHA256SUMS.txt')
+Is (@((Find-PublishedSet $pub).Problems | Where-Object { $_ -match 'SHA256SUMS.txt missing' }).Count -eq 1) 'published folder: no SHA256SUMS.txt is refused'
+
+# owner check before the restart, pending renames under the two folders
+$op = @(Get-OwnerProblems @(@{ Path = 'C:\D\a.ini'; Sid = 'S-1-5-32-544' }, @{ Path = 'C:\D\b.log'; Sid = 'S-1-5-18' }, @{ Path = 'C:\D\c'; Sid = 'S-1-5-21-1-2-3-1000' }, @{ Path = 'C:\D\d'; Sid = '' }, $null))
+Is ($op.Count -eq 2 -and $op[0] -match 'c: owner S-1-5-21-.*neither Administrators nor SYSTEM.*setowner \*S-1-5-32-544' -and $op[1] -match 'd: owner unreadable') "owner check: Administrators / SYSTEM pass, a user SID and an unreadable owner fail ($($op -join ' / '))"
+Is (@(Get-OwnerProblems @()).Count -eq 0) 'owner check: nothing to check is fine'
+$or = @(Get-OwnerProblems @(@{ Path = 'C:\D\link'; Sid = 'S-1-5-32-544'; Reparse = $true }, @{ Path = 'C:\D\f'; Sid = 'S-1-5-18'; Reparse = $false }))
+Is ($or.Count -eq 1 -and $or[0] -match '^C:\\D\\link: a reparse point') "owner check: a reparse point is a problem even when Administrators own it ($($or -join ' / '))"
+$me = 'S-1-5-21-9-9-9-1001'
+$oe = @(@{ Path = 'C:\D\ba'; Sid = 'S-1-5-32-544' }, @{ Path = 'C:\D\sy'; Sid = 'S-1-5-18' }, @{ Path = 'C:\D\mine'; Sid = $me }, @{ Path = 'C:\D\other'; Sid = 'S-1-5-21-9-9-9-1002' },
+        @{ Path = 'C:\D\unread'; Sid = '' }, @{ Path = 'C:\D\mylink'; Sid = $me; Reparse = $true }, $null)
+$allw = @('C:\D\ba', 'C:\D\sy', 'C:\D\MINE', 'C:\D\other', 'C:\D\unread', 'C:\D\mylink')
+$of = @(Select-OwnerFixes $oe $me $allw @('C:\D'))
+Is ($of.Count -eq 1 -and $of[0].Path -eq 'C:\D\mine') "owner fixes: only the kit user's own written entries are re-owned (not BA/SY, a foreign SID, unreadable, a link) ($(@($of | ForEach-Object { $_.Path }) -join ' / '))"
+Is (@(Select-OwnerFixes $oe '' $allw).Count -eq 0 -and @(Select-OwnerFixes @() $me $allw).Count -eq 0) 'owner fixes: no user SID or no entries -> nothing'
+$ow = @(@{ Path = 'C:\D'; Sid = $me }, @{ Path = 'C:\D\ini'; Sid = $me }, @{ Path = 'C:\D\update'; Sid = $me }, @{ Path = 'C:\D\update\x.exe'; Sid = $me })
+$of2 = @(Select-OwnerFixes $ow $me @('C:\D\', 'C:\D\ini') @('C:\D\'))
+Is ($of2.Count -eq 1 -and $of2[0].Path -eq 'C:\D\ini') "owner fixes: only listed paths, never a root even when listed ($(@($of2 | ForEach-Object { $_.Path }) -join ' / '))"
+Is (@(Select-OwnerFixes $ow $me @()).Count -eq 0) 'owner fixes: nothing written by this restore -> nothing re-owned'
+$op2 = @(Get-OwnerProblems $ow @('C:\D'))
+Is ($op2.Count -eq 4 -and $op2[0] -match '^C:\\D: the folder ITSELF is owned by .*delete it' -and $op2[2] -match 'update: owner .*not written by this restore') "owner check: a user-owned root is a failure with its own message, unlisted user entries fail ($($op2[0]))"
+# uninstall re-creation: what happens to a recorded folder
+$rs = 'O:BAG:SYD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)'
+Is ((Get-UnFolderDecision 'data' $false $true 'S-1-5-32-544' $rs $rs) -eq 'skip') 'uninstall folder: did not exist before -> skip'
+Is ((Get-UnFolderDecision 'data' $true $false '' '' $rs) -eq 'create') 'uninstall folder: absent -> created with the recorded security'
+Is ((Get-UnFolderDecision 'data' $true $true 'S-1-5-32-544' $rs $rs) -eq 'refuse') 'uninstall folder: a data folder that exists again is refused even with the recorded owner and SDDL'
+Is ((Get-UnFolderDecision 'data' $true $true $me 'O:S-1-5-21-9-9-9-1001G:x' $rs) -eq 'refuse') 'uninstall folder: a planted data folder (user owner) is refused'
+Is ((Get-UnFolderDecision 'pf' $true $true 'S-1-5-32-544' $rs $rs) -eq 'keep') 'uninstall folder: Program Files leftovers with the recorded owner and SDDL are kept'
+Is ((Get-UnFolderDecision 'pf' $true $true 'S-1-5-32-544' ($rs + '(A;;FA;;;BU)') $rs) -eq 'refuse' -and (Get-UnFolderDecision 'pf' $true $true $me $rs $rs) -eq 'refuse') 'uninstall folder: Program Files with another SDDL or owner is refused'
+$pv = @('\??\C:\Program Files\TurkishDPI\WinDivert64.sys.123.old', '', '\??\C:\Other\x.tmp', '', '\??\C:\ProgramData\TurkishDPI2\y', '\??\C:\ProgramData\TurkishDPI2\z', '!\??\C:\Temp\a', '\??\C:\ProgramData\TurkishDPI\b')
+$ph = @(Select-PendingUnder $pv @('C:\Program Files\TurkishDPI', 'C:\ProgramData\TurkishDPI\'))
+Is ($ph.Count -eq 2 -and $ph[0] -match 'WinDivert64.sys.123.old -> \(delete\)' -and $ph[1] -match 'C:\\Temp\\a -> C:\\ProgramData\\TurkishDPI\\b') "pending renames: entries under the folders (source or target), not a look-alike folder ($($ph -join ' / '))"
+Is (@(Select-PendingUnder @() @('C:\X')).Count -eq 0 -and @(Select-PendingUnder @('\??\c:\program files\turkishdpi', '') @('C:\Program Files\TurkishDPI')).Count -eq 1) 'pending renames: empty list; the folder itself, any case'
 
 # --- e2e_updtest_lib.ps1 (update rehearsal against the test repo; updtest/v3.0 branch only)
 $lib = Join-Path $Tools 'e2e_updtest_lib.ps1'
