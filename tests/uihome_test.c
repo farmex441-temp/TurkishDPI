@@ -749,7 +749,49 @@ static void test_wrap(void) {
     t = L" aaaa  bbbb cccc";
     n = uh_wrap(t, 9 * 7, m_fixed, &w7, brk, 2);
     CHECK(n >= 2 && n <= 3, "double spaces: %d", n);
-    if (n >= 2) CHECK(t[brk[0]] == L' ' && t[brk[0] - 1] != L' ', "double spaces: break after a word");
+    if (n >= 2) CHECK(t[brk[0]] == L' ' && t[brk[0] + 1] != L' ' && brk[0] > 1, "double spaces: break before a word");
+    /* U3g: a break in a run of spaces is its last space - no line begins with
+     * a space; the run's other spaces end the line before (and count in it) */
+    t = L"aaaa  bbbb";
+    n = uh_wrap(t, 6 * 7, m_fixed, &w7, brk, 2);
+    CHECK(n == 2 && brk[0] == 5, "double space: break at its second space: %d / %d", n, n > 1 ? brk[0] : -1);
+    t = L"aaaa   bbbb";
+    n = uh_wrap(t, 7 * 7, m_fixed, &w7, brk, 2);
+    CHECK(n == 2 && brk[0] == 6, "triple space: break at its last space: %d / %d", n, n > 1 ? brk[0] : -1);
+    /* the run's spaces count: line 1 "aaaa  " is 6 wide - at 5 it does not fit */
+    t = L"aaaa   bbbb";
+    n = uh_wrap(t, 5 * 7, m_fixed, &w7, brk, 1);
+    CHECK(n == 2 && brk[0] == 6, "nothing fits: still the one break: %d", n);
+    {
+        static const wchar_t *const runs[] = {
+            L"Bir  site   açılmıyor  mu?  Kontrol  et", L"  önde boşluk  ve  sonda  ", L"a  b  c  d  e  f  g",
+            L"Yönetici izni gerekiyor.  Programı yönetici olarak    çalıştırın.",
+        };
+        for (int r = 0; r < 4; r++)
+            for (int w = 3; w <= 30; w++)
+                for (int mb = 1; mb <= 2; mb++) {
+                    int len = (int)wcslen(runs[r]);
+                    n = uh_wrap(runs[r], w * 7, m_fixed, &w7, brk, mb);
+                    CHECK(n >= 1 && n <= mb + 1, "runs %d w=%d: %d lines", r, w, n);
+                    for (int i = 0; i + 1 < n; i++) {
+                        int b = brk[i], from = i ? brk[i - 1] + 1 : 0;
+                        CHECK(b > from && b < len - 1 && runs[r][b] == L' ' && runs[r][b + 1] != L' ',
+                              "runs %d w=%d mb=%d: break %d at %d starts a word", r, w, mb, i, b);
+                    }
+                    if (n > 1) {
+                        /* a split that is reported fitting fits as drawn: s[start..brk) */
+                        wchar_t out[128];
+                        if (uh_fit_words(runs[r], w * 7, m_fixed, &w7, mb, out, 128) == 0) {
+                            int start = 0;
+                            for (int i = 0; i < n; i++) {
+                                int end = i < n - 1 ? brk[i] : len;
+                                CHECK((end - start) * 7 <= w * 7, "runs %d w=%d: line %d fits", r, w, i);
+                                start = end + 1;
+                            }
+                        }
+                    }
+                }
+    }
 }
 
 /* G9: a controller text too long for the sub-line ends at a word with "…" */
@@ -781,6 +823,14 @@ static void test_fit(void) {
     CHECK(uh_fit_words(L"aaa bbb ccc ddd", 100 * 7, m_fixed, &w7, 2, out, 9) == 1, "small buffer");
     CHECK_W(out, L"aaa bbb\x2026", "small buffer: whole words");
     CHECK(uh_fit_words(NULL, 100, m_fixed, &w7, 2, out, 200) == 0 && out[0] == 0, "NULL");
+    /* U3g: a first word longer than out is cut by n - never between the two
+     * halves of a surrogate pair (U+1F600 here) */
+    CHECK(uh_fit_words(L"ab\xD83D\xDE00" L"cd ef", 2 * 7, m_fixed, &w7, 0, out, 5) == 1, "surrogate: shortened");
+    CHECK_W(out, L"ab\x2026", "surrogate: the pair is not split");
+    CHECK(uh_fit_words(L"ab\xD83D\xDE00" L"cd ef", 2 * 7, m_fixed, &w7, 0, out, 6) == 1, "surrogate: room for it");
+    CHECK_W(out, L"ab\xD83D\xDE00\x2026", "surrogate: the whole pair kept");
+    /* double spaces: a text that fits stays as it is (wrap and fit agree) */
+    CHECK(uh_fit_words(L"aaaa  bbbb", 6 * 7, m_fixed, &w7, 1, out, 200) == 0, "double space fits in two lines");
     /* tiny buffers: nothing is written past out[n - 1] (sentinels) */
     {
         wchar_t tiny[4];

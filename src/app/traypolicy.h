@@ -151,6 +151,32 @@ static int tray_decide(const tray_input_t *in) {
     }
 }
 
+/*
+ * What a TRAY_TOGGLE does (3.0.0 U3g, decision 16.27). A double click on the
+ * icon arrives as WM_LBUTTONUP, WM_LBUTTONDBLCLK, WM_LBUTTONUP; taken as three
+ * toggles it opened the window and closed it again (worse after the slower
+ * first show of a quiet start). So:
+ *   - WM_LBUTTONDBLCLK only SHOWS (the menu's default item "Aç" does the
+ *     same): nothing when the window is already in front, never a hide;
+ *   - WM_LBUTTONUP shows a window that is not in front (hidden, minimized,
+ *     behind another window, never built) and hides one that is in front -
+ *     except within dbl_ms (GetDoubleClickTime()) of a show the tray caused:
+ *     that click is the end of the double click that showed it.
+ * in_front: shown, not minimized and the foreground window. show_ms: when
+ * the last tray-caused show ENDED (ui.c records it after ui_show returns, so
+ * a slow first show counts from when the window was there). Times are
+ * GetTickCount() values (32 bits; the subtraction is wrap-safe).
+ */
+enum { TRAY_ACT_NONE = 0, TRAY_ACT_SHOW, TRAY_ACT_HIDE };
+
+static int tray_toggle_action(unsigned event, int in_front, unsigned now_ms, int show_valid, unsigned show_ms,
+                              unsigned dbl_ms) {
+    if (event == TRAY_EV_LBUTTONDBLCLK) return in_front ? TRAY_ACT_NONE : TRAY_ACT_SHOW;
+    if (!in_front) return TRAY_ACT_SHOW;
+    if (show_valid && (unsigned)(now_ms - show_ms) < dbl_ms) return TRAY_ACT_NONE;
+    return TRAY_ACT_HIDE;
+}
+
 /* Window classes of the shell's notification area that hold the keyboard
  * while the user navigates the icons (Win+B, arrows): the taskbar on the
  * main / other monitors, the overflow flyout (Windows 7-10 / 11). */
