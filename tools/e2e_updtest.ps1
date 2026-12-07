@@ -261,7 +261,12 @@ if ($before.Errors.Count -gt 0) {
     exit 2
 }
 $script:OutFile = $Out
-Set-Content -LiteralPath $Out -Value "== TurkishDPI e2e update rehearsal $Scenario ($($plan.What)) $(Get-Date -Format s)" -Encoding UTF8
+# the recovery line FIRST (console, result file, summary.txt): a run that dies without its finally block
+# (window closed, PC restarted) is restored only by this command
+$recover = @("RECOVERY: if this window closes or the PC restarts before the run ends, do NOT start TurkishDPI; open an elevated PowerShell and run:",
+             "   powershell -ExecutionPolicy Bypass -File `"$(Join-Path $PSScriptRoot 'e2e_updtest.ps1')`" -RestoreFrom `"$run`"")
+$recover | ForEach-Object { Write-Host $_ -ForegroundColor Yellow }
+Set-Content -LiteralPath $Out -Value (@($recover) + @("== TurkishDPI e2e update rehearsal $Scenario ($($plan.What)) $(Get-Date -Format s)")) -Encoding UTF8
 Out-Line "protected run folder: $run"
 $in.Lines | ForEach-Object { Out-Line "   $_" }
 Show-State $before 'state before the test'
@@ -553,12 +558,15 @@ function Invoke-Rollback {
         Start-Sleep -Seconds $watch
         Chk (@(Select-LogSince $r2.Mark 'update: installing ').Count -eq 1) "no second attempt in the same run ($watch s watched)"
     }
-    $mom = @(Select-LogSince $r2.Mark 'update: moment: ')
+    # only the moment lines AFTER the rollback: a lock-triggered install logs "moment: install" before it
+    $l2 = [string[]]@(Get-LogSince $r2.Mark)
+    $iRb = [array]::FindLastIndex($l2, [Predicate[string]]{ param($x) $x -match 'update: rolled back to ' })
+    $mom = @($(if ($iRb -ge 0 -and $iRb -lt $l2.Length - 1) { $l2[($iRb + 1)..($l2.Length - 1)] } else { @() }) | Where-Object { $_ -match 'update: moment: ' })
     if ($mom.Count -gt 0) {
         Ev ('moment lines: ' + ($mom -join ' | '))
         if (-not $early -and $n -eq 1) { Chk ($mom[-1] -match 'waiting: the next start \(gave up in this run\)') 'the last logged moment after strike 1 is "waiting: the next start (gave up in this run)"' }
         Chk (@($mom | Where-Object { $_ -match 'update: moment: install' }).Count -eq 0) 'no "moment: install" after the rollback'
-    } else { NotTested 'the logged "update: moment:" state after the rollback' 'no moment line in this run (the update thread had not woken up yet)' }
+    } else { NotTested 'the logged "update: moment:" state after the rollback' 'no moment line after "rolled back to" in this run (the update thread had not woken up yet)' }
     if ($n -eq 1) {
         Chk (@(Select-LogSince $r2.Mark "update: $tagRe was too slow to confirm \(strike 1 of 2\): tried again at the next start").Count -gt 0) 'log "... was too slow to confirm (strike 1 of 2): tried again at the next start"'
         Chk (Test-Path -LiteralPath (Join-Path $StageDir 'staged.txt')) 'after strike 1 the release stays staged for the next start'

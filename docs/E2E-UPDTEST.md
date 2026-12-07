@@ -101,12 +101,16 @@ leaves the machine in the test state:
 * the ini may hold test values (`AutoUpdate`, `UpdateFailed*`,
   `WatchdogMinutes=23`, ...).
 
-Fix it from an elevated console:
+Every run prints its exact recovery line at the start (console and the first
+lines of the result file). Otherwise, in an elevated PowerShell in the repo:
 
 ```
-powershell -ExecutionPolicy Bypass -File tools\e2e_updtest.ps1 -RestoreFrom "%ProgramData%\TurkishDPI-e2e\run-updtest-<scenario>-<time>"
+powershell -ExecutionPolicy Bypass -File tools\e2e_updtest.ps1 -RestoreFrom "$env:ProgramData\TurkishDPI-e2e"
 ```
 
+Given the work folder, it takes the only run folder in it; when
+there is more than one it lists them and the exact one must be named
+(`-RestoreFrom "$env:ProgramData\TurkishDPI-e2e\run-updtest-<scenario>-<time>"`).
 It stops the test copies, puts back the Program Files files, the ini, the data
 files and the logon task, empties and verifies the stage folder, prints the
 SAME/DIFF comparison and starts the installed app only if everything matches;
@@ -122,7 +126,9 @@ the run folder above):
    `<run>\manifest.json`, `iniBackupName`) to `%ProgramData%\TurkishDPI\TurkishDPI.ini`,
    and every file under `<run>\backup\data\` back to the same relative path in
    `%ProgramData%\TurkishDPI\`;
-4. if a Program Files file differs from `<run>\backup\<x64|x86>\`, copy it back;
+4. if a file in `%ProgramFiles%\TurkishDPI` differs from its copy in
+   `<run>\backup\pf\` (for `%ProgramFiles(x86)%\TurkishDPI`: `<run>\backup\pf86\`),
+   copy it back;
 5. `schtasks /Create /TN TurkishDPI /XML "<run>\backup\task.xml"`;
 6. check that the update folder is still empty, then start TurkishDPI.
 
