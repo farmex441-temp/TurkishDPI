@@ -2139,8 +2139,7 @@ likewise first ran in CI only.
   3.0.0 (`tools/e2e_v30.ps1`, `tools/e2e_common.ps1`, `tests/uia_probe.c`,
   docs/E2E-V30.md; restores the installed copy on every exit path, a test
   build must be labelled lower than the installed version: `make
-  VERSION=2.0.99`) is merged after two safety reviews; it has only been run
-  with `-DryRun`, its helper tests and the preview trial. probe_loop_test no
+  VERSION=2.0.99`) is merged after two safety reviews (its two real runs are below). probe_loop_test no
   longer depends on thread scheduling under heavy CPU load (it failed there,
   not a product bug). All of this: unit tests, preview, local builds,
   MSVC/ASan and CI only - nothing run elevated or on a real line.
@@ -2174,17 +2173,38 @@ likewise first ran in CI only.
     mode, so every tray menu choice was refused (nothing was chosen); the
     Sitelerim row check ran against a hidden window. A code reading of
     pause/resume found no path that shows ST_ACTIVE without a live engine.
-  - Therefore NOT verified by this run: every tray menu command (pause,
-    resume, 1 saat duraklat, site check, exit - exit went through the window),
-    that the engine process stops on pause and returns on resume (only the
-    log lines "paused" / "resumed" were seen), the pause toggle's and the
-    tooltip's texts while paused, removing a site in Sitelerim, a site check
-    that needs a method search (out=settled). The unmasked app log of the run
-    was not read (admin-only folder). K4's network-change rules, IPv6, other
-    ISPs, Windows 7/8.1, a screen reader and the updater were not part of it.
-  Open: a second elevated run with the repaired kit, the elevated run of
-  2.2.0, M1 and A4 (on dev/v31 for 3.1.0), H2, C1; the release decisions
-  (owner).
+  - So that run did not verify the tray menu commands, the engine stopping
+    and returning on pause/resume, the paused texts or removing a site.
+  Second elevated run, same day 18:19, same builds, kit repaired
+  (wp/e2e-v30-fixes, two safety reviews; counts through `@()` helpers, menu
+  highlight read from the menu itself with MN_GETHMENU + MF_HILITE, per-step
+  masked `[app]` log lines, IP addresses and user paths masked): PASS=14,
+  FAIL=0, no WARN, no NOT TESTED line, 2 min 20 s; installed 2.1.0 restored
+  (all SAME) and protecting again.
+  - `--selftest` x64 PASS (3/3, 166 ms, excluded=3, -6 ms), x86 PASS (3/3,
+    116 ms, excluded=3, +2 ms). Quiet start: icon 81 ms, engine up 342 ms,
+    active 862 ms; 4.1 MB private before the first show.
+  - Now verified in the real app as well: every tray menu command chosen by
+    keyboard (Bir siteyi kontrol et… opens the window on Site kontrolü,
+    Duraklat, Devam et, 1 saat duraklat, Çıkış); pause by window and by tray:
+    an engine child was seen before each pause, gone after it ("engine
+    stopped: exit code 0"), and back after each resume through the fast path
+    ("fast start: trigger=resume", new engine pid, active again in 812-859
+    ms); the toggle reads "Devam et" / "Duraklat", the tooltip "Duraklatıldı"
+    and, for the timed pause, "Saat 19:21 olunca devam eder" with the grayed
+    menu line and the resume time 60 minutes ahead (log "paused for 60
+    minute(s)", `EV type=pause act=start min=60`); a user site removed in
+    Sitelerim (row gone, ini and log follow); exit through the tray menu.
+  - Still NOT verified on a real system: the timed resume itself (nobody
+    waited an hour; `ctl_pause_due` is unit tested), a site check that needs
+    a method search (out=settled) or ends in a verdict other than "opens",
+    K4's network-change rules (the network was not changed), U3h's DPI
+    change, mouse wheel / live theme switch, the update hand-over, uninstall
+    (only the way back out of its page), IPv6, other ISPs, Windows 7/8.1, a
+    screen reader. The elevated run of 2.2.0 alone (dev/v3) was not made;
+    dev/v30 contains it.
+  Open: M1 and A4 (on dev/v31 for 3.1.0; not run on the real line), H2, C1;
+  the release decisions (owner).
 - Size and memory of the released v2.0.1 (measured 2026-11-14, idle): exe
   2.16 MB, x64 zip about 0.57 MB; app process 16 MB working set / 7 MB private,
   engine process 3 MB / 2 MB (README quotes these; do not quote older figures).
