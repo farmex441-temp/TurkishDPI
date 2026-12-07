@@ -84,6 +84,16 @@ static void test_layout(void) {
     CHECK(l.row_y[UD_ROW_SPEED] == 328 && l.row_h[UD_ROW_SPEED] == 40, "speed %d", l.row_y[2]);
     CHECK(l.divider_y == 216 + 56 + 56 + 120 + 8, "divider %d", l.divider_y);
     CHECK(l.height == l.sites_y + 8 * 32, "height %d", l.height);
+    for (int i = 0; i < 6; i++) CHECK(l.notice_h[i] == 32, "notice %d is %d high", i, l.notice_h[i]);
+    /* U3f: a notice whose text takes two lines is 48 high, the rest move down 16 */
+    in.notice_two[1] = 1;
+    in.notice_two[4] = 1;
+    ud_layout(&in, &l);
+    CHECK(l.notice_y[1] == 36 && l.notice_h[1] == 48 && l.notice_y[2] == 88 && l.notice_h[2] == 32,
+          "two-line notice 1: %d/%d, next at %d", l.notice_y[1], l.notice_h[1], l.notice_y[2]);
+    CHECK(l.notice_y[5] == 180 + 32 && l.notice_h[4] == 48, "notice 5 at %d", l.notice_y[5]);
+    CHECK(l.row_y[UD_ROW_NET] == 216 + 32, "net row after two-line notices: %d", l.row_y[UD_ROW_NET]);
+    in.notice_two[1] = in.notice_two[4] = 0;
     /* out-of-range notice counts are bounded */
     in.nnotice = 99;
     ud_layout(&in, &l);
