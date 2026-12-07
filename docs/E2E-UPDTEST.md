@@ -88,6 +88,44 @@ instead.
 (SHA256SUMS.txt, zip layout, exe version, repository, broken marker), prints
 every step and the machine state, and changes nothing.
 
+## All scenarios in one console (`tools/e2e_updtest_all.ps1`)
+
+From ONE already elevated PowerShell (it never elevates itself; without
+elevation only `-DryRun` works):
+
+```
+.\tools\e2e_updtest_all.ps1 -Releases <dir> -Probe <uia_probe.exe>             # S1 S2 | S3 S4 | S5 S6 S6b
+.\tools\e2e_updtest_all.ps1 -Releases <dir> -Probe <uia_probe.exe> -DryRun     # every scenario's own -DryRun
+.\tools\e2e_updtest_all.ps1 ... -StartAt S4        # resume;  -Scenarios S5,S6  picks a subset
+```
+
+* Phases: A (latest must be `v2.98.0`) S1, S2; B (`v2.98.1`) S3, S4; C
+  (`v2.98.2`) S5, S6, S6b (= S6 `-From v2.98.0`). Each scenario runs as its own
+  child `powershell.exe -File tools\e2e_updtest.ps1 ...` with the same
+  `-Releases` / `-Probe` / `-Work`.
+* The wrapper never changes GitHub. Before a phase it reads
+  `https://api.github.com/repos/farmex441-temp/TurkishDPI-updtest/releases/latest`
+  every 20 s (GET, no token) and waits up to `-PhaseWaitMin` (20) minutes for
+  the phase's tag, printing which tag it waits for (English + Turkish) and the
+  `gh release edit <tag> -R farmex441-temp/TurkishDPI-updtest --latest` line
+  for the lead, who runs it from a normal console. The same state is in
+  `%TEMP%\TurkishDPI-e2e-results\updtest-all-<time>-status.txt`. When the tag
+  appears it waits 70 s more and reads again. Errors and rate limits never
+  count as "reached"; with fewer than 10 API requests left in the hour it
+  waits for the reset (the scenario's app checks from the same address;
+  unauthenticated limit 60 per hour). On timeout it stops before the phase.
+* A scenario counts as passed only with exit code 0 AND the step `restore`
+  = PASS in its `.json`. Anything else stops the sequence: that scenario's
+  result file is printed and the rest is listed as NOT RUN (resume with
+  `-StartAt`).
+* Ctrl+C reaches the running scenario directly (same console); its own
+  `finally` restores, and the wrapper waits for it before it stops. Do NOT
+  close the window while a scenario runs: then no restore runs - follow "If
+  the run dies" with the RECOVERY line the scenario printed at its start.
+* Output (masked): `updtest-all-<time>.txt` (log), `-status.txt`,
+  `-summary.txt` (per scenario PASS / FAIL / NOT RUN, minutes, result file,
+  run output folder) in `%TEMP%\TurkishDPI-e2e-results`.
+
 ## If the run dies
 
 A run that ends without its `finally` block (console window closed, the
