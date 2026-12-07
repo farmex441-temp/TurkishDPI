@@ -1271,6 +1271,8 @@ static int why_broke(why_t w) {
 /* Every start (scan_begin, manual_start, fast_start) answers a start that was
  * due: whatever ran first replaces it, no second start follows. A start that
  * is not the self-check's own begins a new count of refusals. */
+static void wd_restart(void);
+
 static void start_due_clear(void) {
     g_start_due = NULL;
     if (g_reason_why != WHY_SELF_CHECK) g_announce_refused = 0;
@@ -1301,6 +1303,11 @@ static void announce(int p, int score) {
     }
     g_announce_refused = 0;
     g_hold_told = 0;                     /* a decision: the next click-only error is told again */
+    /* Every start that is watched ends here (scan, manual, fast start, crash
+     * restart, network-change start, the watchdog's own recovery): the
+     * watchdog's next run is one interval after this decision, not a
+     * deadline that ran out during the scan that made it (ctl_wd_arm). */
+    wd_restart();
     /* 3.0.0: not while nothing is verifiable (reach.h): a "full" score then
      * proves nothing; not while a network change waits to be identified (it
      * would become the previous network's incumbent: ctl_may_record) */
