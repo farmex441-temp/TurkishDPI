@@ -339,6 +339,54 @@ function Test-OurProc($p) {
     return $false
 }
 function Test-PreviewProc($p) { return ([string]$p.CommandLine -match '--ui-preview') }
+# elevation of another process: $true / $false, $null when its token cannot be read
+function Test-ProcElevated([int]$ProcId) {
+    if (-not ('E2E.Tok' -as [type])) {
+        Add-Type -Namespace E2E -Name Tok -MemberDefinition @'
+[DllImport("kernel32.dll", SetLastError=true)] public static extern IntPtr OpenProcess(uint a, bool i, uint p);
+[DllImport("kernel32.dll")] public static extern bool CloseHandle(IntPtr h);
+[DllImport("advapi32.dll", SetLastError=true)] public static extern bool OpenProcessToken(IntPtr p, uint a, out IntPtr t);
+[DllImport("advapi32.dll", SetLastError=true)] public static extern bool GetTokenInformation(IntPtr t, int c, out int v, int l, out int r);
+public static int Elevated(uint pid) {
+    IntPtr p = OpenProcess(0x1000, false, pid);   // PROCESS_QUERY_LIMITED_INFORMATION
+    if (p == IntPtr.Zero) return -1;
+    IntPtr t; int r = -1;
+    if (OpenProcessToken(p, 8, out t)) {          // TOKEN_QUERY
+        int v, n;
+        if (GetTokenInformation(t, 20, out v, 4, out n)) r = (v != 0) ? 1 : 0;   // TokenElevation
+        CloseHandle(t);
+    }
+    CloseHandle(p);
+    return r;
+}
+'@
+    }
+    $r = [E2E.Tok]::Elevated([uint32]$ProcId)
+    if ($r -lt 0) { return $null }
+    return ($r -eq 1)
+}
+# TurkishDPI processes that are neither ours nor --ui-preview windows, each with Blocks/Why. One blocks the
+# restore when it could interfere: elevated (or its elevation unreadable), its image in a Program Files
+# TurkishDPI folder or in an e2e run folder, or its path unreadable. An UNELEVATED process from another folder
+# cannot: the app's single-instance mutex lives in a private namespace whose boundary holds the Administrators
+# SID (only an elevated token can create or open it; DACL BA/SY), and the data folder is admin-only - so it is
+# only noted (e.g. another tool's unelevated --help or --engine argument check).
+function Get-ForeignTdpi {
+    $out = @()
+    foreach ($p in @(Get-AllTdpi | Where-Object { -not (Test-PreviewProc $_) -and -not (Test-OurProc $_) })) {
+        $path = [string]$p.ExecutablePath
+        $why = @()
+        if (-not $path) { $why += 'path unreadable' }
+        else {
+            foreach ($set in $script:PfSets) { if ($path.StartsWith($set.Dir.TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase)) { $why += "image in $($set.Dir)" } }
+            if ($path -match '(?i)\\TurkishDPI-e2e\\run-[^\\]+\\') { $why += 'image in an e2e run folder' }
+        }
+        $el = Test-ProcElevated $p.ProcessId
+        if ($el -eq $true) { $why += 'elevated' } elseif ($null -eq $el) { $why += 'elevation unreadable' }
+        $out += New-Object PSObject -Property @{ Proc = $p; Blocks = ($why.Count -gt 0); Why = ($why -join ', ') }
+    }
+    return $out
+}
 # our processes (apps, engines, our own selftests); --ui-preview windows are never touched
 function Get-AppProcs { return @(Get-AllTdpi | Where-Object { (Test-OurProc $_) -and -not (Test-PreviewProc $_) }) }
 function Get-OurApps { return @(Get-AppProcs | Where-Object { $_.CommandLine -notmatch '--engine' -and $_.CommandLine -notmatch '--selftest' }) }
@@ -517,7 +565,7 @@ function Show-State($s, [string]$Title) {
     Out-Line "-- $Title"
     foreach ($k in ($s.Pf.Keys | Sort-Object)) {
         $e = $s.Pf[$k]
-        Out-Line ("   {0}: {1}; files: {2}" -f $e.Dir, $(if ($e.Existed) { 'exists' } else { 'did not exist' }), (($e.Files.Keys | Sort-Object | ForEach-Object { $_ + ' ' + ([string]$e.Files[$_]).Substring(0, [Math]::Min(12, ([string]$e.Files[$_]).Length)) }) -join ', '))
+        Out-Line ("   {0}: {1}; files: {2}" -f $e.Dir, $(if ($e.Existed) { 'exists' } else { 'did not exist' }), (($e.Files.Keys | Sort-Object | ForEach-Object { $_ + ' ' + ([string]$e.Files[$_]).Substring(0, [Math]::Min(16, ([string]$e.Files[$_]).Length)) }) -join ', '))
     }
     Out-Line "   installed version (64-bit location): $($s.PfVersion)"
     Out-Line ("   logon task: " + $s.TaskDesc)
@@ -652,11 +700,25 @@ function Restore-State($s) {
     $problems = @()
     foreach ($p in $s.Procs) { if ($p.Path) { $script:KnownExes += $p.Path } }
     if (-not (Stop-AllApp)) { $problems += 'could not stop all our TurkishDPI processes' }
-    # nothing is restored while any other TurkishDPI app or engine runs (previews excepted): it could hold the
-    # instance mutex, rewrite the restored ini, or be raised by schtasks /Run instead of the installed copy
-    $left = @(Get-AllTdpi | Where-Object { -not (Test-PreviewProc $_) })
-    if ($left.Count -gt 0) {
-        $problems += ('refusing to restore while TurkishDPI processes that are not ours run: ' + (($left | ForEach-Object { "$($_.ProcessId) $(if ($_.ExecutablePath) { $_.ExecutablePath } else { '(path unreadable)' })" }) -join '; ') + ' - stop them, then run -RestoreFrom again')
+    # nothing is restored while another TurkishDPI process that could interfere runs (Get-ForeignTdpi: it could
+    # hold the instance mutex, rewrite the restored ini, or be raised by schtasks /Run instead of the installed
+    # copy). Such a process may be on its way out: re-checked for up to 30 s before refusing.
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    $ours = @(Get-AppProcs)
+    while ($true) {
+        $foreign = @(Get-ForeignTdpi)
+        $block = @($foreign | Where-Object { $_.Blocks })
+        $ours = @(Get-AppProcs)
+        if (($block.Count -eq 0 -and $ours.Count -eq 0) -or $sw.Elapsed.TotalSeconds -ge 30) { break }
+        Start-Sleep -Seconds 2
+    }
+    foreach ($f in @($foreign | Where-Object { -not $_.Blocks })) {
+        Out-Line "   NOTE: TurkishDPI process $($f.Proc.ProcessId) ($($f.Proc.ExecutablePath)) is not ours and is left alone: unelevated, outside Program Files and the run folders - it cannot take the instance mutex (Administrators-bounded private namespace) or write the admin-only data folder"
+    }
+    $desc = @($block | ForEach-Object { "$($_.Proc.ProcessId) $(if ($_.Proc.ExecutablePath) { $_.Proc.ExecutablePath } else { '(path unreadable)' }) [$($_.Why)]" }) + @($ours | ForEach-Object { "$($_.ProcessId) $($_.ExecutablePath) [ours, did not stop]" })
+    if ($desc.Count -gt 0) {
+        $problems += ('refusing to restore (nothing restored, nothing restarted) while these TurkishDPI processes run after 30 s: ' + ($desc -join '; ') +
+                      ' - stop them, then run -RestoreFrom again; if they cannot be stopped, restart Windows (the logon task starts the installed copy), then run -RestoreFrom "' + $s.RunDir + '" from an elevated console')
         return $problems
     }
     # Program Files copies (64-bit and, for an x86 candidate, Program Files (x86)): put back every file that
@@ -911,6 +973,7 @@ function Complete-Run($before, [string]$Title, [string]$JsonFile, [string]$Work,
     [void]$rr.Evidence.Add('info: ' + (Get-WinDivertInfo))
     Out-Line ('   ' + (Get-WinDivertInfo))
     [void]$script:Results.Add($rr)
+    if ($problems.Count -eq 0 -and $before.RunDir) { [void](Set-RestoredMarker $before.RunDir) }
     $fails = Write-Summary $Title $JsonFile $Extra
     $steps = @($script:Results | Where-Object { $_.Name -ne 'restore' -and -not $_.Always }).Count
     if ($problems.Count -gt 0 -or $KeepWork) {
@@ -935,21 +998,50 @@ function Test-DeletableRunFolder([string]$Dir) {
     if (-not (Test-Path -LiteralPath (Join-Path $Dir 'manifest.json'))) { return 'it holds no manifest.json' }
     return ''
 }
-# $Dir: a run-* folder, or the work folder (then its NEWEST run-* folder with a manifest is taken).
+# A run folder whose restore completed holds this marker (written before the folder is removed, so a folder
+# that could not be removed is still known as restored). A run-* folder with a manifest and WITHOUT it is an
+# unrestored run: a new run refuses to start over it (its snapshot would record the state that run left).
+$script:RestoredMarker = 'restored.txt'
+function Set-RestoredMarker([string]$RunDir) {
+    try { [IO.File]::WriteAllText((Join-Path $RunDir $script:RestoredMarker), "restore complete $(Get-Date -Format s)`r`n"); return $true }
+    catch { Out-Line "   could not write the restored marker into ${RunDir}: $($_.Exception.Message)"; return $false }
+}
+# the run-* folders with a manifest under $Work: @{ Ok; Why; Runs = @(@{ Dir; Name; Saved; PfVersion; Restored }) }.
+# Ok is $false when the work folder cannot be listed (not elevated: it is admin-only).
+function Get-RunFolders([string]$Work) {
+    $res = @{ Ok = $true; Why = ''; Runs = @() }
+    if (-not $Work -or -not (Test-Path -LiteralPath $Work -ErrorAction SilentlyContinue)) { return $res }
+    try { $dirs = @(Get-ChildItem -LiteralPath $Work -Directory -Filter 'run-*' -Force -ErrorAction Stop | Sort-Object Name) }
+    catch { $res.Ok = $false; $res.Why = $_.Exception.Message; return $res }
+    foreach ($d in $dirs) {
+        if ($d.Attributes -band [IO.FileAttributes]::ReparsePoint) { continue }
+        $m = Join-Path $d.FullName 'manifest.json'
+        try { if (-not (Test-Path -LiteralPath $m -ErrorAction Stop)) { continue } } catch { $res.Ok = $false; $res.Why = "cannot look into $($d.Name)"; continue }
+        $saved = '?'; $ver = '?'
+        try { $j = Get-Content -LiteralPath $m -Raw -ErrorAction Stop | ConvertFrom-Json; $saved = [string]$j.saved; $ver = [string]$j.pfVersion } catch { }
+        $res.Runs += @{ Dir = $d.FullName; Name = $d.Name; Saved = $saved; PfVersion = $ver
+                        Restored = (Test-Path -LiteralPath (Join-Path $d.FullName $script:RestoredMarker)) }
+    }
+    return $res
+}
+function Format-RunFolder($r) { return ("{0}: saved {1}, installed version then {2}, {3}" -f $r.Name, $r.Saved, $r.PfVersion, $(if ($r.Restored) { 'RESTORED' } else { 'NOT restored' })) }
+
+# $Dir: a run-* folder, or the work folder - then it must hold exactly ONE run-* folder with a manifest;
+# with more, they are listed and the exact folder must be named (the newest is not always the original state).
 function Invoke-RestoreFromFolder([string]$Dir, [string]$Work, [bool]$DryRun) {
     $Dir = (Resolve-Path -LiteralPath $Dir -ErrorAction Stop).Path.TrimEnd('\')
     if ((Split-Path -Leaf $Dir) -notlike 'run-*') {
-        $runs = @(Get-ChildItem -LiteralPath $Dir -Directory -Filter 'run-*' -ErrorAction SilentlyContinue |
-                  Where-Object { Test-Path -LiteralPath (Join-Path $_.FullName 'manifest.json') } | Sort-Object Name)
+        $rf = Get-RunFolders $Dir
+        if (-not $rf.Ok) { Write-Host "ERROR: cannot list $Dir ($($rf.Why)) - run elevated"; return 2 }
+        $runs = @($rf.Runs)
         if ($runs.Count -eq 0) { Write-Host "ERROR: $Dir is not a run-* folder and holds none with a manifest"; return 2 }
-        foreach ($r in $runs) {
-            $info = '(manifest unreadable)'
-            try { $j = Get-Content -LiteralPath (Join-Path $r.FullName 'manifest.json') -Raw | ConvertFrom-Json; $info = "saved $($j.saved), installed version then $($j.pfVersion), task: $($j.taskDesc)" } catch { }
-            Write-Host "   $($r.Name): $info"
+        foreach ($r in $runs) { Write-Host "   $(Format-RunFolder $r)" }
+        if ($runs.Count -gt 1) {
+            Write-Host "ERROR: $Dir holds $($runs.Count) run folders. A later snapshot may have been taken AFTER an earlier failed run changed the machine, so none is taken automatically: name the exact folder, normally the OLDEST one that is NOT restored, e.g. -RestoreFrom `"$((@($runs | Where-Object { -not $_.Restored }) + @($runs))[0].Dir)`""
+            return 2
         }
-        $Dir = $runs[-1].FullName
-        Write-Host "taking the NEWEST: $Dir"
-        if ($runs.Count -gt 1) { Write-Host 'NOTE: more than one run folder is kept - each was kept because its restore was incomplete. A later snapshot may have been taken AFTER an earlier failed run changed the machine: compare the versions/tasks above and name the right run-* folder if the newest is not the original state.' }
+        $Dir = $runs[0].Dir
+        Write-Host "the only run folder: $Dir"
     }
     $s = Read-Manifest $Dir
     Write-Host "manifest saved at $($s.Saved); installed version then: $($s.PfVersion)"
@@ -962,6 +1054,7 @@ function Invoke-RestoreFromFolder([string]$Dir, [string]$Work, [bool]$DryRun) {
     foreach ($p in $problems) { Write-Host "PROBLEM: $p" }
     if ($problems.Count -gt 0) { Write-Host "restore incomplete; the folder is kept: $Dir"; return 1 }
     Write-Host 'restore complete'
+    [void](Set-RestoredMarker $Dir)
     # delete only a run-* folder directly under a protected work folder that holds a manifest
     $parent = Split-Path -Parent $Dir
     $why = Test-DeletableRunFolder $Dir

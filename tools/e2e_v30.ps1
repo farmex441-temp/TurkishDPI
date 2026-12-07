@@ -50,7 +50,8 @@
   AutoUpdate=0 / CheckUpdates=0 for the run. All in try/finally. The real run needs
   -ExpectSha <x64 exe>,<x86 exe>,<probe> (sha256; -DryRun prints the line). Unmasked copies go to
   %ProgramData%\TurkishDPI-e2e\out-<time> (admin-only); the output folder and console are masked.
-  -RestoreFrom <run folder | work folder>: the restore alone (work folder: its newest run-*).
+  -RestoreFrom <run folder | work folder>: the restore alone (work folder: only when it holds exactly
+  one run-*). A real run refuses while an earlier run-* folder is not restored (no restored.txt).
 
   Modes without elevation:
     -DryRun          every step and every precondition, nothing is stopped or started
@@ -112,7 +113,7 @@ function Hide-Sensitive([string]$s) {
     $s = [regex]::Replace($s, '\[net_[0-9A-Za-z]+\]', '[net_****]')
     $s = [regex]::Replace($s, '(?i)\bnet_[0-9A-Fa-f]{6,}\b', 'net_****')
     $s = [regex]::Replace($s, '(?i)\b[0-9a-f]{2}([:-])[0-9a-f]{2}(\1[0-9a-f]{2}){4}\b', 'xx:xx:xx:xx:xx:xx')
-    $s = [regex]::Replace($s, '(?i)\b[0-9a-f]{12}\b', '************')   # a MAC without separators (network id)
+    $s = [regex]::Replace($s, '(?i)\b[0-9a-f]{12}\b', '************')   # a MAC without separators (network id); evidence hashes are printed with 16 or 64 characters, never 12
     $s = [regex]::Replace($s, $script:NetLineRx, '${1}<network>')   # "Ag: <name>" of Ayrintilar, whatever the name
     foreach ($m in $script:MaskWords) { $s = [regex]::Replace($s, [regex]::Escape($m[0]), $m[1], 'IgnoreCase') }
     return $s
@@ -1247,6 +1248,18 @@ if (-not $DryRun) {
     }
 }
 
+# an earlier run that was not restored: a new snapshot would record the state it left as "original"
+$runInfo = Get-RunFolders $Work
+$runNote = ''
+if (-not $runInfo.Ok) {
+    $runNote = "earlier run folders in ${Work}: cannot check without elevation"
+    if (-not $DryRun) { $problems += "cannot list the earlier run folders in $Work ($($runInfo.Why))" }
+} else {
+    $open = @($runInfo.Runs | Where-Object { -not $_.Restored })
+    foreach ($r in $open) { $problems += "an earlier run was NOT restored: $(Format-RunFolder $r). Run -RestoreFrom `"$($r.Dir)`" from an elevated console first (oldest first)" }
+    $runNote = "earlier run folders in ${Work}: $(@($runInfo.Runs).Count) with a manifest, $($open.Count) not restored"
+}
+
 function Write-Preflight([bool]$Elevated) {
     $o = New-Object Collections.ArrayList
     [void]$o.Add("elevated: $Elevated")
@@ -1285,6 +1298,7 @@ if ($DryRun) {
     if (-not $adm) { Write-Host 'NOTE: not elevated - a real run refuses here (exit 2); process paths of elevated processes, the log and the ini are not readable now' }
     Write-Preflight $adm | ForEach-Object { Write-Host "   $_" }
     $verLines | ForEach-Object { Write-Host "   $_" }
+    Write-Host "   $runNote"
     Write-Host "output folder (a real run creates it; masked, no site/network/user names): $OutDir"
     Write-Host "admin-only folder for the unmasked copies (log, ini, report text): $Work\out-<time>"
     Write-Host "protected run folder: $Work\run-<time> (backups: Program Files files, task XML, ini copies)"
@@ -1438,7 +1452,7 @@ try {
             $okIni = Save-Ini $before 'afterstop'
             Chk $okIni 'ini copied again after the app stopped (own file; the pre-stop copy is kept)'
             if (-not $okIni) { throw 'the after-stop copy of the ini failed: nothing in the ini is changed' }
-            Ev ('ini copies: ' + (($before.IniCopies | ForEach-Object { "$($_.Tag) $($_.Sha.Substring(0, 12))" }) -join ', ') + "; the restore uses $(Split-Path -Leaf $before.IniBackup)")
+            Ev ('ini copies: ' + (($before.IniCopies | ForEach-Object { "$($_.Tag) $($_.Sha.Substring(0, 16))" }) -join ', ') + "; the restore uses $(Split-Path -Leaf $before.IniBackup)")
             Chk (Save-Manifest $before) 'manifest written'
             $script:IniBackedUp = $true
             # no update check or automatic update while the test builds run (decision 5a); restored with the ini
