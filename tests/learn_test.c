@@ -1503,6 +1503,73 @@ static void test_reduce(void) {
     }
 }
 
+/* K4 round 3: the peek's cache (smart_network_peek) - key equality and
+ * invalidation; a tuple without a route or a creation time never hits */
+static learn_route_key_t rkey(int fam, unsigned char gw_last, unsigned if_index, unsigned char src_last,
+                              unsigned long long stamp) {
+    learn_route_key_t k;
+    memset(&k, 0, sizeof(k));
+    k.has_route = 1;
+    k.family = fam;
+    k.if_index = if_index;
+    k.next_hop[0] = 192; k.next_hop[1] = 168; k.next_hop[2] = 1; k.next_hop[3] = gw_last;
+    k.src_family = 4;
+    k.src[0] = 192; k.src[1] = 168; k.src[2] = 1; k.src[3] = src_last;
+    k.stamp = stamp;
+    return k;
+}
+
+static void test_peek_cache(void) {
+    learn_peek_cache_t c;
+    learn_route_key_t a = rkey(4, 1, 7, 20, 1000), b;
+    wchar_t out[LEARN_ID_CAP];
+    learn_peek_drop(&c);
+    CHECK(learn_peek_get(&c, &a, out, LEARN_ID_CAP) == -1);           /* empty: miss */
+    learn_peek_put(&c, &a, 1, L"001122aabbcc");
+    out[0] = 0;
+    CHECK(learn_peek_get(&c, &a, out, LEARN_ID_CAP) == 1 && !wcscmp(out, L"001122aabbcc"));   /* hit */
+    /* scenario: a WSL / Hyper-V adapter flaps - the default route, its source
+     * address and that address's creation time are unchanged: hit, so no
+     * gateway look-up (it may block for seconds) */
+    b = rkey(4, 1, 7, 20, 1000);
+    b.next_hop[10] = 0x55;   /* past the family's length: not part of the tuple */
+    CHECK(learn_route_key_eq(&a, &b) && learn_peek_get(&c, &b, out, LEARN_ID_CAP) == 1);
+    /* every part of the tuple matters */
+    b = rkey(4, 2, 7, 20, 1000);  CHECK(!learn_route_key_eq(&a, &b) && learn_peek_get(&c, &b, out, LEARN_ID_CAP) == -1);
+    b = rkey(4, 1, 8, 20, 1000);  CHECK(!learn_route_key_eq(&a, &b) && learn_peek_get(&c, &b, out, LEARN_ID_CAP) == -1);
+    b = rkey(4, 1, 7, 21, 1000);  CHECK(!learn_route_key_eq(&a, &b) && learn_peek_get(&c, &b, out, LEARN_ID_CAP) == -1);
+    /* a reconnect (even to another network with the same gateway address)
+     * re-creates the local address: another creation time, a miss */
+    b = rkey(4, 1, 7, 20, 1001);  CHECK(!learn_route_key_eq(&a, &b) && learn_peek_get(&c, &b, out, LEARN_ID_CAP) == -1);
+    b = rkey(6, 1, 7, 20, 1000);  CHECK(!learn_route_key_eq(&a, &b));
+    b = a; b.src_family = 6;      CHECK(!learn_route_key_eq(&a, &b));
+    b = a; b.has_route = 0;       CHECK(!learn_route_key_eq(&a, &b));
+    /* invalidation: dropped (the event consumed, the network identified) */
+    learn_peek_drop(&c);
+    CHECK(learn_peek_get(&c, &a, out, LEARN_ID_CAP) == -1);
+    /* an "unknown" answer is cached as such */
+    learn_peek_put(&c, &a, 0, L"unknown");
+    CHECK(learn_peek_get(&c, &a, out, LEARN_ID_CAP) == 0);
+    /* never cached: no creation time (a reconnect could not be told), no route */
+    b = rkey(4, 1, 7, 20, 0);
+    learn_peek_put(&c, &b, 1, L"001122aabbcc");
+    CHECK(!c.valid && learn_peek_get(&c, &b, out, LEARN_ID_CAP) == -1);
+    learn_peek_put(&c, &a, 1, L"001122aabbcc");
+    CHECK(learn_peek_get(&c, &b, out, LEARN_ID_CAP) == -1);           /* valid cache, uncacheable key: miss */
+    b = a; b.has_route = 0;
+    CHECK(learn_peek_get(&c, &b, out, LEARN_ID_CAP) == -1);
+    /* a newer answer for another tuple replaces the old one */
+    b = rkey(4, 9, 3, 30, 2000);
+    learn_peek_put(&c, &b, 1, L"ddeeff001122");
+    CHECK(learn_peek_get(&c, &a, out, LEARN_ID_CAP) == -1 && learn_peek_get(&c, &b, out, LEARN_ID_CAP) == 1 &&
+          !wcscmp(out, L"ddeeff001122"));
+    /* a small buffer is terminated */
+    {
+        wchar_t small[4];
+        CHECK(learn_peek_get(&c, &b, small, 4) == 1 && small[3] == 0 && !wcscmp(small, L"dde"));
+    }
+}
+
 int main(void) {
     test_score_table();
     test_order_rules();
@@ -1525,6 +1592,7 @@ int main(void) {
     test_order_fuzz();
     test_prune();
     test_net_id();
+    test_peek_cache();
     test_section();
     test_day();
     test_reduce();   /* last, with its own generator: the other tests' random sequences stay as they were */

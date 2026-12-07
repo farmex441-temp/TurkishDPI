@@ -4601,6 +4601,7 @@ static int network_change(OVERLAPPED *ov, HANDLE *notify_h) {
         }
         if (sr != WAIT_OBJECT_0 + 1) break;
         ResetEvent(g_net_event);
+        smart_network_peek_drop();   /* a new change: the peek looks again */
         NotifyAddrChange(notify_h, ov);
         control_forget();
         changes++;
@@ -5012,6 +5013,7 @@ static DWORD WINAPI controller(LPVOID unused) {
          * handled, also when a command comes in the same wake-up. */
         if (r == WAIT_OBJECT_0 + 1) {
             ResetEvent(g_net_event);
+            smart_network_peek_drop();   /* a new change: the peek looks again */
             NotifyAddrChange(&notify_h, &ov);
             g_net_pending = 1;
             control_forget();
