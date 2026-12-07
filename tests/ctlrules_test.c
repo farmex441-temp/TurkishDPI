@@ -402,10 +402,38 @@ static void test_wd_deadline(void) {
     CHECK(wd_runs(I, 0, 3600000ull, 1) == 6, "no events: 6 runs");
     CHECK(wd_runs(I, 7000, 3600000ull, 1) == 6, "events every 7 s: still 6 runs");
     CHECK(wd_runs(60000ul, 30000, 3600000ull, 1) == 60, "1-min interval with 30 s events: 60 runs");
+    /* K4 round 4: a decision restarts it (announce -> wd_restart). Deadline
+     * 2 min away, an address change, a full scan of 90 s on the new network:
+     * without the restart the deadline is gone when the scan ends and a
+     * watchdog round follows the fresh announce at once; with it the next
+     * round is one interval after the announce. */
+    {
+        unsigned long long t = 1000000ull, due = ctl_wd_arm(0, t, I), announced;
+        t = due - 120000ull;                        /* 2 min before the deadline */
+        CHECK(ctl_wd_arm(due, t, I) == due, "a pending change does not move it");
+        announced = t + 30000ull + 90000ull + 5000ull;   /* settle + scan: past the deadline */
+        CHECK(ctl_wd_left(ctl_wd_arm(due, announced, I), announced) == 0, "without the restart: a round at once");
+        CHECK(ctl_wd_left(ctl_wd_arm(0, announced, I), announced) == I, "restarted at the announce: one interval");
+    }
     /* arithmetic */
     CHECK(ctl_wd_arm(0, 5000, I) == 5000 + I, "unarmed: now + interval");
     CHECK(ctl_wd_arm(9000, 5000, I) == 9000, "armed: kept");
-    CHECK(ctl_wd_arm(5000 + I + 1, 5000, I) == 5000 + I, "a shortened interval brings it forward");
+    CHECK(ctl_wd_arm(5000 + 2 * I + 1, 5000, I) == 5000 + I, "a shortened interval brings it forward");
+    CHECK(ctl_wd_arm(5000 + 2 * I, 5000, I) == 5000 + 2 * I, "up to two intervals kept (ctl_wd_next's phase)");
+    /* K4 round 4: the seam for a round run outside the schedule (A4) */
+    {
+        const unsigned long long now = 10000000ull;
+        CHECK(ctl_wd_next(now + 4 * 60000ull, now, I) == now + 4 * 60000ull + I,
+              "run early: the next due is old due + interval (the phase is kept)");
+        CHECK(ctl_wd_arm(ctl_wd_next(now + I, now, I), now, I) == now + 2 * I, "and the loop's wait keeps it");
+        CHECK(ctl_wd_next(now - 3 * 60000ull, now, I) == now + 7 * 60000ull, "old due in the past: still in phase");
+        CHECK(ctl_wd_next(now - I, now, I) == now + I && ctl_wd_next(now - 3 * I, now, I) == now + I,
+              "old due an interval or more in the past: one interval from now");
+        CHECK(ctl_wd_next(now + 200ull * 60000ull, now, I) == now + 2 * I,
+              "interval shortened: the old due counts as one interval from now");
+        CHECK(ctl_wd_next(0, now, I) == now + I, "no old due: one interval from now");
+        CHECK(ctl_wd_next(now + 60000ull, now, 0) == 0, "zero interval: nothing kept");
+    }
     CHECK(ctl_wd_left(9000, 5000) == 4000 && ctl_wd_left(9000, 9000) == 0 && ctl_wd_left(9000, 12000) == 0,
           "left");
     CHECK(ctl_wd_left(0xFFFFFFFFFFFull, 0) == 0xFFFFFFFEul, "never INFINITE");

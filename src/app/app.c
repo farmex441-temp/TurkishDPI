@@ -1271,6 +1271,8 @@ static int why_broke(why_t w) {
 /* Every start (scan_begin, manual_start, fast_start) answers a start that was
  * due: whatever ran first replaces it, no second start follows. A start that
  * is not the self-check's own begins a new count of refusals. */
+static void wd_restart(void);
+
 static void start_due_clear(void) {
     g_start_due = NULL;
     if (g_reason_why != WHY_SELF_CHECK) g_announce_refused = 0;
@@ -1301,6 +1303,11 @@ static void announce(int p, int score) {
     }
     g_announce_refused = 0;
     g_hold_told = 0;                     /* a decision: the next click-only error is told again */
+    /* Every start that is watched ends here (scan, manual, fast start, crash
+     * restart, network-change start, the watchdog's own recovery): the
+     * watchdog's next run is one interval after this decision, not a
+     * deadline that ran out during the scan that made it (ctl_wd_arm). */
+    wd_restart();
     /* 3.0.0: not while nothing is verifiable (reach.h): a "full" score then
      * proves nothing; not while a network change waits to be identified (it
      * would become the previous network's incumbent: ctl_may_record) */
@@ -3092,27 +3099,45 @@ static int watchdog_act(int act, const ctl_watch_t *w, int score, int phase) {
 /* ---------- the watchdog's deadline (ctl_wd_arm; one place) ----------
  * g_wd_due: the absolute GetTickCount64 time of the next watchdog run, 0 =
  * unarmed. Armed by the loop's wait while a decision is watched; restarted
- * when the watchdog runs and after a command (the wait restarted after every
- * wake-up before 3.0.0 K4: events arriving more often than the interval kept
- * the watchdog from ever running); dropped while paused, offline or in the
- * managed state. A network event (same id or not) does not move it. */
-static ULONGLONG g_wd_due;
+ * by every announced decision and after a command (the wait restarted after
+ * every wake-up before 3.0.0 K4: events arriving more often than the
+ * interval kept the watchdog from ever running); restarted, or kept in
+ * phase, when the watchdog runs (wd_ran); dropped while paused, offline or
+ * in the managed state. A network event (same id or not) does not move it.
+ * g_wd_next: the seam for a round run outside the schedule (3.1.0 A4, no
+ * caller yet): set to the due whose phase the next round keeps; wd_ran then
+ * makes the next due ctl_wd_next(g_wd_next, now, interval) instead of now +
+ * interval. Cleared after use, by a restart and by wd_drop. */
+static ULONGLONG g_wd_due, g_wd_next;
+
+static unsigned long wd_interval(void) {
+    return (unsigned long)g_watchdog_min * 60000ul;
+}
 
 /* The loop's wait while a decision is watched: ms until the deadline. */
 static DWORD wd_arm(void) {
     ULONGLONG now = GetTickCount64();
-    g_wd_due = ctl_wd_arm(g_wd_due, now, (unsigned long)g_watchdog_min * 60000ul);
+    g_wd_due = ctl_wd_arm(g_wd_due, now, wd_interval());
     return (DWORD)ctl_wd_left(g_wd_due, now);
 }
 
-/* the watchdog runs now / a command came: the next run one interval later */
+/* a decision was announced / a command came: the next run one interval later */
 static void wd_restart(void) {
     g_wd_due = 0;
+    g_wd_next = 0;
+}
+
+/* the watchdog runs now: the next run one interval later, or in the phase
+ * g_wd_next asks for */
+static void wd_ran(void) {
+    g_wd_due = g_wd_next ? ctl_wd_next(g_wd_next, GetTickCount64(), wd_interval()) : 0;
+    g_wd_next = 0;
 }
 
 /* nothing is watched (paused, offline, managed): armed afresh afterwards */
 static void wd_drop(void) {
     g_wd_due = 0;
+    g_wd_next = 0;
 }
 
 static int watchdog_check(void) {
@@ -5098,6 +5123,7 @@ static DWORD WINAPI controller(LPVOID unused) {
             control_forget();
         }
         if (r == WAIT_OBJECT_0 + 2) {     /* resumed from sleep */
+            smart_network_peek_drop();    /* the router may have changed while asleep */
             g_net_pending = 1;
             g_net_wake = 1;
             control_forget();
@@ -5360,7 +5386,7 @@ static DWORD WINAPI controller(LPVOID unused) {
             continue;
         }
         /* watchdog */
-        wd_restart();                      /* the next run one interval after this one */
+        wd_ran();                          /* the next run one interval after this one (or g_wd_next's phase) */
         cancel_reset_if_idle();
         system_checks();
         if (g_ui.kind == ST_OFFLINE) {

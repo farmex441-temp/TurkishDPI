@@ -265,8 +265,9 @@ static FARPROC iphlp_fn(const char *name) {
 /* Gateway MAC: a neighbour-cache entry only when it is confirmed right now
  * (Reachable) or static (Permanent) - a Stale/Delay/Probe entry may still
  * be the last network's router after an SSID change on the same adapter.
- * Otherwise an active resolution, as in v2.0. */
-static int gateway_mac(const SOCKADDR_INET *gw, NET_IFINDEX ifidx, unsigned char mac[6]) {
+ * Otherwise an active resolution, as in v2.0. gateway_mac_table is the
+ * first, non-blocking half (a table read, nothing sent). */
+static int gateway_mac_table(const SOCKADDR_INET *gw, NET_IFINDEX ifidx, unsigned char mac[6]) {
     static get_ipnet_t get_ipnet;
     static int looked;
     MIB_IPNET_ROW2 row;
@@ -274,16 +275,21 @@ static int gateway_mac(const SOCKADDR_INET *gw, NET_IFINDEX ifidx, unsigned char
         get_ipnet = (get_ipnet_t)(void *)iphlp_fn("GetIpNetEntry2");
         looked = 1;
     }
-    if (get_ipnet) {
-        ZeroMemory(&row, sizeof(row));
-        row.Address = *gw;
-        row.InterfaceIndex = ifidx;
-        if (get_ipnet(&row) == NO_ERROR && row.PhysicalAddressLength == 6 &&
-            (row.State == NlnsReachable || row.State == NlnsPermanent)) {
-            memcpy(mac, row.PhysicalAddress, 6);
-            return 1;
-        }
+    if (!get_ipnet) return 0;
+    ZeroMemory(&row, sizeof(row));
+    row.Address = *gw;
+    row.InterfaceIndex = ifidx;
+    if (get_ipnet(&row) == NO_ERROR && row.PhysicalAddressLength == 6 &&
+        (row.State == NlnsReachable || row.State == NlnsPermanent)) {
+        memcpy(mac, row.PhysicalAddress, 6);
+        return 1;
     }
+    return 0;
+}
+
+static int gateway_mac(const SOCKADDR_INET *gw, NET_IFINDEX ifidx, unsigned char mac[6]) {
+    MIB_IPNET_ROW2 row;
+    if (gateway_mac_table(gw, ifidx, mac)) return 1;
     ZeroMemory(&row, sizeof(row));
     row.Address = *gw;
     row.InterfaceIndex = ifidx;
@@ -359,8 +365,10 @@ static void detect_route(learn_net_t *n, MIB_IPFORWARD_ROW2 *route_out, SOCKADDR
     *src_out = src;
 }
 
-/* The route tuple the peek's cache is keyed on (learn_peek_get). */
-static void route_key(const learn_net_t *n, const SOCKADDR_INET *src, learn_route_key_t *k) {
+/* The route tuple the peek's cache is keyed on (learn_peek_get), with the
+ * gateway's MAC from the neighbour table (no resolution). */
+static void route_key(const learn_net_t *n, const MIB_IPFORWARD_ROW2 *route, const SOCKADDR_INET *src,
+                      learn_route_key_t *k) {
     ZeroMemory(k, sizeof(*k));
     k->has_route = n->has_route;
     k->family = n->gw_family;
@@ -376,13 +384,20 @@ static void route_key(const learn_net_t *n, const SOCKADDR_INET *src, learn_rout
     /* the creation time even for an on-link route (conn is only read with a
      * gateway): the key must tell a reconnect */
     k->stamp = n->has_route && n->if_index ? connection_stamp(src, n->if_index) : 0;
+    if (n->gw_family) k->has_mac = gateway_mac_table(&route->NextHop, n->if_index, k->mac);
 }
 
-/* The expensive part: the gateway's MAC (may resolve synchronously) and the
- * adapter's name and GUID. */
-static void detect_rest(learn_net_t *n, const MIB_IPFORWARD_ROW2 *route, wchar_t *name, size_t name_cap) {
+/* The expensive part: the gateway's MAC (may resolve synchronously; not when
+ * the table already gave it: known_mac) and the adapter's name and GUID. */
+static void detect_rest(learn_net_t *n, const MIB_IPFORWARD_ROW2 *route, const unsigned char *known_mac,
+                        wchar_t *name, size_t name_cap) {
     NET_IFINDEX ifidx = n->if_index;
-    if (n->gw_family) n->has_mac = gateway_mac(&route->NextHop, ifidx, n->mac);
+    if (n->gw_family && known_mac) {
+        memcpy(n->mac, known_mac, 6);
+        n->has_mac = 1;
+    } else if (n->gw_family) {
+        n->has_mac = gateway_mac(&route->NextHop, ifidx, n->mac);
+    }
     if (ifidx) {
         MIB_IF_ROW2 ifr;
         ZeroMemory(&ifr, sizeof(ifr));
@@ -399,7 +414,7 @@ static void detect(learn_net_t *n, wchar_t *name, size_t name_cap) {
     MIB_IPFORWARD_ROW2 route;
     SOCKADDR_INET src;
     detect_route(n, &route, &src);
-    detect_rest(n, &route, name, name_cap);
+    detect_rest(n, &route, NULL, name, name_cap);
 }
 
 /* ---- loading --------------------------------------------------------------- */
@@ -522,16 +537,19 @@ int smart_network_peek(wchar_t *out, size_t cap) {
     SOCKADDR_INET srca;
     wchar_t id[LEARN_ID_CAP];
     wchar_t name[64] = L"";
-    int src, hit;
+    int src;
+    ULONGLONG now = GetTickCount64();
     if (!out || !cap) return 0;
     out[0] = 0;
-    detect_route(&net, &route, &srca);            /* cheap: no neighbour look-up */
-    route_key(&net, &srca, &key);
-    hit = learn_peek_get(&g_peek, &key, out, cap);
-    if (hit >= 0) return hit;                     /* the same route and connection: no gateway look-up */
-    detect_rest(&net, &route, name, 64);
+    detect_route(&net, &route, &srca);            /* cheap: no neighbour resolution */
+    route_key(&net, &route, &srca, &key);         /* the table's MAC: a read, nothing sent */
+    if (learn_peek_get(&g_peek, &key, now, out, cap) == 1)
+        return 1;                                 /* same route, connection and router: no resolution */
+    /* the table's MAC is used as it is (the id then matches the key); without
+     * one the full look-up runs, and its answer is not cached */
+    detect_rest(&net, &route, key.has_mac ? key.mac : NULL, name, 64);
     src = learn_net_id(&net, &memo, id);
-    learn_peek_put(&g_peek, &key, src != LEARN_SRC_UNKNOWN, id);
+    learn_peek_put(&g_peek, &key, src, id, now);
     if (src == LEARN_SRC_UNKNOWN) return 0;
     copy_w(out, cap, id);
     return 1;
