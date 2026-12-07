@@ -1768,21 +1768,30 @@ static void announce_change(wchar_t *last, int n, int *known, const wchar_t *now
  * its own, so it is set through Dynamic Annotation (IAccPropServices,
  * oleacc's CLSID_AccPropServices): the MSAA description that UI Automation
  * reads through its MSAA proxy. Like the announcements: nothing is created
- * unless an assistive technology is around (uia_ready). COM comes from ole32,
- * which the exe imports statically (a KnownDLL, on the import allowlist);
- * oleacc.dll, which implements the service, is loaded by COM itself from its
- * HKLM class registration (a System32 path). COM is entered on the UI thread
- * only. A value that could not be set is tried again on the next view update.
- * When the window is destroyed the annotations are cleared and the service
- * released (acc_props_release). The interface is declared here (older MinGW
- * headers lack it); only the methods used are typed.
+ * unless an assistive technology is around (uia_ready). The service object is
+ * NOT made by CoCreateInstance (U3g, V3-SPEC 16.27): that resolves the class
+ * through the registry, whose per-user part (HKCU\Software\Classes) any
+ * unprivileged process of the same user can write; how far COM honours it in
+ * an elevated process is version-dependent and not ours to rely on - a
+ * planted entry would load its DLL into us. oleacc.dll is loaded
+ * from System32 (load_system_dll) and its own DllGetClassObject gives the
+ * class factory (oleacc exports it on Windows 7 and later; only Windows 10/11
+ * were checked here). COM itself (CoInitializeEx; ole32 is a KnownDLL on the
+ * import allowlist) is still entered, on the UI thread only, for the
+ * apartment the object lives in. oleacc stays loaded until the process ends.
+ * Any failure: no descriptions, nothing else changes. A value that could not
+ * be set is tried again on the next view update. When the window is destroyed
+ * the annotations are cleared and the service released (acc_props_release).
+ * The interface is declared here (older MinGW headers lack it); only the
+ * methods used are typed.
  */
 typedef struct acc_props acc_props;
 typedef struct {
     HRESULT (STDMETHODCALLTYPE *QueryInterface)(acc_props *, REFIID, void **);
     ULONG (STDMETHODCALLTYPE *AddRef)(acc_props *);
     ULONG (STDMETHODCALLTYPE *Release)(acc_props *);
-    void *SetPropValue, *SetPropServer, *ClearProps, *SetHwndProp;
+    void *SetPropValue, *SetPropServer, *ClearProps;
+    HRESULT (STDMETHODCALLTYPE *SetHwndProp)(acc_props *, HWND, DWORD, DWORD, GUID, VARIANT);
     HRESULT (STDMETHODCALLTYPE *SetHwndPropStr)(acc_props *, HWND, DWORD, DWORD, GUID, LPCWSTR);
     void *SetHwndPropServer;
     HRESULT (STDMETHODCALLTYPE *ClearHwndProps)(acc_props *, HWND, DWORD, DWORD, const GUID *, int);
@@ -1800,15 +1809,28 @@ static int g_accp_com;                /* CoInitializeEx succeeded: CoUninitializ
 static acc_props *acc_props_get(void) {
     static const GUID clsid = { 0xb5f8350b, 0x0548, 0x48b1, { 0xa6, 0xee, 0x88, 0xbd, 0x00, 0xb4, 0xa5, 0xe7 } };
     static const GUID iid = { 0x6e26e776, 0x04f0, 0x495d, { 0x80, 0xe4, 0x33, 0x30, 0x35, 0x2e, 0x31, 0x69 } };
+    /* IID_IClassFactory, spelled out so no uuid library is needed */
+    static const GUID iid_cf = { 0x00000001, 0x0000, 0x0000, { 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46 } };
+    typedef HRESULT (STDAPICALLTYPE *get_class_fn)(REFCLSID, REFIID, void **);
     HRESULT hr;
+    HMODULE oleacc;
+    get_class_fn get_class;
+    IClassFactory *cf = NULL;
     void *p = NULL;
     if (g_accp_state) return g_accp_state > 0 ? g_accp : NULL;
     if (!uia_ready()) return NULL;    /* no assistive technology yet: ask again next time */
     g_accp_state = -1;
+    oleacc = load_system_dll(L"oleacc.dll");
+    get_class = oleacc ? (get_class_fn)(void *)GetProcAddress(oleacc, "DllGetClassObject") : NULL;
+    if (!get_class) return NULL;
     hr = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
     if (FAILED(hr) && hr != RPC_E_CHANGED_MODE) return NULL;
     g_accp_com = SUCCEEDED(hr);
-    if (FAILED(CoCreateInstance(&clsid, NULL, CLSCTX_INPROC_SERVER, &iid, &p)) || !p) {
+    if (SUCCEEDED(get_class(&clsid, &iid_cf, (void **)&cf)) && cf) {
+        if (FAILED(cf->lpVtbl->CreateInstance(cf, NULL, &iid, &p))) p = NULL;
+        cf->lpVtbl->Release(cf);
+    }
+    if (!p) {
         if (g_accp_com) CoUninitialize();
         g_accp_com = 0;
         return NULL;
