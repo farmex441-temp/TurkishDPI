@@ -97,6 +97,29 @@ ctl_watch_act_t ctl_watch_running(ctl_watch_t *w, ctl_watch_act_t a, int running
  * into the previous network's statistics). */
 int ctl_record_confirmed_fail(int link_ok, int net_pending);
 
+/* ---------- a network change during a start (3.0.0) ---------- */
+/*
+ * smart_network_id() names the previous network until app.c's
+ * network_identify runs for a change the controller loop has seen (or whose
+ * event is still set). Until then:
+ *   ctl_scan_go - may a start go on to its next step (a scan's next trial,
+ *     its winner's announcement, a fast start's verdict)? A queued command
+ *     comes first (YIELD_CMD), then a pending network change (YIELD_NET).
+ *     Both end the start through the one exit of an interrupted scan; the
+ *     loop then handles the command or the change, and the change's own
+ *     handling starts protection once on the network it identifies (an
+ *     interrupted start is no decision: ctl_idle_check).
+ *   ctl_may_record - may a result go into this network's data (a trial's
+ *     record, the incumbent, the fast start's success, a reduced record, the
+ *     block-page addresses and their time, the DNS choice)? Only when the
+ *     network's kind allows learning (learn_allowed), something is to verify
+ *     (required > 0; reach.h - callers storing what is not about a method
+ *     pass 1) and no network change is pending.
+ */
+typedef enum { CTL_GO, CTL_YIELD_CMD, CTL_YIELD_NET } ctl_go_t;
+ctl_go_t ctl_scan_go(int cmd_pending, int net_pending);
+int ctl_may_record(int learn_allowed, int required, int net_pending);
+
 /* ---------- a scan trial that opened no built-in target ---------- */
 /*
  * ctl_on: control sites with the engine running (1 / 0); ctl_off: without

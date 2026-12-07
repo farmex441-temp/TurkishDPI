@@ -88,6 +88,15 @@ int ctl_record_confirmed_fail(int link_ok, int net_pending) {
     return link_ok > 0 && !net_pending;
 }
 
+ctl_go_t ctl_scan_go(int cmd_pending, int net_pending) {
+    if (cmd_pending) return CTL_YIELD_CMD;   /* a click first: it replaces or finishes the start */
+    return net_pending ? CTL_YIELD_NET : CTL_GO;
+}
+
+int ctl_may_record(int learn_allowed, int required, int net_pending) {
+    return learn_allowed && required > 0 && !net_pending;
+}
+
 ctl_trial_t ctl_zero_trial(int ctl_on, int ctl_off) {
     if (ctl_on > 0) return CTL_TRIAL_RECORD;          /* the link works with the engine */
     if (ctl_off < 0) return CTL_TRIAL_CHECK_OFF;      /* engine or link: ask without it */

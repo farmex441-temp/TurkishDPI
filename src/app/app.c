@@ -750,8 +750,9 @@ static DWORD WINAPI reach_probe(LPVOID arg) {
 static int reach_apply(const reach_plan_t *p, const char *src) {
     long long now = reach_now();
     ULONGLONG tick = GetTickCount64();
-    if (p->r == CANCELLED) {
-        log_line("reach: test interrupted, nothing changed");
+    if (p->r == CANCELLED || network_change_pending()) {
+        log_line("reach: test interrupted%s, nothing changed",
+                 p->r == CANCELLED ? "" : " (a network change is pending)");
         return CANCELLED;
     }
     if (p->r == PROBE_REACH_NOT_RUN) {   /* nothing was sent: no stamps, targets unchanged */
@@ -862,6 +863,12 @@ static int pick_dns(void) {
     for (int i = 0; i < DNS_SERVER_COUNT; i++)
         if (jobs[i].ms == CANCELLED) cancelled = 1;
     if (cancelled || probe_cancelled()) return CANCELLED;
+    /* the choice is stored for the network smart_network_id() names: not
+     * while a change waits to be identified (ctl_may_record) */
+    if (!ctl_may_record(1, 1, network_change_pending())) {
+        log_line("DNS measurement: a network change is pending, nothing changed or stored");
+        return CANCELLED;
+    }
     for (int i = 0; i < DNS_SERVER_COUNT; i++)
         if (jobs[i].ms >= 0 && (best < 0 || jobs[i].ms < jobs[best].ms)) best = i;
 
@@ -892,6 +899,10 @@ static int learn_block_ips(void) {
     wchar_t sec[80], key[8], val[32];
     int n = probe_learn_block_ips(DNS_SERVERS[g_dns].v4, DNS_SERVERS[g_dns].port, found, 8);
     if (n == CANCELLED) return CANCELLED;
+    if (!ctl_may_record(1, 1, network_change_pending())) {   /* they would go into the previous network's section */
+        log_line("block-page learning: a network change is pending, nothing stored");
+        return CANCELLED;
+    }
     swprintf(sec, 80, L"net_%ls", smart_network_id());
     if (n > 0) {
         for (int i = 0; i < n; i++) {
@@ -962,7 +973,7 @@ static int learn_block_ips_if_stale(void) {
         CloseHandle(th);
     }
     if (g_rplan.stop) { CloseHandle(g_rplan.stop); g_rplan.stop = NULL; }
-    if (n == CANCELLED) {
+    if (n == CANCELLED || !ctl_may_record(1, 1, network_change_pending())) {
         log_line("block-page learning interrupted, nothing stored");
         return CANCELLED;
     }
@@ -1205,9 +1216,16 @@ static void announce(int p, int score) {
         return;
     }
     g_announce_refused = 0;
-    /* 3.0.0: not while nothing is verifiable (reach.h): a "full" score then proves nothing */
-    if (score >= g_ntargets && g_auto && ((unsigned)g_gate_allowed & NK_ALLOW_LEARN) && reach_required() > 0)
-        smart_set_winner(p);
+    /* 3.0.0: not while nothing is verifiable (reach.h): a "full" score then
+     * proves nothing; not while a network change waits to be identified (it
+     * would become the previous network's incumbent: ctl_may_record) */
+    if (score >= g_ntargets && g_auto) {
+        int net = network_change_pending();
+        if (ctl_may_record(((unsigned)g_gate_allowed & NK_ALLOW_LEARN) != 0, reach_required(), net))
+            smart_set_winner(p);
+        else if (net)
+            log_line("decision: preset %d not made the incumbent (a network change is pending)", p);
+    }
     g_preset = p;
     g_last_fatal = 0;
     g_last_score = score;
@@ -2023,7 +2041,10 @@ static int start_prelude(void) {
  * (finished as one), else a scan or manual start.
  */
 static void scan_interrupted(const char *where, int fast_trigger) {
-    log_line("scan: interrupted by a command (%s)", where);
+    if (!cmd_pending() && network_change_pending())   /* ctl_scan_go: YIELD_NET */
+        log_line("scan: ended for a pending network change (%s); the change starts again", where);
+    else
+        log_line("scan: interrupted by a command (%s)", where);
     g_abort_seq = g_in_scan || g_scan_cont;   /* home: finishing it continues the sequence */
     g_abort_why = fast_trigger;
     InterlockedExchange(&g_scan_aborted, fast_trigger >= 0 ? SCAN_ABORT_FAST : SCAN_ABORT_FULL);
@@ -2049,6 +2070,30 @@ static void show_restarting(int p) {
 }
 
 static void scan_walk(int carry_valid);
+
+/* A method's result may go into this network's statistics (ctl_may_record):
+ * its kind allows learning, something is to verify, no change is pending. */
+static int may_record(void) {
+    return ctl_may_record(((unsigned)g_gate_allowed & NK_ALLOW_LEARN) != 0, reach_required(),
+                          network_change_pending());
+}
+
+/* ctl_scan_go: 1 the start goes on; 0 it was ended as an interrupted scan
+ * (a queued command or a pending network change comes first). */
+static int scan_go(const char *where, int fast_trigger) {
+    if (ctl_scan_go(cmd_pending(), network_change_pending()) == CTL_GO) return 1;
+    scan_interrupted(where, fast_trigger);
+    return 0;
+}
+
+/* The same for a decision about to be announced: only a pending network
+ * change ends it (a command waits until the decision is in force, as
+ * before). 1 go on. */
+static int net_go(const char *where, int fast_trigger) {
+    if (ctl_scan_go(0, network_change_pending()) == CTL_GO) return 1;
+    scan_interrupted(where, fast_trigger);
+    return 0;
+}
 
 /*
  * A trial (or the check of a started preset) opened no built-in target: is
@@ -2083,12 +2128,15 @@ static int trial_link_ok(void) {
 
 /* Records a trial's result unless it is the failure the watchdog has just
  * recorded for that preset (ctl_trial_record). */
+static int may_record(void);
 static int trial_record(int p, int ok, int ms) {
     int rec = 0;
     if (!((unsigned)g_gate_allowed & NK_ALLOW_LEARN))
         log_line("preset %d: not recorded (this network's kind allows no learning)", p);
     else if (reach_required() == 0)   /* 3.0.0: every built-in target unreachable */
         log_line("preset %d: not recorded (nothing to verify)", p);
+    else if (!may_record())           /* the previous network's section */
+        log_line("preset %d: not recorded (a network change is pending)", p);
     else if (ctl_trial_record(ok, p, g_wd_failed)) { smart_record(p, ok, ms); rec = 1; }
     else log_line("preset %d: failure already recorded by the watchdog, not counted twice", p);
     if (p == g_wd_failed) g_wd_failed = -1;   /* once */
@@ -2325,7 +2373,7 @@ static int method_diag(method_ev_t *m) {
 static int method_check(method_ev_t *m, int p, int score) {
     int opened[REACH_MAX], counted[REACH_MAX], n = g_rnd_n < REACH_MAX ? g_rnd_n : REACH_MAX;
     if (m->done || !g_scan_broke || g_scan_prev < 0 || wcscmp(g_scan_prev_net, smart_network_id())) return 0;
-    if (!((unsigned)g_gate_allowed & NK_ALLOW_LEARN) || reach_required() == 0) return 0;
+    if (!may_record()) return 0;   /* also while a network change is pending */
     for (int i = 0; i < n; i++) {
         opened[i] = g_rnd_ok[i];
         counted[i] = i < g_reach_n ? reach_counts(&g_reach[i]) : 1;
@@ -2478,10 +2526,7 @@ static void scan_walk(int carry_valid) {
     for (int k = 0; k < PRESET_COUNT; k++) {
         int p = order[k], score, ms, es, link;
         wchar_t st[64];
-        if (cmd_pending()) {
-            scan_interrupted("between trials", -1);
-            return;
-        }
+        if (!scan_go("between trials", -1)) return;   /* a command, or a network change */
         if (winner >= 0 && (known_before[p] || extra >= 2)) break;
         EnterCriticalSection(&g_lock);
         g_ui.scan_pos = k + 1;
@@ -2497,7 +2542,7 @@ static void scan_walk(int carry_valid) {
         }
         if (es != ENGINE_START_OK) {
             if (engine_fatal()) return;
-            if (((unsigned)g_gate_allowed & NK_ALLOW_LEARN) && reach_required() > 0) smart_record(p, 0, 0);
+            if (may_record()) smart_record(p, 0, 0);
             continue;
         }
         link = -1;
@@ -2592,6 +2637,7 @@ static void scan_walk(int carry_valid) {
             s = -1;
         }
         if (s > 0 && g_running_preset == winner) {
+            if (!net_go("before announcing the winner", -1)) return;
             g_scan_announce = 1;
             announce(winner, s >= g_ntargets ? g_ntargets : s);
             return;
@@ -2611,6 +2657,7 @@ static void scan_walk(int carry_valid) {
                 scan_interrupted_restart("check of the best partial preset", best);
                 return;
             }
+            if (!net_go("before announcing the best partial preset", -1)) return;
             g_scan_announce = 1;
             announce(best, s);
             return;
@@ -3243,7 +3290,7 @@ static site_end_t site_test_run(const wchar_t *raw, int prev) {
         if (s >= g_ntargets) {
             int before = g_nsites, full = g_ntargets + g_nsites >= PROBE_MAX_HOSTS, added;
             g_site_ev.opened = 1;
-            if (((unsigned)g_gate_allowed & NK_ALLOW_LEARN) && reach_required() > 0) smart_record(p, 1, 0);
+            if (may_record()) smart_record(p, 1, 0);
             added = targets_add(host);   /* 1: added, or watched already */
             site_result(!added ? (full ? SR_FIXED_FULL : SR_FIXED_UNSAVED)
                                : g_nsites > before ? SR_FIXED : SR_FIXED_KNOWN,
@@ -3814,6 +3861,9 @@ static void fast_start_run(why_t trigger) {
         scan_interrupted("fast start: check", (int)trigger);
         return;
     }
+    /* a network change came during the round: it may be the next network's;
+     * nothing recorded or announced, the change starts again */
+    if (!net_go("fast start: check", (int)trigger)) return;
     v = startplan_verdict(score, g_ntargets, cok, cn);
     {
         int ro, rc;
@@ -3827,7 +3877,7 @@ static void fast_start_run(why_t trigger) {
         /* one success with its latency - at most once a day (smart.c), so
          * daily restarts cannot make the fast start's preset win the
          * learning by repetition */
-        if (((unsigned)g_gate_allowed & NK_ALLOW_LEARN) && reach_required() > 0) {   /* 3.0.0: something to verify */
+        if (may_record()) {   /* 3.0.0: something to verify; no network change pending */
             rec = smart_record_fast(plan.preset, ms);
             log_line("fast start: success %s", rec ? "recorded" : "not recorded (already today)");
         }
@@ -4347,6 +4397,7 @@ static int network_change(OVERLAPPED *ov, HANDLE *notify_h) {
         int m = managed_recheck("network");
         if (m == CANCELLED) { log_line("network change: check interrupted by a command, still pending"); return 1; }
         net_handled();
+        if (m != 1) InterlockedExchange(&g_scan_aborted, 0);   /* the managed state replaces it */
         if (m == 1) {
             set_reason(WHY_NETGATE_LEFT);
             if (g_auto) auto_start(WHY_NETGATE_LEFT); else manual_start(g_preset);
@@ -4357,6 +4408,7 @@ static int network_change(OVERLAPPED *ov, HANDLE *notify_h) {
     if (c == CANCELLED) { log_line("network change: check interrupted by a command, still pending"); return 1; }
     if (!c) {
         net_handled();
+        InterlockedExchange(&g_scan_aborted, 0);   /* offline replaces an interrupted start */
         engine_stop();
         link_down_offline("network");   /* offline, then the network-kind diagnosis */
         return 1;
@@ -4368,7 +4420,12 @@ static int network_change(OVERLAPPED *ov, HANDLE *notify_h) {
      * change earlier): another network's grace, hold and streak are dropped,
      * and its partial mode (score, window text) is not judged here - a start
      * follows and announces this network's state. */
-    if (!ctl_watch_net(&g_watch, smart_network_id()) && g_ui.kind == ST_PARTIAL) {
+    if (g_scan_aborted) {
+        /* a start ended for this change (ctl_scan_go: YIELD_NET), or one no
+         * command finished: nothing is decided, so the change starts once */
+        log_line("network change: a start was interrupted, starting");
+        h = 0;
+    } else if (!ctl_watch_net(&g_watch, smart_network_id()) && g_ui.kind == ST_PARTIAL) {
         log_line("network change: partial mode was decided on another network, starting");
         h = 0;
     } else if (g_ui.kind == ST_MANAGED) {

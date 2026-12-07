@@ -334,6 +334,32 @@ static void test_records(void) {
     }
 }
 
+/* ---------- a network change during a start (3.0.0, bug hunt F1) ---------- */
+static void test_netchange_during_start(void) {
+    /* scenario: the address-change event fires while a scan's trial runs on
+     * the old network id - the walk ends before the next trial, and the
+     * trial's result is not recorded into the previous network's section */
+    CHECK(ctl_scan_go(0, 1) == CTL_YIELD_NET, "F1: change during a trial: the walk ends");
+    CHECK(!ctl_may_record(1, 3, 1), "F1: change during a trial: nothing recorded");
+    /* scenario: a click and a change together - the click first (it replaces
+     * or finishes the start; its prelude identifies the new network) */
+    CHECK(ctl_scan_go(1, 1) == CTL_YIELD_CMD, "F1: command and change: the command first");
+    CHECK(ctl_scan_go(1, 0) == CTL_YIELD_CMD, "F1: command alone");
+    /* scenario: a quiet network - the walk goes on, results recorded */
+    CHECK(ctl_scan_go(0, 0) == CTL_GO, "F1: nothing pending: go on");
+    CHECK(ctl_may_record(1, 3, 0), "F1: nothing pending: recorded");
+    /* scenario: the fast start's verified round while the change waits -
+     * no smart_record_fast, no incumbent (same rule) */
+    CHECK(!ctl_may_record(1, 1, 1), "F1: fast start / incumbent / block pages: not while pending");
+    /* the rules that held before stay */
+    CHECK(!ctl_may_record(0, 3, 0), "managed / captive network: no learning");
+    CHECK(!ctl_may_record(1, 0, 0), "nothing to verify (every target unreachable): no record");
+    for (int l = 0; l <= 1; l++)
+    for (int r = -1; r <= 2; r++)
+    for (int n = 0; n <= 1; n++)
+        CHECK(ctl_may_record(l, r, n) == (l && r > 0 && !n), "may_record %d %d %d", l, r, n);
+}
+
 /* ---------- A4 ---------- */
 static void test_slots(void) {
     for (int nreq = 0; nreq <= 8; nreq++)
@@ -1015,6 +1041,7 @@ int main(void) {
     test_watch();
     test_crash();
     test_records();
+    test_netchange_during_start();
     test_slots();
     test_split();
     test_rows();
