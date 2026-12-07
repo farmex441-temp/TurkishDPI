@@ -148,6 +148,9 @@ int us_click_armed(unsigned long long now, unsigned long long laid_at, unsigned 
 #define US_UN_CANCEL L"Vazgeç"
 #define US_UN_OK L"Kaldır"
 const wchar_t *us_un_item(int i);
+/* "Kaldır"'s accessible name (U3g, decision 16.27): armed, its label; not yet
+ * armed (every Invoke is refused) ", bekleyin" is added, as the busy "Kontrol et" */
+const wchar_t *us_un_ok_name(int armed);
 /* everything the page says, as one text (its screen-reader mirror) */
 void us_un_sentence(wchar_t *out, int n);
 

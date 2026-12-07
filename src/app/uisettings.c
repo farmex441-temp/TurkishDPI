@@ -208,6 +208,10 @@ const wchar_t *us_un_item(int i) {
     return i >= 0 && i < US_UN_ITEMS ? UN_ITEM[i] : L"";
 }
 
+const wchar_t *us_un_ok_name(int armed) {
+    return armed ? US_UN_OK : US_UN_OK L", bekleyin";
+}
+
 void us_un_sentence(wchar_t *out, int n) {
     sb_t s;
     sb_init(&s, out, n);

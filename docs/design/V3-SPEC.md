@@ -745,7 +745,7 @@ cannot be met on one line; the limit here is tighter on purpose.
 | uninstall.items | Ayarlar, öğrenilen bilgiler ve günlük / Windows açılışında başlatma görevi / Program Files'taki kopya (varsa) / WinDivert sürücü hizmeti | <= 37 each | 44 | 1 | Kaldır confirmation, dot list |
 | uninstall.note | İndirdiğiniz TurkishDPI klasörü silinmez; onu sonra kendiniz silebilirsiniz. Başka bir WinDivert aracı kullanıyorsanız onu yeniden başlatmanız gerekebilir. | 155 | 4 caption lines | 4 | Kaldır confirmation |
 | uninstall.cancel / ok | Vazgeç / Kaldır | 6 / 6 | 16 | 1 | Kaldır confirmation (secondary / danger) |
-| tray.tooltip | TurkishDPI · {durum} · {ağ} | - | 127 | 1 | tray; {durum} = home's headline; in a timed pause {ağ} is replaced by "Saat {ss:dd} olunca devam eder"; without a known network the last part is left out (decision 16.25) |
+| tray.tooltip | TurkishDPI · {durum} · {ağ} | - | 127 | 1 | tray; {durum} = home's headline; in a timed pause {ağ} is replaced by "Saat {ss:dd} olunca devam eder"; without a known network the last part is left out, and it is also left out in the offline state (`ST_OFFLINE`: "TurkishDPI · İnternet yok") (decision 16.25) |
 | tray.open / pause / pause1h / check / exit | Aç / Duraklat (Devam et) / 1 saat duraklat / Bir siteyi kontrol et… / Çıkış | - | - | 1 | tray menu: Aç (default, bold) / separator / [grayed "Saat {ss:dd} olunca devam eder" in a timed pause] / Duraklat or Devam et / 1 saat duraklat (only with Duraklat) / Bir siteyi kontrol et… / separator / Çıkış. The pause items follow home's footer: hidden where home hides "Duraklat" (decision 16.1) |
 
 Checks done by hand on this table: every home/site-check/notice string is free of
@@ -1178,6 +1178,83 @@ defaults.
       no other scenario shows.
     - Preview scenarios `site-too-long` ("Adres çok uzun.") and `site-typed` (a
       name typed, no result yet).
+27. **Window defects (U3g).** Where the spec was silent the build follows these:
+    - **A hidden or minimized window takes no input.** While the window is
+      hidden to the tray or minimized nothing of it runs: `do_click` refuses
+      every control (whatever reached it: a key while the hidden window kept
+      the foreground after its tray menu, BM_CLICK / UI Automation's Invoke, a
+      queued click), the keyboard shortcuts (Esc, Backspace, Alt+Left, Ctrl+K,
+      Ctrl+,, F5) do nothing, the site box does not start a check, and an
+      activation gives no control the focus (a focus a control had is
+      dropped; the page's focus is given on the next activation of the shown
+      window). There are no exceptions: the tray menu's items are commands,
+      not clicks, and a second start shows the window. After the tray menu
+      closes without a choice while the window is hidden, the foreground goes
+      back to the taskbar (only if the hidden window still holds it), so typed
+      keys do not land in an invisible window.
+    - **Tray clicks.** A single click toggles the window as before (shown and
+      in front: hide; otherwise show). A double click only ever shows it
+      (never hides), and a hide that comes within one double-click time of a
+      show made by a tray click is ignored, so the two clicks of a double
+      click do not show and hide it again (`tray_toggle_action` in
+      traypolicy.h; tray_test covers every start state: hidden, in front,
+      behind another window, minimized, never shown yet).
+    - **Kaldır confirmation and hiding.** The confirmation page does not
+      survive a hide: hiding the window on it (close button, tray) goes back
+      to Ayarlar (shown again, the focus starts on that page's safe control);
+      decision 26). Every show and every restore from
+      minimized re-arms "Kaldır" (one double-click time from that moment,
+      section 4.2), so a click that shows or restores the window cannot
+      confirm. Until it is armed its accessible name is "Kaldır, bekleyin" (as
+      "Kontrol et, bekleyin").
+    - **A held control runs what it showed at the press.** Home's action
+      slots record the action at button-down (mouse) or Space-down; if the
+      slot shows another action at the release (the state changed while it
+      was held) nothing runs. Sitelerim's trash records the site of its row at
+      the press and removes only that site; if the row shows another site at
+      the release nothing is removed. Painting never changes state: the
+      Sitelerim pending entries expire in the view update, not in paint.
+    - **The update note's hold.** The one-time "Sürüm x yüklendi" note's hold
+      pauses while another page is shown (Ayrıntılar lists the same note as a
+      row) and runs on for the time it had left back on home. Hidden or
+      minimized it starts again from the beginning (as before); the first click
+      into the window still ends it.
+    - **The page stack.** A page opened by a control of the current page is
+      pushed on top of it, and an older entry of the same page leaves the
+      stack: back always returns to the page (and the control) that opened it -
+      "Site ekle…" on Sitelerim reached through home > Ayrıntılar > Site
+      kontrolü > Ctrl+, > Sitelerim comes back to Sitelerim. A keyboard
+      shortcut (Ctrl+K, Ctrl+,) and the tray's "Bir siteyi kontrol et…" go back
+      down to the page when it is already below (as before). Every page is on
+      the stack at most once; an exhaustive walk of every control and shortcut
+      from home (22 reachable states) reaches at most 4 pages below the current
+      one (the deepest: home > Ayrıntılar > Ayarlar > Kaldır with Site
+      kontrolü opened by Ctrl+K on top), so the 4-entry stack never refuses a
+      push.
+    - **The crossfade overlay** (the picture shown for 200 ms during a page
+      change) is marked invisible and off-screen for assistive technology
+      (Dynamic Annotation of its MSAA state), so UI Automation reports it as
+      off-screen and screen readers skip it; it stays in the raw tree.
+    - **oleacc.dll** (Dynamic Annotation, decision 25) is loaded from System32
+      and its class factory comes from its own `DllGetClassObject`; the service
+      is no longer created through the registry (CoCreateInstance), whose
+      per-user part an unprivileged process can write. Checked on Windows 11
+      only (x64 and x86); Windows 7/8.1 not checked.
+    - **Text breaks.** A line never begins with a space: a run of spaces is
+      broken at its last space (the others end the line before and count in
+      its width). A first word longer than the output buffer is cut there, never
+      between the halves of a surrogate pair. Ayrıntılar' notice rows draw the
+      one-or-two-line decision their height was laid out for.
+    - **`--sim-keys`:** `HIDE` (as the close button), `HIDEF` (hidden, the
+      window keeps the foreground as after the tray menu), `MIN`, `SHOW`,
+      `RESTORE`; while hidden, keys go to the window itself (as Windows sends
+      them to an active window without a focus). `MOUSEX<id>=<scenario>`
+      presses the control, switches to the scenario while it is held and
+      releases it (`press: STALE ...` when the press no longer matches). Lines
+      add ` win=hidden|min` and ` note=held|paused|waiting|gone`. DRAG / MENU
+      hold the mouse only in the simulation (no real capture of the
+      desktop's mouse); DROP / UNMENU deliver the capture's end themselves.
+      Preview scenario `mysites-4` (`mysites-5` without pastebin.com).
 
 Open questions 1-5 of section 15 are answered by decisions 4, 3, 12, 13 and 10/17.
 Not reviewed by the critic (Figma rate limit): tray icons and menus, the motion

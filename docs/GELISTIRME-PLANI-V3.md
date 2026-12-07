@@ -339,11 +339,17 @@ Hiçbir sürüm yayımlanmadı ve sürüm numarası değişmedi: `version.h` hâ
 Sonradan birleşenler (aynı gün):
 - **L2** (tanının kararlara bağlanması, açılamayan test siteleri, "Doğrulanamıyor" durumu, ağa özel engel sayfası listesi).
 - **H5** (sessiz açılışta pencere ilk gösterimde kurulur; tanınmayan komut satırı seçenekleri en başta reddedilir). Yalnızca önizleme ve birim testleriyle denetlendi; gerçek `--tray` açılışı ölçülmedi.
+- **U3f** (odak sağlamlığı, keskin kenarlıklar, iki satıra bölünen bildirimler) ve motor seçenek adlarının değişmesi (`--resolver…`).
+- **Birleşik dalın bağımsız hata avı** (denetleyici, pencere, motor ve güvenlik; üç inceleyici): değişen kodda bellek güvenliği ya da yetki hatası bulunmadı. Mantık hataları iki pakette düzeltildi:
+  - **K4** (denetleyici, dört tur, her biri yeniden incelendi): başlatma sırasında ağ değişimi, boşta denetim ve yalnızca tıklamayla düzelen hatalar, kısmi kipte karar, "böyle bir ad yok" yanıtının bir test sitesini devre dışı bırakmaması, kurum ağı doğrulama aralığı, nöbetçi için sabit son tarih.
+  - **U3g** (pencere): gizli ya da simge durumundaki pencere girdi almaz, tepsi çift tıklaması, kaldırma sayfasının yeniden kurulması, basıldığı andaki eylemin çalışması, sayfa yığını, ekran okuyucu için geçiş katmanı, `oleacc`'in yalnız System32'den yüklenmesi.
+- **Yönetici izinli uçtan uca test takımı** (`tools/e2e_v30.ps1`, `docs/E2E-V30.md`): yazıldı, kurulu kopyanın güvenliği açısından iki kez incelendi. Yalnızca deneme koşusu ve önizlemeyle denendi; gerçek koşu sahibin onayını bekliyor.
+- `probe_loop_test`, ağır işlemci yükü altında iş parçacığı zamanlamasına bağlı olmaktan çıkarıldı (ürün hatası değildi).
 
 Sürmekte olanlar:
-- **U3f** (odak sağlamlığı, keskin kenarlıklar, iki satıra bölünen bildirimler): yazıldı, inceleniyor.
 - **D1** eleştiriden sonra yalnızca ölçüme indirildi: **M1** yazıldı ve incelendi, `dev/v31` dalında (taslak PR 9); bkz. `docs/design/D1-SIFRELI-DNS.md` bölüm 0.
-- Birleşik dalın tamamı için bağımsız hata avı (denetleyici, pencere, motor ve güvenlik) ve akşamki yönetici izinli testlerin hazırlığı.
+- **D3** (3.1.0 öğrenme tasarımı) eleştiriden sonra tek pakete indirildi: **A4** (pencere gösterilince sıradaki denetimin öne çekilmesi, bekleme kipinde kısa aralık), `dev/v31` için; bkz. `docs/design/D3-OGRENME-31.md` bölüm 0.
+- Bu bölümdeki paketlerin hiçbiri gerçek hatta ya da gerçek uygulamada çalıştırılmadı; hepsi birim testleri, önizleme, yerel derlemeler, MSVC/ASan ve CI ile denetlendi.
 
 Açık kalanlar:
 - **H2**: ölçümü bekliyor.

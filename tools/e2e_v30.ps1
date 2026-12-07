@@ -205,7 +205,7 @@ $script:Expect = [ordered]@{
         @('200', 'Button', '^Geri$', 1),
         @('', 'Text', '^TurkishDPI.\u0131 kald\u0131r$', 1),
         @('411', 'Button', '^Vazge\u00e7$', 1),
-        @('412', 'Button', '^Kald\u0131r$', 1))
+        @('412', 'Button', '^Kald\u0131r(, bekleyin)?$', 1))
     report    = @(
         @('102', 'Document', '.', 1),
         @('104', 'Button', '^Panoya kopyala$', 1),

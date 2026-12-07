@@ -289,6 +289,8 @@ static void test_uninstall(void) {
     MAXLEN(US_UN_NOTE, 180);
     MAXLEN(US_UN_CANCEL, LIM_BUTTON);
     MAXLEN(US_UN_OK, LIM_BUTTON);
+    SAME(us_un_ok_name(1), US_UN_OK);
+    SAME(us_un_ok_name(0), L"Kaldır, bekleyin");   /* U3g: not armed yet - the name says to wait */
     for (int i = 0; i < US_UN_ITEMS; i++) {
         CHECK(us_len(us_un_item(i)) > 0, "item %d", i);
         MAXLEN(us_un_item(i), 40);

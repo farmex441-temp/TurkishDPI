@@ -352,6 +352,65 @@ foreach ($w in 'x64', 'x86') {
         if ($bad) { Fail "${w}: --sim-keys $($k[2]): not as V3-SPEC sections 5 and 7 say"; $lines | Write-Host }
         else { Write-Host "ok  $w sim-keys $($k[2])" }
     }
+    # U3g (V3-SPEC 16.27): a window hidden to the tray or minimized that is still
+    # the active one (its tray menu dismissed with Esc) holds no control focus
+    # and runs nothing - keys, shortcuts, Invoke (CLICK); shown again it starts
+    # on the safe control. The uninstall confirmation does not survive a hide
+    # (back on Ayarlar), and every show / restore arms "Kaldir" anew (its name
+    # says ", bekleyin" until then). Per case: scenario, keys, lines that must
+    # appear, lines that must not.
+    foreach ($k in @(@('active', 'P0,HIDE,TAB,SPACE,STAB,ENTER,BACK,CTRLK,CTRLCOMMA,BKSP,ESC,SHOW',
+                       @('^HIDE +page=0 focus id=0 .*win=hidden', '^SHOW +page=0 focus id=207 '),
+                       @('click: ran', 'activated:', '^(TAB|SPACE|STAB|ENTER|BACK|CTRLK|CTRLCOMMA|BKSP|ESC) +page=[1-5] ',
+                         'focus id=[1-9].*win=hidden')),
+                     @('active', 'P0,HIDEF,TAB,SPACE,TAB,ENTER,CTRLK,CLICK206,SHOW',
+                       @('click: BLOCKED id=206 \(window not shown\)', '^SHOW +page=0 focus id=207 '),
+                       @('click: ran', 'activated:', '^CTRLK +page=3 ')),
+                     @('uninstall-armed', 'P5,HIDE,TAB,ENTER,SPACE,SHOW',
+                       @('^HIDE +page=2 focus id=0 ', '^SHOW +page=2 focus id=200 '), @('click: ran', '^SHOW +page=5 ')),
+                     @('uninstall-armed', 'P5,HIDEF,TAB,TAB,ENTER,SPACE,CLICK412,SHOW',
+                       @('^HIDEF +page=2 ', '^SHOW +page=2 focus id=200 '), @('click: ran')),
+                     @('active', 'P0,MIN,TAB,SPACE,CTRLK,BACK,RESTORE',
+                       @('^MIN +page=0 focus id=0 .*win=min', '^RESTORE +page=0 focus id=207 '),
+                       @('click: ran', 'activated:', '^(TAB|SPACE|CTRLK|BACK) +page=[1-5] ')),
+                     @('mysites-5', 'P2,CLICK220,WAIT800,MIN,CLICK412,RESTORE,CLICK412,WAIT800,CLICK412',
+                       @('click: BLOCKED id=412 \(window not shown\)', '^RESTORE +page=5 focus id=411 .*un_ok_look=disabled',
+                         "^CLICK412 .*focus id=412 .*'Kald.r, bekleyin'", 'click: BLOCKED id=412 \(not armed yet\)',
+                         "^WAIT800 .*focus id=412 .*'Kald.r' .*un_ok_look=armed", 'click: ran id=412'), @()),
+                     @('mysites-5', 'P2,CLICK220,WAIT800,SHOW,CLICK412',
+                       @('^SHOW +page=5 focus id=411 .*un_ok_look=disabled', 'click: BLOCKED id=412 \(not armed yet\)'),
+                       @('click: ran id=412')),
+                     # a long press (MOUSEX: a status update while the button is held)
+                     # runs only what the control meant at the press: home's slot
+                     # re-mapped from "Devam et" runs nothing; a trash button whose row
+                     # now shows another site removes nothing (controls: unchanged state)
+                     @('paused', 'P0,MOUSEX201=active', @('press: STALE id=201', '^MOUSEX +page=0 '), @('^MOUSEX +page=3 ')),
+                     @('active', 'P0,MOUSEX201=active', @('^MOUSEX +page=3 '), @('press: STALE')),
+                     @('mysites-5', 'P4,MOUSEX402=mysites-4,WAIT300',
+                       @('press: STALE id=402', '^WAIT300 .* rows=4 '), @('\(removing\)')),
+                     @('mysites-5', 'P4,MOUSEX403=mysites-5', @('\(removing\)'), @('press: STALE')),
+                     # the page stack: "Site ekle..." on Sitelerim always comes back to
+                     # Sitelerim (an older Site kontrolu below leaves the stack); a
+                     # shortcut (Ctrl+K) to a page below still goes back down to it
+                     @('mysites-5', 'P0,CLICK207,CLICK229,CTRLCOMMA,CLICK400,CLICK410,BACK,BACK,BACK,BACK',
+                       @('^CLICK410 +page=3 focus id=100 ', '^BACK +page=4 focus id=410 ', '^BACK +page=2 focus id=400 ',
+                         '^BACK +page=1 focus id=229 ', '^BACK +page=0 focus id=207 '), @()),
+                     @('mysites-5', 'P0,CLICK207,CLICK229,CTRLCOMMA,CLICK400,CTRLK,BACK',
+                       @('^CTRLK +page=3 ', '^BACK +page=1 focus id=229 '), @()),
+                     # the "Surum x yuklendi" note's hold pauses on another page and runs
+                     # on with the rest back on home (6 s hold: 2 s + 1.5 s on home)
+                     @('updated', 'WAIT2000,P1,WAIT6500,P0,WAIT1500',
+                       @('^WAIT6500 +page=1 .*note=paused', '^WAIT1500 +page=0 .*note=held'), @('note=gone')))) {
+        $out = Join-Path $shotDir ("keys-u3g-" + ($k[1] -replace '[^A-Z0-9]', '') + ".txt")
+        $code = Invoke-Timed $exe "--ui-preview $($k[0]) --sim-keys $($k[1]) `"$out`"" 60 $null
+        if ($code -ne 0 -or -not (Test-Path $out)) { Fail "${w}: --sim-keys $($k[1]) exit code $code"; continue }
+        $lines = @(Get-Content $out -Encoding UTF8)
+        $bad = 0
+        foreach ($m in $k[2]) { if (-not ($lines -match $m)) { $bad++; Write-Host "missing: $m" } }
+        foreach ($m in $k[3]) { if ($lines -match $m) { $bad++; Write-Host "unexpected: $m" } }
+        if ($bad) { Fail "${w}: --sim-keys $($k[1]): not as V3-SPEC 16.27 says"; $lines | Write-Host }
+        else { Write-Host "ok  $w sim-keys $($k[1])" }
+    }
     # the tray menu (U3e): its items for a running and a timed-pause state
     foreach ($t in @(@('active', @('Duraklat +id=1008', '1 saat duraklat +id=1015', 'id=1007 +default', 'id=1016')),
                      @('paused-1h', @('olunca devam eder id=0 +grayed', 'Devam et +id=1008', 'resume item: Devam et')),
@@ -414,7 +473,11 @@ foreach ($w in 'x64', 'x86') {
                      @('site-empty', ' --page site', 'T=discord.com,ENTER,WAIT,FOCUS231,DRAG,ENDB,DROP,FOCUS200,WAIT'),
                      @('site-empty', ' --page site', 'T=discord.com,ENTER,WAIT,FOCUS231,MENU,ENDB,UNMENU'),
                      @('site-empty', ' --page site', 'T=discord.com,ENTER,WAIT,FOCUS231,DRAG,ENDB,FOCUS200,DROP'),
-                     @('details-notices-many', ' --page details', 'TAB,DRAG,WHEELDN,WHEELDN,WHEELDN,DROP'))) {
+                     @('details-notices-many', ' --page details', 'TAB,DRAG,WHEELDN,WHEELDN,WHEELDN,DROP'),
+                     # U3g: hidden / minimized while active, shown again
+                     @('active', '', 'P0,HIDE,TAB,SPACE,ENTER,CTRLK,SHOW'),
+                     @('uninstall-armed', '', 'P5,HIDE,TAB,ENTER,SHOW'),
+                     @('active', '', 'P0,MIN,TAB,SPACE,RESTORE'))) {
         $name = "lazy-keys-$($s[0])-" + ($s[2] -replace '[^A-Z0-9]', '')
         $n = Join-Path $shotDir "$name-normal.txt"; $l = Join-Path $shotDir "$name-lazy.txt"
         $c1 = Invoke-Timed $exe "--ui-preview $($s[0])$($s[1]) --sim-keys $($s[2]) `"$n`"" 60 $null

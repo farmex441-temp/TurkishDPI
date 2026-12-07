@@ -132,17 +132,23 @@ void uh_middle_ellipsis(const wchar_t *in, int max, wchar_t *out, int n);
  * it is broken at the space nearest the middle (by measured width), never
  * leaving a single word alone on the last line when another break fits; up to
  * maxbrk breaks (lines = breaks + 1). brk[i] is the index of the space where
- * line i+2 begins after it. Returns the number of lines. A text that does not
- * fit in maxbrk + 1 lines gets the split whose widest line is narrowest; a
- * text without a space stays one line.
+ * line i+2 begins after it: the last space of a run of spaces, so no line
+ * begins with a space (U3g); the earlier spaces of the run stay at the end of
+ * line i+1 and count in its measured width (callers draw and measure
+ * s[start..brk) as one line). Returns the number of lines. A text that does
+ * not fit in maxbrk + 1 lines gets the split whose widest line is narrowest; a
+ * text without a space between two words stays one line.
  */
 typedef int (*uh_measure_fn)(void *ctx, const wchar_t *s, int len);
 int uh_wrap(const wchar_t *s, int maxw, uh_measure_fn measure, void *ctx, int *brk, int maxbrk);
 
 /* s in at most maxbrk + 1 lines of maxw (uh_wrap): out = s when it fits,
  * else s ended at a word boundary with "…" (trailing spaces and , ; : cut),
- * the longest such text that fits; never cut inside a word. Returns 1 when
- * it was shortened. out has n characters (with the terminator). */
+ * the longest such text that fits. Only when not even the first word with
+ * "…" fits is that word kept whole with "…" (it overflows) - and when out
+ * cannot hold the whole first word, the word is cut to n - 2 characters
+ * (never between the two halves of a surrogate pair). Returns 1 when it was
+ * shortened. out has n characters (with the terminator). */
 int uh_fit_words(const wchar_t *s, int maxw, uh_measure_fn measure, void *ctx, int maxbrk, wchar_t *out, int n);
 
 /*
@@ -153,7 +159,8 @@ int uh_fit_words(const wchar_t *s, int maxw, uh_measure_fn measure, void *ctx, i
  * uh_notice_fit: s on one line of maxw when it fits; otherwise on two lines
  * broken at the space nearest the middle (uh_wrap); a text that does not fit
  * two lines ends at a word with "…" (uh_fit_words) - never shortened
- * otherwise, never cut inside a word. Returns the number of lines (1 or 2);
+ * otherwise; cut inside a word only as uh_fit_words says (a first word longer
+ * than out). Returns the number of lines (1 or 2);
  * *brk = the space where line 2 begins after it (0 with one line). out has n
  * characters (with the terminator).
  */
