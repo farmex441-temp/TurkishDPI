@@ -745,7 +745,7 @@ cannot be met on one line; the limit here is tighter on purpose.
 | uninstall.items | Ayarlar, öğrenilen bilgiler ve günlük / Windows açılışında başlatma görevi / Program Files'taki kopya (varsa) / WinDivert sürücü hizmeti | <= 37 each | 44 | 1 | Kaldır confirmation, dot list |
 | uninstall.note | İndirdiğiniz TurkishDPI klasörü silinmez; onu sonra kendiniz silebilirsiniz. Başka bir WinDivert aracı kullanıyorsanız onu yeniden başlatmanız gerekebilir. | 155 | 4 caption lines | 4 | Kaldır confirmation |
 | uninstall.cancel / ok | Vazgeç / Kaldır | 6 / 6 | 16 | 1 | Kaldır confirmation (secondary / danger) |
-| tray.tooltip | TurkishDPI · {durum} · {ağ} | - | 127 | 1 | tray; {durum} = home's headline; in a timed pause {ağ} is replaced by "Saat {ss:dd} olunca devam eder"; without a known network the last part is left out (decision 16.25) |
+| tray.tooltip | TurkishDPI · {durum} · {ağ} | - | 127 | 1 | tray; {durum} = home's headline; in a timed pause {ağ} is replaced by "Saat {ss:dd} olunca devam eder"; without a known network the last part is left out, and it is also left out in the offline state (`ST_OFFLINE`: "TurkishDPI · İnternet yok") (decision 16.25) |
 | tray.open / pause / pause1h / check / exit | Aç / Duraklat (Devam et) / 1 saat duraklat / Bir siteyi kontrol et… / Çıkış | - | - | 1 | tray menu: Aç (default, bold) / separator / [grayed "Saat {ss:dd} olunca devam eder" in a timed pause] / Duraklat or Devam et / 1 saat duraklat (only with Duraklat) / Bir siteyi kontrol et… / separator / Çıkış. The pause items follow home's footer: hidden where home hides "Duraklat" (decision 16.1) |
 
 Checks done by hand on this table: every home/site-check/notice string is free of
