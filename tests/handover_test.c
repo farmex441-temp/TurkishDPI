@@ -96,7 +96,41 @@ int main(int argc, char **argv) {
         handover_parse(5, v5, &a);
         CHECK(!a.has_ready && !a.updated, "zero value; over-long version");
         handover_parse(1, v6, &a);
-        CHECK(!a.tray && !a.start_paused && !a.updated && !a.has_ready, "an old updater's start: nothing");
+        CHECK(!a.tray && !a.start_paused && !a.updated && !a.has_ready && !a.start_paused_for,
+              "an old updater's start: nothing");
+    }
+
+    /* --- a timed pause handed over (3.0.0): --start-paused-for N --- */
+    {
+        handover_args_t a;
+        char *t1[] = { "x", "--tray", "--start-paused", "--start-paused-for", "37", "--updated-from", "3.0.0" };
+        char *t2[] = { "x", "--start-paused", "--start-paused-for", "0" };
+        char *t3[] = { "x", "--start-paused", "--start-paused-for", "1441" };
+        char *t4[] = { "x", "--start-paused-for", "--tray" };
+        char *t5[] = { "x", "--start-paused-for" };
+        char *t6[] = { "x", "--start-paused-for", "1440" };
+        char *t7[] = { "x", "--start-paused-for", "+5", "--tray" };
+        CHECK(handover_parse_minutes("1") == 1 && handover_parse_minutes("60") == 60 &&
+              handover_parse_minutes("1440") == 1440 && handover_parse_minutes("0060") == 60, "minutes: valid");
+        CHECK(!handover_parse_minutes("0") && !handover_parse_minutes("1441") && !handover_parse_minutes("9999") &&
+              !handover_parse_minutes("01440x") && !handover_parse_minutes("10000") && !handover_parse_minutes("") &&
+              !handover_parse_minutes(NULL) && !handover_parse_minutes("-5") && !handover_parse_minutes("+5") &&
+              !handover_parse_minutes(" 5") && !handover_parse_minutes("5 ") && !handover_parse_minutes("6O") &&
+              !handover_parse_minutes("99999999999999999999"), "minutes: malformed or out of range");
+        handover_parse(7, t1, &a);
+        CHECK(a.tray && a.start_paused && a.start_paused_for == 37 && a.updated, "timed pause handed over");
+        handover_parse(4, t2, &a);
+        CHECK(a.start_paused && a.start_paused_for == 0, "0: plain pause");
+        handover_parse(4, t3, &a);
+        CHECK(a.start_paused && a.start_paused_for == 0, "1441: plain pause");
+        handover_parse(3, t4, &a);
+        CHECK(a.start_paused && a.start_paused_for == 0 && a.tray, "missing N: plain pause, --tray kept");
+        handover_parse(2, t5, &a);
+        CHECK(a.start_paused && a.start_paused_for == 0, "missing N at the end: plain pause");
+        handover_parse(3, t6, &a);
+        CHECK(a.start_paused && a.start_paused_for == 1440, "the longest");
+        handover_parse(4, t7, &a);
+        CHECK(a.start_paused && a.start_paused_for == 0 && a.tray, "signed N: plain pause");
     }
 
     /* --- validation of the value --- */

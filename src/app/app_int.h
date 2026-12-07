@@ -17,13 +17,34 @@ extern volatile LONG g_quitting;
 extern int g_dns, g_running_preset, g_quiet_start;
 extern int g_watchdog_min;
 extern int g_dns_hybrid;
-extern char g_block_ips[8][16];
-extern int g_n_block_ips;
+/* The learned block-page addresses of the CURRENT network (app.c): copies
+ * up to 8 into out and returns the count; *known (may be NULL): 1 when the
+ * list belongs to this network and its learning has run here (an ini "bt"
+ * time exists), 0 when nothing is known for this network - then the count
+ * is 0, and a reader must treat "forged?" as unknown, never as "no". The
+ * list is (re)loaded from the ini when the network id differs from the one
+ * it was loaded for (g_block_ips_net). Controller thread only: the list, its
+ * network id and "known" are plain statics without a lock, and a call may
+ * reload them from the ini (load_block_ips) - a second thread could read a
+ * half-written list or reload it under the controller. For this reason its
+ * callers report_fill and engine_start/build_args (engine_proc.c) run on the
+ * controller thread only too; probe threads get a copy (reach plan, diagnosis
+ * jobs). */
+int block_ips_get(char out[8][16], int *known);
 /* app.c: state updates (worker thread -> UI), probing, exit */
 void set_state(state_kind_t k, const wchar_t *status, const wchar_t *detail);
+/* ok/ms: one entry per watched host, the built-in targets (g_targets) first,
+ * then the user's sites (g_sites); NULL: every row unknown. */
 void set_targets_ui(const int *ok, const int *ms);
+/* The rows after the lists changed: known results kept, mark (NULL: none)
+ * shown as opening (ctl_keep_rows). */
+void targets_ui_keep(const wchar_t *mark);
 int  notify(const wchar_t *title, const wchar_t *text);
 int  targets_score(int *avg_ms);
+/* 3.0.0: the last probe round of the built-in targets as measured: how many
+ * of the counting ones opened, how many count (reach.h; unreachable ones do
+ * not), and (all, may be NULL) how many opened in all. */
+void targets_last_raw(int *opened, int *counting, int *all);
 int  stop_controller(DWORD wait_ms);
 void apply_pending_payment(int controller_stopped);
 void ui_hide_for_exit(void);
@@ -42,6 +63,10 @@ void app_protection_restart(void);
 /* Controller: an automatic install now would interrupt work: an
  * interrupted start, deferred work or a network change waits. */
 int  app_update_blocked(void);
+/* Controller: the minutes a timed pause still has (ctl_pause_left_minutes,
+ * 1..1440), 0 when not paused or untimed: an update's hand-over passes them
+ * on as --start-paused-for N (3.0.0). */
+long app_pause_minutes_left(void);
 
 /* log.c */
 extern CRITICAL_SECTION g_log_lock;
@@ -49,15 +74,29 @@ void log_write(const char *data, DWORD len);
 void log_line(const char *fmt, ...);
 void log_rotate(void);
 
-/* config.c */
-extern const wchar_t *g_targets[PROBE_MAX_HOSTS], *g_control[PROBE_MAX_HOSTS];
-extern int g_ntargets, g_ncontrol;
+/* config.c: g_targets are the built-in control targets (the defaults that
+ * ini Targets= names): only they decide whether a preset works; g_sites are
+ * the user's sites (ini Sites= plus any other Targets= name, "Sitelerim"):
+ * probed and shown, never deciding. g_ntargets >= 1,
+ * g_ntargets <= PROBE_MAX_HOSTS - 2, g_ntargets + g_nsites <= PROBE_MAX_HOSTS. */
+extern const wchar_t *g_targets[PROBE_MAX_HOSTS], *g_sites[PROBE_MAX_HOSTS], *g_control[PROBE_MAX_HOSTS];
+extern int g_ntargets, g_nsites, g_ncontrol;
 int  ini_int(const wchar_t *key, int def);
 void ini_str(const wchar_t *key, wchar_t *out, DWORD cap);   /* "" when missing */
 void ini_set_str(const wchar_t *key, const wchar_t *v);     /* v NULL: removed */
 void config_load(void);
 void config_save(void);
-int  targets_add(const wchar_t *host);
+/* 3.0.0 home (controller thread, CMD_AUTOSTART_OFFERED): the first-run
+ * autostart offer was answered; ini AutostartOffered=1, g_ui.autostart_offered.
+ * An ini without the key reads as offered when it holds any learned network
+ * ([net_*] section: an installation from before 3.0.0), else as not offered;
+ * the first config_save writes what was read (like every other key). */
+void config_autostart_offered(void);
+int  targets_add(const wchar_t *host);      /* a user site; 1 added or already watched */
+/* a user site only (controller thread, CMD_SITE_REMOVE); removed: its full
+ * name (may be NULL). See config.c. */
+enum { TARGETS_RM_DONE = 1, TARGETS_RM_ABSENT = 0, TARGETS_RM_BUILTIN = -1, TARGETS_RM_FAILED = -2 };
+int  targets_remove(const wchar_t *host, wchar_t *removed, size_t cap);
 
 /* engine_proc.c */
 extern PROCESS_INFORMATION g_engine;
@@ -66,6 +105,8 @@ extern HANDLE g_engine_active;
 extern volatile LONG g_engine_err;
 void engine_stop(void);
 int  engine_alive(void);
+/* The engine's last "Reset distance" note (the last engine started), -1 = none / unknown. */
+void engine_reset_distance(int *blocker_hops, int *server_hops);
 /* A duplicate of the running engine's process handle (SYNCHRONIZE) for the
  * controller's wait, or NULL; the caller closes it. Unlike g_engine.hProcess
  * it cannot be closed under the wait by engine_stop on another thread. */

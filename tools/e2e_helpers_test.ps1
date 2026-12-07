@@ -167,6 +167,38 @@ Is ((Test-DeletableRunFolder $t) -match 'run-\*') 'a folder that is not named ru
 $rf = Join-Path $t 'run-1'; New-Item -ItemType Directory $rf | Out-Null
 Is ((Test-DeletableRunFolder $rf) -match 'not a protected work folder') 'a run-* folder under an unprotected parent is never deleted'
 
+# --- N6: removing a run folder after a good restore: manifest.json first (stop if it cannot go), restored.txt last
+function New-FakeRun([string]$Path) {
+    New-Item -ItemType Directory -Force (Join-Path $Path 'backup\pf') | Out-Null
+    Set-Content (Join-Path $Path 'manifest.json') '{}' -Encoding ASCII
+    Set-Content (Join-Path $Path 'restored.txt') 'restore complete' -Encoding ASCII
+    [IO.File]::WriteAllBytes((Join-Path $Path 'backup\pf\TurkishDPI.exe'), [byte[]](1, 2, 3))
+    [IO.File]::WriteAllBytes((Join-Path $Path 'backup\task.xml'), [byte[]](4, 5))
+    [IO.File]::WriteAllBytes((Join-Path $Path 'backup\TurkishDPI.ini.afterstop'), [byte[]](6))
+}
+$rn = Join-Path $t 'run-lock'; New-FakeRun $rn
+$lock = [IO.File]::Open((Join-Path $rn 'manifest.json'), 'Open', 'Read', 'Read')   # no delete sharing: as an AV scan or an editor
+try { $why = Remove-TreeNoLinks $rn 'manifest.json' 'restored.txt' } finally { $lock.Close() }
+$left = @(Get-ChildItem $rn -Recurse -File | ForEach-Object { $_.Name } | Sort-Object)
+Is ($why -match 'nothing else was removed' -and $left.Count -eq 5) ("locked manifest: nothing else removed, the folder stays complete ($($left -join ', '); $why)")
+$why = Remove-TreeNoLinks $rn 'manifest.json' 'restored.txt'
+Is ($why -eq '' -and -not (Test-Path $rn)) 'unlocked: the whole run folder is removed'
+$rn = Join-Path $t 'run-lastlock'; New-FakeRun $rn
+$lock = [IO.File]::Open((Join-Path $rn 'backup\task.xml'), 'Open', 'Read', 'Read')   # a backup that cannot go
+try { $why = Remove-TreeNoLinks $rn 'manifest.json' 'restored.txt' } finally { $lock.Close() }
+Is ($why -ne '' -and -not (Test-Path (Join-Path $rn 'manifest.json')) -and (Test-Path (Join-Path $rn 'restored.txt'))) 'a locked backup: manifest gone, restored.txt kept (the rest is no longer a run folder)'
+Remove-Item $rn -Recurse -Force
+# the backups a manifest names are checked before anything is stopped
+$rn = Join-Path $t 'run-miss'; New-FakeRun $rn
+$sm = @{ BackupDir = (Join-Path $rn 'backup'); Pf = @{ pf = @{ Files = @{ 'TurkishDPI.exe' = (Get-FileSha (Join-Path $rn 'backup\pf\TurkishDPI.exe')) } } }
+         TaskPresent = $true; TaskXmlFile = (Join-Path $rn 'backup\task.xml'); TaskXmlSha = (Get-FileSha (Join-Path $rn 'backup\task.xml'))
+         IniExisted = $true; IniBackup = (Join-Path $rn 'backup\TurkishDPI.ini.afterstop'); IniSha = (Get-FileSha (Join-Path $rn 'backup\TurkishDPI.ini.afterstop')) }
+Is (@(Get-MissingBackups $sm).Count -eq 0) 'complete backups: nothing missing'
+Remove-Item (Join-Path $rn 'backup\pf\TurkishDPI.exe'); [IO.File]::WriteAllBytes((Join-Path $rn 'backup\task.xml'), [byte[]](9))
+$mb = @(Get-MissingBackups $sm)
+Is ($mb.Count -eq 2 -and ($mb -join ' ') -match 'TurkishDPI.exe missing' -and ($mb -join ' ') -match 'task.xml does not match') ("missing / altered backups are reported: $($mb -join '; ')")
+Remove-Item $rn -Recurse -Force
+
 # --- M3: -Work location rule
 Is ((Test-WorkLocation (Join-Path $env:ProgramData 'TurkishDPI-e2e')) -eq '') 'default work folder location accepted'
 Is ((Test-WorkLocation (Join-Path $env:TEMP 'foo')) -match 'neither') 'a work folder directly in TEMP is refused'
@@ -189,10 +221,157 @@ Is (@(Get-LogSince $m).Count -ge 1) 'tunnelled rotation (same creation time, sho
 # --- N7: masking
 Is ((Hide-Sensitive 'x [net_A1B2C3D4E5F6] y 00:1a:2B:3c:4d:5e z') -eq 'x [net_****] y xx:xx:xx:xx:xx:xx z') 'network ids and MAC addresses are masked'
 Is ((Hide-Sensitive 'decision: preset 0 (3/3) reason=startup') -eq 'decision: preset 0 (3/3) reason=startup') 'ordinary log lines are untouched'
+# addresses and user paths in the masked output (log lines, engine command lines)
+$cases = @(
+    @('2026-12-07 17:29:50 [app] DNS -> 208.67.220.220:443', '2026-12-07 17:29:50 [app] DNS -> <ip>:443'),
+    @('starting engine: preset 0: --dns-block-ip 195.175.254.2 --split-pos 2', 'starting engine: preset 0: --dns-block-ip <ip> --split-pos 2'),
+    @('--dnsv6-addr 2620:119:53::53 --dnsv6-port 443', '--dnsv6-addr <ip> --dnsv6-port 443'),
+    @('[2620:119:35::35]:443 and ::1 and fe80::1c2b:3a4d%12', '[<ip>]:443 and <ip> and <ip>'),
+    @('full 2001:0db8:0000:0000:0000:ff00:0042:8329 end', 'full <ip> end'),
+    @(('engine: started from C:\Users\' + $env:USERNAME + '\Desktop\TurkishDPI\build\TurkishDPI.exe'), 'engine: started from C:\Users\<user>\Desktop\TurkishDPI\build\TurkishDPI.exe'),
+    @('cmd "C:\Users\someone else\AppData\Local\x.exe" --tray', 'cmd "C:\Users\<user>\AppData\Local\x.exe" --tray'),
+    @('2026-12-07 17:29:50 [app] decision: preset 0 (3/3) at 17:29:50.123', '2026-12-07 17:29:50 [app] decision: preset 0 (3/3) at 17:29:50.123'),
+    @('TurkishDPI 2.0.99 on Windows 10.0.26300, installed 2.1.0', 'TurkishDPI 2.0.99 on Windows 10.0.26300, installed 2.1.0'),
+    @('mac 00:1a:2B:3c:4d:5e, net [net_A1B2C3D4E5F6]', 'mac xx:xx:xx:xx:xx:xx, net [net_****]'),
+    @('sha 4AE6A813577975028B12B5B0689E891A6E81C191B37C76CC02818154DEAC745D', 'sha 4AE6A813577975028B12B5B0689E891A6E81C191B37C76CC02818154DEAC745D')
+)
+foreach ($c in $cases) {
+    $got = Hide-Sensitive $c[0]
+    "   mask: $got"
+    Is ($got -ceq $c[1]) ("masking: expected '" + $c[1] + "'")
+}
 $rf1 = New-ResultFile 'helpertest'
 $rd = Split-Path $rf1
 Is ((Test-Path $rf1) -and (Test-Path ([IO.Path]::ChangeExtension($rf1, '.json')))) ("result files created uniquely under TEMP: $rd")
 Remove-Item $rf1, ([IO.Path]::ChangeExtension($rf1, '.json')) -ErrorAction SilentlyContinue
+
+# --- one-element results (PowerShell 5.1: a single PSCustomObject / CimInstance from a function or script
+# block has NO .Count). Each case below is counted with the helpers the kit now uses; the old form
+# "(<call>).Count -gt 0" is shown as a note (it is $null-based in 5.1, so it would have said "none").
+$oneCim = { Get-CimInstance Win32_Process -Filter "ProcessId=$PID" }
+$onePso = { @(New-Object PSObject -Property @{ ProcessId = 4242; ParentProcessId = 1; CommandLine = 'x' }) }
+"note old form: (one CimInstance).Count -gt 0 = $(((& $oneCim).Count -gt 0)), (one PSCustomObject).Count -gt 0 = $(((& $onePso).Count -gt 0)) (False = the 5.1 fault the helpers avoid)"
+Is (Test-AnyIn $oneCim) 'Test-AnyIn: one CimInstance from a script block counts as one'
+Is ((Get-CountOf $oneCim) -eq 1) 'Get-CountOf: one CimInstance = 1'
+Is (Test-AnyIn $onePso) 'Test-AnyIn: one PSCustomObject from a script block counts as one'
+Is (-not (Test-AnyIn { @() })) 'Test-AnyIn: nothing is nothing'
+Is (-not (Test-AnyIn { $null })) 'Test-AnyIn: $null is nothing'
+# Seed-SitesOnce's guard ("none of ours may run while Sites= is seeded"): ONE running process must stop it
+$threw = $false; try { Assert-NoneIn $oneCim 'refusing to seed' } catch { $threw = ($_.Exception.Message -match "refusing to seed \($PID\)") }
+Is $threw 'Assert-NoneIn (Seed-SitesOnce guard): exactly ONE running process (CimInstance) refuses'
+$threw = $false; try { Assert-NoneIn $onePso 'refusing to seed' } catch { $threw = $true }
+Is $threw 'Assert-NoneIn: exactly one PSCustomObject refuses'
+$threw = $false; try { Assert-NoneIn { @() } 'refusing to seed' } catch { $threw = $true }
+Is (-not $threw) 'Assert-NoneIn: no process, no refusal'
+# Get-EngineOf: a real child process whose command line carries --engine, found through a FUNCTION that
+# returns one CimInstance (as Get-EngineOf does: Select-EngineOf over Get-AllTdpi)
+function Get-EngineOfT([int]$AppPid) { return (Select-EngineOf @(Get-CimInstance Win32_Process -Filter "ParentProcessId=$AppPid") $AppPid) }
+$child = Start-Process -FilePath "$env:SystemRoot\System32\cmd.exe" -ArgumentList '/c', 'ping -n 3 127.0.0.1 >nul & rem --engine' -WindowStyle Hidden -PassThru
+Start-Sleep -Milliseconds 400
+"note old form: (Get-EngineOfT `$PID).Count -gt 0 = $(((Get-EngineOfT $PID).Count -gt 0))"
+Is (Test-AnyIn { Get-EngineOfT $PID }) 'engine check (Test-AnyIn { Get-EngineOf }): one engine child (CimInstance) is seen'
+Is ((Get-CountOf { Get-EngineOfT $PID }) -eq 1) 'engine count: exactly one'
+Is (-not (Test-AnyIn { Get-EngineOfT ($PID + 1) })) 'engine check: another parent pid sees none'
+& "$env:SystemRoot\System32\taskkill.exe" /PID $child.Id /T /F 2>&1 | Out-Null   # the whole tree (cmd and its ping)
+Is (-not (Test-AnyIn { Select-EngineOf @((& $onePso)) 1 })) 'Select-EngineOf: a child without --engine is not an engine'
+Is (Test-AnyIn { Select-EngineOf @(New-Object PSObject -Property @{ ProcessId = 7; ParentProcessId = 5; CommandLine = '"C:\x\TurkishDPI.exe" --engine --stop-on-stdin-eof' }) 5 }) 'Select-EngineOf: one PSCustomObject engine of parent 5'
+# Get-PageEls: ONE element on the page (a PSCustomObject from a function), first element's name
+function Get-PageElsT { return @(@(New-Object PSObject -Property @{ Depth = 1; Type = 'Button'; Id = '206'; Name = 'Devam et' }) | Where-Object { $_.Depth -eq 1 }) }
+"note old form: `$x = & { @(Get-PageElsT) }; `$x.Count -and `$x[0].Name -eq 'Devam et' = $(& { $x = & { @(Get-PageElsT | Where-Object { $_.Id -eq '206' }) }; [bool]($x.Count -and $x[0].Name -eq 'Devam et') })"
+Is (Test-FirstIs { Get-PageElsT | Where-Object { $_.Id -eq '206' } } 'Name' 'Devam et') 'Test-FirstIs: the one element on the page is read ("Devam et")'
+Is (-not (Test-FirstIs { Get-PageElsT | Where-Object { $_.Id -eq '206' } } 'Name' 'Duraklat')) 'Test-FirstIs: another name is not taken for it'
+Is (-not (Test-FirstIs { Get-PageElsT | Where-Object { $_.Id -eq '999' } } 'Name' 'Devam et')) 'Test-FirstIs: no element is not a match'
+Is ((Get-CountOf { Get-PageElsT }) -eq 1) 'Get-CountOf: one page element = 1'
+# the scripts hold no ".Count" taken directly on a call's output any more
+$bad = @()
+foreach ($sf in @('e2e_v30.ps1', 'e2e_common.ps1', 'e2e_updtest.ps1', 'e2e_updtest_lib.ps1') | Where-Object { Test-Path -LiteralPath (Join-Path $Tools $_) }) {
+    $n = 0
+    foreach ($line in [IO.File]::ReadAllLines((Join-Path $Tools $sf))) {
+        $n++
+        if ($line -match '^\s*#') { continue }
+        if ($line -match '(?<![@\w])\((Get-[A-Za-z]+|Select-[A-Za-z]+|& \$[\w:]+)\b[^()]*(\([^()]*\))?[^()]*\)\.Count') { $bad += "${sf}:$n" }
+        # ($newSession / $toggle return ONE hashtable on purpose: they are records, not lists)
+        if ($line -match '\$\w+ = & \$[\w:]+' -and $line -notmatch '& \$(newSession|toggle)\b') { $bad += "${sf}:$n (script block result kept without @())" }
+    }
+}
+Is ($bad.Count -eq 0) ('no ".Count" on a bare call result in the kit scripts' + $(if ($bad.Count) { ': ' + ($bad -join ', ') } else { '' }))
+# NOT TESTED evidence is counted by the summary (and is no FAIL)
+$saveRes = $script:Results
+$script:Results = New-Object Collections.ArrayList
+$fr = New-Object PSObject -Property @{ Name = 'x'; Status = 'WARN'; Evidence = (New-Object Collections.ArrayList); Failed = $false; Seconds = 0; Error = '' }
+$script:Cur = $fr; NotTested 'a tray choice' 'refused'; $script:Cur = $null
+[void]$script:Results.Add($fr)
+$sj = Join-Path $t 'sum.json'
+$fails = Write-Summary 'helper test' $sj $null 6>$null
+$sjo = Get-Content -LiteralPath $sj -Raw | ConvertFrom-Json
+Is ($fails -eq 0 -and $sjo.not_tested -eq 1 -and @($fr.Evidence)[0] -like 'NOT TESTED: a tray choice (refused)') 'NotTested: recorded, counted in the summary, not a failure'
+$script:Results = $saveRes
+# the process listing has one line per TurkishDPI.exe or says none
+$lst = @(Get-TdpiListing)
+Is ($lst.Count -ge 1 -and ($lst[0] -match '^TurkishDPI process') ) ("Get-TdpiListing: $($lst[0])")
+
+# --- e2e_updtest_lib.ps1 (update rehearsal against the test repo; updtest/v3.0 branch only)
+$lib = Join-Path $Tools 'e2e_updtest_lib.ps1'
+if (Test-Path -LiteralPath $lib) {
+    . $lib
+    foreach ($s in 'S1', 'S2', 'S3', 'S4', 'S5', 'S6') {
+        $p = Get-UpdtestPlan $s
+        Is ($p -and (ConvertFrom-Tag $p.To) -gt (ConvertFrom-Tag $p.From) -and @(Get-ScenarioSteps $s).Count -gt 5) "updtest plan $s`: $($p.From) -> $($p.To), steps listed"
+    }
+    Is ((Get-UpdtestPlan 'S3').Broken -and (Get-UpdtestPlan 'S4').Broken -and -not (Get-UpdtestPlan 'S5').Broken) 'updtest: S3/S4 expect the broken build, S5 not'
+    Is ($null -eq (Get-UpdtestPlan 'S9')) 'updtest: unknown scenario gives $null'
+    Is ((ConvertFrom-Tag 'v2.98.10') -gt (ConvertFrom-Tag 'v2.98.9')) 'tag compare is numeric (2.98.10 > 2.98.9)'
+    Is ($null -eq (ConvertFrom-Tag 'v3.0.0-rc1') -and $null -eq (ConvertFrom-Tag '2.1.0')) 'tag parse: pre-release and missing v refused'
+    $sm = Read-SumsText ("{0}  a.zip`r`n{1} *b.zip`nnoise" -f ('ab' * 32), ('CD' * 32))
+    Is ($sm['a.zip'] -eq ('AB' * 32) -and $sm['b.zip'] -eq ('CD' * 32) -and $sm.Count -eq 2) 'SHA256SUMS.txt: both forms read, upper case, noise ignored'
+    # a release folder with a real zip
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $rel = Join-Path $t 'rel'; $rd = Join-Path $rel 'v9.9.1'; New-Item -ItemType Directory $rd | Out-Null
+    $zp = Join-Path $rd 'TurkishDPI-v9.9.1-x64.zip'
+    $za = [IO.Compression.ZipFile]::Open($zp, 'Create')
+    foreach ($n in 'TurkishDPI.exe', 'WinDivert.dll') { $e = $za.CreateEntry("TurkishDPI-v9.9.1-x64/$n"); $w = New-Object IO.StreamWriter($e.Open()); $w.Write("x$n"); $w.Dispose() }
+    $za.Dispose()
+    [IO.File]::WriteAllText((Join-Path $rd 'SHA256SUMS.txt'), ((Get-FileSha $zp).ToLower() + "  TurkishDPI-v9.9.1-x64.zip`n"))
+    $tr = Test-ReleaseDir $rel 'v9.9.1'
+    Is ($tr.Ok) ('release folder: zip matches its sum ' + (@($tr.Problems) -join '; '))
+    $pkg = Expand-ReleaseZip $zp (Join-Path $t 'x1')
+    Is ((Test-Path (Join-Path $pkg 'TurkishDPI.exe')) -and (Split-Path -Leaf $pkg) -ceq 'TurkishDPI-v9.9.1-x64') 'zip extracted into its one top folder (names with capital I under any culture)'
+    [IO.File]::WriteAllText((Join-Path $rd 'SHA256SUMS.txt'), (('0' * 64) + "  TurkishDPI-v9.9.1-x64.zip`n"))
+    Is (-not (Test-ReleaseDir $rel 'v9.9.1').Ok) 'release folder: a wrong sum is refused'
+    Is (-not (Test-ReleaseDir $rel 'v9.9.2').Ok) 'release folder: a missing tag folder is refused'
+    foreach ($bad in @('TurkishDPI-x/../evil.exe', 'a/b/c.exe', '../x.exe', 'C:/x.exe')) {
+        $zb = Join-Path $t ('bad-' + [guid]::NewGuid().ToString('N').Substring(0, 6) + '.zip')
+        $za = [IO.Compression.ZipFile]::Open($zb, 'Create'); $e = $za.CreateEntry($bad); $w = New-Object IO.StreamWriter($e.Open()); $w.Write('x'); $w.Dispose(); $za.Dispose()
+        $threw = $false; try { [void](Expand-ReleaseZip $zb (Join-Path $t ('xb-' + [guid]::NewGuid().ToString('N').Substring(0, 6)))) } catch { $threw = $true }
+        Is $threw "zip entry '$bad' refused"
+    }
+    # what an exe names: test repo (UTF-16 and ASCII), the real repo, the broken marker
+    $fx = Join-Path $t 'fake.exe'
+    $bytes = [Text.Encoding]::Unicode.GetBytes('x/repos/farmex441-temp/TurkishDPI-updtest/releases/latest') + [Text.Encoding]::ASCII.GetBytes('/farmex441-temp/TurkishDPI-updtest/releases/download')
+    [IO.File]::WriteAllBytes($fx, [byte[]]$bytes)
+    $fa = Get-ExeRepoFacts $fx
+    Is ($fa.Updtest -eq 2 -and $fa.Real -eq 0 -and -not $fa.Broken) "exe facts: test repo twice, real repo never ($($fa.Updtest)/$($fa.Real))"
+    $bytes2 = $bytes + [Text.Encoding]::Unicode.GetBytes('https://github.com/farmex441-temp/TurkishDPI/releases/latest') + [Text.Encoding]::ASCII.GetBytes('TEST ONLY: broken update-test build (mode %d)')
+    [IO.File]::WriteAllBytes($fx, [byte[]]$bytes2)
+    $fa = Get-ExeRepoFacts $fx
+    Is ($fa.Updtest -eq 2 -and $fa.Real -eq 1 -and $fa.Broken) "exe facts: a real-repo address is found, the broken marker too ($($fa.Updtest)/$($fa.Real)/$($fa.Broken))"
+    $ns = @(Get-NetSections "[TurkishDPI]`r`nA=1`r`n[net_0a1b2c3d4e5f]`r`nbt=1`r`n [net_ff]`r`n[netx]")
+    Is ($ns.Count -eq 2 -and $ns[0] -eq 'net_0a1b2c3d4e5f') 'ini: [net_*] sections found'
+    # rehearsal restore helpers of e2e_common.ps1 (stage folder pointed at a temp folder)
+    Is ((Test-DataRel 'sub\x.txt') -and -not (Test-DataRel 'TurkishDPI.ini') -and -not (Test-DataRel 'TurkishDPI.log.1') -and -not (Test-DataRel 'update\staged.txt') -and -not (Test-DataRel '..\x') -and -not (Test-DataRel 'C:\x')) 'data files: ini, logs, stage folder and odd paths are excluded'
+    $oldStage = $script:StageDir
+    $script:StageDir = Join-Path $t 'stage'
+    Is ((Clear-StageVerified 2) -eq '') 'stage: an absent folder counts as empty'
+    New-Item -ItemType Directory -Force $script:StageDir | Out-Null
+    'x' | Set-Content (Join-Path $script:StageDir 'staged.txt'); 'y' | Set-Content (Join-Path $script:StageDir 'journal.txt')
+    (Get-Item (Join-Path $script:StageDir 'journal.txt')).Attributes = 'ReadOnly'
+    Is (((Clear-StageVerified 2) -eq '') -and @(Get-ChildItem -LiteralPath $script:StageDir -Force).Count -eq 0) 'stage: files (read-only too) are deleted and the folder verified empty'
+    New-Item -ItemType Directory -Force (Join-Path $script:StageDir 'sub') | Out-Null
+    $why = Clear-StageVerified 2
+    Is ($why -match 'not empty after 2 attempts' -and $why -match 'sub') "stage: what cannot be removed is reported, never ignored ($why)"
+    Remove-Item -Recurse -Force $script:StageDir
+    $script:StageDir = $oldStage
+} else { 'note: e2e_updtest_lib.ps1 not present (not the updtest branch)' }
 
 (Get-Item $t).Attributes = 'Directory'
 cmd /c "rmdir `"$j`"" | Out-Null

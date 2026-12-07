@@ -75,10 +75,25 @@ function Get-LongPath([string]$Path) {
 # ---------- output ----------
 $script:OutFile = $null
 # result files must not carry network identity: [net_<id>] ini section names and MAC addresses are masked
+# Every IPv4 and IPv6 address becomes <ip> (a port after it stays; no allowlist), and a path under a user
+# profile or holding the user name gets <user> for that part. Called by every Hide-Sensitive AFTER the MAC
+# masking (a MAC would otherwise look like an IPv6 address). Not touched: times (17:29:50: two colons, no
+# "::"), versions with three parts (2.0.99, 10.0.26300). A four-part version (1.2.3.4) IS masked: no allowlist.
+function Hide-Addresses([string]$s) {
+    if (-not $s) { return $s }
+    $s = [regex]::Replace($s, '(?<![\d.])(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(?!\.?\d)', '<ip>')
+    # IPv6 with "::" (2620:119:53::53, ::1, fe80::1%12) and the full eight-group form
+    $s = [regex]::Replace($s, '(?<![\w:.])(?=[0-9A-Fa-f:]*::)[0-9A-Fa-f]{0,4}(?::[0-9A-Fa-f]{0,4}){2,7}(?:%\w+)?(?![\w:])', '<ip>')
+    $s = [regex]::Replace($s, '(?<![\w:.])[0-9A-Fa-f]{1,4}(?::[0-9A-Fa-f]{1,4}){7}(?:%\w+)?(?![\w:])', '<ip>')
+    $s = [regex]::Replace($s, '(?i)(\\Users\\)[^\\/\r\n\t"'':*?<>|]+', '${1}<user>')
+    $s = [regex]::Replace($s, '(?i)(/Users/|/home/)[^\\/\r\n\t"'':*?<>|]+', '${1}<user>')
+    if ($env:USERNAME -and $env:USERNAME.Length -ge 3) { $s = [regex]::Replace($s, [regex]::Escape($env:USERNAME), '<user>', 'IgnoreCase') }
+    return $s
+}
 function Hide-Sensitive([string]$s) {
     $s = [regex]::Replace($s, '\[net_[0-9A-Za-z]+\]', '[net_****]')
     $s = [regex]::Replace($s, '(?i)\b[0-9a-f]{2}([:-])[0-9a-f]{2}(\1[0-9a-f]{2}){4}\b', 'xx:xx:xx:xx:xx:xx')
-    return $s
+    return (Hide-Addresses $s)
 }
 function Out-Line([string]$s) {
     $s = Hide-Sensitive $s
@@ -302,7 +317,7 @@ function Get-LogSince($Mark) {
 }
 function Select-LogSince($Mark, [string]$Pattern) { return @(Get-LogSince $Mark | Where-Object { $_ -match $Pattern }) }
 function Wait-Log($Mark, [string]$Pattern, [double]$Sec, [int]$PollMs = 200) {
-    return (Wait-Until { (Select-LogSince $Mark $Pattern).Count -gt 0 } $Sec $PollMs)
+    return (Wait-Until { @(Select-LogSince $Mark $Pattern).Count -gt 0 } $Sec $PollMs)
 }
 function Get-LogTime([string]$Line) {
     if ($Line -match '^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)') { return [datetime]::ParseExact($Matches[1], 'yyyy-MM-dd HH:mm:ss', $null) }
@@ -339,6 +354,54 @@ function Test-OurProc($p) {
     return $false
 }
 function Test-PreviewProc($p) { return ([string]$p.CommandLine -match '--ui-preview') }
+# elevation of another process: $true / $false, $null when its token cannot be read
+function Test-ProcElevated([int]$ProcId) {
+    if (-not ('E2E.Tok' -as [type])) {
+        Add-Type -Namespace E2E -Name Tok -MemberDefinition @'
+[DllImport("kernel32.dll", SetLastError=true)] public static extern IntPtr OpenProcess(uint a, bool i, uint p);
+[DllImport("kernel32.dll")] public static extern bool CloseHandle(IntPtr h);
+[DllImport("advapi32.dll", SetLastError=true)] public static extern bool OpenProcessToken(IntPtr p, uint a, out IntPtr t);
+[DllImport("advapi32.dll", SetLastError=true)] public static extern bool GetTokenInformation(IntPtr t, int c, out int v, int l, out int r);
+public static int Elevated(uint pid) {
+    IntPtr p = OpenProcess(0x1000, false, pid);   // PROCESS_QUERY_LIMITED_INFORMATION
+    if (p == IntPtr.Zero) return -1;
+    IntPtr t; int r = -1;
+    if (OpenProcessToken(p, 8, out t)) {          // TOKEN_QUERY
+        int v, n;
+        if (GetTokenInformation(t, 20, out v, 4, out n)) r = (v != 0) ? 1 : 0;   // TokenElevation
+        CloseHandle(t);
+    }
+    CloseHandle(p);
+    return r;
+}
+'@
+    }
+    $r = [E2E.Tok]::Elevated([uint32]$ProcId)
+    if ($r -lt 0) { return $null }
+    return ($r -eq 1)
+}
+# TurkishDPI processes that are neither ours nor --ui-preview windows, each with Blocks/Why. One blocks the
+# restore when it could interfere: elevated (or its elevation unreadable), its image in a Program Files
+# TurkishDPI folder or in an e2e run folder, or its path unreadable. An UNELEVATED process from another folder
+# cannot: the app's single-instance mutex lives in a private namespace whose boundary holds the Administrators
+# SID (only an elevated token can create or open it; DACL BA/SY), and the data folder is admin-only - so it is
+# only noted (e.g. another tool's unelevated --help or --engine argument check).
+function Get-ForeignTdpi {
+    $out = @()
+    foreach ($p in @(Get-AllTdpi | Where-Object { -not (Test-PreviewProc $_) -and -not (Test-OurProc $_) })) {
+        $path = [string]$p.ExecutablePath
+        $why = @()
+        if (-not $path) { $why += 'path unreadable' }
+        else {
+            foreach ($set in $script:PfSets) { if ($path.StartsWith($set.Dir.TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase)) { $why += "image in $($set.Dir)" } }
+            if ($path -match '(?i)\\TurkishDPI-e2e\\run-[^\\]+\\') { $why += 'image in an e2e run folder' }
+        }
+        $el = Test-ProcElevated $p.ProcessId
+        if ($el -eq $true) { $why += 'elevated' } elseif ($null -eq $el) { $why += 'elevation unreadable' }
+        $out += New-Object PSObject -Property @{ Proc = $p; Blocks = ($why.Count -gt 0); Why = ($why -join ', ') }
+    }
+    return $out
+}
 # our processes (apps, engines, our own selftests); --ui-preview windows are never touched
 function Get-AppProcs { return @(Get-AllTdpi | Where-Object { (Test-OurProc $_) -and -not (Test-PreviewProc $_) }) }
 function Get-OurApps { return @(Get-AppProcs | Where-Object { $_.CommandLine -notmatch '--engine' -and $_.CommandLine -notmatch '--selftest' }) }
@@ -347,6 +410,40 @@ function Get-ForeignApps { return @(Get-AllTdpi | Where-Object { -not (Test-OurP
 
 # elevated engines of other checkouts would divert traffic during the run (neither ours nor the installed app's child)
 function Get-ForeignEngines { return @(Get-AllTdpi | Where-Object { -not (Test-OurProc $_) -and -not (Test-PreviewProc $_) -and $_.CommandLine -match '--engine' }) }
+
+# ---------- counting the output of a function / script block (PowerShell 5.1) ----------
+# A function or script block that returns ONE object hands back that object, not a one-element array,
+# and in PowerShell 5.1 a single PSCustomObject or CimInstance has NO .Count (it is $null): so
+# "(Get-AppProcs).Count -gt 0" is FALSE while exactly one process runs. Every count, "any?" and
+# "first item" taken on such output goes through these helpers (or @(...)); tools\e2e_helpers_test.ps1
+# feeds them one-element results of both kinds.
+function Get-CountOf([scriptblock]$List) { return @(& $List | Where-Object { $null -ne $_ }).Count }
+function Test-AnyIn([scriptblock]$List) { return (@(& $List | Where-Object { $null -ne $_ }).Count -gt 0) }
+# $true when the list's FIRST element has the property $Prop equal to $Want (no element: $false)
+function Test-FirstIs([scriptblock]$List, [string]$Prop, $Want) {
+    $a = @(& $List | Where-Object { $null -ne $_ })
+    return ($a.Count -gt 0 -and $a[0].$Prop -eq $Want)
+}
+# throws $Message when $List yields anything (a safety guard: "none of ours may run now")
+function Assert-NoneIn([scriptblock]$List, [string]$Message) {
+    $a = @(& $List | Where-Object { $null -ne $_ })
+    if ($a.Count -gt 0) { throw ($Message + ' (' + (@($a | ForEach-Object { [string]$_.ProcessId }) -join ', ') + ')') }
+}
+# the engines among $Procs (Win32_Process objects) whose parent is $AppPid
+function Select-EngineOf($Procs, [int]$AppPid) {
+    return @(@($Procs) | Where-Object { $_ -and [int]$_.ParentProcessId -eq $AppPid -and [string]$_.CommandLine -match '--engine' })
+}
+# every TurkishDPI.exe (no parent filter), one line each: pid, parent, ours or not, engine or not, start time
+function Get-TdpiListing {
+    $all = @(Get-AllTdpi)
+    if ($all.Count -eq 0) { return @('TurkishDPI processes: none') }
+    return @($all | ForEach-Object {
+        $kind = $(if ([string]$_.CommandLine -match '--engine') { 'engine' } elseif ([string]$_.CommandLine -match '--selftest') { 'selftest' } elseif (Test-PreviewProc $_) { 'preview' } else { 'app' })
+        $st = $(if ($_.CreationDate) { $_.CreationDate.ToString('HH:mm:ss') } else { '?' })
+        ('TurkishDPI process pid={0} parent={1} {2} {3} started={4}' -f $_.ProcessId, $_.ParentProcessId, $(if (Test-OurProc $_) { 'ours' } else { 'not-ours' }), $kind, $st)
+    })
+}
+
 # exit 2 when anything foreign would disturb the run
 function Assert-NoForeignProcs {
     $f = @(Get-ForeignApps) + @(Get-ForeignEngines)
@@ -361,13 +458,13 @@ function Assert-NoForeignProcs {
 # would make the app start a new one that is orphaned when the app is killed.
 # Returns $true when none of OUR processes is left.
 function Stop-AllApp {
-    foreach ($p in (Get-AppProcs | Where-Object { $_.CommandLine -notmatch '--engine' })) {
+    foreach ($p in @(Get-AppProcs | Where-Object { $_.CommandLine -notmatch '--engine' })) {
         Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue
     }
     Start-Sleep -Seconds 2
-    foreach ($p in (Get-AppProcs)) { Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue }
-    [void](Wait-Until { (Get-AppProcs).Count -eq 0 } 8 250)
-    return ((Get-AppProcs).Count -eq 0)
+    foreach ($p in @(Get-AppProcs)) { Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue }
+    [void](Wait-Until { -not (Test-AnyIn { Get-AppProcs }) } 8 250)
+    return (-not (Test-AnyIn { Get-AppProcs }))
 }
 function Get-FileSha([string]$Path) {
     try { return (Get-FileHash -Algorithm SHA256 -LiteralPath $Path -ErrorAction Stop).Hash } catch { return $null }
@@ -436,32 +533,59 @@ function Save-State([string]$RunDir) {
             if (-not $s.TaskNormSha) { $s.Errors += 'task.xml is not parsable XML' }
         }
     }
-    Save-Ini $s
+    [void](Save-Ini $s 'prestop')
     return $s
 }
-# (re)copies the ini into the backup; called again after the app is stopped (no torn copy)
-function Save-Ini($s) {
-    $s.IniBackup = Join-Path $s.BackupDir 'TurkishDPI.ini'
-    $s.IniExisted = Test-Path -LiteralPath $script:IniFile
-    $s.IniSha = $null
-    if ($s.IniExisted) {
-        # the app may write the ini while it runs: copy until the source and the copy agree (3 tries)
-        $sha = $null
-        for ($i = 0; $i -lt 3 -and -not $sha; $i++) {
-            try { [IO.File]::Copy($script:IniFile, $s.IniBackup, $true) } catch { $s.Errors += "cannot copy the ini: $($_.Exception.Message)"; break }
-            $c = Get-FileSha $s.IniBackup
-            if ($c -and $c -eq (Get-FileSha $script:IniFile)) { $sha = $c }
-        }
-        if (-not $sha) { $s.Errors += 'the ini could not be copied consistently (is the app still writing it?)' }
-        $s.IniSha = $sha
+# Copies the ini into the backup: the first time before anything is stopped ('prestop'), again after
+# the app stopped ('afterstop': no torn copy). Every copy gets its OWN file (TurkishDPI.ini.<tag>), a
+# good earlier copy is never overwritten. The restore uses the newest GOOD copy ($s.IniBackup,
+# $s.IniSha); when two good copies differ, both are kept and that is said. Returns $true when this
+# copy is good (also when there is no ini at all).
+function Save-Ini($s, [string]$Tag = '') {
+    if (-not $s.ContainsKey('IniCopies')) { $s.IniCopies = @() }
+    if (-not $Tag) { $Tag = 'copy' + ($s.IniCopies.Count + 1) }
+    $file = Join-Path $s.BackupDir ("TurkishDPI.ini.$Tag")
+    if (Test-Path -LiteralPath $file) { $file = Join-Path $s.BackupDir ("TurkishDPI.ini.$Tag-" + [guid]::NewGuid().ToString('N').Substring(0, 6)) }
+    $exists = Test-Path -LiteralPath $script:IniFile
+    if ($s.IniCopies.Count -eq 0 -and -not $s.ContainsKey('IniSha')) { $s.IniExisted = $exists; $s.IniSha = $null; $s.IniBackup = $null }
+    if (-not $exists) {
+        if ($s.IniExisted) { $s.Errors += "the ini vanished before the $Tag copy"; return $false }
+        return $true
     }
+    if (-not $s.IniExisted) { $s.Errors += "the ini appeared after the first copy ($Tag): not restored"; return $false }
+    # the app may write the ini while it runs: copy until the source and the copy agree (3 tries)
+    $sha = $null
+    for ($i = 0; $i -lt 3 -and -not $sha; $i++) {
+        try { [IO.File]::Copy($script:IniFile, $file, $true) } catch { $s.Errors += "cannot copy the ini ($Tag): $($_.Exception.Message)"; break }
+        $c = Get-FileSha $file
+        if ($c -and $c -eq (Get-FileSha $script:IniFile)) { $sha = $c }
+    }
+    if (-not $sha) {
+        $s.Errors += "the ini could not be copied consistently ($Tag; is the app still writing it?)"
+        if ($s.IniBackup) { Out-Line "   the $Tag copy of the ini failed: the restore keeps the earlier good copy $(Split-Path -Leaf $s.IniBackup)" }
+        return $false
+    }
+    if ($s.IniSha -and $s.IniSha -ne $sha) {
+        Out-Line "   the ini changed between $(Split-Path -Leaf $s.IniBackup) and the $Tag copy: both are kept, the restore uses the $Tag copy"
+    }
+    $s.IniCopies += @{ Tag = $Tag; File = $file; Sha = $sha }
+    $s.IniBackup = $file
+    $s.IniSha = $sha
+    return $true
 }
 function Save-Manifest($s) {
     $pf = @{}
     foreach ($k in $s.Pf.Keys) { $pf[$k] = @{ dir = $s.Pf[$k].Dir; existed = $s.Pf[$k].Existed; files = $s.Pf[$k].Files } }
     $m = @{ pf = $pf; pfVersion = $s.PfVersion; taskPresent = $s.TaskPresent; taskDesc = $s.TaskDesc
             taskXmlSha = $s.TaskXmlSha; taskNormSha = $s.TaskNormSha; iniExisted = $s.IniExisted; iniSha = $s.IniSha
+            iniBackupName = $(if ($s.IniBackup) { Split-Path -Leaf $s.IniBackup } else { $null })
             procs = @($s.Procs | ForEach-Object { @{ path = $_.Path; cmd = $_.Cmd } }); saved = (Get-Date -Format s) }
+    # opt-in (tools\e2e_updtest.ps1 only): the restore also empties the stage folder and puts back the data
+    # folder's other files, and starts the installed app only when both are verified (Restore-State)
+    if ($s.ContainsKey('UpdateRehearsal') -and $s.UpdateRehearsal) {
+        $m.updateRehearsal = $true
+        $m.dataFiles = $(if ($s.ContainsKey('DataFiles')) { $s.DataFiles } else { @{} })
+    }
     $file = Join-Path $s.RunDir 'manifest.json'
     try {
         $m | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $file -Encoding UTF8
@@ -471,10 +595,11 @@ function Save-Manifest($s) {
 }
 # the in-memory state of a run folder written by Save-Manifest (for -RestoreFrom)
 function Read-Manifest([string]$RunDir) {
+    if ((Split-Path -Leaf $RunDir) -notlike 'run-*') { throw "$RunDir is not a run-* folder" }
     $why = Test-ProtectedDir $RunDir
     if ($why) { throw "$RunDir is not a protected run folder: $why" }
     $j = Get-Content -LiteralPath (Join-Path $RunDir 'manifest.json') -Raw | ConvertFrom-Json
-    $s = @{ RunDir = $RunDir; BackupDir = (Join-Path $RunDir 'backup'); Errors = @(); Touched = $true }
+    $s = @{ RunDir = $RunDir; BackupDir = (Join-Path $RunDir 'backup'); Errors = @(); Touched = $true; Saved = [string]$j.saved }
     $s.Pf = @{}
     foreach ($p in $j.pf.PSObject.Properties) {
         $e = @{ Dir = [string]$p.Value.dir; Existed = [bool]$p.Value.existed; Files = @{} }
@@ -483,16 +608,99 @@ function Read-Manifest([string]$RunDir) {
     }
     $s.PfVersion = $j.pfVersion; $s.TaskPresent = [bool]$j.taskPresent; $s.TaskDesc = [string]$j.taskDesc
     $s.TaskXmlSha = $j.taskXmlSha; $s.TaskNormSha = $j.taskNormSha; $s.TaskXmlFile = Join-Path $s.BackupDir 'task.xml'
-    $s.IniExisted = [bool]$j.iniExisted; $s.IniSha = $j.iniSha; $s.IniBackup = Join-Path $s.BackupDir 'TurkishDPI.ini'
+    $s.IniExisted = [bool]$j.iniExisted; $s.IniSha = $j.iniSha
+    $bn = $(if ($j.iniBackupName) { [string]$j.iniBackupName } else { 'TurkishDPI.ini' })   # older run folders: one copy named TurkishDPI.ini
+    if ($bn -match '[\\/]' -or $bn -notlike 'TurkishDPI.ini*') { throw "manifest names an odd ini backup: $bn" }
+    $s.IniBackup = Join-Path $s.BackupDir $bn
     $s.Procs = @($j.procs | Where-Object { $_ } | ForEach-Object { @{ Path = [string]$_.path; Cmd = [string]$_.cmd } })
+    if ($j.updateRehearsal) {
+        $s.UpdateRehearsal = $true
+        $s.DataFiles = @{}
+        if ($j.dataFiles) { foreach ($f in $j.dataFiles.PSObject.Properties) { $s.DataFiles[$f.Name] = [string]$f.Value } }
+    }
     return $s
+}
+
+# ---------- update rehearsal (opt-in: $s.UpdateRehearsal, set only by tools\e2e_updtest.ps1) ----------
+# The data folder's files other than the ini, the log and the stage folder, relative path -> SHA-256, each
+# copied to backup\data\<relative path>. Taken after the installed app stopped. Links are refused.
+function Test-DataRel([string]$Rel) {
+    return -not ($Rel -match '(^|\\)\.\.(\\|$)' -or $Rel -match '^[\\/]|:' -or $Rel -ieq 'TurkishDPI.ini' -or $Rel -like 'TurkishDPI.log*' -or $Rel -like 'update\*' -or $Rel -ieq 'update')
+}
+function Save-DataFiles($s) {
+    $s.DataFiles = @{}
+    $root = $script:DataDir.TrimEnd('\')
+    $dest = Join-Path $s.BackupDir 'data'
+    New-Item -ItemType Directory -Force $dest | Out-Null
+    foreach ($f in @(Get-ChildItem -LiteralPath $root -Recurse -Force -File -ErrorAction Stop)) {
+        $rel = $f.FullName.Substring($root.Length + 1)
+        if (-not (Test-DataRel $rel)) { continue }
+        if ($f.Attributes -band [IO.FileAttributes]::ReparsePoint) { $s.Errors += "data folder entry is a link: $rel"; continue }
+        $sha = Get-FileSha $f.FullName
+        $to = Join-Path $dest $rel
+        New-Item -ItemType Directory -Force (Split-Path $to) | Out-Null
+        Copy-Item -LiteralPath $f.FullName -Destination $to -Force
+        if (-not $sha -or (Get-FileSha $to) -ne $sha) { $s.Errors += "data folder file $rel could not be backed up consistently"; continue }
+        $s.DataFiles[$rel] = $sha
+    }
+}
+# Empties the stage folder (%ProgramData%\TurkishDPI\update): files directly in it are deleted (never a
+# link is followed, no sub-folder is entered), retried $Tries times. '' when the folder is verifiably empty
+# or absent afterwards, else the reason.
+function Clear-StageVerified([int]$Tries = 10) {
+    $why = ''
+    for ($i = 0; $i -lt $Tries; $i++) {
+        if (-not (Test-Path -LiteralPath $script:StageDir)) { return '' }
+        try { $items = @(Get-ChildItem -LiteralPath $script:StageDir -Force -ErrorAction Stop) }
+        catch { $why = "cannot list the stage folder: $($_.Exception.Message)"; Start-Sleep -Milliseconds 500; continue }
+        if ($items.Count -eq 0) { return '' }
+        foreach ($it in $items) {
+            if ($it.PSIsContainer -or ($it.Attributes -band [IO.FileAttributes]::ReparsePoint)) { continue }
+            try { $it.Attributes = 'Normal'; $it.Delete() } catch { }
+        }
+        $why = 'still holds: ' + ((@(Get-ChildItem -LiteralPath $script:StageDir -Force -ErrorAction SilentlyContinue) | ForEach-Object { $_.Name }) -join ', ')
+        Start-Sleep -Milliseconds 500
+    }
+    return "the stage folder $($script:StageDir) is not empty after $Tries attempts ($why)"
+}
+# Puts back the backed-up data files; returns the problems (files added during the run are only noted).
+function Restore-DataFiles($s) {
+    $problems = @()
+    foreach ($rel in @($s.DataFiles.Keys)) {
+        if (-not (Test-DataRel $rel)) { $problems += "manifest names an odd data file: $rel"; continue }
+        $dst = Join-Path $script:DataDir $rel
+        if ((Get-FileSha $dst) -ne $s.DataFiles[$rel]) {
+            New-Item -ItemType Directory -Force (Split-Path $dst) | Out-Null
+            $r = Restore-File (Join-Path (Join-Path $s.BackupDir 'data') $rel) $dst $s.DataFiles[$rel]
+            if ($r) { $problems += $r } else { Out-Line "   restored: data folder $rel" }
+        }
+    }
+    return $problems
+}
+# The checks that must hold before the owner's app may start after an update rehearsal: stage folder empty,
+# ini and data files equal to the snapshot. Returns the reasons (empty = fine).
+function Get-RehearsalGate($s) {
+    $bad = @()
+    $st = Clear-StageVerified 3
+    if ($st) { $bad += $st }
+    if ($s.IniExisted -and (Get-FileSha $script:IniFile) -ne $s.IniSha) { $bad += 'the ini is not the snapshot''s' }
+    # a test exe left in Program Files would be what the logon task starts
+    foreach ($k in @($s.Pf.Keys)) {
+        foreach ($n in @($s.Pf[$k].Files.Keys)) {
+            if ((Get-FileSha (Join-Path $s.Pf[$k].Dir $n)) -ne $s.Pf[$k].Files[$n]) { $bad += "$(Join-Path $s.Pf[$k].Dir $n) is not the snapshot's" }
+        }
+    }
+    foreach ($rel in @($s.DataFiles.Keys)) {
+        if ((Get-FileSha (Join-Path $script:DataDir $rel)) -ne $s.DataFiles[$rel]) { $bad += "data folder $rel is not the snapshot's" }
+    }
+    return $bad
 }
 
 function Show-State($s, [string]$Title) {
     Out-Line "-- $Title"
     foreach ($k in ($s.Pf.Keys | Sort-Object)) {
         $e = $s.Pf[$k]
-        Out-Line ("   {0}: {1}; files: {2}" -f $e.Dir, $(if ($e.Existed) { 'exists' } else { 'did not exist' }), (($e.Files.Keys | Sort-Object | ForEach-Object { $_ + ' ' + ([string]$e.Files[$_]).Substring(0, [Math]::Min(12, ([string]$e.Files[$_]).Length)) }) -join ', '))
+        Out-Line ("   {0}: {1}; files: {2}" -f $e.Dir, $(if ($e.Existed) { 'exists' } else { 'did not exist' }), (($e.Files.Keys | Sort-Object | ForEach-Object { $_ + ' ' + ([string]$e.Files[$_]).Substring(0, [Math]::Min(16, ([string]$e.Files[$_]).Length)) }) -join ', '))
     }
     Out-Line "   installed version (64-bit location): $($s.PfVersion)"
     Out-Line ("   logon task: " + $s.TaskDesc)
@@ -627,15 +835,41 @@ function Restore-State($s) {
     $problems = @()
     foreach ($p in $s.Procs) { if ($p.Path) { $script:KnownExes += $p.Path } }
     if (-not (Stop-AllApp)) { $problems += 'could not stop all our TurkishDPI processes' }
+    # nothing is restored while another TurkishDPI process that could interfere runs (Get-ForeignTdpi: it could
+    # hold the instance mutex, rewrite the restored ini, or be raised by schtasks /Run instead of the installed
+    # copy). Such a process may be on its way out: re-checked for up to 30 s before refusing.
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    $ours = @(Get-AppProcs)
+    while ($true) {
+        $foreign = @(Get-ForeignTdpi)
+        $block = @($foreign | Where-Object { $_.Blocks })
+        $ours = @(Get-AppProcs)
+        if (($block.Count -eq 0 -and $ours.Count -eq 0) -or $sw.Elapsed.TotalSeconds -ge 30) { break }
+        Start-Sleep -Seconds 2
+    }
+    foreach ($f in @($foreign | Where-Object { -not $_.Blocks })) {
+        Out-Line "   NOTE: TurkishDPI process $($f.Proc.ProcessId) ($($f.Proc.ExecutablePath)) is not ours and is left alone: unelevated, outside Program Files and the run folders - it cannot take the instance mutex (Administrators-bounded private namespace) or write the admin-only data folder"
+    }
+    $desc = @($block | ForEach-Object { "$($_.Proc.ProcessId) $(if ($_.Proc.ExecutablePath) { $_.Proc.ExecutablePath } else { '(path unreadable)' }) [$($_.Why)]" }) + @($ours | ForEach-Object { "$($_.ProcessId) $($_.ExecutablePath) [ours, did not stop]" })
+    if ($desc.Count -gt 0) {
+        $problems += ('refusing to restore (nothing restored, nothing restarted) while these TurkishDPI processes run after 30 s: ' + ($desc -join '; ') +
+                      ' - stop them, then run -RestoreFrom again; if they cannot be stopped, restart Windows (the logon task starts the installed copy), then run -RestoreFrom "' + $s.RunDir + '" from an elevated console')
+        return $problems
+    }
     # Program Files copies (64-bit and, for an x86 candidate, Program Files (x86)): put back every file that
     # changed or vanished (never deletes there)
     foreach ($set in $script:PfSets) {
         $e = $s.Pf[$set.Key]
         if (-not $e) { continue }
+        if ($e.Existed -and -not (Test-Path -LiteralPath $set.Dir)) {
+            # never re-created here: a folder made by this script would inherit Program Files' permissions
+            # instead of the protected ones the app gives it - reinstall from the release instead
+            $problems += "$($set.Dir) has vanished: NOT re-created (its files are in $($s.BackupDir)\$($set.Key); reinstall from the release, or start the release exe and turn autostart on)"
+            continue
+        }
         foreach ($name in @($e.Files.Keys)) {
             $dst = Join-Path $set.Dir $name
             if ((Get-FileSha $dst) -ne $e.Files[$name]) {
-                if (-not (Test-Path -LiteralPath $set.Dir)) { New-Item -ItemType Directory -Path $set.Dir -Force | Out-Null }
                 $r = Restore-File (Join-Path $s.BackupDir "$($set.Key)\$name") $dst $e.Files[$name]
                 if ($r) { $problems += $r } else { Out-Line "   restored: $dst" }
             }
@@ -650,13 +884,30 @@ function Restore-State($s) {
         if ($r) { $problems += $r } else { Out-Line '   restored: TurkishDPI.ini' }
     }
     $pr = @(); Restore-Task $s ([ref]$pr); $problems += $pr
+    # update rehearsal (opt-in): the stage folder is emptied and verified, the data files put back; the
+    # owner's app is started only when stage, ini and data files are verified (a staged test build would be
+    # installed by the real app at its next start). Each part in its own try.
+    $gate = @()
+    if ($s.ContainsKey('UpdateRehearsal') -and $s.UpdateRehearsal) {
+        try { $st = Clear-StageVerified 10; if ($st) { $problems += $st } else { Out-Line "   stage folder empty: $($script:StageDir)" } } catch { $problems += "emptying the stage folder threw: $($_.Exception.Message)" }
+        try { $problems += @(Restore-DataFiles $s) } catch { $problems += "restoring the data files threw: $($_.Exception.Message)" }
+        try { $gate = @(Get-RehearsalGate $s) } catch { $gate = @("the pre-start check threw: $($_.Exception.Message)") }
+    }
+    # optional hook of the caller: compare the restored state BEFORE the installed app starts and writes again
+    if ($s.ContainsKey('PreRestart') -and $s.PreRestart) { try { & $s.PreRestart } catch { $problems += "pre-restart check threw: $($_.Exception.Message)" } }
+    if ($gate.Count -gt 0) {
+        $problems += ('THE INSTALLED APP WAS NOT STARTED: ' + ($gate -join '; ') + '. Do NOT start TurkishDPI. In an elevated console run <script> -RestoreFrom "' + $s.RunDir + '" again; if that keeps failing, empty ' + $script:StageDir + ' by hand and see docs\E2E-UPDTEST.md "If the run dies".')
+        Out-Line '   !!! the installed app is NOT started: the stage folder / data folder could not be verified (see PROBLEM lines) !!!'
+        return $problems
+    }
     # the app that was running, started again the way it was, checked by path
-    if ($s.Procs.Count -gt 0 -and $s.Procs[0].Path) {
-        $want = $s.Procs[0].Path
+    $procs0 = @($s.Procs)
+    if ($procs0.Count -gt 0 -and $procs0[0].Path) {
+        $want = $procs0[0].Path
         $viaTask = ($s.TaskPresent -and ($want -ieq $script:PfExe) -and (Get-LogonTask))
         if ($viaTask) { & "$env:SystemRoot\System32\schtasks.exe" /Run /TN $script:TaskName 2>&1 | Out-Null }
         else {
-            $cmd = [string]$s.Procs[0].Cmd
+            $cmd = [string]$procs0[0].Cmd
             $argLine = ''
             if ($cmd -match '^\s*"[^"]*"\s*(.*)$') { $argLine = $Matches[1] } elseif ($cmd -match '^\s*\S+\s*(.*)$') { $argLine = $Matches[1] }
             $sp = @{ FilePath = $want; PassThru = $true; WorkingDirectory = (Split-Path $want) }
@@ -667,6 +918,7 @@ function Restore-State($s) {
         if ($ok) { Out-Line ('   app running again: ' + ((Get-OurApps | Where-Object { $_.ExecutablePath -ieq $want } | ForEach-Object { "$($_.ProcessId) $($_.ExecutablePath)" }) -join '; ')) }
         else { $problems += "the app that was running before ($want) is not running again" }
     }
+    if ($s.ContainsKey('PostRestart') -and $s.PostRestart) { try { & $s.PostRestart } catch { Out-Line "   post-restart check threw: $($_.Exception.Message)" } }
     return $problems
 }
 
@@ -768,8 +1020,77 @@ function Remove-RunFolder([string]$Path, [string]$Base) {
     $p = (Resolve-Path -LiteralPath $Path).Path.TrimEnd('\')
     $b = (Resolve-Path -LiteralPath $Base).Path.TrimEnd('\')
     if ($p.Length -le $b.Length -or -not $p.StartsWith($b + '\', [StringComparison]::OrdinalIgnoreCase)) { Out-Line "   not removing $p (outside the work folder)"; return }
-    Remove-Item -LiteralPath $p -Recurse -Force -ErrorAction SilentlyContinue
+    # manifest.json goes FIRST (without it the folder is no longer a run folder; if it cannot be removed,
+    # nothing else is: the folder stays complete), the restored marker LAST - a half-deleted folder is
+    # therefore either complete or carries no manifest, never "NOT restored without backups"
+    $why = Remove-TreeNoLinks $p 'manifest.json' $script:RestoredMarker
+    if ($why) { Out-Line "   not removing ${p}: $why" }
 }
+# Deletes a folder tree WITHOUT ever following a link: the whole tree is listed first (a directory is
+# entered only when it is not a reparse point) and nothing is deleted when any entry is a link (junction,
+# symlink, mount point). Then files and folders one by one, deepest first. $First (a file directly in
+# $Root) is deleted before anything else and, if that fails, nothing else is deleted; $Last (a file
+# directly in $Root) is deleted after everything except $Root itself. '' or the reason.
+function Remove-TreeNoLinks([string]$Root, [string]$First = '', [string]$Last = '') {
+    $top = New-Object IO.DirectoryInfo $Root
+    if (-not $top.Exists) { return '' }
+    if ($top.Attributes -band [IO.FileAttributes]::ReparsePoint) { return 'it is a link itself' }
+    $files = New-Object Collections.ArrayList; $dirs = New-Object Collections.ArrayList
+    $todo = New-Object Collections.Stack; $todo.Push($top)
+    while ($todo.Count -gt 0) {
+        $d = $todo.Pop(); [void]$dirs.Add($d)
+        foreach ($e in $d.GetFileSystemInfos()) {
+            if ($e.Attributes -band [IO.FileAttributes]::ReparsePoint) { return "it holds a link ($($e.FullName)): nothing deleted" }
+            if ($e -is [IO.DirectoryInfo]) { $todo.Push($e) } else { [void]$files.Add($e) }
+        }
+    }
+    $rootPath = $top.FullName.TrimEnd('\')
+    $isRootFile = { param($f, $n) $n -and $f.Name -ieq $n -and $f.DirectoryName.TrimEnd('\') -ieq $rootPath }
+    $firstF = @($files | Where-Object { & $isRootFile $_ $First })
+    $lastF = @($files | Where-Object { & $isRootFile $_ $Last })
+    foreach ($f in $firstF) {
+        try { $f.Attributes = 'Normal'; $f.Delete() }
+        catch { return "$First could not be removed ($($_.Exception.Message)): nothing else was removed, the folder is complete" }
+        if (Test-Path -LiteralPath $f.FullName) { return "$First is still there (pending delete?): nothing else was removed" }
+    }
+    foreach ($f in $files) { if ($firstF -contains $f -or $lastF -contains $f) { continue }; try { $f.Attributes = 'Normal'; $f.Delete() } catch { } }
+    for ($i = $dirs.Count - 1; $i -ge 1; $i--) { try { $dirs[$i].Delete($false) } catch { } }
+    # $Last only when everything else is gone (a folder that keeps anything keeps its marker too)
+    $rest = @($top.GetFileSystemInfos() | Where-Object { -not ($_ -is [IO.FileInfo] -and $Last -and $_.Name -ieq $Last) })
+    if ($rest.Count -eq 0) { foreach ($f in $lastF) { try { $f.Attributes = 'Normal'; $f.Delete() } catch { } } }
+    try { $dirs[0].Delete($false) } catch { }
+    if (Test-Path -LiteralPath $Root) { return 'some entries could not be deleted' }
+    return ''
+}
+# the backup files a manifest's restore needs, checked BEFORE anything is stopped: missing files or hash
+# mismatches (a list of strings; empty = complete)
+function Get-MissingBackups($s) {
+    $miss = @()
+    foreach ($k in $s.Pf.Keys) {
+        foreach ($n in $s.Pf[$k].Files.Keys) {
+            $f = Join-Path $s.BackupDir "$k\$n"
+            if (-not (Test-Path -LiteralPath $f)) { $miss += "backup\$k\$n missing" }
+            elseif ((Get-FileSha $f) -ne $s.Pf[$k].Files[$n]) { $miss += "backup\$k\$n does not match its recorded hash" }
+        }
+    }
+    if ($s.TaskPresent) {
+        if (-not (Test-Path -LiteralPath $s.TaskXmlFile)) { $miss += 'backup\task.xml missing' }
+        elseif ((Get-FileSha $s.TaskXmlFile) -ne $s.TaskXmlSha) { $miss += 'backup\task.xml does not match its recorded hash' }
+    }
+    if ($s.IniExisted) {
+        if (-not $s.IniBackup -or -not (Test-Path -LiteralPath $s.IniBackup)) { $miss += "the ini backup ($(Split-Path -Leaf ([string]$s.IniBackup))) missing" }
+        elseif ((Get-FileSha $s.IniBackup) -ne $s.IniSha) { $miss += 'the ini backup does not match its recorded hash' }
+    }
+    if ($s.ContainsKey('UpdateRehearsal') -and $s.UpdateRehearsal) {
+        foreach ($rel in @($s.DataFiles.Keys)) {
+            $f = Join-Path (Join-Path $s.BackupDir 'data') $rel
+            if (-not (Test-DataRel $rel)) { $miss += "manifest names an odd data file: $rel" }
+            elseif ((Get-FileSha $f) -ne $s.DataFiles[$rel]) { $miss += "backup\data\$rel missing or not matching its recorded hash" }
+        }
+    }
+    return $miss
+}
+$script:IncompleteAdvice = 'this run folder is incomplete and cannot be restored from; nothing was stopped or changed. If the installed copy is running and intact (Program Files files, logon task), delete the folder by hand from an elevated console; otherwise reinstall from the release.'
 
 # ---------- steps: named checks with PASS / FAIL / SKIP and evidence ----------
 $script:Results = New-Object System.Collections.ArrayList
@@ -789,6 +1110,9 @@ function Chk($Cond, [string]$What) {
     if ($Cond) { Ev "ok: $What" } else { Ev "FAIL: $What"; $script:Cur.Failed = $true }
 }
 function Skip-Step([string]$Reason) { throw "SKIP:$Reason" }
+# a check that could not be made because what it depends on did not happen (a tray choice that was refused,
+# no engine seen before a "stopped" check): neither ok nor FAIL; the summary counts these lines
+function NotTested([string]$What, [string]$Why) { Ev "NOT TESTED: $What ($Why)" }
 
 # -Always: a step that runs whatever -Only/-Skip say (preparation); its failure aborts the other steps
 function Invoke-Step([string]$Name, [scriptblock]$Body, [string[]]$Only, [string[]]$Skip, [bool]$DryRun, [bool]$Always = $false) {
@@ -819,14 +1143,16 @@ function Write-Summary([string]$Title, [string]$JsonFile, $Extra) {
     $pass = @($script:Results | Where-Object { $_.Status -eq 'PASS' }).Count
     $fail = @($script:Results | Where-Object { $_.Status -eq 'FAIL' }).Count
     $skip = @($script:Results | Where-Object { $_.Status -eq 'SKIP' }).Count
+    $warn = @($script:Results | Where-Object { $_.Status -eq 'WARN' }).Count
     Out-Line ''
     Out-Line "== summary: $Title"
     foreach ($r in $script:Results) { Out-Line ('   {0,-5} {1}{2}' -f $r.Status, $r.Name, $(if ($r.Status -eq 'SKIP') { '  (' + $r.Error + ')' } else { '' })) }
-    Out-Line "   PASS=$pass FAIL=$fail SKIP=$skip"
+    $nt = @($script:Results | ForEach-Object { @($_.Evidence) } | Where-Object { [string]$_ -like 'NOT TESTED:*' }).Count
+    Out-Line ("   PASS=$pass FAIL=$fail SKIP=$skip" + $(if ($warn) { " WARN=$warn" } else { '' }) + $(if ($nt) { " (checks NOT TESTED: $nt, listed in the steps)" } else { '' }))
     if ($JsonFile) {
-        $obj = @{ title = $Title; finished = (Get-Date -Format s); pass = $pass; fail = $fail; skip = $skip
-                  steps = @($script:Results | ForEach-Object { @{ name = $_.Name; status = $_.Status; seconds = $_.Seconds; reason = $_.Error; evidence = @($_.Evidence) } }) }
-        if ($Extra) { foreach ($k in $Extra.Keys) { $obj[$k] = $Extra[$k] } }
+        $obj = @{ title = (Hide-Sensitive "$Title"); finished = (Get-Date -Format s); pass = $pass; fail = $fail; skip = $skip; warn = $warn; not_tested = $nt
+                  steps = @($script:Results | ForEach-Object { @{ name = $_.Name; status = $_.Status; seconds = $_.Seconds; reason = $(if ($_.Error) { Hide-Sensitive "$($_.Error)" } else { $_.Error }); evidence = @($_.Evidence) } }) }
+        if ($Extra) { foreach ($k in $Extra.Keys) { $obj[$k] = $(if ($Extra[$k] -is [string]) { Hide-Sensitive $Extra[$k] } else { $Extra[$k] }) } }
         try { $obj | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $JsonFile -Encoding UTF8 } catch { Out-Line "   could not write $JsonFile" }
     }
     return $fail
@@ -848,6 +1174,7 @@ function Complete-Run($before, [string]$Title, [string]$JsonFile, [string]$Work,
     [void]$rr.Evidence.Add('info: ' + (Get-WinDivertInfo))
     Out-Line ('   ' + (Get-WinDivertInfo))
     [void]$script:Results.Add($rr)
+    if ($problems.Count -eq 0 -and $before.RunDir) { [void](Set-RestoredMarker $before.RunDir) }
     $fails = Write-Summary $Title $JsonFile $Extra
     $steps = @($script:Results | Where-Object { $_.Name -ne 'restore' -and -not $_.Always }).Count
     if ($problems.Count -gt 0 -or $KeepWork) {
@@ -872,16 +1199,73 @@ function Test-DeletableRunFolder([string]$Dir) {
     if (-not (Test-Path -LiteralPath (Join-Path $Dir 'manifest.json'))) { return 'it holds no manifest.json' }
     return ''
 }
-function Invoke-RestoreFromFolder([string]$Dir, [string]$Work, [bool]$DryRun) {
+# A run folder whose restore completed holds this marker (written before the folder is removed, so a folder
+# that could not be removed is still known as restored). A run-* folder with a manifest and WITHOUT it is an
+# unrestored run: a new run refuses to start over it (its snapshot would record the state that run left).
+$script:RestoredMarker = 'restored.txt'
+function Set-RestoredMarker([string]$RunDir) {
+    try { [IO.File]::WriteAllText((Join-Path $RunDir $script:RestoredMarker), "restore complete $(Get-Date -Format s)`r`n"); return $true }
+    catch { Out-Line "   could not write the restored marker into ${RunDir}: $($_.Exception.Message)"; return $false }
+}
+# the run-* folders with a manifest under $Work: @{ Ok; Why; Runs = @(@{ Dir; Name; Saved; PfVersion; Restored }) }.
+# Ok is $false when the work folder cannot be listed (not elevated: it is admin-only).
+function Get-RunFolders([string]$Work) {
+    $res = @{ Ok = $true; Why = ''; Runs = @() }
+    if (-not $Work -or -not (Test-Path -LiteralPath $Work -ErrorAction SilentlyContinue)) { return $res }
+    try { $dirs = @(Get-ChildItem -LiteralPath $Work -Directory -Filter 'run-*' -Force -ErrorAction Stop | Sort-Object Name) }
+    catch { $res.Ok = $false; $res.Why = $_.Exception.Message; return $res }
+    foreach ($d in $dirs) {
+        if ($d.Attributes -band [IO.FileAttributes]::ReparsePoint) { continue }
+        $m = Join-Path $d.FullName 'manifest.json'
+        try { if (-not (Test-Path -LiteralPath $m -ErrorAction Stop)) { continue } } catch { $res.Ok = $false; $res.Why = "cannot look into $($d.Name)"; continue }
+        $saved = '?'; $ver = '?'
+        try { $j = Get-Content -LiteralPath $m -Raw -ErrorAction Stop | ConvertFrom-Json; $saved = [string]$j.saved; $ver = [string]$j.pfVersion } catch { }
+        $res.Runs += @{ Dir = $d.FullName; Name = $d.Name; Saved = $saved; PfVersion = $ver
+                        Restored = (Test-Path -LiteralPath (Join-Path $d.FullName $script:RestoredMarker)) }
+    }
+    return $res
+}
+function Format-RunFolder($r) { return ("{0}: saved {1}, installed version then {2}, {3}" -f $r.Name, $r.Saved, $r.PfVersion, $(if ($r.Restored) { 'RESTORED' } else { 'NOT restored' })) }
+
+# $Dir: a run-* folder, or the work folder - then it must hold exactly ONE run-* folder with a manifest;
+# with more, they are listed and the exact folder must be named (the newest is not always the original state).
+# $Hooks (optional, tools\e2e_updtest.ps1): @{ PreRestart; PostRestart } handed to Restore-State
+function Invoke-RestoreFromFolder([string]$Dir, [string]$Work, [bool]$DryRun, [hashtable]$Hooks = $null) {
     $Dir = (Resolve-Path -LiteralPath $Dir -ErrorAction Stop).Path.TrimEnd('\')
+    if ((Split-Path -Leaf $Dir) -notlike 'run-*') {
+        $rf = Get-RunFolders $Dir
+        if (-not $rf.Ok) { Write-Host "ERROR: cannot list $Dir ($($rf.Why)) - run elevated"; return 2 }
+        $runs = @($rf.Runs)
+        if ($runs.Count -eq 0) { Write-Host "ERROR: $Dir is not a run-* folder and holds none with a manifest"; return 2 }
+        foreach ($r in $runs) { Write-Host "   $(Format-RunFolder $r)" }
+        if ($runs.Count -gt 1) {
+            Write-Host "ERROR: $Dir holds $($runs.Count) run folders. A later snapshot may have been taken AFTER an earlier failed run changed the machine, so none is taken automatically: name the exact folder, normally the OLDEST one that is NOT restored, e.g. -RestoreFrom `"$((@($runs | Where-Object { -not $_.Restored }) + @($runs))[0].Dir)`""
+            return 2
+        }
+        $Dir = $runs[0].Dir
+        Write-Host "the only run folder: $Dir"
+    }
     $s = Read-Manifest $Dir
+    Write-Host "manifest saved at $($s.Saved); installed version then: $($s.PfVersion)"
+    # every backup the manifest names must be there and match BEFORE anything is stopped
+    $miss = @(Get-MissingBackups $s)
+    if ($miss.Count -gt 0) {
+        $miss | ForEach-Object { Write-Host "   $_" }
+        Write-Host "ERROR: ${Dir}: $($script:IncompleteAdvice)"
+        return 2
+    }
     Show-State $s 'recorded state'
+    # the test builds of THAT run (any exe below the run folder) are ours: Restore-State stops them, app first
+    $script:RunRoot = $Dir
+    if ($Hooks) { foreach ($k in 'PreRestart', 'PostRestart') { if ($Hooks.ContainsKey($k)) { $s[$k] = $Hooks[$k] } } }
+    if ($s.ContainsKey('UpdateRehearsal') -and $s.UpdateRehearsal) { Write-Host "update rehearsal run folder: the stage folder $($script:StageDir) is emptied and verified; the installed app starts only if stage, ini and data files are verified" }
     if ($DryRun) { Write-Host 'dry run: nothing restored'; return 0 }
     Assert-Elevated $false
     $problems = @(Restore-State $s)
     foreach ($p in $problems) { Write-Host "PROBLEM: $p" }
     if ($problems.Count -gt 0) { Write-Host "restore incomplete; the folder is kept: $Dir"; return 1 }
     Write-Host 'restore complete'
+    [void](Set-RestoredMarker $Dir)
     # delete only a run-* folder directly under a protected work folder that holds a manifest
     $parent = Split-Path -Parent $Dir
     $why = Test-DeletableRunFolder $Dir
@@ -893,8 +1277,8 @@ function Invoke-RestoreFromFolder([string]$Dir, [string]$Work, [bool]$DryRun) {
 function Close-AppByUi {
     [void](Press (Tr 'Ayarlar')); Start-Sleep -Milliseconds 600
     [void](Press ([string][char]0xC7 + [char]0x131 + 'k'))
-    [void](Wait-Until { (Get-AppProcs).Count -eq 0 } 25 500)
-    return ((Get-AppProcs).Count -eq 0)
+    [void](Wait-Until { -not (Test-AnyIn { Get-AppProcs }) } 25 500)
+    return (-not (Test-AnyIn { Get-AppProcs }))
 }
 
 # Starts the app from $Exe (no argument = normal start with window) and waits for its first decision.
@@ -961,7 +1345,7 @@ function Start-EngineAlone([string]$Exe, [string]$OutFile) {
     if (-not $a) { $a = '--desync none --split disorder --split-pos 2 --drop-rst 1' }
     Remove-Item -LiteralPath $OutFile, "$OutFile.err" -ErrorAction SilentlyContinue
     $p = Start-Process -FilePath $Exe -ArgumentList "--engine $a" -PassThru -WindowStyle Hidden -WorkingDirectory (Split-Path $Exe) -RedirectStandardOutput $OutFile -RedirectStandardError "$OutFile.err"
-    $ready = Wait-Until { (Test-Path -LiteralPath $OutFile) -and ((Get-Content -LiteralPath $OutFile -ErrorAction SilentlyContinue | Where-Object { $_ -match 'Filter activated|Error opening filter' }).Count -gt 0) } 15 250
+    $ready = Wait-Until { (Test-Path -LiteralPath $OutFile) -and (@(Get-Content -LiteralPath $OutFile -ErrorAction SilentlyContinue | Where-Object { $_ -match 'Filter activated|Error opening filter' }).Count -gt 0) } 15 250
     return @{ Proc = $p; Ready = $ready; Args = $a }
 }
 

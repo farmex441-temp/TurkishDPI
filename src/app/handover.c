@@ -143,12 +143,29 @@ static int parse_hex(const char *s, unsigned long long *v) {
     return 1;
 }
 
+int handover_parse_minutes(const char *s) {
+    int v = 0, n = 0;
+    if (!s) return 0;
+    for (; s[n]; n++) {
+        if (s[n] < '0' || s[n] > '9' || n >= 4) return 0;
+        v = v * 10 + (s[n] - '0');
+    }
+    return n && v >= 1 && v <= HANDOVER_PAUSE_MAX_MIN ? v : 0;
+}
+
 void handover_parse(int argc, char **argv, handover_args_t *a) {
     memset(a, 0, sizeof(*a));
     for (int i = 1; i < argc; i++) {
         const char *s = argv[i];
         if (!strcmp(s, "--tray")) a->tray = 1;
         else if (!strcmp(s, "--start-paused")) a->start_paused = 1;
+        else if (!strcmp(s, "--start-paused-for")) {
+            /* paused in any case; timed only with a valid N (a missing or
+             * malformed one: today's plain --start-paused); a following
+             * option is never taken for N */
+            a->start_paused = 1;
+            if (i + 1 < argc && argv[i + 1][0] != '-') a->start_paused_for = handover_parse_minutes(argv[++i]);
+        }
         else if (!strcmp(s, "--updated-from") && i + 1 < argc) {
             const char *v = argv[++i];
             size_t n = strlen(v);
