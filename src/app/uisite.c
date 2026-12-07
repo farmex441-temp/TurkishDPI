@@ -280,3 +280,7 @@ const wchar_t *us_input_error(int r) {
     default:          return L"";
     }
 }
+
+const wchar_t *us_check_name(int busy) {
+    return busy ? US_CHECK L", bekleyin" : US_CHECK;
+}

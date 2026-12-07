@@ -29,7 +29,9 @@
 
 /* the content's geometry */
 #define UD_NOTICE_H 32          /* a notice row (decision 16.18) */
-#define UD_NOTICE_PITCH 36      /* always 36: the page scrolls, six rows squeeze nothing */
+#define UD_NOTICE_H_TWO 48      /* a notice whose text takes two lines (decision 16.26; size.notice.height) */
+#define UD_NOTICE_GAP 4         /* between notice rows (one-line rows: 36 apart) */
+#define UD_NOTICE_PITCH (UD_NOTICE_H + UD_NOTICE_GAP)   /* the page scrolls, six rows squeeze nothing */
 #define UD_ROW_H 40             /* size.row.height: an info row with a one-line value */
 #define UD_ROW_H_TWO 56         /* size.row.height-two: a value on two lines */
 #define UD_ROW_TEXT_DY 10       /* label and value start 10 below the row's top */
@@ -44,14 +46,16 @@ enum { UD_ROW_NET, UD_ROW_METHOD, UD_ROW_SPEED, UD_ROW_DNS, UD_ROW_LEARNED, UD_R
 
 typedef struct {
     int nnotice;                /* notice rows at the top (0..UH_MAX_NOTICES) */
-    int net_two;                /* the "Ağ" value takes two lines */
+    int notice_two[UH_MAX_NOTICES];   /* notice i's text takes two lines (uh_notice_fit) */
+    int net_two;               /* the "Ağ" value takes two lines */
     int method_two;             /* the "Yöntem" value takes two lines */
     int nsites;                 /* site rows; 0 = one "Test sitesi yok" row */
 } ud_in_t;
 
 typedef struct {
     int nnotice;
-    int notice_y[UH_MAX_NOTICES];          /* content y of notice row i (UD_NOTICE_H high) */
+    int notice_y[UH_MAX_NOTICES];          /* content y of notice row i */
+    int notice_h[UH_MAX_NOTICES];          /* its height: UD_NOTICE_H, UD_NOTICE_H_TWO with two lines */
     int row_y[UD_ROWS], row_h[UD_ROWS];    /* the info rows */
     int divider_y;                         /* 1 px, x 24..376 */
     int rescan_y;                          /* "Yeniden tara" (32 high) and the heading beside it */

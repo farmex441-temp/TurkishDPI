@@ -336,12 +336,16 @@ Hiçbir sürüm yayımlanmadı ve sürüm numarası değişmedi: `version.h` hâ
 
 **v3.0.0** (`dev/v30`, taslak PR 8): yeni arayüzün paketleri U3a (tasarım belirteçleri, hareket), A3 (süreli duraklatma ve site kaldırma için denetleyici kancaları), U3b (ana ekran, sayfa geçişleri), U3c (kaydırılan Ayrıntılar sayfası), U3d (Ayarlar, Sitelerim, kaldırma onay sayfası, sürüm satırı) ve U3e (Site kontrolü sayfası, tepsi menüsü ve "1 saat duraklat") birleşti; her biri ayrı bir ajanca incelendi ve düzeltildi. Birim testleri 36'ya çıktı. Yalnızca birim testleri ve sahte verili önizleme penceresi (`--ui-preview`) ile denetlendi; gerçek uygulama olarak, yönetici izniyle ya da bir ekran okuyucuyla denenmedi. Belgeler (CLAUDE.md, README, BENIOKU) 3.0.0 için "henüz yayımlanmadı" diye işaretlenmiş metinlerle güncellendi.
 
+Sonradan birleşenler (aynı gün):
+- **L2** (tanının kararlara bağlanması, açılamayan test siteleri, "Doğrulanamıyor" durumu, ağa özel engel sayfası listesi).
+- **H5** (sessiz açılışta pencere ilk gösterimde kurulur; tanınmayan komut satırı seçenekleri en başta reddedilir). Yalnızca önizleme ve birim testleriyle denetlendi; gerçek `--tray` açılışı ölçülmedi.
+
 Sürmekte olanlar:
-- **L2** (tanının kararlara bağlanması, açılamayan test siteleri, "Doğrulanamıyor" durumu): incelendi, birleştiriliyor.
-- **D1** eleştiriden sonra yalnızca ölçüme indirildi (M1, üzerinde çalışılıyor); bkz. `docs/design/D1-SIFRELI-DNS.md` bölüm 0.
+- **U3f** (odak sağlamlığı, keskin kenarlıklar, iki satıra bölünen bildirimler): yazıldı, inceleniyor.
+- **D1** eleştiriden sonra yalnızca ölçüme indirildi: **M1** yazıldı ve incelendi, `dev/v31` dalında (taslak PR 9); bkz. `docs/design/D1-SIFRELI-DNS.md` bölüm 0.
+- Birleşik dalın tamamı için bağımsız hata avı (denetleyici, pencere, motor ve güvenlik) ve akşamki yönetici izinli testlerin hazırlığı.
 
 Açık kalanlar:
-- **H5**.
 - **H2**: ölçümü bekliyor.
 - **C1**: 2.2.0'ın gerçek hatta çalışmasını bekliyor.
 - Sürüm kararları (2.2.0 ve 3.0.0 için sürüm numarası, sürüm notları, yayın): sahibinin onayını bekliyor.
