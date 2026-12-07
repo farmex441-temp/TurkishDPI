@@ -93,8 +93,9 @@ ctl_watch_act_t ctl_watch_running(ctl_watch_t *w, ctl_watch_act_t a, int running
 
 /* ---------- a confirmed watchdog failure ---------- */
 /* 1: record it against the running preset - only when the link works
- * (link_ok > 0) and no network change waits to be identified (it would go
- * into the previous network's statistics). */
+ * (link_ok > 0) and no change to another network waits to be identified
+ * (it would go into the previous network's statistics; app.c passes
+ * net_class() == CTL_NET_OTHER, so a change that keeps the id records). */
 int ctl_record_confirmed_fail(int link_ok, int net_pending);
 
 /* ---------- a network change during a start (3.0.0) ---------- */
@@ -139,6 +140,28 @@ int ctl_net_class(int pending, int peek_known, int peek_same);
 int ctl_net_bounded(int net, int net_yields);
 ctl_go_t ctl_scan_go(int cmd_pending, int net, int net_yields);
 int ctl_may_record(int learn_allowed, int required, int net, int bounded);
+/* The yield count and the bound's mark start from nothing again (1) when the
+ * controller loop idles with no interrupted start (aborted 0); while an
+ * interrupted start waits to be finished they survive (0). */
+int ctl_net_yields_reset(int aborted);
+
+/* ---------- the watchdog's absolute deadline (g_wd_due, 3.0.0 K4) ----------
+ * The loop's wait used to restart the full interval on every wake-up, so
+ * address events (or anything else) arriving more often than the interval
+ * kept the watchdog from ever running. The deadline is absolute instead:
+ *   ctl_wd_arm  - the deadline to wait for: due as it is (0 = unarmed:
+ *                 now + interval; a deadline later than now + interval - the
+ *                 interval was shortened - comes forward);
+ *   ctl_wd_left - ms until due (0 when reached; never INFINITE).
+ * app.c keeps it in one place (wd_arm / wd_restart): armed while the loop
+ * watches a decision, restarted when the watchdog runs and after a command
+ * (as before), dropped while paused, offline or in the managed state; a
+ * wake for a same-id network event does not move it. */
+unsigned long long ctl_wd_arm(unsigned long long due, unsigned long long now, unsigned long interval_ms);
+unsigned long ctl_wd_left(unsigned long long due, unsigned long long now);
+/* What is left of a wait of total_ms begun at start (the watchdog's re-check
+ * after a wake-up that does not end it): 0 when over. */
+unsigned long ctl_wait_left(unsigned long long start, unsigned long total_ms, unsigned long long now);
 
 /* ---------- a state without a decision in force (3.0.0) ---------- */
 /*

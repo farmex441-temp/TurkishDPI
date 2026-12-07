@@ -365,6 +365,62 @@ static void test_netchange_during_start(void) {
               n, b);
 }
 
+/* ---------- K4 round 3: the watchdog's absolute deadline ---------- */
+/* The controller loop in miniature: it wakes for every event and for the
+ * deadline; the watchdog runs when the deadline is reached (then restarts
+ * it). Returns how many times the watchdog ran in span_ms. absolute = 0
+ * models the old wait that restarted the interval on every wake-up. */
+static int wd_runs(unsigned long interval, unsigned long event_every, unsigned long long span_ms, int absolute) {
+    unsigned long long now = 1000000ull, end = now + span_ms, due = 0, next_event = now + event_every;
+    int runs = 0;
+    while (now < end) {
+        unsigned long left;
+        if (!absolute) due = 0;                     /* the old wait: the full interval every time */
+        due = ctl_wd_arm(due, now, interval);
+        left = ctl_wd_left(due, now);
+        if (event_every && next_event < now + left) {   /* an event wakes the loop first */
+            now = next_event;
+            next_event += event_every;
+            continue;                               /* a same-id event: the deadline is not moved */
+        }
+        now += left;                                /* the deadline: the watchdog runs */
+        if (now > end) break;
+        runs++;
+        due = 0;                                    /* wd_restart */
+    }
+    return runs;
+}
+
+static void test_wd_deadline(void) {
+    const unsigned long I = 10ul * 60000ul;     /* the default interval, 10 min */
+    /* scenario: a WSL / Hyper-V adapter fires an address event every 30 s for
+     * an hour - the watchdog still runs every 10 minutes */
+    CHECK(wd_runs(I, 30000, 3600000ull, 1) == 6, "deadline: same-id events every 30 s, 1 h: 6 runs (%d)",
+          wd_runs(I, 30000, 3600000ull, 1));
+    CHECK(wd_runs(I, 30000, 3600000ull, 0) == 0, "the old restarting wait never ran (%d)",
+          wd_runs(I, 30000, 3600000ull, 0));
+    CHECK(wd_runs(I, 0, 3600000ull, 1) == 6, "no events: 6 runs");
+    CHECK(wd_runs(I, 7000, 3600000ull, 1) == 6, "events every 7 s: still 6 runs");
+    CHECK(wd_runs(60000ul, 30000, 3600000ull, 1) == 60, "1-min interval with 30 s events: 60 runs");
+    /* arithmetic */
+    CHECK(ctl_wd_arm(0, 5000, I) == 5000 + I, "unarmed: now + interval");
+    CHECK(ctl_wd_arm(9000, 5000, I) == 9000, "armed: kept");
+    CHECK(ctl_wd_arm(5000 + I + 1, 5000, I) == 5000 + I, "a shortened interval brings it forward");
+    CHECK(ctl_wd_left(9000, 5000) == 4000 && ctl_wd_left(9000, 9000) == 0 && ctl_wd_left(9000, 12000) == 0,
+          "left");
+    CHECK(ctl_wd_left(0xFFFFFFFFFFFull, 0) == 0xFFFFFFFEul, "never INFINITE");
+    /* the re-check's remaining wait after a same-id wake */
+    CHECK(ctl_wait_left(1000, 20000, 1000) == 20000 && ctl_wait_left(1000, 20000, 15000) == 6000 &&
+          ctl_wait_left(1000, 20000, 21000) == 0 && ctl_wait_left(1000, 20000, 99999) == 0, "wait_left");
+    CHECK(ctl_wait_left(1000, 20000, 500) == 20000, "clock behind: the whole wait, never more");
+}
+
+/* the yield counter's reset rule (K4 round 3) */
+static void test_yield_reset(void) {
+    CHECK(!ctl_net_yields_reset(1), "an interrupted start pending: the yields survive");
+    CHECK(ctl_net_yields_reset(0), "the loop idles with nothing interrupted: reset");
+}
+
 /* ---------- K4-A: which changes end a start, and the bound ---------- */
 static void test_net_yield(void) {
     int yields = 0, net, bounded = 0;
@@ -1139,6 +1195,8 @@ int main(void) {
     test_records();
     test_netchange_during_start();
     test_net_yield();
+    test_wd_deadline();
+    test_yield_reset();
     test_idle_check();
     test_managed_mismatch();
     test_slots();

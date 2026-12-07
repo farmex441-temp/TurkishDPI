@@ -3018,11 +3018,13 @@ static void ev_watch(int phase, int act, int score, int partial) {
 
 /* Acts on a step's result; the state is taken over only here. */
 static int watchdog_act(int act, const ctl_watch_t *w, int score, int phase) {
-    /* every path: a result seen while a network change waits to be
-     * identified would land in the previous network's data (a record, the
-     * incumbent, a rescan's trials) - the loop handles the change instead */
-    if (network_change_pending()) {
-        log_line("watchdog: network change pending, this check's result is not used");
+    /* every path: a result seen while a change to another network waits to
+     * be identified would land in the previous network's data (a record, the
+     * incumbent, a rescan's trials) - the loop handles the change instead. A
+     * change that keeps the id (a flapping virtual adapter) is the same
+     * network: the result is used (K4) */
+    if (net_class() == CTL_NET_OTHER) {
+        log_line("watchdog: another network is pending, this check's result is not used");
         return -1;
     }
     ev_watch(phase, act, score, w->partial);
@@ -3064,6 +3066,32 @@ static int watchdog_act(int act, const ctl_watch_t *w, int score, int phase) {
     }
 }
 
+/* ---------- the watchdog's deadline (ctl_wd_arm; one place) ----------
+ * g_wd_due: the absolute GetTickCount64 time of the next watchdog run, 0 =
+ * unarmed. Armed by the loop's wait while a decision is watched; restarted
+ * when the watchdog runs and after a command (the wait restarted after every
+ * wake-up before 3.0.0 K4: events arriving more often than the interval kept
+ * the watchdog from ever running); dropped while paused, offline or in the
+ * managed state. A network event (same id or not) does not move it. */
+static ULONGLONG g_wd_due;
+
+/* The loop's wait while a decision is watched: ms until the deadline. */
+static DWORD wd_arm(void) {
+    ULONGLONG now = GetTickCount64();
+    g_wd_due = ctl_wd_arm(g_wd_due, now, (unsigned long)g_watchdog_min * 60000ul);
+    return (DWORD)ctl_wd_left(g_wd_due, now);
+}
+
+/* the watchdog runs now / a command came: the next run one interval later */
+static void wd_restart(void) {
+    g_wd_due = 0;
+}
+
+/* nothing is watched (paused, offline, managed): armed afresh afterwards */
+static void wd_drop(void) {
+    g_wd_due = 0;
+}
+
 static int watchdog_check(void) {
     HANDLE w[3];
     DWORD r;
@@ -3082,19 +3110,33 @@ static int watchdog_check(void) {
     w[0] = g_quit_event;
     w[1] = g_cmd_event;
     w[2] = g_net_event;   /* manual-reset: left set for the controller loop */
-    r = WaitForMultipleObjects(3, w, FALSE, WATCHDOG_RECHECK_MS);
-    if (r == WAIT_OBJECT_0 + 1) SetEvent(g_cmd_event);   /* auto-reset: give it back */
-    if (r == WAIT_OBJECT_0 + 2 && !g_quitting) {
-        log_line("watchdog: network change during the re-check, handled as one; nothing recorded");
-        return -1;
+    {
+        ULONGLONG start = GetTickCount64();
+        DWORD nw = 3;
+        for (;;) {
+            r = WaitForMultipleObjects(nw, w, FALSE,
+                                       (DWORD)ctl_wait_left(start, WATCHDOG_RECHECK_MS, GetTickCount64()));
+            if (r != WAIT_OBJECT_0 + 2 || g_quitting) break;
+            if (net_class() == CTL_NET_OTHER) {
+                log_line("watchdog: change to another network during the re-check, handled as one; nothing recorded");
+                return -1;
+            }
+            /* the same network (a flapping virtual adapter): the re-check waits
+             * out the rest of its time; the event stays set for the loop, so it
+             * is no longer waited on (it would wake at once) - a later change
+             * is caught by watchdog_act's own check after the round */
+            log_line("watchdog: network event during the re-check, same network: waiting on");
+            nw = 2;
+        }
     }
+    if (r == WAIT_OBJECT_0 + 1) SetEvent(g_cmd_event);   /* auto-reset: give it back */
     if (r != WAIT_TIMEOUT || g_quitting) return -1;
     phase = a == WD_RECHECK ? CTL_PHASE_FULL_RECHECK : CTL_PHASE_FAIL_RECHECK;
     b = watch_round(phase, &ws, &score);
     if (b == CANCELLED) return -1;
     if (a == WD_RECHECK && b == CTL_W_FAIL) {
         /* one worse round after a full one: neither is confirmed */
-        if (network_change_pending()) return -1;
+        if (net_class() == CTL_NET_OTHER) return -1;
         log_line("watchdog: the full round was not repeated (%d/%d), staying in partial mode", score, g_ntargets);
         return 1;
     }
@@ -3104,12 +3146,12 @@ static int watchdog_check(void) {
      * control_check) and only on the network it was seen on */
     c = control_ok();
     if (c == CANCELLED) return -1;
-    if (ctl_record_confirmed_fail(c, network_change_pending())) {
+    if (ctl_record_confirmed_fail(c, net_class() == CTL_NET_OTHER)) {
         if (health_record(0)) g_wd_failed = g_running_preset;
     } else if (!c) {
         log_line("watchdog: control sites unreachable too, not recorded against the preset");
     } else {
-        log_line("watchdog: network change pending, failure not recorded");
+        log_line("watchdog: another network is pending, failure not recorded");
         return -1;
     }
     return 0;
@@ -4947,7 +4989,7 @@ static DWORD WINAPI controller(LPVOID unused) {
         if (g_quitting) return 0;
         /* no start was interrupted: the start sequence is over - its network
          * yields and the bound's mark start from nothing (ctl_net_bounded) */
-        if (!g_scan_aborted) g_net_yields = g_walk_norec = g_yield_net = 0;
+        if (ctl_net_yields_reset(g_scan_aborted != 0)) g_net_yields = g_walk_norec = g_yield_net = 0;
         /* deferred work only when nothing else waits: no command, no
          * network change (a change comes first; the work stays due) */
         if (g_deferred && !g_conflict_wait && !cmd_pending() && !network_change_pending()) {
@@ -4995,10 +5037,18 @@ static DWORD WINAPI controller(LPVOID unused) {
         eng = engine_wait_handle();
         have_eng = eng != NULL;
         if (eng) w[nw++] = eng;
-        timeout = g_paused || g_conflict_wait ? INFINITE : (DWORD)g_watchdog_min * 60000u;
-        if (!g_paused && !g_conflict_wait && g_ui.kind == ST_OFFLINE) timeout = 30000;
-        if (!g_paused && !g_conflict_wait && netgate_managed(&g_gate))
+        if (g_paused || g_conflict_wait) {
+            timeout = INFINITE;
+            wd_drop();
+        } else if (g_ui.kind == ST_OFFLINE) {
+            timeout = 30000;                                 /* the offline poll */
+            wd_drop();
+        } else if (netgate_managed(&g_gate)) {
             timeout = (DWORD)netgate_recheck_ms(&g_gate);   /* the managed state's re-check */
+            wd_drop();
+        } else {
+            timeout = wd_arm();                              /* the watchdog's absolute deadline */
+        }
         if (!g_paused && !g_conflict_wait && g_net_pending) timeout = 0;   /* a change is still due */
         if (!g_paused && !g_conflict_wait && g_start_due) timeout = 0;     /* a start is due */
         if (pause_wait != (DWORD)CTL_PAUSE_NO_WAIT) timeout = pause_wait;  /* paused, timer running */
@@ -5032,6 +5082,7 @@ static DWORD WINAPI controller(LPVOID unused) {
              * the flag: site_test finishes the scan itself. */
             int interrupted = g_scan_aborted != 0;
             int site_waiting = g_site_retry_on;
+            wd_restart();           /* as before: a command restarts the watchdog's interval */
             cancel_reset_if_idle();
             control_forget();       /* a click starts from a fresh look at the link */
             set_activity(cmd_activity(cmd));
@@ -5280,6 +5331,7 @@ static DWORD WINAPI controller(LPVOID unused) {
             continue;
         }
         /* watchdog */
+        wd_restart();                      /* the next run one interval after this one */
         cancel_reset_if_idle();
         system_checks();
         if (g_ui.kind == ST_OFFLINE) {

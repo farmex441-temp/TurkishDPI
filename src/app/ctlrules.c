@@ -107,6 +107,29 @@ int ctl_may_record(int learn_allowed, int required, int net, int bounded) {
     return learn_allowed && required > 0 && net != CTL_NET_OTHER && !bounded;
 }
 
+int ctl_net_yields_reset(int aborted) {
+    return !aborted;
+}
+
+unsigned long long ctl_wd_arm(unsigned long long due, unsigned long long now, unsigned long interval_ms) {
+    unsigned long long latest = now + interval_ms;
+    if (!due || due > latest) return latest;   /* unarmed, or a shorter interval was set meanwhile */
+    return due;
+}
+
+unsigned long ctl_wd_left(unsigned long long due, unsigned long long now) {
+    unsigned long long d;
+    if (now >= due) return 0;
+    d = due - now;
+    return d > 0xFFFFFFFEull ? 0xFFFFFFFEul : (unsigned long)d;   /* never INFINITE */
+}
+
+unsigned long ctl_wait_left(unsigned long long start, unsigned long total_ms, unsigned long long now) {
+    unsigned long long end = start + total_ms;
+    if (now < start) return total_ms;          /* a clock that went back: the whole wait, never more */
+    return now >= end ? 0 : (unsigned long)(end - now);
+}
+
 ctl_chk_t ctl_idle_check(int shown, int retry_due, int aborted) {
     if (aborted) return CTL_CHK_START;                   /* a start nothing finished */
     switch (shown) {
