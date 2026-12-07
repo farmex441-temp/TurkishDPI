@@ -5468,8 +5468,11 @@ static DWORD WINAPI controller(LPVOID unused) {
                     if (g_auto) auto_scan(); else manual_start(g_preset);
                     g_partial_rescan_pending = 0;
                 } else {
+                    /* offline, then the network-kind diagnosis, as on the
+                     * prelude, trial and network-change paths: a network
+                     * that started intercepting gets its explanation */
                     engine_stop();
-                    offline_show();
+                    link_down_offline("watchdog");
                 }
                 g_wd_failed = -1;
             }
