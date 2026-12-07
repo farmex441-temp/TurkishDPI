@@ -377,9 +377,24 @@ Is ($or.Count -eq 1 -and $or[0] -match '^C:\\D\\link: a reparse point') "owner c
 $me = 'S-1-5-21-9-9-9-1001'
 $oe = @(@{ Path = 'C:\D\ba'; Sid = 'S-1-5-32-544' }, @{ Path = 'C:\D\sy'; Sid = 'S-1-5-18' }, @{ Path = 'C:\D\mine'; Sid = $me }, @{ Path = 'C:\D\other'; Sid = 'S-1-5-21-9-9-9-1002' },
         @{ Path = 'C:\D\unread'; Sid = '' }, @{ Path = 'C:\D\mylink'; Sid = $me; Reparse = $true }, $null)
-$of = @(Select-OwnerFixes $oe $me)
-Is ($of.Count -eq 1 -and $of[0].Path -eq 'C:\D\mine') "owner fixes: only the kit user's own entries are re-owned (not BA/SY, a foreign SID, unreadable, a link) ($(@($of | ForEach-Object { $_.Path }) -join ' / '))"
-Is (@(Select-OwnerFixes $oe '').Count -eq 0 -and @(Select-OwnerFixes @() $me).Count -eq 0) 'owner fixes: no user SID or no entries -> nothing'
+$allw = @('C:\D\ba', 'C:\D\sy', 'C:\D\MINE', 'C:\D\other', 'C:\D\unread', 'C:\D\mylink')
+$of = @(Select-OwnerFixes $oe $me $allw @('C:\D'))
+Is ($of.Count -eq 1 -and $of[0].Path -eq 'C:\D\mine') "owner fixes: only the kit user's own written entries are re-owned (not BA/SY, a foreign SID, unreadable, a link) ($(@($of | ForEach-Object { $_.Path }) -join ' / '))"
+Is (@(Select-OwnerFixes $oe '' $allw).Count -eq 0 -and @(Select-OwnerFixes @() $me $allw).Count -eq 0) 'owner fixes: no user SID or no entries -> nothing'
+$ow = @(@{ Path = 'C:\D'; Sid = $me }, @{ Path = 'C:\D\ini'; Sid = $me }, @{ Path = 'C:\D\update'; Sid = $me }, @{ Path = 'C:\D\update\x.exe'; Sid = $me })
+$of2 = @(Select-OwnerFixes $ow $me @('C:\D\', 'C:\D\ini') @('C:\D\'))
+Is ($of2.Count -eq 1 -and $of2[0].Path -eq 'C:\D\ini') "owner fixes: only listed paths, never a root even when listed ($(@($of2 | ForEach-Object { $_.Path }) -join ' / '))"
+Is (@(Select-OwnerFixes $ow $me @()).Count -eq 0) 'owner fixes: nothing written by this restore -> nothing re-owned'
+$op2 = @(Get-OwnerProblems $ow @('C:\D'))
+Is ($op2.Count -eq 4 -and $op2[0] -match '^C:\\D: the folder ITSELF is owned by .*delete it' -and $op2[2] -match 'update: owner .*not written by this restore') "owner check: a user-owned root is a failure with its own message, unlisted user entries fail ($($op2[0]))"
+# uninstall re-creation: what happens to a recorded folder
+$rs = 'O:BAG:SYD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)'
+Is ((Get-UnFolderDecision 'data' $false $true 'S-1-5-32-544' $rs $rs) -eq 'skip') 'uninstall folder: did not exist before -> skip'
+Is ((Get-UnFolderDecision 'data' $true $false '' '' $rs) -eq 'create') 'uninstall folder: absent -> created with the recorded security'
+Is ((Get-UnFolderDecision 'data' $true $true 'S-1-5-32-544' $rs $rs) -eq 'refuse') 'uninstall folder: a data folder that exists again is refused even with the recorded owner and SDDL'
+Is ((Get-UnFolderDecision 'data' $true $true $me 'O:S-1-5-21-9-9-9-1001G:x' $rs) -eq 'refuse') 'uninstall folder: a planted data folder (user owner) is refused'
+Is ((Get-UnFolderDecision 'pf' $true $true 'S-1-5-32-544' $rs $rs) -eq 'keep') 'uninstall folder: Program Files leftovers with the recorded owner and SDDL are kept'
+Is ((Get-UnFolderDecision 'pf' $true $true 'S-1-5-32-544' ($rs + '(A;;FA;;;BU)') $rs) -eq 'refuse' -and (Get-UnFolderDecision 'pf' $true $true $me $rs $rs) -eq 'refuse') 'uninstall folder: Program Files with another SDDL or owner is refused'
 $pv = @('\??\C:\Program Files\TurkishDPI\WinDivert64.sys.123.old', '', '\??\C:\Other\x.tmp', '', '\??\C:\ProgramData\TurkishDPI2\y', '\??\C:\ProgramData\TurkishDPI2\z', '!\??\C:\Temp\a', '\??\C:\ProgramData\TurkishDPI\b')
 $ph = @(Select-PendingUnder $pv @('C:\Program Files\TurkishDPI', 'C:\ProgramData\TurkishDPI\'))
 Is ($ph.Count -eq 2 -and $ph[0] -match 'WinDivert64.sys.123.old -> \(delete\)' -and $ph[1] -match 'C:\\Temp\\a -> C:\\ProgramData\\TurkishDPI\\b') "pending renames: entries under the folders (source or target), not a look-alike folder ($($ph -join ' / '))"

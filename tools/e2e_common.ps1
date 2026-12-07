@@ -18,16 +18,31 @@
 
 # ---------- constants of the installed app ----------
 $script:TaskName = 'TurkishDPI'
-$script:PfDir    = Join-Path $(if ($env:ProgramW6432) { $env:ProgramW6432 } else { $env:ProgramFiles }) 'TurkishDPI'
+# The roots come from the known folders, not from %ProgramData% / %ProgramW6432% / %ProgramFiles(x86)%: a
+# same-user process can override those through HKCU\Environment. On a healthy system the values are the same
+# as the environment's. The 64-bit Program Files of a 32-bit host comes from the 64-bit registry view
+# (GetFolderPath('ProgramFiles') would give Program Files (x86) there).
+function Get-KnownPf64 {
+    if ([Environment]::Is64BitProcess -or -not [Environment]::Is64BitOperatingSystem) { return [Environment]::GetFolderPath('ProgramFiles') }
+    $k = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine, [Microsoft.Win32.RegistryView]::Registry64).OpenSubKey('SOFTWARE\Microsoft\Windows\CurrentVersion')
+    try { $v = [string]$k.GetValue('ProgramFilesDir') } finally { if ($k) { $k.Close() } }
+    if (-not $v) { throw 'the 64-bit Program Files folder could not be read' }
+    return $v
+}
+$script:PfDir    = Join-Path (Get-KnownPf64) 'TurkishDPI'
 $script:PfExe    = Join-Path $script:PfDir 'TurkishDPI.exe'
-$script:DataDir  = Join-Path $env:ProgramData 'TurkishDPI'
+$script:DataDir  = Join-Path ([Environment]::GetFolderPath('CommonApplicationData')) 'TurkishDPI'
+# opt-in: when a caller sets this to an ArrayList, Restore-File adds every destination it wrote (tools\e2e_v30.ps1
+# re-owns exactly those); $null = not recorded (the other scripts)
+$script:WrittenPaths = $null
 $script:LogFile  = Join-Path $script:DataDir 'TurkishDPI.log'
 $script:IniFile  = Join-Path $script:DataDir 'TurkishDPI.ini'
 $script:WinClass = 'TurkishDPI_main'
 # a 32-bit process (x86 candidate) installs into Program Files (x86)
 $script:PfDir86  = $null; $script:PfExe86 = $null
-if (${env:ProgramFiles(x86)} -and ((Join-Path ${env:ProgramFiles(x86)} 'TurkishDPI') -ine $script:PfDir)) {
-    $script:PfDir86 = Join-Path ${env:ProgramFiles(x86)} 'TurkishDPI'
+$pf86root = $(if ([Environment]::Is64BitOperatingSystem) { [Environment]::GetFolderPath('ProgramFilesX86') } else { '' })
+if ($pf86root -and ((Join-Path $pf86root 'TurkishDPI') -ine $script:PfDir)) {
+    $script:PfDir86 = Join-Path $pf86root 'TurkishDPI'
     $script:PfExe86 = Join-Path $script:PfDir86 'TurkishDPI.exe'
 }
 $script:PfSets = @(@{ Key = 'pf'; Dir = $script:PfDir })
@@ -721,7 +736,10 @@ function Restore-File([string]$Src, [string]$Dst, [string]$Sha) {
         if (Test-Path -LiteralPath $Dst) { [IO.File]::Replace($tmp, $Dst, [NullString]::Value) } else { [IO.File]::Move($tmp, $Dst) }
     } catch { $err = $_.Exception.Message }
     $note = Resolve-Temp $tmp $Dst $Sha
-    if ((Get-FileSha $Dst) -eq $Sha) { return $null }
+    if ((Get-FileSha $Dst) -eq $Sha) {
+        if ($null -ne $script:WrittenPaths) { [void]$script:WrittenPaths.Add($Dst) }
+        return $null
+    }
     if ($err) { return "could not restore ${Dst}: $err $note" }
     return "$Dst differs from the recorded copy after the restore $note"
 }
@@ -833,6 +851,11 @@ function Get-TaskFieldResults([string]$Xml, [string]$UserSid, [string]$UserName,
 # Restores the snapshot. Returns an array of problem strings (empty = restored).
 function Restore-State($s) {
     $problems = @()
+    # opt-in ($s.Refuse, set only by tools\e2e_v30.ps1): reasons why NOTHING may be restored or started (e.g. a
+    # folder the uninstall removed exists again and is not ours). Absent: behaviour unchanged.
+    if ($s.ContainsKey('Refuse') -and @($s.Refuse).Count -gt 0) {
+        return @(@($s.Refuse) + @('NOTHING was restored and the installed app was NOT started; the run folder is kept: ' + $s.RunDir))
+    }
     foreach ($p in $s.Procs) { if ($p.Path) { $script:KnownExes += $p.Path } }
     if (-not (Stop-AllApp)) { $problems += 'could not stop all our TurkishDPI processes' }
     # nothing is restored while another TurkishDPI process that could interfere runs (Get-ForeignTdpi: it could

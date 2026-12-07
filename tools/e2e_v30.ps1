@@ -1657,7 +1657,10 @@ function Step-UiX86 {
 # restore of e2e_common never re-creates a vanished Program Files folder (it would get Program Files'
 # inherited permissions), so this mode records both folders' security descriptors (owner + protected DACL,
 # SDDL) at the start of the run and re-creates exactly those before the normal restore runs.
-$script:UnSnap = $null; $script:Uninstalled = $false
+$script:UnSnap = $null; $script:Uninstalled = $false; $script:UnRootCheck = $false
+# every path a restore writes in this invocation (Restore-File destinations, folders the uninstall
+# re-creation made): the owner gate re-owns only these (e2e_common records them when this is a list)
+$script:WrittenPaths = New-Object System.Collections.ArrayList
 $SidBaObj = New-Object Security.Principal.SecurityIdentifier 'S-1-5-32-544'
 function Get-UnDir([string]$Run) { return (Join-Path $Run 'uninstall') }
 function Save-UnSnap([string]$Run) {
@@ -1758,14 +1761,24 @@ function Invoke-OwnerGate([string]$RunDir) {
     $me = ''
     try { $me = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value } catch { }
     $dirs = @($DataDir, $PfDir)
+    $written = @($(if ($null -ne $script:WrittenPaths) { $script:WrittenPaths } else { @() }))
     $fix = @()
-    foreach ($d in $dirs) { $fix += @(Select-OwnerFixes (Get-TreeOwners $d) $me) }
+    foreach ($d in $dirs) { $fix += @(Select-OwnerFixes (Get-TreeOwners $d) $me $written $dirs) }
     foreach ($e in $fix) {
-        try { Set-OwnerBa $e.Path; Out-Line "   owner set to Administrators (was this token's user $me): $($e.Path)"; Ev "owner fixed: $($e.Path)" }
+        try { Set-OwnerBa $e.Path; Out-Line "   owner set to Administrators (written by this restore, was this token's user $me): $($e.Path)"; Ev "owner fixed: $($e.Path)" }
         catch { $why += "$($e.Path): owner $me could not be set to Administrators ($($_.Exception.Message)) - give it to Administrators by hand (icacls `"$($e.Path)`" /setowner *S-1-5-32-544)" }
     }
-    if (-not $fix.Count) { Out-Line '   owner check before the restart: no entry owned by this token''s user' }
-    foreach ($d in $dirs) { $why += @(Get-OwnerProblems (Get-TreeOwners $d)) }
+    if (-not $fix.Count) { Out-Line "   owner check before the restart: nothing written by this restore ($($written.Count) path(s)) needed a new owner" }
+    foreach ($d in $dirs) { $why += @(Get-OwnerProblems (Get-TreeOwners $d) $dirs) }
+    # after an uninstall: the re-created roots must still carry exactly the recorded security descriptor
+    if ($script:UnRootCheck -and $script:UnSnap) {
+        foreach ($k in 'pf', 'data') {
+            $e = $script:UnSnap.Dirs[$k]
+            if (-not $e -or -not $e.Existed) { continue }
+            $now = $(if (Test-Path -LiteralPath $e.Dir) { try { (Get-Acl -LiteralPath $e.Dir).Sddl } catch { '(unreadable)' } } else { '(missing)' })
+            if ($now -ne $e.Sddl) { $why += "$($e.Dir): permissions (SDDL) $now differ from the ones recorded before the uninstall ($($e.Sddl)) - inspect the folder, delete it from an elevated console if it is not the one the restore created" }
+        }
+    }
     if ($why.Count) {
         $rd = $(if ($RunDir) { $RunDir } elseif ($script:RunRoot) { $script:RunRoot } else { '<run folder>' })
         $why += "then run from an elevated console: powershell -NoProfile -ExecutionPolicy Bypass -File `"$PSCommandPath`" -RestoreFrom `"$rd`""
@@ -1780,19 +1793,48 @@ function Invoke-OwnerGate([string]$RunDir) {
 # normal restore (Restore-State) that runs right after. Returns the problems.
 function Restore-Uninstalled($Snap, $State) {
     $problems = @()
+    $what = "inspect it and delete it from an elevated console (e.g. Remove-Item -LiteralPath `"<folder>`" -Recurse after checking what is inside), then run: powershell -NoProfile -ExecutionPolicy Bypass -File `"$PSCommandPath`" -RestoreFrom `"$($Snap.Run)`""
     foreach ($k in 'pf', 'data') {
         $e = $Snap.Dirs[$k]
-        if (-not $e -or -not $e.Existed) { continue }
-        if (Test-Path -LiteralPath $e.Dir) { Out-Line "   $($e.Dir) exists (not re-created)"; continue }
+        if (-not $e) { continue }
+        $exists = [bool](Test-Path -LiteralPath $e.Dir)
+        $own = ''; $sd = ''
+        if ($exists) { try { $acl = Get-Acl -LiteralPath $e.Dir; $own = $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value; $sd = $acl.Sddl } catch { } }
+        $dec = Get-UnFolderDecision $k $e.Existed $exists $own $sd $e.Sddl
+        if ($dec -eq 'skip') { continue }
+        if ($dec -eq 'keep') { Out-Line "   $($e.Dir) still exists with the recorded owner ($own) and permissions: kept"; continue }
+        if ($dec -eq 'refuse') {
+            $problems += "$($e.Dir) EXISTS AGAIN before the re-creation (owner $(if ($own) { $own } else { 'unreadable' }), SDDL $(if ($sd) { $sd } else { 'unreadable' }); recorded $($e.Sddl)): NOT adopted, nothing copied into it - $($what.Replace('<folder>', $e.Dir))"
+            Write-Host "   !!! $($e.Dir) exists again and is not ours: nothing is restored into it, the installed app is NOT started !!!" -ForegroundColor Red
+            return $problems
+        }
+        # 'create': in one call with the recorded security descriptor (owner + protected DACL), so there is no
+        # moment with inherited permissions; then owner and SDDL must equal the recorded ones (a folder planted
+        # in between makes CreateDirectory return the existing one: caught here)
         try {
-            [void][IO.Directory]::CreateDirectory($e.Dir)
-            $a = Get-Acl -LiteralPath $e.Dir
-            $a.SetSecurityDescriptorSddlForm($e.Sddl)
-            Set-Acl -LiteralPath $e.Dir -AclObject $a
-            $now = (Get-Acl -LiteralPath $e.Dir).Sddl
-            if ($now -ne $e.Sddl) { $problems += "$($e.Dir) re-created, but its permissions differ from the recorded ones (now $now, recorded $($e.Sddl))" }
-            else { Out-Line "   re-created: $($e.Dir) (owner and permissions as recorded)" }
-        } catch { $problems += "could not re-create $($e.Dir): $($_.Exception.Message)" }
+            $ds = New-Object Security.AccessControl.DirectorySecurity
+            $ds.SetSecurityDescriptorSddlForm($e.Sddl)
+            [void][IO.Directory]::CreateDirectory($e.Dir, $ds)
+            $acl = Get-Acl -LiteralPath $e.Dir
+            $own = $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value
+            $wantOwn = $ds.GetOwner([Security.Principal.SecurityIdentifier]).Value
+            # a folder planted in between would carry another owner: refused before anything is changed on it.
+            # The created DACL is already protected; the creation drops the DACL's auto-inherited flag (D:P
+            # instead of the recorded D:PAI), so the DACL alone is written once more (no SACL: needs no
+            # SeSecurityPrivilege), then the whole SDDL must equal the recorded one
+            if ($own -eq $wantOwn -and $acl.Sddl -match 'D:P') {
+                $da = New-Object Security.AccessControl.DirectorySecurity
+                $da.SetSecurityDescriptorSddlForm($e.Sddl, [Security.AccessControl.AccessControlSections]::Access)
+                [IO.Directory]::SetAccessControl($e.Dir, $da)
+                $acl = Get-Acl -LiteralPath $e.Dir
+            }
+            if ($own -ne $wantOwn -or $acl.Sddl -ne $e.Sddl) {
+                $problems += "$($e.Dir) after the re-creation: owner $own (recorded $wantOwn), SDDL $($acl.Sddl) (recorded $($e.Sddl)): nothing copied into it - $($what.Replace('<folder>', $e.Dir))"
+                return $problems
+            }
+            if ($null -ne $script:WrittenPaths) { [void]$script:WrittenPaths.Add($e.Dir) }
+            Out-Line "   re-created: $($e.Dir) (owner $own and permissions as recorded, set at creation)"
+        } catch { $problems += "could not re-create $($e.Dir): $($_.Exception.Message)"; return $problems }
     }
     # Program Files files from the run's backup (Restore-State would then find them SAME)
     $pf = $State.Pf['pf']
@@ -1812,7 +1854,7 @@ function Restore-Uninstalled($Snap, $State) {
             if ((Get-FileSha $dst) -eq $Snap.Data[$rel]) { continue }
             try {
                 $sub = Split-Path $dst
-                if (-not (Test-Path -LiteralPath $sub)) { [void][IO.Directory]::CreateDirectory($sub); Set-OwnerBa $sub }
+                if (-not (Test-Path -LiteralPath $sub)) { [void][IO.Directory]::CreateDirectory($sub); Set-OwnerBa $sub; if ($null -ne $script:WrittenPaths) { [void]$script:WrittenPaths.Add($sub) } }
                 $r = Restore-File (Join-Path (Join-Path (Get-UnDir $Snap.Run) 'data') $rel) $dst $Snap.Data[$rel]
                 if ($r) { $problems += $r } else { Set-OwnerBa $dst; Out-Line "   restored: data\$rel" }
             } catch { $problems += "data file ${rel}: $($_.Exception.Message)" }
@@ -1952,7 +1994,9 @@ if ($RestoreFrom) {
             $script:RunRoot = $rs.RunDir
             foreach ($p in $rs.Procs) { if ($p.Path) { $script:KnownExes += $p.Path } }
             [void](Stop-AllApp)
-            $up = @(Restore-Uninstalled (Read-UnSnap $rs.RunDir) $rs)
+            $script:UnSnap = Read-UnSnap $rs.RunDir
+            $script:UnRootCheck = $true   # the owner gate then also requires the recorded root SDDL
+            $up = @(Restore-Uninstalled $script:UnSnap $rs)
             foreach ($p in $up) { Write-Host "PROBLEM: $p" }
             if ($up.Count) { Write-Host "the uninstall was NOT fully undone; nothing else restored; the folder is kept: $($rs.RunDir)"; exit 1 }
         }
@@ -2410,8 +2454,12 @@ finally {
         Out-Line ''
         Out-Line '== after the uninstall: re-creating the removed folders and files'
         [void](Stop-AllApp)
+        $script:UnRootCheck = $true
         try { $script:UnProblems = @(Restore-Uninstalled $script:UnSnap $before) } catch { $script:UnProblems = @("re-creating after the uninstall threw: $($_.Exception.Message)") }
         foreach ($p in $script:UnProblems) { Out-Line "   PROBLEM: $p" }
+        # any problem here: the normal restore does NOTHING (no ini into a folder that may not be ours, no
+        # restart); the run folder is kept for -RestoreFrom (same as the -RestoreFrom path, which exits)
+        if (@($script:UnProblems).Count) { $before.Refuse = @($script:UnProblems | ForEach-Object { "uninstall not undone: $_" }) }
     }
     # evidence of the test run (admin-only folder): ini as the test builds left it, the log lines since the start
     try {

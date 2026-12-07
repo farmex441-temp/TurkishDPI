@@ -136,23 +136,50 @@ function Test-PubPackage([string]$PkgDir, [string]$Arch, [string]$TagVersion, [s
 # that are not owned by Administrators or SYSTEM. $Entries: @{ Path; Sid; Reparse } (Sid '' = unreadable,
 # Reparse = a link / junction / mount point, never followed and a problem by itself).
 # Returns one problem line per entry that fails, each saying what to do (empty = fine).
-function Get-OwnerProblems($Entries) {
+# $Roots: the two root folders; a root with another owner may have been created by another process while it
+# was absent (BUILTIN\Users may create folders in %ProgramData%), so its message says to delete it.
+function Get-OwnerProblems($Entries, [string[]]$Roots = @()) {
     $bad = @()
+    $rootSet = @($Roots | Where-Object { $_ } | ForEach-Object { $_.TrimEnd('\') })
     foreach ($e in @($Entries | Where-Object { $null -ne $_ })) {
-        if ($e.Reparse) { $bad += "$($e.Path): a reparse point (link) inside the folder - not followed; check where it points and remove it"; continue }
+        $isRoot = [bool](@($rootSet | Where-Object { $_ -ieq ([string]$e.Path).TrimEnd('\') }).Count)
+        if ($e.Reparse) { $bad += "$($e.Path): a reparse point (link)$(if ($isRoot) { ' as the folder itself' } else { ' inside the folder' }) - not followed; check where it points and remove it"; continue }
         if (-not $e.Sid) { $bad += "$($e.Path): owner unreadable - check its permissions, give it to Administrators or remove it"; continue }
-        if ($e.Sid -notin @('S-1-5-32-544', 'S-1-5-18')) { $bad += "$($e.Path): owner $($e.Sid), neither Administrators nor SYSTEM - give it to Administrators (icacls `"$($e.Path)`" /setowner *S-1-5-32-544) or remove it" }
+        if ($e.Sid -in @('S-1-5-32-544', 'S-1-5-18')) { continue }
+        if ($isRoot) { $bad += "$($e.Path): the folder ITSELF is owned by $($e.Sid), neither Administrators nor SYSTEM - it may have been created by another process while it was absent; never re-owned: inspect it and delete it from an elevated console" }
+        else { $bad += "$($e.Path): owner $($e.Sid), neither Administrators nor SYSTEM, and not written by this restore - inspect it; give it to Administrators (icacls `"$($e.Path)`" /setowner *S-1-5-32-544) only if you know where it comes from, else remove it" }
     }
     return $bad
 }
 
-# The entries the owner gate gives to Administrators before it checks: those owned by the kit's own
-# (elevated) token user - only the kit can have created them in these admin-only folders (a restored file
-# carries the token's default owner). Reparse points, unreadable owners, Administrators, SYSTEM and any other
-# SID are left alone (the check then reports the foreign ones).
-function Select-OwnerFixes($Entries, [string]$UserSid) {
+# The entries the owner gate gives to Administrators before it checks: only the exact paths this restore
+# itself wrote in this invocation ($Written: Restore-File destinations, files restored after an uninstall),
+# and only while they are owned by the kit's own (elevated) token user (a restored file carries the token's
+# default owner). Never a root folder, a reparse point, an unreadable owner, Administrators, SYSTEM or any
+# other SID; any other user-owned entry is a failure for Get-OwnerProblems, not a fix.
+function Select-OwnerFixes($Entries, [string]$UserSid, [string[]]$Written = @(), [string[]]$Roots = @()) {
     if (-not $UserSid) { return @() }
-    return @(@($Entries | Where-Object { $null -ne $_ }) | Where-Object { -not $_.Reparse -and $_.Sid -and $_.Sid -eq $UserSid })
+    $w = @($Written | Where-Object { $_ } | ForEach-Object { $_.TrimEnd('\') })
+    $r = @($Roots | Where-Object { $_ } | ForEach-Object { $_.TrimEnd('\') })
+    return @(@($Entries | Where-Object { $null -ne $_ }) | Where-Object {
+        $p = ([string]$_.Path).TrimEnd('\')
+        -not $_.Reparse -and $_.Sid -and $_.Sid -eq $UserSid -and
+        @($w | Where-Object { $_ -ieq $p }).Count -gt 0 -and @($r | Where-Object { $_ -ieq $p }).Count -eq 0 })
+}
+
+# What the uninstall re-creation does with one recorded folder (pure):
+#   'skip'   it did not exist before the run;
+#   'create' it is absent: created atomically with the recorded security descriptor;
+#   'keep'   only the Program Files folder ($Key 'pf'), only when its owner is Administrators or SYSTEM and its
+#            SDDL equals the recorded one exactly (leftovers of a driver file in use; BUILTIN\Users cannot
+#            create folders in Program Files);
+#   'refuse' anything else that exists: never adopted (for 'data' always: BUILTIN\Users may create folders in
+#            %ProgramData%, so a same-user process can plant it while it is absent).
+function Get-UnFolderDecision([string]$Key, [bool]$Existed, [bool]$Exists, [string]$OwnerSid, [string]$Sddl, [string]$RecordedSddl) {
+    if (-not $Existed) { return 'skip' }
+    if (-not $Exists) { return 'create' }
+    if ($Key -eq 'pf' -and $OwnerSid -in @('S-1-5-32-544', 'S-1-5-18') -and $Sddl -and $Sddl -ceq $RecordedSddl) { return 'keep' }
+    return 'refuse'
 }
 
 # PendingFileRenameOperations (REG_MULTI_SZ: source, destination pairs; an empty destination = delete at
