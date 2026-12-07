@@ -6438,6 +6438,10 @@ static void do_click_run(int id) {
          * second start shows the window (ui_show); shortcuts are refused
          * before they get here (nav_key). */
         if (!view_visible()) why = "window not shown";
+        /* B3: a confirmation box (or the report) is open and disabled the
+         * window: a click queued before it opened (a WM_UI_CLICK, a
+         * BM_CLICK) that its modal loop dispatches runs nothing */
+        else if (g_wnd && !IsWindowEnabled(g_wnd)) why = "a confirmation is open";
         else if (!g_click_shortcut) {
             if (k && ctl_scrolls(k) && (g_page != PG_DETAILS || !k->clip_known || IsRectEmpty(&k->clip)))
                 why = "out of view";
@@ -6566,13 +6570,14 @@ static void do_click_run(int id) {
             /* --sim-paygate: the real app's confirmation box before turning
              * payment protection off (command IDM_PAYMENT), so the sim can see
              * the switch while a modal loop runs */
-            if (g_pv_paygate && g_payment_shown &&
+            int to = !g_payment_shown;  /* B3: what the box asks about, decided before it */
+            if (g_pv_paygate && !to &&
                 MessageBoxW(g_wnd, L"Önizleme: \"Banka sitelerine dokunma\" kapatılsın mı?", L"TurkishDPI",
                             MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES) {
                 update_controls();
                 return;
             }
-            g_payment_shown = !g_payment_shown;
+            g_payment_shown = to;
         }
         else if (id == ID_EXIT) { PostMessageW(g_wnd, WM_CLOSE, 0, 0); return; }
         else if (id == ID_REPORT) { preview_report(); return; }
@@ -6669,16 +6674,20 @@ static void command(int id) {
         if (was >= 0) ui_post(CMD_AUTOSTART, !was);   /* never from an unknown state */
         break;
     }
-    case IDM_PAYMENT:
-        if (g_payment_shown &&
+    case IDM_PAYMENT: {
+        /* B3: the setting the user confirms is the one decided before the
+         * box, not the opposite of whatever is shown after it */
+        int to = !g_payment_shown;
+        if (!to &&
             MessageBoxW(g_wnd, L"\"Banka sitelerine dokunma\" kapatılırsa banka ve ödeme sitelerinin "
                                L"trafiği de değiştirilir. Bu, 3D Secure ve ödeme hatalarına yol açabilir.\n\n"
                                L"Yine de kapatılsın mı?", L"TurkishDPI",
                         MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES)
             break;
-        set_payment_protect(!g_payment_shown);   /* shown at once; no pending item, no ticket needed */
+        set_payment_protect(to);   /* shown at once; no pending item, no ticket needed */
         update_controls();
         break;
+    }
     case IDM_LOG:       app_open_file(g_log); break;
     case IDM_EXIT:      app_exit(); break;
     /* only for files the user has to replace by hand (wrong WinDivert
@@ -7756,7 +7765,8 @@ void ui_restore_after_update(int show) {
  *                          motion, spinner repaints per second, spin-max, minimise,
  *                          every home transition and the page crossfade
  *     --sim-paygate out.txt  the payment switch clicked (mouse, BM_CLICK) with a modal
- *                          confirmation box open: region, hit test, repaint
+ *                          confirmation box open: region, hit test, repaint;
+ *                          two queued clicks answered Evet: one box (B3)
  *     --sim-menu out.txt   the tray menu opened from the preview, keys typed into
  *                          it (letters must do nothing; arrows + Enter work)
  *     --sim-tray out.txt   the tray menu's items (label, id, default / grayed)
@@ -9617,6 +9627,28 @@ static void CALLBACK pg_timer(HWND h, UINT msg, UINT_PTR id, DWORD t) {
     PostMessageW(box, WM_COMMAND, IDNO, 0);           /* "Hayır" */
 }
 
+/* every box not answered yet gets "Evet" (B3: boxes may be nested) */
+static int g_pg_boxes;
+static HWND g_pg_answered[4];
+
+static BOOL CALLBACK pg_find_new_box(HWND w, LPARAM lp) {
+    wchar_t cls[16];
+    if (!GetClassNameW(w, cls, 16) || wcscmp(cls, L"#32770") || !IsWindowVisible(w)) return TRUE;
+    for (int i = 0; i < 4; i++)
+        if (g_pg_answered[i] == w) return TRUE;
+    *(HWND *)lp = w;
+    return FALSE;
+}
+
+static void CALLBACK pg_yes_timer(HWND h, UINT msg, UINT_PTR id, DWORD t) {
+    HWND box = NULL;
+    (void)h; (void)msg; (void)id; (void)t;
+    EnumThreadWindows(GetCurrentThreadId(), pg_find_new_box, (LPARAM)&box);
+    if (!box) return;
+    g_pg_answered[g_pg_boxes++ & 3] = box;
+    PostMessageW(box, WM_COMMAND, IDYES, 0);          /* "Evet" */
+}
+
 static int preview_sim_paygate(const char *out) {
     static const char *how[] = { "mouse click", "BM_CLICK (UIA Invoke/Toggle)" };
     FILE *f = fopen(out, "wb");
@@ -9653,6 +9685,21 @@ static int preview_sim_paygate(const char *out) {
                 rgn_after == NULLREGION ? "EMPTY" : rgn_after == 0 ? "none" : "set", pending, g_cnt_item - d0,
                 (int)SendMessageW(sw, BM_GETCHECK, 0, 0));
     }
+    /* B3: two quick clicks (both queued before the first box opens), every
+     * box answered "Evet": one box only, protection ends off */
+    g_payment_shown = 1;
+    update_controls();
+    g_pg_boxes = 0;
+    ZeroMemory(g_pg_answered, sizeof(g_pg_answered));
+    {
+        UINT_PTR tm = SetTimer(NULL, 0, 200, pg_yes_timer);
+        SendMessageW(sw, BM_CLICK, 0, 0);
+        SendMessageW(sw, BM_CLICK, 0, 0);
+        sim_wait(2500);
+        KillTimer(NULL, tm);
+    }
+    fprintf(f, "%-30s boxes=%d switch=%d\n", "two queued clicks, Evet", g_pg_boxes,
+            (int)SendMessageW(sw, BM_GETCHECK, 0, 0));
     g_pv_paygate = 0;
     return fclose(f) == 0 ? 0 : 4;
 }
