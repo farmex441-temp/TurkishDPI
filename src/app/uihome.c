@@ -447,11 +447,15 @@ static int seg_w(const wchar_t *s, int from, int to, uh_measure_fn m, void *ctx)
 }
 
 int uh_wrap(const wchar_t *s, int maxw, uh_measure_fn m, void *ctx, int *brk, int maxbrk) {
-    int len = wlen(s), sp[64], ns = 0;
+    int len = wlen(s), sp[64], ns = 0, word = 0;
     int best_ok = -1, best_ok_cost = 0, best_multi = -1, best_multi_cost = 0;
     if (len == 0 || m(ctx, s, len) <= maxw || maxbrk < 1) return 1;
-    for (int i = 0; i < len && ns < 64; i++)
-        if (i > 0 && i < len - 1 && s[i] == L' ' && s[i - 1] != L' ') sp[ns++] = i;
+    /* a break: the last space of a run, with a word before it and after it
+     * (U3g: the next line never begins with a space) */
+    for (int i = 0; i < len - 1 && ns < 64; i++) {
+        if (s[i] != L' ') word = 1;
+        else if (word && s[i + 1] != L' ') sp[ns++] = i;
+    }
     if (ns == 0) return 1;                          /* one long word: it overflows */
     /* two lines: the fitting split whose halves are closest in width; the
      * last line keeps at least two words when such a split fits */
@@ -547,6 +551,8 @@ int uh_fit_words(const wchar_t *s, int maxw, uh_measure_fn m, void *ctx, int max
             return 1;
         }
         while (e < len && s[e] != L' ' && e + 2 < n) e++;
+        /* cut by n inside the word: never between a surrogate pair's halves */
+        if (e > 0 && e < len && s[e] >= 0xDC00 && s[e] <= 0xDFFF && s[e - 1] >= 0xD800 && s[e - 1] <= 0xDBFF) e--;
         memcpy(out, s, (size_t)e * sizeof(wchar_t));
         out[e] = L'\x2026';
         out[e + 1] = 0;

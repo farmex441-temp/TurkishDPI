@@ -4542,6 +4542,7 @@ static void paint_sub(HDC dc, const wchar_t *in, COLORREF col) {
         if (n < 0) n = 0;
         if (n > UH_TEXT - 1) n = UH_TEXT - 1;
         memcpy(line, s + start, (size_t)n * sizeof(wchar_t));
+        while (n > 0 && line[n - 1] == L' ') n--;   /* centred: a run's spaces before the break do not count */
         line[n] = 0;
         text(dc, f_body, col, rc(24, 254 + 20 * i, 352, 20), line, DT_CENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
         start = end + 1;
