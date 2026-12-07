@@ -276,9 +276,26 @@ static void test_rows(void) {
     row("error-engine, nothing scheduled: no pause toggle", &in, UH_GL_ERROR, UH_TONE_ERROR, L"Koruma durdu",
         L"Koruma beklenmedik biçimde kapandı.", 1, UH_A_RETRY, UH_BTN_PRIMARY, L"Yeniden dene", UH_FOOT_NONE);
     in.retry_due = 1;
+    /* error-engine-start (decision 16.29): the process could not be created */
     in.app_err = 1;
-    row("error-engine (start failed, retry helps)", &in, UH_GL_ERROR, UH_TONE_ERROR, L"Koruma durdu",
-        L"Koruma beklenmedik biçimde kapandı.", 1, UH_A_RETRY, UH_BTN_PRIMARY, L"Yeniden dene", UH_FOOT_PAUSE);
+    in.detail = L"Motor işlemi başlatılamadı (Windows hatası 225). Antivirüs TurkishDPI.exe'yi engellemiş olabilir.";
+    row("error-engine-start (retry scheduled)", &in, UH_GL_ERROR, UH_TONE_ERROR, L"Koruma başlatılamadı",
+        L"Motor işlemi başlatılamadı (Windows hatası 225). Antivirüs TurkishDPI.exe'yi engellemiş olabilir.", 1,
+        UH_A_RETRY, UH_BTN_PRIMARY, L"Yeniden dene", UH_FOOT_PAUSE);
+    in.retry_due = 0;
+    row("error-engine-start (nothing scheduled: no pause toggle)", &in, UH_GL_ERROR, UH_TONE_ERROR,
+        L"Koruma başlatılamadı",
+        L"Motor işlemi başlatılamadı (Windows hatası 225). Antivirüs TurkishDPI.exe'yi engellemiş olabilir.", 1,
+        UH_A_RETRY, UH_BTN_PRIMARY, L"Yeniden dene", UH_FOOT_NONE);
+    in.retry_due = 1;
+    in.detail = NULL;
+    row("error-engine-start without a text", &in, UH_GL_ERROR, UH_TONE_ERROR, L"Koruma başlatılamadı",
+        L"Motor işlemi başlatılamadı.", 1, UH_A_RETRY, UH_BTN_PRIMARY, L"Yeniden dene", UH_FOOT_PAUSE);
+    in.driver_err = 1275;   /* a driver error wins (engine_fatal never sets both) */
+    row("driver error over app_err 1", &in, UH_GL_ERROR, UH_TONE_ERROR, L"Antivirüs engelledi",
+        L"Antivirüs programı TurkishDPI'ın sürücüsünü durdurdu.", 1, UH_A_AV_HELP, UH_BTN_PRIMARY,
+        L"Nasıl izin verilir?", UH_FOOT_NONE);
+    in.driver_err = 0;
     in.app_err = 2;
     in.detail = L"TurkishDPI'ı kapatıp yeniden açın.";
     row("error-engine (restart needed: no button)", &in, UH_GL_ERROR, UH_TONE_ERROR, L"Koruma durdu",
@@ -903,6 +920,26 @@ static void notice_case(const wchar_t *t, int x, int w, int want_lines, int want
     g_m_scale = 1.0f;
 }
 
+/* decision 16.29: the longest realistic SPAWN text (a five-digit Windows
+ * error) fits home's sub-line (352 logical px, three lines) uncut at every
+ * scale, with m_prop as the stand-in for the body font */
+static void test_spawn_fit(void) {
+    static const float scales[] = { 1.0f, 1.25f, 1.5f, 2.0f };
+    static const wchar_t *const t =
+        L"Motor işlemi başlatılamadı (Windows hatası 12345). Antivirüs TurkishDPI.exe'yi engellemiş olabilir.";
+    for (int k = 0; k < 4; k++) {
+        wchar_t out[UH_TEXT];
+        int maxw, brk[2], n;
+        g_m_scale = scales[k];
+        maxw = (int)(352.0f * scales[k]);
+        CHECK(uh_fit_words(t, maxw, m_scaled, NULL, 2, out, UH_TEXT) == 0 && !wcscmp(out, t),
+              "spawn text at %.2f: shortened (%s)", scales[k], esc(out));
+        n = uh_wrap(t, maxw, m_scaled, NULL, brk, 2);
+        CHECK(n >= 2 && n <= 3, "spawn text at %.2f: %d lines", scales[k], n);
+    }
+    g_m_scale = 1.0f;
+}
+
 static void test_notice_fit(void) {
     int brk = 7, w7 = 7;
     wchar_t out[UH_TEXT];
@@ -969,6 +1006,7 @@ int main(void) {
     test_priority();
     test_fit();
     test_notice_fit();
+    test_spawn_fit();
     printf("uihome_test: %d checks, %d failures\n", checks, fails);
     return fails != 0;
 }
