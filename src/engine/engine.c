@@ -63,7 +63,7 @@ static desync_out dout;        /* the loop is single-threaded: one output buffer
 static HANDLE wd = INVALID_HANDLE_VALUE;
 
 /* ---------- counters for the app ---------- */
-/* After the five fields the app reads (its sscanf ignores what follows):
+/* After the five fields the app reads (src/app/statsline.c ignores what follows):
  *   maxpay   the largest TCP payload of an outbound ClientHello segment seen
  *            (larger than one MSS: the stack hands segments over before NIC
  *            segmentation offload);
@@ -82,7 +82,7 @@ static HANDLE wd = INVALID_HANDLE_VALUE;
  * functions take LONG, whose increment wraps), are read as ULONG and printed
  * with %lu - before 2.2.0 they were printed with %ld and went negative after
  * 2^31 packets (days at a tlsrec preset's packet rate). The app reads them
- * with %lu into unsigned long (src/app/engine_proc.c). */
+ * into unsigned long (src/app/statsline.c, at most 4294967295 each). */
 static struct { volatile LONG packets, https, http, excluded, dns, maxpay, in, dropped, lenmis, held, heldsent, xfull; } stats;
 #define NSTATS 12
 static CRITICAL_SECTION stats_cs;   /* one STATS line at a time; none after the final one */

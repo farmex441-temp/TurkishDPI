@@ -10283,6 +10283,25 @@ static int lr_report(FILE *f, const char *scenario, const char *theme) {
 }
 
 /* --page / --from's page names; "status" is home's 2.x name; -1 unknown */
+/* "--workarea WxH": two decimal numbers of 1..6 digits joined by 'x', nothing
+ * else (no sign, no spaces). Hand-parsed so the scanf family is not linked. */
+static int parse_wxh(const char *s, int *w, int *h) {
+    int v[2] = { 0, 0 };
+    for (int k = 0; k < 2; k++) {
+        int n = 0;
+        if (k == 1 && *s++ != 'x') return 0;
+        while (*s >= '0' && *s <= '9') {
+            if (++n > 6) return 0;
+            v[k] = v[k] * 10 + (*s++ - '0');
+        }
+        if (!n) return 0;
+    }
+    if (*s) return 0;
+    *w = v[0];
+    *h = v[1];
+    return 1;
+}
+
 static int page_by_name(const char *p) {
     if (!strcmp(p, "home") || !strcmp(p, "status")) return PG_HOME;
     if (!strcmp(p, "details")) return PG_DETAILS;
@@ -10469,8 +10488,8 @@ int ui_preview_main(int argc, char **argv) {
             churn = atoi(argv[++i]);
             churn_out = argv[++i];
         } else if (!strcmp(argv[i], "--workarea") && i + 1 < argc) {
-            if (sscanf(argv[++i], "%dx%d", &g_force_wa_w, &g_force_wa_h) != 2 || g_force_wa_w < 200 ||
-                g_force_wa_h < 200) return 2;
+            if (!parse_wxh(argv[++i], &g_force_wa_w, &g_force_wa_h) || g_force_wa_w < 200 || g_force_wa_h < 200)
+                return 2;
         } else if (!strcmp(argv[i], "--pv-answer") && i + 1 < argc) {
             g_pv_answer = atoi(argv[++i]);
         } else if (!strcmp(argv[i], "--pv-first") && i + 1 < argc) {
