@@ -3027,9 +3027,17 @@ static void notice_text(HDC dc, const uh_notice_t *n, int home, int y, int h, CO
  * on screen, then it fades out (or at the first click into the window).
  * Hidden or minimised, the hold stops (note_pause) and starts again from the
  * beginning when the window is shown: nobody saw the note meanwhile. */
+/* U3g (decision 16.27): leaving home for another page (Ayrıntılar lists the
+ * same note as a row) pauses the hold with the time it had left; back on
+ * home it runs on for that rest. Hidden / minimised it still starts again
+ * from the beginning. */
 static int g_note_timer;
+static unsigned long long g_note_set_at;   /* when the running hold was set ... */
+static unsigned g_note_dur;                /* ... for how long */
+static unsigned g_note_left;               /* paused by a page change: the rest (0: the whole hold) */
 
 static void note_pause(void) {
+    g_note_left = 0;                   /* nobody saw it meanwhile: the whole hold again */
     if (!g_note_timer) return;
     KillTimer(g_wnd, TIMER_NOTE);
     g_note_timer = 0;
@@ -3043,11 +3051,27 @@ static void note_hold(void) {
         note_pause();
         return;
     }
-    if (has && !g_note_timer && view_visible() && g_page == PG_HOME && !g_preview_shot) {
-        if (SetTimer(g_wnd, TIMER_NOTE, TOK_MOTION_DURATION_NOTE_HOLD, NULL)) g_note_timer = 1;
-    } else if (!has && g_note_timer) {
+    if (g_note_timer && g_page != PG_HOME) {   /* another page: the rest is kept */
+        unsigned long long ran = GetTickCount64() - g_note_set_at;
         KillTimer(g_wnd, TIMER_NOTE);
         g_note_timer = 0;
+        g_note_left = ran < g_note_dur ? (unsigned)(g_note_dur - ran) : 1;
+        return;
+    }
+    if (has && !g_note_timer && view_visible() && g_page == PG_HOME && !g_preview_shot) {
+        unsigned dur = g_note_left ? g_note_left : TOK_MOTION_DURATION_NOTE_HOLD;
+        if (SetTimer(g_wnd, TIMER_NOTE, dur, NULL)) {
+            g_note_timer = 1;
+            g_note_set_at = GetTickCount64();
+            g_note_dur = dur;
+            g_note_left = 0;
+        }
+    } else if (!has) {
+        g_note_left = 0;
+        if (g_note_timer) {
+            KillTimer(g_wnd, TIMER_NOTE);
+            g_note_timer = 0;
+        }
     }
 }
 
@@ -4045,6 +4069,7 @@ static void page_switch(int p, HWND focus_to, int fade) {
     nav_zorder();
     update_controls();
     spinner_update();
+    note_hold();                       /* U3g: the note's hold pauses off home, runs on back on it */
     if (g_cue_req && moved) nav_cues(g_cue_req == CUE_HIDE);
     /* the page's first control (or the one named): at once while the window
      * is active, else on its next activation (focus_want, U3f) */
@@ -7093,6 +7118,8 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             if (!view_visible()) {         /* not on screen (hidden meanwhile): held again when shown */
                 g_note_timer = 1;
                 note_pause();
+            } else if (g_page != PG_HOME) { /* U3g: on another page: the hold waits for home */
+                note_hold();
             } else {
                 g_note_timer = 1;
                 note_end();
@@ -8439,6 +8466,15 @@ static void sim_focus_line(FILE *f, const char *key) {
         SystemParametersInfoW(SPI_GETKEYBOARDCUES, 0, &always, 0);
         fprintf(f, " cues=%s", always ? "always"
                                : (SendMessageW(g_wnd, WM_QUERYUISTATE, 0, 0) & UISF_HIDEFOCUS) ? "off" : "on");
+    }
+    {
+        /* U3g: the one-time "Sürüm x yüklendi" note: held (its timer runs),
+         * paused with the rest of its hold kept, waiting, or gone */
+        int has = 0;
+        for (int i = 0; g_hout_valid && i < g_hout.nnotice && i < UH_MAX_NOTICES; i++)
+            if (g_hout.notice[i].id == UH_N_UPDATED) has = 1;
+        if (has || g_updated_dismissed)
+            fprintf(f, " note=%s", !has ? "gone" : g_note_timer ? "held" : g_note_left ? "paused" : "waiting");
     }
     if (!IsWindowVisible(g_wnd)) fprintf(f, " win=hidden");   /* U3g: HIDE / MIN */
     else if (IsIconic(g_wnd)) fprintf(f, " win=min");

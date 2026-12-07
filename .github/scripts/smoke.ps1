@@ -388,7 +388,11 @@ foreach ($w in 'x64', 'x86') {
                      @('active', 'P0,MOUSEX201=active', @('^MOUSEX +page=3 '), @('press: STALE')),
                      @('mysites-5', 'P4,MOUSEX402=mysites-4,WAIT300',
                        @('press: STALE id=402', '^WAIT300 .* rows=4 '), @('\(removing\)')),
-                     @('mysites-5', 'P4,MOUSEX403=mysites-5', @('\(removing\)'), @('press: STALE')))) {
+                     @('mysites-5', 'P4,MOUSEX403=mysites-5', @('\(removing\)'), @('press: STALE')),
+                     # the "Surum x yuklendi" note's hold pauses on another page and runs
+                     # on with the rest back on home (6 s hold: 2 s + 1.5 s on home)
+                     @('updated', 'WAIT2000,P1,WAIT6500,P0,WAIT1500',
+                       @('^WAIT6500 +page=1 .*note=paused', '^WAIT1500 +page=0 .*note=held'), @('note=gone')))) {
         $out = Join-Path $shotDir ("keys-u3g-" + ($k[1] -replace '[^A-Z0-9]', '') + ".txt")
         $code = Invoke-Timed $exe "--ui-preview $($k[0]) --sim-keys $($k[1]) `"$out`"" 60 $null
         if ($code -ne 0 -or -not (Test-Path $out)) { Fail "${w}: --sim-keys $($k[1]) exit code $code"; continue }
