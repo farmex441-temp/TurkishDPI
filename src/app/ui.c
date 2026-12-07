@@ -4347,7 +4347,7 @@ static int nav_key_run(UINT msg, WPARAM wp, LPARAM lp) {
      * window after its tray menu) or minimized takes no shortcut */
     if (!view_visible()) return 0;
     if (msg == WM_SYSKEYDOWN && wp == VK_LEFT && alt && !ctrl) {
-        nav_back();
+        if (!(lp & 0x40000000)) nav_back();   /* B5: held, it goes back once (as Backspace) */
         return 1;
     }
     if (msg != WM_KEYDOWN || alt) return 0;
@@ -5601,12 +5601,15 @@ static void site_cancel(void) {
 
 static LRESULT CALLBACK edit_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     if (msg == WM_GETDLGCODE && lp) {
-        /* an auto-repeated Enter comes here (and is dropped) instead of
-         * becoming the dialog manager's IDOK */
+        /* an auto-repeated Enter / Esc comes here (and is dropped) instead
+         * of becoming the dialog manager's IDOK / IDCANCEL (B5: a held Esc
+         * goes back one page, not page after page) */
         const MSG *m = (const MSG *)lp;
-        if (m->message == WM_KEYDOWN && m->wParam == VK_RETURN && (m->lParam & 0x40000000))
+        if (m->message == WM_KEYDOWN && (m->wParam == VK_RETURN || m->wParam == VK_ESCAPE) &&
+            (m->lParam & 0x40000000))
             return CallWindowProcW(g_edit_proc, h, msg, wp, lp) | DLGC_WANTMESSAGE;
     }
+    if (msg == WM_KEYDOWN && wp == VK_ESCAPE && (lp & 0x40000000)) return 0;
     if (msg == WM_KEYDOWN && wp == VK_RETURN) {
         if (!(lp & 0x40000000)) do_site_test();   /* not on auto-repeat */
         return 0;
@@ -5817,8 +5820,11 @@ static LRESULT btn_proc_inner(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         /* an auto-repeated Enter (lParam bit 30: the key was already down)
          * comes here instead of the dialog manager's IDOK, and is dropped
          * below: a key held down in another program when our window
-         * appeared must not activate a control */
-        if (m && m->message == WM_KEYDOWN && m->wParam == VK_RETURN && (m->lParam & 0x40000000)) code |= DLGC_WANTMESSAGE;
+         * appeared must not activate a control; B5: an auto-repeated Esc
+         * likewise, so a held Esc goes back one page only */
+        if (m && m->message == WM_KEYDOWN && (m->wParam == VK_RETURN || m->wParam == VK_ESCAPE) &&
+            (m->lParam & 0x40000000))
+            code |= DLGC_WANTMESSAGE;
         return code;
     }
     case WM_LBUTTONDOWN:
@@ -5899,7 +5905,7 @@ static LRESULT btn_proc_inner(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_KEYDOWN:
         /* auto-repeat of Enter / Space never activates a button (Space only
          * clicks on its key-up after a key-down the button saw) */
-        if ((wp == VK_RETURN || wp == VK_SPACE) && (lp & 0x40000000)) return 0;
+        if ((wp == VK_RETURN || wp == VK_SPACE || wp == VK_ESCAPE) && (lp & 0x40000000)) return 0;
         if (wp == VK_SPACE) press_note(id);   /* U3g: Space clicks on its key-up */
         if (nav_key(msg, wp, lp)) return 0;
         if (details_key(h, wp)) return 0;   /* Page Up / Down, Home, End in Ayrıntılar' content */
@@ -7301,6 +7307,11 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     }
     case WM_UPDATEUISTATE:             /* focus cues shown or hidden: the outside ring */
         ring_invalidate(GetFocus());
+        break;
+    case WM_GETDLGCODE:                /* the window itself has the focus (B5) */
+        if (lp && ((const MSG *)lp)->message == WM_KEYDOWN && ((const MSG *)lp)->wParam == VK_ESCAPE &&
+            (((const MSG *)lp)->lParam & 0x40000000))
+            return DLGC_WANTMESSAGE;   /* a repeated Esc: no IDCANCEL (below: DefWindowProc ignores it) */
         break;
     case WM_KEYDOWN:
     case WM_SYSKEYDOWN:                /* no control has the focus */
@@ -9233,6 +9244,8 @@ static int preview_sim_keys(const char *keys, const char *out) {
         else if (!strcmp(k, "BACK")) { vk = VK_LEFT; alt = 1; }
         else if (!strcmp(k, "BKSP")) vk = VK_BACK;
         else if (!strcmp(k, "RBKSP")) { vk = VK_BACK; rep = 1; }     /* held: repeats only */
+        else if (!strcmp(k, "RESC")) { vk = VK_ESCAPE; rep = 1; }    /* B5: held Esc */
+        else if (!strcmp(k, "RBACK")) { vk = VK_LEFT; alt = 1; rep = 1; }   /* B5: held Alt+Left */
         else if (!strcmp(k, "CTRLK")) { vk = 'K'; ctrl = 1; }
         else if (!strcmp(k, "CTRLCOMMA")) { vk = VK_OEM_COMMA; ctrl = 1; }
         else if (!strcmp(k, "F5")) vk = VK_F5;
@@ -9278,8 +9291,13 @@ static int preview_sim_keys(const char *keys, const char *out) {
         } else if (rep) {
             /* three repeats (lParam bit 30 set), then the key-up */
             for (int r = 0; r < 3; r++) {
+                if (alt) {
+                    PostMessageW(to, WM_SYSKEYDOWN, vk, 0x60000001);   /* bits 29 (Alt) and 30 */
+                    continue;
+                }
                 PostMessageW(to, WM_KEYDOWN, vk, 0x40000001);
-                PostMessageW(to, WM_CHAR, vk == VK_SPACE ? L' ' : vk == VK_BACK ? L'\b' : L'\r', 0x40000001);
+                PostMessageW(to, WM_CHAR, vk == VK_SPACE ? L' ' : vk == VK_BACK ? L'\b' : vk == VK_ESCAPE ? 27 : L'\r',
+                             0x40000001);
             }
         } else if (alt) {
             PostMessageW(to, WM_SYSKEYDOWN, vk, 0x20000001);   /* bit 29: Alt is down */
