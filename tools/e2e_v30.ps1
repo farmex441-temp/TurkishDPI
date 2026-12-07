@@ -114,6 +114,7 @@ function Hide-Sensitive([string]$s) {
     $s = [regex]::Replace($s, '(?i)\bnet_[0-9A-Fa-f]{6,}\b', 'net_****')
     $s = [regex]::Replace($s, '(?i)\b[0-9a-f]{2}([:-])[0-9a-f]{2}(\1[0-9a-f]{2}){4}\b', 'xx:xx:xx:xx:xx:xx')
     $s = [regex]::Replace($s, '(?i)\b[0-9a-f]{12}\b', '************')   # a MAC without separators (network id); evidence hashes are printed with 16 or 64 characters, never 12
+    $s = Hide-Addresses $s   # every IPv4 / IPv6 address -> <ip>; user profile paths -> <user> (e2e_common.ps1)
     $s = [regex]::Replace($s, $script:NetLineRx, '${1}<network>')   # "Ag: <name>" of Ayrintilar, whatever the name
     foreach ($m in $script:MaskWords) { $s = [regex]::Replace($s, [regex]::Escape($m[0]), $m[1], 'IgnoreCase') }
     return $s
@@ -146,15 +147,36 @@ $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
 
 # Invoke-Step plus a visible WARN: a step that passed but recorded "WARN: ..." evidence (a check that could
 # not be made, a fallback that was used) is listed as WARN in the summary, never as a plain PASS.
+# "NOT TESTED: ..." evidence (a check whose precondition did not happen, e.g. a refused tray choice) also
+# makes a passed step WARN. Every step starts with a listing of ALL TurkishDPI.exe processes (no parent
+# filter: pid, parent, ours or not, engine or not, start time) and ends - also when it fails or is
+# skipped - with the [app] log lines written since it began (masked like every other line, at most 200).
+$script:StepBody = $null
 function Invoke-V30Step([string]$Name, [scriptblock]$Body) {
     $n = $script:Results.Count
-    Invoke-Step $Name $Body $Only $Skip $false
+    $script:StepBody = $Body
+    Invoke-Step $Name { Invoke-V30Body } $Only $Skip $false
     if ($script:Results.Count -gt $n) {
         $r = $script:Results[$script:Results.Count - 1]
-        if ($r.Status -eq 'PASS' -and @($r.Evidence | Where-Object { $_ -like 'WARN:*' }).Count -gt 0) {
-            $r.Status = 'WARN'; Out-Line '   -> WARN (passed, but see the WARN lines above: a check was not made or a fallback was used)'
+        if ($r.Status -eq 'PASS' -and @($r.Evidence | Where-Object { $_ -like 'WARN:*' -or $_ -like 'NOT TESTED:*' }).Count -gt 0) {
+            $r.Status = 'WARN'; Out-Line '   -> WARN (passed, but see the WARN / NOT TESTED lines above: a check was not made or a fallback was used)'
         }
     }
+}
+function Invoke-V30Body {
+    $b = $script:StepBody
+    $mark = $null
+    if (-not $script:IsPreview -and $script:LogFile) { $mark = Get-LogMark }
+    foreach ($l in (Get-TdpiListing)) { Ev "start: $l" }
+    try { & $b }
+    finally { if ($mark) { Write-StepAppLog $mark } }
+}
+function Write-StepAppLog($Mark, [int]$Cap = 200) {
+    $l = @(Select-LogSince $Mark '\[app\]')
+    if ($l.Count -eq 0) { Ev 'app log since the step began: no [app] line'; return }
+    $from = [Math]::Max(0, $l.Count - $Cap)
+    Ev "app log since the step began: $($l.Count) [app] line(s)$(if ($from) { ", the last $Cap shown" })"
+    for ($i = $from; $i -lt $l.Count; $i++) { Ev "   applog: $($l[$i])" }
 }
 
 # ======================================================================
@@ -276,6 +298,21 @@ public static int TrayRect(IntPtr h) {
     NID id = new NID(); RECT r;
     id.cbSize = (uint)Marshal.SizeOf(typeof(NID)); id.hWnd = h; id.uID = 1;
     return Shell_NotifyIconGetRect(ref id, out r);
+}
+'@
+}
+if (-not ('E2EV30.Fg' -as [type])) {
+    Add-Type -Namespace E2EV30 -Name Fg -MemberDefinition @'
+[DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+[DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetClassNameW(IntPtr h, System.Text.StringBuilder s, int n);
+[DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+public static string Describe() {
+    IntPtr h = GetForegroundWindow();
+    if (h == IntPtr.Zero) return "class=(none) pid=0";
+    System.Text.StringBuilder sb = new System.Text.StringBuilder(256);
+    GetClassNameW(h, sb, 256);
+    uint p; GetWindowThreadProcessId(h, out p);
+    return "class=" + sb.ToString() + " pid=" + p;
 }
 '@
 }
@@ -535,20 +572,53 @@ function Save-Dump([string]$Name, $els) {
 }
 function Get-Hwnd { return [E2EV30.W]::Find($script:Cls, [uint32]$script:AppPid) }
 function Test-Shown { $h = Get-Hwnd; return ($h -ne [IntPtr]::Zero -and [E2EV30.W]::IsWindowVisible($h)) }
-function Invoke-Id([string]$Id) { $r = Uia @('invoke-id', $Id); return $r.Rc }
-# goes to $page from wherever the window is: back to home first, then the path
+# A hidden window shows the probe only its title bar (the dump skips what is off screen) and an Invoke on it
+# answers "not found": so every UI read / press first checks that the window is SHOWN and fails loudly
+# ("window hidden") instead of reading an empty page.
+function Assert-Shown([string]$What) {
+    if (-not (Test-Shown)) { Write-UiDiag "window hidden before $What"; throw "window hidden: $What not done (the window of pid $($script:AppPid) is not shown)" }
+}
+# evidence for a UI read or press that failed: time, window shown, the foreground window, the pause
+# toggle (206) and the page as the probe sees it (at most 40 lines)
+function Write-UiDiag([string]$What) {
+    Ev "UI diagnosis ($What) at $((Get-Date).ToString('HH:mm:ss.fff')): window shown $(Test-Shown); foreground $([E2EV30.Fg]::Describe()) (our app pid $($script:AppPid))"
+    $all = @(Get-Els)
+    $t206 = @($all | Where-Object { $_.Id -eq '206' })
+    Ev "   206: $(if ($t206.Count) { "$($t206[0].Type) '$($t206[0].Name)' $($t206[0].Flags)" } else { 'not in the dump' })"
+    Ev "   dump: $($all.Count) element(s)$(if ($all.Count -gt 40) { ', the first 40' })"
+    foreach ($e in @($all | Select-Object -First 40)) { Ev ("   dump: {0} {1} id={2} '{3}' {4}" -f $e.Depth, $e.Type, $e.Id, $e.Name, $e.Flags) }
+}
+function Invoke-Id([string]$Id) {
+    Assert-Shown "invoke of id $Id"
+    $r = Uia @('invoke-id', $Id)
+    if ($r.Rc -ne 0) { Ev "invoke-id ${Id}: probe rc $($r.Rc) $($r.Out -join ' | ')" }
+    return $r.Rc
+}
+# goes to $page from wherever the window is: back to home first, then the path. $false (with a UI
+# diagnosis) when a press failed or the page is not reached; throws when the window is hidden.
 function Go-Page([string]$page) {
+    Assert-Shown "going to page $page"
     for ($i = 0; $i -lt 4; $i++) {
         $p = Find-PageName (Get-PageEls)
         if ($p -eq $page) { return $true }
         if ($p -eq 'home' -or $p -eq 'unknown') { break }
-        if ($p -eq 'uninstall') { [void](Invoke-Id '411') } else { [void](Invoke-Id '200') }
+        $back = $(if ($p -eq 'uninstall') { '411' } else { '200' })
+        $rc = Invoke-Id $back
+        if ($rc -ne 0) { Write-UiDiag "back from $p to home (id $back, rc $rc)"; return $false }
         Start-Sleep -Milliseconds 450
     }
     $path = @{ home = @(); details = @('207'); settings = @('208'); mysites = @('208', '400'); uninstall = @('208', '220'); site = @('207', '229') }[$page]
-    foreach ($id in $path) { [void](Invoke-Id $id); Start-Sleep -Milliseconds 450 }
-    return ((Find-PageName (Get-PageEls)) -eq $page)
+    foreach ($id in $path) {
+        $rc = Invoke-Id $id
+        if ($rc -ne 0) { Write-UiDiag "on the way to $page (id $id, rc $rc)"; return $false }
+        Start-Sleep -Milliseconds 450
+    }
+    $got = Find-PageName (Get-PageEls)
+    if ($got -ne $page) { Write-UiDiag "page $page expected, $got found"; return $false }
+    return $true
 }
+# Go-Page that must work: throws (the step fails, no further press of it) when the page is not reached
+function Need-Page([string]$page) { if (-not (Go-Page $page)) { throw "page $page could not be reached (see the UI diagnosis above)" } }
 # One key through the probe; returns the focused element after it. Rules (B2 / item 9 of the review):
 #  - ENTER / SPACE only with -ExpectFocus <automation id>: the probe reads the focused element of OUR window
 #    (class + pid) right before the key and refuses (rc 11) when it is another one; never for id 412;
@@ -591,7 +661,7 @@ function Wait-FocusId([string]$Id) {
     $f = $null
     for ($i = 0; $i -lt 8; $i++) {
         $g = Get-FocusEl
-        if ($g) { $f = $g } elseif ($i -eq 0) { [void](Uia @('keys', 'WAIT')) }   # after a UIA Invoke the window may be behind: bring it to the front (no key is sent)
+        if ($g) { $f = $g } elseif ($i -eq 0) { $wr = Uia @('keys', 'WAIT'); if ($wr.Rc -ne 0) { Ev "bringing the window to the front (keys WAIT, no key sent): probe rc $($wr.Rc)" } }   # after a UIA Invoke the window may be behind: bring it to the front (no key is sent)
         if ($f -and $f.Id -eq $Id) { break }
         Start-Sleep -Milliseconds 250
     }
@@ -606,7 +676,7 @@ function Get-ProcInfo {
         New-Object PSObject -Property @{ Pid = $_.ProcessId; Parent = $_.ParentProcessId; Path = $_.ExecutablePath; Cmd = $_.CommandLine
                                          Start = $(if ($_.CreationDate) { $_.CreationDate.ToString('s') } else { '' }) } })
 }
-function Get-EngineOf([int]$AppPid) { return @(Get-CimInstance Win32_Process -Filter "Name='TurkishDPI.exe' AND ParentProcessId=$AppPid" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -match '--engine' }) }
+function Get-EngineOf([int]$AppPid) { return (Select-EngineOf (Get-AllTdpi) $AppPid) }   # callers count it with @() / Test-AnyIn
 function Test-AppAlive { return ($script:AppPid -gt 0 -and [bool](Get-Process -Id $script:AppPid -ErrorAction SilentlyContinue)) }
 function Get-ResUse([int]$ProcId) {
     $p = Get-Process -Id $ProcId -ErrorAction SilentlyContinue
@@ -624,7 +694,9 @@ function Get-IniStr([string]$Key) { return (Get-IniString $Key) }
 $script:Seeded = $false
 function Seed-SitesOnce {
     if ($script:Seeded -or $script:IsPreview -or -not $script:WantSeed) { return }
-    if ((Get-AppProcs).Count -gt 0) { throw 'refusing to seed Sites= while one of our TurkishDPI processes runs' }
+    # safety guard: the ini is shared with the installed copy and rewritten by a running app (counted with
+    # Assert-NoneIn: "(Get-AppProcs).Count -gt 0" missed exactly ONE running process in PowerShell 5.1)
+    Assert-NoneIn { Get-AppProcs } 'refusing to seed Sites= while one of our TurkishDPI processes runs'
     if (-not $script:IniBackedUp) { throw 'refusing to change the ini: no good backup of it' }
     $sites = Get-IniStr 'Sites'
     if ($sites -notmatch [regex]::Escape($SeedSite)) { Set-IniValue 'Sites' $(if ($sites) { "$sites,$SeedSite" } else { $SeedSite }) }
@@ -648,7 +720,9 @@ function Ensure-App {
         $m = Get-LogMark
         [void](Start-Candidate $script:AppExe)
         if (-not (Wait-Until { (Get-Hwnd) -ne [IntPtr]::Zero } 20 250)) { throw 'no window of the test build appeared' }
-        [void](Wait-Log $m 'decision: preset|driver error|standing by' 90)
+        # no dead wait when the start failed: the wait ends as soon as the process is gone
+        [void](Wait-Until { (@(Select-LogSince $m 'decision: preset|driver error|standing by').Count -gt 0) -or -not (Test-AppAlive) } 90 300)
+        if (-not (Test-AppAlive)) { throw 'the test build ended right after its start' }
     }
     if (-not (Test-Shown)) { Show-ByTray | Out-Null }
     if (-not (Wait-Until { Test-Shown } 8 200)) { throw 'the window could not be shown' }
@@ -666,28 +740,93 @@ function Show-ByTray {
     if (Wait-Until { Test-Shown } 5 200) { return 'second-start' }
     return 'none'
 }
-# opens the tray menu (right click on OUR verified icon) and chooses the item starting with $Label (Down + Enter,
-# Enter only while that item is highlighted); $null when the menu could not be used
+function Test-MenuOpen { return ([E2EV30.W]::Find('#32768', [uint32]$script:AppPid) -ne [IntPtr]::Zero) }
+# Esc into OUR open menu (the probe sends it only while the menu's process holds the foreground), then the
+# hidden-icons flyout is closed if it is still open; every probe answer is recorded
+function Close-TrayMenu {
+    if (Test-MenuOpen) {
+        $c = Uia @('menu', 'close') -Class ''
+        if ($c.Rc -ne 0) { Ev "menu close: probe rc $($c.Rc) $($c.Out -join ' | ')" }
+        [void](Wait-Until { -not (Test-MenuOpen) } 2 100)
+        if (Test-MenuOpen) { Ev 'WARN: our tray menu is still open after Esc' }
+    }
+    Close-TrayFlyout
+}
+function Close-TrayFlyout {
+    $c = Uia @('trayflyout', 'close') -Class '' -NoPid
+    if ($c.Rc -ne 0) { Ev "trayflyout close: probe rc $($c.Rc) $($c.Out -join ' | ')" }
+    elseif (@($c.Out | Where-Object { $_ -match 'after the chevron click' }).Count) { Ev "trayflyout: $($c.Out -join ' | ')" }
+}
+# Opens the tray menu (right click on OUR verified icon) and chooses the item starting with $Label: Down until
+# the MENU reports that item highlighted, then Enter (probe "menu key"; otherwise Esc only, nothing chosen).
+# Always returns @{ Ok; Refused; Items; Why }. Ok: the item was chosen AND the menu is gone afterwards (with
+# -DumpOnly: the menu was read). The hidden-icons flyout is closed afterwards in every case.
+# What is a FAIL and what is NOT TESTED (Refused = $true, the callers then write NOT TESTED lines):
+#   FAIL        no icon named TurkishDPI (trayclick rc 7), window not found (rc 3), the menu does not open,
+#               the menu cannot be read, the asked item is not in the menu or is grayed, "menu key" rc 4
+#               (not found), the menu still open after Enter, any other probe code
+#   NOT TESTED  trayclick rc 13 (our icon could not be VERIFIED: nothing clicked), "menu key" rc 9 (our menu
+#               not in the foreground: no key sent) or rc 11 (the menu did not confirm the item highlighted,
+#               the highlight moved before Enter, or it was grayed: Esc only)
 function Use-TrayMenu([string]$Label, [switch]$DumpOnly) {
-    if ($script:IsPreview) { return $null }
+    $res = New-Object PSObject -Property @{ Ok = $false; Refused = $false; Items = @(); Why = '' }
+    if ($script:IsPreview) { $res.Why = 'preview: no tray icon'; $res.Refused = $true; return $res }
     $r = Uia @('trayclick', 'right')
-    if ($r.Rc -ne 0) { Ev "tray right click not done: rc $($r.Rc) $($r.Out -join ' | ')"; return $null }
-    if (-not (Wait-Until { [E2EV30.W]::Find('#32768', [uint32]$script:AppPid) -ne [IntPtr]::Zero } 4 100)) { Ev 'the tray menu did not open'; return $null }
+    $r.Out | ForEach-Object { Ev "trayclick right: $_" }
+    if ($r.Rc -ne 0) {
+        $res.Why = "tray right click not done (probe rc $($r.Rc))"
+        if ($r.Rc -eq 13) { $res.Refused = $true; $res.Why += ': our icon could not be verified, nothing was clicked'; Ev $res.Why }
+        else { Chk $false "a right click on our tray icon can be made ($($res.Why))" }
+        Close-TrayFlyout; return $res
+    }
+    if (-not (Wait-Until { Test-MenuOpen } 4 100)) {
+        $res.Why = 'the tray menu did not open within 4 s'
+        Chk $false 'a right click on our verified tray icon opens our menu (#32768 of the app) within 4 s'
+        Close-TrayFlyout; return $res
+    }
     Start-Sleep -Milliseconds 300
     $d = Uia @('menu', 'dump') -Class ''
-    $items = @($d.Out | ForEach-Object { ConvertFrom-Tsv $_ } | Where-Object { $_ -and $_.Type -eq 'MenuItem' })
-    Ev ('tray menu: ' + (($items | ForEach-Object { $_.Name + $(if ($_.Flags -match 'disabled') { ' (grayed)' } else { '' }) }) -join ' | '))
-    if ($DumpOnly) { [void](Uia @('menu', 'close') -Class ''); return $items }
+    if ($d.Rc -ne 0) { Ev "menu dump: probe rc $($d.Rc) $($d.Out -join ' | ')" }
+    $res.Items = @($d.Out | ForEach-Object { ConvertFrom-Tsv $_ } | Where-Object { $_ -and $_.Type -eq 'MenuItem' })
+    Ev ('tray menu: ' + (@($res.Items | ForEach-Object { $_.Name + $(if ($_.Flags -match 'disabled') { ' (grayed)' } else { '' }) }) -join ' | '))
+    $read = ($d.Rc -eq 0 -and @($res.Items).Count -gt 0)
+    if (-not $read) { $res.Why = 'the menu could not be read'; Chk $false "the open tray menu can be read (menu dump rc $($d.Rc))"; Close-TrayMenu; return $res }
+    if ($DumpOnly) { Close-TrayMenu; $res.Ok = $true; return $res }
+    # the asked item must be in the menu, enabled, in the current state: otherwise a FAIL of the app, no key is sent
+    $hit = @($res.Items | Where-Object { ([string]$_.Name).StartsWith($Label) })
+    Chk ($hit.Count -gt 0) "tray menu lists '$Label'"
+    if ($hit.Count -gt 0) { Chk ($hit[0].Flags -notmatch 'disabled') "tray menu item '$Label' is enabled" }
+    if ($hit.Count -eq 0 -or $hit[0].Flags -match 'disabled') { $res.Why = "the item '$Label' is not in the menu or is grayed"; Close-TrayMenu; return $res }
     $k = Uia @('menu', 'key', $Label) -Class ''
     Ev ("tray menu '" + $Label + "': rc $($k.Rc) " + ($k.Out -join ' | '))
-    if ($k.Rc -ne 0) { [void](Uia @('menu', 'close') -Class ''); return $null }
-    return $items
+    if ($k.Rc -ne 0) {
+        $res.Why = "the item '$Label' was not chosen (probe rc $($k.Rc)$(if ($k.Rc -eq 11) { ': the menu did not confirm it highlighted, Esc only' } elseif ($k.Rc -eq 9) { ': our menu was not in the foreground, no key' }))"
+        if ($k.Rc -in @(9, 11)) { $res.Refused = $true; Ev $res.Why } else { Chk $false $res.Why }
+        if (Test-MenuOpen) { Close-TrayMenu } else { Close-TrayFlyout }
+        return $res
+    }
+    $gone = Wait-Until { -not (Test-MenuOpen) } 2 100
+    Chk $gone "the tray menu closed after Enter on '$Label'"
+    if (-not $gone) { $res.Why = 'the menu stayed open after Enter'; Close-TrayMenu; return $res }
+    Close-TrayFlyout
+    $res.Ok = $true
+    return $res
+}
+# the checks that depend on a tray choice that was not made: NOT TESTED when the choice was refused (input
+# not delivered / not confirmed); when the choice FAILED (FAIL line above) they are only noted as not made
+function Skip-TrayDependent($tm, [string]$What) {
+    if ($tm.Refused) { NotTested $What $tm.Why } else { Ev "not checked: $What (the tray choice failed: $($tm.Why))" }
 }
 # the tooltip of OUR verified icon (same verification as the click); $null when it cannot be verified
 function Get-TrayTip {
     if ($script:IsPreview) { return $null }
     $r = Uia @('traytip')
-    if ($r.Rc -ne 0) { Ev "traytip: rc $($r.Rc) $($r.Out -join ' | ')"; return $null }
+    if ($r.Rc -ne 0) {
+        Ev "traytip: rc $($r.Rc) $($r.Out -join ' | ')"
+        # rc 13: our icon could not be VERIFIED (the caller writes NOT TESTED); anything else: no icon / no tip = FAIL
+        if ($r.Rc -ne 13) { Chk $false "the tooltip of our tray icon can be read (traytip rc $($r.Rc))" }
+        return $null
+    }
     $l = @($r.Out | Where-Object { $_ -match "^tip='" })
     if ($l.Count -eq 0) { return $null }
     if ($l[0] -match "^tip='(.*)'$") { return $Matches[1] }
@@ -736,10 +875,10 @@ function Step-WindowWalk {
     $win = @($w | Where-Object { $_.Depth -eq 0 })
     $title = $(if ($script:IsPreview) { '^TurkishDPI \(' } else { '^TurkishDPI$' })
     Chk ($win.Count -gt 0 -and $win[0].Name -match $title) "window name is '$(if ($win.Count) { $win[0].Name })'"
-    [void](Go-Page 'home')
+    Need-Page 'home'
     # --- UI Automation Invoke
     $n = 0
-    $els = Get-PageEls; Save-Dump ('walk-{0:d2}-home' -f $n) $els
+    $els = @(Get-PageEls); Save-Dump ('walk-{0:d2}-home' -f $n) $els
     Chk ((Find-PageName $els) -eq 'home') 'start on home'
     Test-Expect 'home' $els 'invoke'
     $hs = @($els | Where-Object { $_.Type -eq 'Text' } | Select-Object -First 1)
@@ -748,7 +887,7 @@ function Step-WindowWalk {
         $n++
         $rc = Invoke-Id $s[0]
         Start-Sleep -Milliseconds 450
-        $els = Get-PageEls; $pg = Find-PageName $els
+        $els = @(Get-PageEls); $pg = Find-PageName $els
         Save-Dump ('walk-{0:d2}-{1}' -f $n, $pg) $els
         Chk ($rc -eq 0 -and $pg -eq $s[1]) "invoke id $($s[0]) -> page $($s[1]) (got $pg, probe rc $rc)"
         if ($pg -eq $s[1]) { Test-Expect $pg $els 'invoke' }
@@ -760,7 +899,7 @@ function Step-WindowWalk {
         if ($f) { Ev "   focus after invoke: $($f.Type) id=$($f.Id) '$($f.Name)'" }
     }
     # --- keyboard only
-    [void](Go-Page 'home')
+    Need-Page 'home'
     $prevFocus = ''
     foreach ($s in $script:KeyWalk) {
         $k = $s[0]; $want = $s[1]; $wantFocus = $s[2]
@@ -779,7 +918,7 @@ function Step-WindowWalk {
         } else { $f = Send-Key $k }
         Start-Sleep -Milliseconds 400
         if ($wantFocus -and -not ($f -and $f.Id -eq $wantFocus)) { $f = Wait-FocusId $wantFocus }   # the page may move the focus after the key
-        $els = Get-PageEls; $pg = Find-PageName $els
+        $els = @(Get-PageEls); $pg = Find-PageName $els
         $okPage = ($pg -eq $want)
         $okFocus = (-not $wantFocus) -or ($f -and $f.Id -eq $wantFocus)
         Chk $okPage "key $k -> page $want (got $pg)"
@@ -790,12 +929,12 @@ function Step-WindowWalk {
     }
     # the field written by the walk is emptied again (no keystrokes)
     if (Go-Page 'site') { Set-FieldValue '100' '' }
-    [void](Go-Page 'home')
+    Need-Page 'home'
 }
 
 # card text on Site kontrolu: the texts after "Kontrol et" (222)
 function Get-SiteCard {
-    $els = Get-PageEls
+    $els = @(Get-PageEls)
     $after = $false; $t = @()
     foreach ($e in $els) { if ($e.Id -eq '222') { $after = $true; continue }; if ($after -and $e.Type -eq 'Text' -and $e.Name) { $t += $e.Name } }
     return @{ Text = ($t -join ' / '); Busy = [bool](@($els | Where-Object { $_.Id -eq '231' }).Count) }
@@ -805,7 +944,8 @@ function Get-SiteCard {
 function Start-SiteCheck([string]$Site) {
     if (-not (Go-Page 'site')) { throw 'Site kontrolu could not be opened' }
     Set-FieldValue '100' $Site
-    [void](Uia @('setfocus-id', '100'))
+    $sf = Uia @('setfocus-id', '100')
+    if ($sf.Rc -ne 0) { Ev "setfocus-id 100: probe rc $($sf.Rc) $($sf.Out -join ' | ') (the focus is read below before Enter)" }
     $f = Wait-FocusId '100'
     if (-not ($f -and $f.Id -eq '100')) { throw "the site field (id 100) does not have the focus (focus: $(if ($f) { "$($f.Type) id=$($f.Id)" } else { 'none' })): Enter not sent" }
     $v = @(Get-PageEls | Where-Object { $_.Id -eq '100' })
@@ -864,19 +1004,26 @@ function Step-SiteCheck {
     }
     # tray item "Bir siteyi kontrol et..." opens the window on Site kontrolu
     if (-not $script:IsPreview) {
-        [void](Go-Page 'home')
-        [void](Hide-Window)
-        $items = Use-TrayMenu (Tr 'Bir siteyi kontrol et')
-        if ($items) {
+        Need-Page 'home'
+        Chk (Hide-Window) 'window hidden (WM_CLOSE: to the tray) before the tray item'
+        $tm = Use-TrayMenu (Tr 'Bir siteyi kontrol et')
+        if ($tm.Ok) {
             Chk (Wait-Until { Test-Shown } 5 200) 'tray "Bir siteyi kontrol et..." shows the window'
             $f = Get-FocusEl
-            Chk ((Find-PageName (Get-PageEls)) -eq 'site') 'it opens on Site kontrolu'
+            $pg = Find-PageName (Get-PageEls)
+            if ($pg -ne 'site') { Write-UiDiag 'page after the tray item' }
+            Chk ($pg -eq 'site') "it opens on Site kontrolu (got $pg)"
             Ev "focus: $(if ($f) { "$($f.Type) id=$($f.Id)" })"
-        } else { Chk $false 'tray menu opened' }
+        } else {
+            Ev "tray item could not be chosen: $($tm.Why)"
+            Skip-TrayDependent $tm 'tray "Bir siteyi kontrol et..." shows the window on Site kontrolu'
+        }
+        # whatever happened above: the window is shown again (tray click or second start) before Sitelerim
+        Ensure-App
     } else { Ev 'skip (preview): no tray icon in --ui-preview' }
     # Sitelerim: the seeded site is removed through its trash button
-    [void](Go-Page 'mysites')
-    $els = Get-PageEls; Save-Dump 'mysites-before' $els
+    Need-Page 'mysites'
+    $els = @(Get-PageEls); Save-Dump 'mysites-before' $els
     $rows = @($els | Where-Object { $_.Name -like ((Tr 'Kald\u0131r: ') + '*') })
     Ev ('Sitelerim rows: ' + (($rows | ForEach-Object { $_.Name }) -join ' | '))
     if ($results[$BlockedSite] -eq 'settled') { Chk (@($rows | Where-Object { $_.Name -match [regex]::Escape($BlockedSite) }).Count -gt 0) "$BlockedSite was added to Sitelerim by the search" }
@@ -893,92 +1040,183 @@ function Step-SiteCheck {
             Chk ((Get-IniStr 'Sites') -notmatch [regex]::Escape($SeedSite)) "ini Sites= no longer holds $SeedSite"
         }
     }
-    [void](Go-Page 'home')
+    Need-Page 'home'
 }
 function Hide-Window { $h = Get-Hwnd; if ($h -ne [IntPtr]::Zero) { [void][E2EV30.W]::PostMessageW($h, 0x10, [IntPtr]::Zero, [IntPtr]::Zero) }; return (Wait-Until { -not (Test-Shown) } 5 200) }
+# engine of OUR app (child with --engine, parent = the app pid), counted with Test-AnyIn: one engine is
+# ONE CimInstance, whose .Count is $null in PowerShell 5.1 ("(Get-EngineOf ..).Count -gt 0" was always false)
+function Test-EngineRuns { return (Test-AnyIn { Get-EngineOf $script:AppPid }) }
 function Wait-Engine([bool]$Want, [double]$Sec) {
     if ($script:IsPreview) { return $true }
-    return (Wait-Until { ((Get-EngineOf $script:AppPid).Count -gt 0) -eq $Want } $Sec 500)
+    return (Wait-Until { (Test-EngineRuns) -eq $Want } $Sec 500)
+}
+# "engine stopped" only counts after an engine of the app was seen running before the action;
+# otherwise it is NOT TESTED (a stopped reading would prove nothing) and nothing is waited for
+function Test-EngineStopped([bool]$SeenBefore, [string]$What, [double]$Sec = 15) {
+    if (-not $SeenBefore) { NotTested $What 'no engine of the app was seen running before the action'; return }
+    $ok = Wait-Engine $false $Sec
+    if (-not $ok) { foreach ($l in (Get-TdpiListing)) { Ev "   $l" } }
+    Chk $ok $What
+}
+# an engine of the app runs now (waits up to $Sec); the listing of every TurkishDPI process goes into the evidence
+function Test-EngineSeen([string]$When, [double]$Sec = 30) {
+    $ok = Wait-Engine $true $Sec
+    foreach ($l in (Get-TdpiListing)) { Ev "${When}: $l" }
+    Chk $ok "an engine of the app (parent pid $($script:AppPid)) runs $When"
+    return $ok
+}
+# the pause toggle (id 206) of home; read only while the window is shown
+$script:Sel206 = { Get-PageEls | Where-Object { $_.Id -eq '206' } }
+function Get-ToggleName { Assert-Shown 'reading the pause toggle'; $b = @(& $script:Sel206); if ($b.Count) { return [string]$b[0].Name }; return '' }
+function Wait-ToggleName([string]$Want, [double]$Sec) {
+    Assert-Shown "waiting for the toggle to read '$Want'"
+    $ok = Wait-Until { Test-FirstIs $script:Sel206 'Name' $Want } $Sec 300
+    if (-not $ok) { Write-UiDiag "the toggle does not read '$Want' after $Sec s" }
+    return $ok
+}
+# brings the app to the NOT paused state only by a verified action: the toggle is read; "Duraklat" = not
+# paused, nothing pressed; "Devam et" = pressed once and read back as "Duraklat"; anything else: nothing pressed
+function Restore-NotPaused([string]$Why) {
+    Ensure-App
+    Need-Page 'home'
+    $n = Get-ToggleName
+    if ($n -eq 'Duraklat') { Ev "not paused ($Why): the toggle reads 'Duraklat', nothing pressed"; return $true }
+    if ($n -ne 'Devam et') { Write-UiDiag "pause toggle reads '$n'"; Ev "the toggle reads '$n': nothing pressed ($Why)"; return $false }
+    $rc = Invoke-Id '206'
+    $ok = ($rc -eq 0) -and (Wait-ToggleName 'Duraklat' 20)
+    Ev "resumed through the window ($Why): toggle read 'Devam et', pressed (rc $rc), reads 'Duraklat' afterwards: $ok"
+    return $ok
 }
 function Step-Pause {
     Ensure-App
-    [void](Go-Page 'home')
-    $pauseBtn = { @(Get-PageEls | Where-Object { $_.Id -eq '206' }) }
-    $b = & $pauseBtn
-    if ($b.Count -eq 0) { Skip-Step 'home shows no pause toggle (id 206) in this state' }
+    Need-Page 'home'
+    $b = @(& $script:Sel206)
+    if ($b.Count -eq 0) { Write-UiDiag 'home without the pause toggle'; Skip-Step 'home shows no pause toggle (id 206) in this state' }
     if ($script:IsPreview) {
         Chk ((Invoke-Id '206') -eq 0) "window: '$($b[0].Name)' (id 206) can be invoked"
         Skip-Step 'preview: the pause toggle is gated in --ui-preview (preview_action), no controller, no tray icon'
     }
-    if ($b[0].Name -ne 'Duraklat') { Ev "the toggle reads '$($b[0].Name)': resumed first"; [void](Invoke-Id '206'); Start-Sleep 2 }
+    try { Step-PauseBody }
+    finally {
+        # whatever happened (also after a throw): the app is left NOT paused, by a verified action only
+        try { Chk (Restore-NotPaused 'end of the pause step') 'the app is left NOT paused (toggle read back as "Duraklat")' }
+        catch { Ev "FAIL: the not-paused state could not be verified at the end of the step: $($_.Exception.Message)"; $script:Cur.Failed = $true }
+    }
+}
+function Step-PauseBody {
+    if (-not (Restore-NotPaused 'start of the pause step')) { throw 'the app could not be brought to the not-paused state: no pause is tried' }
+    # positive engine check: every "engine stopped" below counts only after an engine was seen
+    $eng = Test-EngineSeen 'before the window pause'
     # --- window
-    $m = $(if ($script:IsPreview) { $null } else { Get-LogMark })
+    $m = Get-LogMark
     Chk ((Invoke-Id '206') -eq 0) 'window: "Duraklat" pressed'
-    Chk (Wait-Until { $x = & $pauseBtn; $x.Count -and $x[0].Name -eq 'Devam et' } 10 300) 'window: the toggle reads "Devam et"'
-    if (-not $script:IsPreview) {
-        Chk (Wait-Log $m '\[app\] paused$' 10) 'log "paused"'
-        Chk (Wait-Engine $false 15) 'engine process stopped'
-    }
-    $m = $(if ($script:IsPreview) { $null } else { Get-LogMark })
-    Chk ((Invoke-Id '206') -eq 0) 'window: "Devam et" pressed'
-    Chk (Wait-Until { $x = & $pauseBtn; $x.Count -and $x[0].Name -eq 'Duraklat' } 60 500) 'window: the toggle reads "Duraklat" again'
-    if (-not $script:IsPreview) {
-        Chk (Wait-Log $m '\[app\] resumed$' 10) 'log "resumed"'
-        Chk (Wait-Engine $true 60) 'engine process running again'
-        [void](Wait-Log $m 'decision: preset|standing by' 60)
-    }
-    if ($script:IsPreview) { Ev 'skip (preview): tray menu, tooltip and timed pause need the tray icon'; return }
-    # --- tray menu
-    [void](Hide-Window)
+    $paused = Wait-ToggleName 'Devam et' 10
+    Chk $paused 'window: the toggle reads "Devam et"'
+    $logP = Wait-Log $m '\[app\] paused$' 10
+    Chk $logP 'log "paused"'
+    if ($paused -or $logP) { Test-EngineStopped $eng 'engine process stopped' } else { NotTested 'engine process stopped' 'the window pause did not happen' }
+    if (Test-FirstIs $script:Sel206 'Name' 'Devam et') {
+        $m = Get-LogMark
+        Chk ((Invoke-Id '206') -eq 0) 'window: "Devam et" pressed'
+        Chk (Wait-ToggleName 'Duraklat' 60) 'window: the toggle reads "Duraklat" again'
+        $logR = Wait-Log $m '\[app\] resumed$' 10
+        Chk $logR 'log "resumed"'
+        if ($logR) { Chk (Wait-Engine $true 60) 'engine process running again'; [void](Wait-Log $m 'decision: preset|standing by' 60) }
+        else { NotTested 'engine process running again' 'no "resumed" in the log' }
+    } else { NotTested 'window "Devam et" and the resume' 'the toggle does not read "Devam et" (the window pause did not happen): not pressed' }
+
+    # --- tray menu: "Duraklat", then "Devam et"
+    if (-not (Restore-NotPaused 'before the tray pause')) { throw 'not in the not-paused state before the tray pause' }
+    $eng = Test-EngineSeen 'before the tray pause'
+    Chk (Hide-Window) 'window hidden (WM_CLOSE: to the tray) before the tray menu'
     $m = Get-LogMark
-    $items = Use-TrayMenu 'Duraklat'
-    Chk ($items -and @($items | Where-Object { $_.Name -eq '1 saat duraklat' }).Count -eq 1) 'tray menu lists "1 saat duraklat"'
-    Chk (Wait-Log $m '\[app\] paused$' 10) 'tray "Duraklat": log "paused"'
-    Chk (Wait-Engine $false 15) 'engine stopped'
-    Start-Sleep -Seconds 1
-    $tip = Get-TrayTip; Ev "tooltip: $tip"
-    Chk ($tip -match (Tr 'TurkishDPI \u00b7 Duraklat\u0131ld\u0131')) 'tooltip says "TurkishDPI - Duraklatildi"'
-    $m = Get-LogMark
-    $items = Use-TrayMenu 'Devam et'
-    Chk (Wait-Log $m '\[app\] resumed$' 10) 'tray "Devam et": log "resumed"'
-    Chk (Wait-Engine $true 60) 'engine running again'
-    [void](Wait-Log $m 'decision: preset|standing by' 60)
-    $tip = Get-TrayTip; Ev "tooltip: $tip"
-    Chk ($tip -and $tip -notmatch (Tr 'Duraklat\u0131ld\u0131')) 'tooltip no longer says paused'
+    $tm = Use-TrayMenu 'Duraklat'
+    if (@($tm.Items).Count) { Chk (@($tm.Items | Where-Object { $_.Name -eq '1 saat duraklat' }).Count -eq 1) 'tray menu lists "1 saat duraklat"' }
+    if ($tm.Ok) {
+        $logP = Wait-Log $m '\[app\] paused$' 10
+        Chk $logP 'tray "Duraklat": log "paused"'
+        if ($logP) { Test-EngineStopped $eng 'engine stopped' } else { NotTested 'engine stopped' 'no "paused" in the log' }
+        Start-Sleep -Seconds 1
+        $tip = Get-TrayTip; Ev "tooltip: $tip"
+        if ($null -eq $tip) { NotTested 'tooltip says "TurkishDPI - Duraklatildi"' 'our icon could not be verified for the tooltip' }
+        else { Chk ($tip -match (Tr 'TurkishDPI \u00b7 Duraklat\u0131ld\u0131')) 'tooltip says "TurkishDPI - Duraklatildi"' }
+        $m = Get-LogMark
+        $tm2 = Use-TrayMenu 'Devam et'
+        if ($tm2.Ok) {
+            $logR = Wait-Log $m '\[app\] resumed$' 10
+            Chk $logR 'tray "Devam et": log "resumed"'
+            if ($logR) { Chk (Wait-Engine $true 60) 'engine running again'; [void](Wait-Log $m 'decision: preset|standing by' 60) }
+            else { NotTested 'engine running again' 'no "resumed" in the log' }
+            $tip = Get-TrayTip; Ev "tooltip: $tip"
+            if ($null -eq $tip) { NotTested 'tooltip no longer says paused' 'our icon could not be verified for the tooltip' }
+            else { Chk ($tip -notmatch (Tr 'Duraklat\u0131ld\u0131')) 'tooltip no longer says paused' }
+        } else {
+            Ev "tray item could not be chosen: $($tm2.Why)"
+            Skip-TrayDependent $tm2 'tray "Devam et": log "resumed", engine running again, tooltip'
+        }
+    } else {
+        Ev "tray item could not be chosen: $($tm.Why)"
+        Skip-TrayDependent $tm 'tray "Duraklat": log "paused", engine stopped, tooltip "Duraklatildi"'
+        Skip-TrayDependent $tm 'tray "Devam et": log "resumed", engine running again, tooltip (the tray pause was not done)'
+    }
+
     # --- 1 saat duraklat (the resume itself is NOT waited for: checked by its log line, menu and tooltip)
+    if (-not (Restore-NotPaused 'before the timed pause')) { throw 'not in the not-paused state before the timed pause' }
+    $eng = Test-EngineSeen 'before the timed pause'
+    Chk (Hide-Window) 'window hidden (WM_CLOSE: to the tray) before the timed pause'
     $m = Get-LogMark
     $at = (Get-Date).AddMinutes(60)
-    $items = Use-TrayMenu '1 saat duraklat'
-    Chk (Wait-Log $m 'paused for 60 minute\(s\)' 10) 'log "paused for 60 minute(s)"'
-    Chk (Wait-Log $m '\[app\] EV type=pause act=start min=60' 10) 'log "EV type=pause act=start min=60" (the timer is set)'
-    Chk (Wait-Engine $false 15) 'engine stopped'
-    $items = Use-TrayMenu '' -DumpOnly
-    $info = @($items | Where-Object { $_.Name -match (Tr '^Saat (\d\d):(\d\d) olunca devam eder$') })
-    $okAt = $false
-    if ($info.Count -and $info[0].Name -match '(\d\d):(\d\d)') {
-        $shown = Get-Date -Hour ([int]$Matches[1]) -Minute ([int]$Matches[2]) -Second 0
-        if ($shown -lt (Get-Date).AddMinutes(-5)) { $shown = $shown.AddDays(1) }
-        $okAt = [Math]::Abs(($shown - $at).TotalMinutes) -le 2
-        Ev "menu shows the resume time $($Matches[1]):$($Matches[2]); expected about $($at.ToString('HH:mm'))"
+    $timed = $false
+    $tm = Use-TrayMenu '1 saat duraklat'
+    if ($tm.Ok) {
+        Chk (Wait-Log $m 'paused for 60 minute\(s\)' 10) 'log "paused for 60 minute(s)"'
+        $timed = Wait-Log $m '\[app\] EV type=pause act=start min=60' 10
+        Chk $timed 'log "EV type=pause act=start min=60" (the timer is set)'
+        if ($timed) { Test-EngineStopped $eng 'engine stopped' } else { NotTested 'engine stopped' 'the timed pause is not in the log' }
+        $dm = Use-TrayMenu '' -DumpOnly
+        if ($dm.Ok) {
+            $info = @($dm.Items | Where-Object { $_.Name -match (Tr '^Saat (\d\d):(\d\d) olunca devam eder$') })
+            $okAt = $false
+            if ($info.Count -and $info[0].Name -match '(\d\d):(\d\d)') {
+                $shown = Get-Date -Hour ([int]$Matches[1]) -Minute ([int]$Matches[2]) -Second 0
+                if ($shown -lt (Get-Date).AddMinutes(-5)) { $shown = $shown.AddDays(1) }
+                $okAt = [Math]::Abs(($shown - $at).TotalMinutes) -le 2
+                Ev "menu shows the resume time $($Matches[1]):$($Matches[2]); expected about $($at.ToString('HH:mm'))"
+            }
+            Chk ($info.Count -eq 1 -and ($info[0].Flags -match 'disabled')) 'tray menu shows the grayed "Saat ss:dd olunca devam eder"'
+            Chk $okAt 'the resume time is about 60 minutes from now'
+        } else { Skip-TrayDependent $dm 'tray menu shows the grayed "Saat ss:dd olunca devam eder" at about 60 minutes from now' }
+        $tip = Get-TrayTip; Ev "tooltip: $tip"
+        if ($null -eq $tip) { NotTested 'tooltip carries the resume time' 'our icon could not be verified for the tooltip' }
+        else { Chk ($tip -match (Tr 'Saat \d\d:\d\d olunca devam eder')) 'tooltip carries the resume time' }
+    } else {
+        Ev "tray item could not be chosen: $($tm.Why)"
+        Skip-TrayDependent $tm 'timed pause: log lines, engine stopped, menu line and tooltip with the resume time'
     }
-    Chk ($info.Count -eq 1 -and ($info[0].Flags -match 'disabled')) 'tray menu shows the grayed "Saat ss:dd olunca devam eder"'
-    Chk $okAt 'the resume time is about 60 minutes from now'
-    $tip = Get-TrayTip; Ev "tooltip: $tip"
-    Chk ($tip -match (Tr 'Saat \d\d:\d\d olunca devam eder')) 'tooltip carries the resume time'
     Ev 'NOT checked: the timed resume itself (nobody waits an hour); src/app/ctlrules.c ctl_pause_due is unit tested'
-    # resume through the window
+    # resume through the window DURING the timed pause: pressed only when the toggle was read as "Devam et"
     Ensure-App   # shown (tray click or second start) and checked visible: a hidden window ignores Invoke
-    [void](Go-Page 'home')
-    $m = Get-LogMark
-    Chk ((Invoke-Id '206') -eq 0) 'window: "Devam et" pressed during the timed pause'
-    Chk (Wait-Log $m '\[app\] resumed$' 10) 'log "resumed"'
-    Chk (Wait-Engine $true 60) 'engine running again'
-    [void](Wait-Log $m 'decision: preset|standing by' 60)
+    Need-Page 'home'
+    if (-not $timed) { NotTested 'window "Devam et" during the timed pause' 'the timed pause was not set: the toggle is not pressed' }
+    else {
+        $n = Get-ToggleName
+        if ($n -ne 'Devam et') {
+            Write-UiDiag 'toggle during the timed pause'
+            Chk $false "during the timed pause the toggle reads 'Devam et' (it reads '$n'): not pressed"
+        } else {
+            $m = Get-LogMark
+            Chk ((Invoke-Id '206') -eq 0) 'window: "Devam et" (read as such) pressed during the timed pause'
+            $logR = Wait-Log $m '\[app\] resumed$' 10
+            Chk $logR 'log "resumed"'
+            if ($logR) { Chk (Wait-Engine $true 60) 'engine running again'; [void](Wait-Log $m 'decision: preset|standing by' 60) }
+            else { NotTested 'engine running again' 'no "resumed" in the log' }
+        }
+    }
 }
 function Step-Settings {
     Ensure-App
     Chk (Go-Page 'settings') 'Ayarlar open'
-    $els = Get-PageEls; Save-Dump 'settings' $els
+    $els = @(Get-PageEls); Save-Dump 'settings' $els
     # --- payment protection: No first (nothing changes), then Yes; back to the original
     $pay = @($els | Where-Object { $_.Id -eq '213' })
     $orig = $(if ($pay.Count) { $pay[0].Toggle } else { '' })
@@ -991,6 +1229,7 @@ function Step-Settings {
         $before = (@(Get-PageEls | Where-Object { $_.Id -eq '213' })[0]).Toggle
         # if UIA Invoke should block while the confirmation box is modal, the probe is given up after 6 s
         # (the box is then answered below all the same)
+        Assert-Shown 'pressing the payment switch (213)'
         $ir = Uia @('invoke-id', '213') -TimeoutMs 6000
         if ($ir.Rc -ne 0) { Ev "invoke of the payment switch: probe rc $($ir.Rc) $($ir.Out -join ' | ')" }
         if ($before -eq 'on' -and -not $script:IsPreview) {
@@ -1058,14 +1297,14 @@ function Step-Settings {
         }
         Chk ([bool](Get-LogonTask) -eq $had) 'logon task presence as at the start'
         Get-LogSince $m | Where-Object { $_ -match 'autostart' } | ForEach-Object { Ev "log: $_" }
-        Chk ((Select-LogSince $m 'autostart: .*(could not|failed|exit code)').Count -eq 0) 'no autostart error in the log'
+        Chk (@(Select-LogSince $m 'autostart: .*(could not|failed|exit code)').Count -eq 0) 'no autostart error in the log'
         Ev 'the task XML the app wrote may differ from the original (dates, account form): the restore compares the normalised XML and re-creates it from the backup when needed'
     }
     # --- uninstall page: opened, left with Esc; opened, left with "Vazgec". "Kaldir" (412) is never pressed.
-    [void](Go-Page 'settings')
+    Need-Page 'settings'
     Chk ((Invoke-Id '220') -eq 0) '"Kaldir..." (id 220) pressed'
     Start-Sleep -Milliseconds 500
-    $els = Get-PageEls; Save-Dump 'uninstall' $els
+    $els = @(Get-PageEls); Save-Dump 'uninstall' $els
     Chk ((Find-PageName $els) -eq 'uninstall') 'the uninstall confirmation page is shown'
     Test-Expect 'uninstall' $els 'invoke'
     $f = Wait-FocusId '411'
@@ -1076,12 +1315,12 @@ function Step-Settings {
     Chk ((Find-PageName (Get-PageEls)) -eq 'settings') 'Esc returns to Ayarlar'
     $f = Wait-FocusId '220'
     Chk ($f -and $f.Id -eq '220') "focus back on 'Kaldir...' (got $(if ($f) { $f.Id }))"
-    [void](Invoke-Id '220'); Start-Sleep -Milliseconds 500
+    Chk ((Invoke-Id '220') -eq 0) '"Kaldir..." (id 220) pressed again'; Start-Sleep -Milliseconds 500
     Chk ((Invoke-Id '411') -eq 0) "'Vazgec' (id 411) pressed"
     Start-Sleep -Milliseconds 400
     Chk ((Find-PageName (Get-PageEls)) -eq 'settings') "'Vazgec' returns to Ayarlar"
     if (-not $script:IsPreview) { Chk (Test-AppAlive) 'the app is still running (nothing was uninstalled)' }
-    [void](Go-Page 'home')
+    Need-Page 'home'
 }
 function Step-Report {
     Ensure-App
@@ -1119,7 +1358,7 @@ function Step-Report {
     Ev "network name checked against the report: $(if ($script:NetName) { 'yes (from Ayrintilar)' } else { 'no (window-walk did not run or showed none)' })"
     Chk ((Uia @('invoke-id', '2') -Class $script:ReportCls).Rc -eq 0) 'report closed with "Kapat"'
     Chk (Wait-Until { $h = [E2EV30.W]::Find($script:ReportCls, [uint32]$script:AppPid); $h -eq [IntPtr]::Zero -or -not [E2EV30.W]::IsWindowVisible($h) } 5 200) 'report window hidden'
-    [void](Go-Page 'home')
+    Need-Page 'home'
 }
 function Step-Exit {
     Ensure-App
@@ -1127,17 +1366,21 @@ function Step-Exit {
     $via = 'tray'
     if ($script:IsPreview) { $via = 'window' }
     else {
-        $items = Use-TrayMenu (Tr '\u00c7\u0131k\u0131\u015f')
-        if (-not $items) { $via = 'window' }
+        $tm = Use-TrayMenu (Tr '\u00c7\u0131k\u0131\u015f')
+        if (-not $tm.Ok) {
+            $via = 'window'
+            Ev "WARN: tray item could not be chosen ($($tm.Why)): exit through the window's button instead"
+            Ensure-App   # the window is shown again before its button is pressed
+        }
     }
     if ($via -eq 'window') {
-        [void](Go-Page 'settings')
+        Need-Page 'settings'
         Chk ((Invoke-Id '221') -eq 0) '"Cikis" (id 221) pressed'
     }
     Ev "exit through the $via"
     Chk (Wait-Until { -not (Test-AppAlive) } 25 500) 'the app process ended within 25 s'
     if (-not $script:IsPreview) {
-        Chk (Wait-Until { (Get-AppProcs).Count -eq 0 } 10 500) 'no TurkishDPI process of ours is left (engine included)'
+        Chk (Wait-Until { -not (Test-AnyIn { Get-AppProcs }) } 10 500) 'no TurkishDPI process of ours is left (engine included)'
         $l = [string[]]@(Get-LogSince $m)
         $i1 = [array]::FindIndex($l, [Predicate[string]]{ param($x) $x -match 'exit: window hidden, stopping' })
         $i2 = [array]::FindIndex($l, [Predicate[string]]{ param($x) $x -match '\[app\] exit$' })
@@ -1450,7 +1693,7 @@ try {
             Get-ProcInfo | ForEach-Object { Ev ("before: pid {0} {1} {2}" -f $_.Pid, $_.Path, $_.Cmd) }
             $stopped = Stop-AllApp
             Chk $stopped 'the installed app and then its engine are stopped (app first)'
-            $none = Wait-Until { (Get-AppProcs).Count -eq 0 } 15 500
+            $none = Wait-Until { -not (Test-AnyIn { Get-AppProcs }) } 15 500
             Chk $none 'no TurkishDPI process of ours is left'
             if (-not ($stopped -and $none)) { throw 'the installed app did not stop cleanly: the ini is neither copied again nor changed' }
             # second copy into its OWN file (the pre-stop copy is never overwritten); nothing in the ini changes
@@ -1508,8 +1751,10 @@ try {
         $h = Get-Hwnd
         $r1 = Get-ResUse $p.Id
         Ev ('right after the icon: ' + (Format-Res $r1) + "; window visible $([E2EV30.W]::IsWindowVisible($h)); child windows $([E2EV30.W]::Children($h))")
-        $dec = Wait-Log $m 'decision: preset|driver error|standing by|start: offline' 90
+        $dec = Wait-Until { (@(Select-LogSince $m 'decision: preset|driver error|standing by|start: offline').Count -gt 0) -or $p.HasExited } 90 300
+        $dec = $dec -and -not $p.HasExited
         Chk $dec 'the controller decided within 90 s (decision / standby / offline line)'
+        foreach ($l in (Get-TdpiListing)) { Ev "after the decision: $l" }
         Start-Sleep -Seconds 2
         $r2 = Get-ResUse $p.Id
         $vis = [E2EV30.W]::IsWindowVisible($h); $kids = [E2EV30.W]::Children($h)
@@ -1545,7 +1790,7 @@ try {
         Chk $w207 "home's buttons visible to UI Automation after $tUi ms"
         $r3 = Get-ResUse $p.Id
         Ev ('after the first show: ' + (Format-Res $r3))
-        $els = Get-Els; Save-Dump 'quiet-start-first-show' $els
+        $els = @(Get-Els); Save-Dump 'quiet-start-first-show' $els
         Ev "UIA tree saved: uia\quiet-start-first-show.tsv ($($els.Count) elements)"
         $f = Get-FocusEl
         $fdesc = $(if ($f) { "$($f.Type) id=$($f.Id)" } else { 'none' })

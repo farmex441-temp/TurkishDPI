@@ -2260,15 +2260,72 @@ likewise first ran in CI only.
   3.0.0 (`tools/e2e_v30.ps1`, `tools/e2e_common.ps1`, `tests/uia_probe.c`,
   docs/E2E-V30.md; restores the installed copy on every exit path, a test
   build must be labelled lower than the installed version: `make
-  VERSION=2.0.99`) is merged after two safety reviews; it has only been run
-  with `-DryRun`, its helper tests and the preview trial. probe_loop_test no
+  VERSION=2.0.99`) is merged after two safety reviews (its two real runs are below). probe_loop_test no
   longer depends on thread scheduling under heavy CPU load (it failed there,
   not a product bug). All of this: unit tests, preview, local builds,
   MSVC/ASan and CI only - nothing run elevated or on a real line.
   U3h (reviewed, "safe to include") makes the tray icon and the report window
   follow a DPI change and keeps the app reachable while the report is open.
-  Open: the elevated end-to-end run of 3.0.0 (and of 2.2.0), M1 and A4 (on
-  dev/v31 for 3.1.0), H2, C1; the release decisions (owner).
+  First elevated run of 3.0.0 on the real line (2026-12-07 17:29, developer's
+  machine, Windows 11, Türk Telekom, Ethernet; local llvm-mingw builds of
+  c4d5568 labelled 2.0.99; kit result PASS=11 FAIL=2 WARN=1, installed 2.1.0
+  restored: every file, the logon task and the ini SAME, protecting again):
+  - `--selftest` x64 PASS: blocked targets 3/3, average 168 ms, payment
+    pass-through excluded=3, latency with/without engine 0 ms. x86 PASS: 3/3,
+    113 ms, excluded=3, -2 ms.
+  - Quiet `--tray` start (H5): tray icon 73 ms after the process start,
+    engine up 348 ms, verified and active 899 ms; before the first show 38
+    modules, no gdiplus.dll, no child window, 4.3 MB private / 15 MB working
+    set (5.7 / 18 MB after the decision); first show from a tray click with
+    its content after about 1.2 s (includes the probe's own start).
+  - Passed in the real app: the window walk by Invoke and by keyboard (every
+    page, focus rules), two site checks (out=untouched) and a check cancelled
+    by "İptal" and by Esc, the payment switch with its question box (No, Yes,
+    back on; ini and log follow), the autostart switch twice (task removed and
+    re-created with the expected principal, trigger, no battery or time
+    limit, Program Files copy), the uninstall page left by Esc and "Vazgeç",
+    the report window (no site/user/computer/network name in the text), exit.
+  - The two FAILs are kit faults, not product findings (analysed from the
+    code and reproduced): in Windows PowerShell 5.1 a single object returned
+    from a function or script block has no `.Count`, so every "engine
+    running" check and every toggle-name read failed and every "engine
+    stopped" check passed vacuously; the probe read the tray menu's highlight
+    through the UIA focused element, which is the owner's menu bar in menu
+    mode, so every tray menu choice was refused (nothing was chosen); the
+    Sitelerim row check ran against a hidden window. A code reading of
+    pause/resume found no path that shows ST_ACTIVE without a live engine.
+  - So that run did not verify the tray menu commands, the engine stopping
+    and returning on pause/resume, the paused texts or removing a site.
+  Second elevated run, same day 18:19, same builds, kit repaired
+  (wp/e2e-v30-fixes, two safety reviews; counts through `@()` helpers, menu
+  highlight read from the menu itself with MN_GETHMENU + MF_HILITE, per-step
+  masked `[app]` log lines, IP addresses and user paths masked): PASS=14,
+  FAIL=0, no WARN, no NOT TESTED line, 2 min 20 s; installed 2.1.0 restored
+  (all SAME) and protecting again.
+  - `--selftest` x64 PASS (3/3, 166 ms, excluded=3, -6 ms), x86 PASS (3/3,
+    116 ms, excluded=3, +2 ms). Quiet start: icon 81 ms, engine up 342 ms,
+    active 862 ms; 4.1 MB private before the first show.
+  - Now verified in the real app as well: every tray menu command chosen by
+    keyboard (Bir siteyi kontrol et… opens the window on Site kontrolü,
+    Duraklat, Devam et, 1 saat duraklat, Çıkış); pause by window and by tray:
+    an engine child was seen before each pause, gone after it ("engine
+    stopped: exit code 0"), and back after each resume through the fast path
+    ("fast start: trigger=resume", new engine pid, active again in 812-859
+    ms); the toggle reads "Devam et" / "Duraklat", the tooltip "Duraklatıldı"
+    and, for the timed pause, "Saat 19:21 olunca devam eder" with the grayed
+    menu line and the resume time 60 minutes ahead (log "paused for 60
+    minute(s)", `EV type=pause act=start min=60`); a user site removed in
+    Sitelerim (row gone, ini and log follow); exit through the tray menu.
+  - Still NOT verified on a real system: the timed resume itself (nobody
+    waited an hour; `ctl_pause_due` is unit tested), a site check that needs
+    a method search (out=settled) or ends in a verdict other than "opens",
+    K4's network-change rules (the network was not changed), U3h's DPI
+    change, mouse wheel / live theme switch, the update hand-over, uninstall
+    (only the way back out of its page), IPv6, other ISPs, Windows 7/8.1, a
+    screen reader. The elevated run of 2.2.0 alone (dev/v3) was not made;
+    dev/v30 contains it.
+  Open: M1 and A4 (on dev/v31 for 3.1.0; not run on the real line), H2, C1;
+  the release decisions (owner).
 - Size and memory of the released v2.0.1 (measured 2026-11-14, idle): exe
   2.16 MB, x64 zip about 0.57 MB; app process 16 MB working set / 7 MB private,
   engine process 3 MB / 2 MB (README quotes these; do not quote older figures).
