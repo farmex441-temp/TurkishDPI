@@ -179,7 +179,7 @@ Gizlilik: gezinti geçmişi diske yazılmaz, günlüğe girmez, hiçbir yere gö
 | Taşan yazı / çakışan denetim | Ölçülmüyor | 0 | `--ui-preview` raporu; tam matris %100 koyu ve açık, diğer ölçeklerde örnekleme | 3.0.0 |
 | Ekran okuyucu: adsız odaklanabilir öğe | 0 | 0 | `uia_probe` dökümü, gerçek uygulamada | 3.0.0 |
 | Boşta bellek | 16 MB / 7 MB özel | ≤ 18 MB / ≤ 8 MB | Ölçüm betiği, gerçek uygulama | 3.0.0. Tek ölçüm (7 Aralık, yerel derleme, sessiz açılış): karardan sonra 18 MB / 5,7 MB özel |
-| Exe boyutu (x64) | 1.158.531 bayt | ≤ +150 KB | CI | 3.0.0. **Aşıldı:** v2.99.0-rc1'in CI exe'si 1.542.136 bayt (+383.605); nedeni ayrıştırılmadı |
+| Exe boyutu (x64) | 1.158.531 bayt | ≤ +150 KB | CI | 3.0.0. v2.99.0-rc1'in CI exe'si 1.542.136 bayttı (+383.605; dökümü 2026-12-08 gecesi çıkarıldı: %58 kod, %27 simge tablosu). Boyut paketinden sonra (dev/v30 838ca8a, CI) **1.280.859 bayt (+122.328): hedef tutuyor**; x86 1.364.293 |
 
 Kapı olmayan yol göstericiler: arayüzün bağımsız ajan puanı (23/40'tan yukarı; tekrarlanabilir değil, bu yüzden kapı değil) ve iki üç gerçek arkadaşla beş dakikalık deneme ("bir site açılmıyor, ne yaparsın?"). İkincisini ancak sen yapabilirsin.
 

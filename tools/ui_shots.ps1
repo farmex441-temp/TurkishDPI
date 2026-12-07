@@ -47,7 +47,7 @@ param(
                              "restarting", "site-search",
                              "first-run", "first-run-later", "first-run-done", "first-run-offered", "standby",
                              "paused", "paused-1h", "offline", "captive", "clock", "managed",
-                             "error-driver", "error-av", "error-engine", "error-engine-loop", "error-retrying",
+                             "error-driver", "error-av", "error-engine", "error-engine-start", "error-engine-loop", "error-retrying",
                              "error-engine-fatal", "error-noprofile",
                              "error-driver-126", "error-driver-193", "error-driver-1006", "error-driver-1920",
                              "error-driver-5", "error-driver-577", "error-driver-1753", "error-driver-4242",

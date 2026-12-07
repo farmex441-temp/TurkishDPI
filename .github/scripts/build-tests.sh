@@ -65,7 +65,7 @@ probe_loop_test|tests/probe_loop_test.c src/app/probe.c src/app/dnswire.c src/ap
 learn_test|tests/learn_test.c src/app/learn.c|-Isrc/app|-
 decide_test|tests/decide_test.c src/engine/decide.c src/engine/desync.c src/engine/policy.c $CORE|-Isrc/engine -Isrc/engine/core|-
 presets_test|tests/presets_test.c src/engine/engine_args.c src/engine/policy.c src/engine/filtercase.c src/engine/decide.c src/engine/desync.c $CORE|-Isrc/engine -Isrc/engine/core -Isrc/app -Itests
-engproc_test|tests/engproc_test.c|-Isrc/app -Isrc/engine|-ladvapi32
+engproc_test|tests/engproc_test.c src/app/statsline.c|-Isrc/app -Isrc/engine|-ladvapi32
 pfcopy_test|tests/pfcopy_test.c src/app/updpkg.c src/app/updplan.c|-DUPD_TEST -Isrc/app -Isrc/engine -Itests|-ladvapi32 -lshell32 -lole32 -luuid -lws2_32
 tray_test|tests/tray_test.c|-Isrc/app|-
 updplan_test|tests/updplan_test.c src/app/updplan.c src/app/updpkg.c|-Isrc/app|-
@@ -74,6 +74,7 @@ handover_test|tests/handover_test.c src/app/handover.c|-Isrc/app|-
 uictl_test|tests/uictl_test.c|-Isrc/app|-
 netgate_test|tests/netgate_test.c src/app/netgate.c src/app/netkind.c|-Isrc/app|-
 evline_test|tests/evline_test.c src/app/evline.c|-Isrc/app|-
+statsline_test|tests/statsline_test.c src/app/statsline.c|-Isrc/app|-
 motion_test|tests/motion_test.c src/app/motion.c|-Isrc/app|-
 uihome_test|tests/uihome_test.c src/app/uihome.c|-Isrc/app|-
 uidetails_test|tests/uidetails_test.c src/app/uidetails.c src/app/uihome.c|-Isrc/app|-

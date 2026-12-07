@@ -210,6 +210,7 @@ src/app/            the app (controller, UI, probes, learning)
                     agreeing runs, re-check intervals, leaving, captive/clock
                     note, per-network override, proxy scrub, report issuer
                     groups; tests/netgate_test.c)
+  statsline.c/.h    pure: parser of the engine's STATS line (tests/statsline_test.c)
   evline.c/.h       pure: formatter of the log's `EV ` lines (printable ASCII,
                     <= 200 chars, sanitised keys/values; tests/evline_test.c);
                     the format is documented in app.h
@@ -545,7 +546,7 @@ src/engine/         the packet engine
   syslib.h          load_system_dll / load_dll_path: System32-only loading
                     that also works on Windows 7 without KB2533623
 tests/              unit tests (no admin), listed in .github/scripts/build-tests.sh
-                    (39; m1_test and dohreq_test are the newest): core/test_{proto,tcpdpi,udpdpi,rawscope}.c (Shroudly's,
+                    (40; statsline_test, m1_test and dohreq_test are the newest): core/test_{proto,tcpdpi,udpdpi,rawscope}.c (Shroudly's,
                     strategy parts removed), exclude, dns, dnswire, diag, learn,
                     startplan, ctlrules (named controller scenarios), netkind
                     (verdict tables, parsers), netgate (gate state machine),
@@ -1599,7 +1600,11 @@ time-outs in a row 0/1; see M1 below).
   (else it is terminated and `ENGINE_ERR_JOB` is reported). App-defined start
   errors (`ENGINE_ERR_JOB/IMAGE/SPAWN`, bit 29) are never Windows codes and are
   fatal like driver errors; the window shows "Motor başlatılamadı (JOB|IMAGE|
-  SPAWN)". `engine_start` returns 1/0/-1 (cancelled: test `== ENGINE_START_OK`,
+  SPAWN)". 3.0 home: a failed engine process creation (`ENGINE_ERR_SPAWN`,
+  `app_err` 1) shows "Koruma başlatılamadı" with the controller's text (Windows
+  error + antivirus hint), "Yeniden dene", and Duraklat while the watchdog
+  retries (V3-SPEC decision 16.29; preview scenario `error-engine-start`); a
+  driver error wins over it. `engine_start` returns 1/0/-1 (cancelled: test `== ENGINE_START_OK`,
   -1 is non-zero). An engine that prints `Filter activated` and exits at once
   counts as started ("engine: filter activated, then exited at once"): the
   activation event is checked again after the reader drained the pipe, and the
@@ -1673,8 +1678,8 @@ follow; releases never use it, and the CI tag guard reads the unchanged
 `-fdata-sections` (GNU ld then stored ~0.9 MB of zeros in `.data`).
 
 Unit tests: the one list of tests lives in `.github/scripts/build-tests.sh`
-(37 on dev/v30: the 31 of the 2.2.0 work plus motion, uihome, uidetails, uisite,
-uisettings and reach; 39 on dev/v31 with 3.1.0's m1_test and dohreq_test;
+(38 on dev/v30: the 31 of the 2.2.0 work plus motion, uihome, uidetails, uisite,
+uisettings, reach and statsline; 40 on dev/v31 with 3.1.0's m1_test and dohreq_test;
 `<exe>|<sources>|<flags>|<libs>` per line, `-Wall -Wextra
 -Werror`, the same script for the native, cross (-static, x64/x86) and
 sanitizer builds; the Linux sanitizer job's `TEST_ONLY` in build.yml lists the
@@ -1695,6 +1700,20 @@ for one). It needs no admin and writes only `build\msvc`. Release exes link with
 `-Wl,-S` (drops only the DWARF debug info that the static MinGW libraries bring,
 so the exe is smaller); never `-s`: the symbol table stays on purpose (AV
 hygiene, see the v1.1.0-rc3 and VirusTotal notes in Status).
+
+Exe size (3.0.0): after the link the Makefile removes only the per-function
+section symbols (`.text$*`, `.xdata$*`, `.pdata$*` - three per function with GNU
+ld and `-ffunction-sections`, about 180 KB) with `$(CPREFIX)objcopy`;
+`tools/symtrim_check.py` fails the build unless the headers (except
+NumberOfSymbols/CheckSum), every section byte and every other symbol are
+unchanged, so function and variable names stay. lld writes no such symbols (a
+no-op locally); CI sets `SYMTRIM_REQUIRE=1` so a pattern that stops matching
+fails the build. The exe build therefore needs Python 3 (`make PYTHON=...`).
+The window code (ui, uihome, uisite, uisettings, uidetails, motion) is compiled
+with `-Os`, everything else `-O2`. No scanf in the exe: the engine's STATS line
+is parsed by the pure `src/app/statsline.c` (stricter than the old `sscanf`:
+signs, extra spaces and values over 32 bits are rejected), `--workarea WxH` by
+`parse_wxh` in ui.c.
 
 Fuzzing (`tests/fuzz/README.md`): 11 libFuzzer targets over the byte parsers
 (fuzz_dnswire, 3.1.0: DNS answer check, name reader, M1's certificate name
@@ -1729,6 +1748,27 @@ relabelled older build updates itself to the published release),
 `tools/measure.ps1` (start/pause/exit timings, diverted packets per connection,
 latency). They replace the old `tools/uia_e2e.ps1`. The UIA probe they use is
 built by hand (`tests/uia_probe.c`; the scripts never compile).
+`tools/e2e_v30.ps1` extras (2026-12-08; four safety review rounds, NOT run
+elevated yet): `-Published <folder>` runs every step with the zips of a GitHub
+release (sums, zip layout, WinDivert pins via `-WinDivertDir`, exe version =
+tag; pure helpers in `tools/e2e_v30_lib.ps1`) and needs
+`-AcceptInstalledReplace` when the release is newer than the installed copy
+(the Program Files copy is replaced during the run and restored by hash);
+always: site cases (`.invalid` name, unreachable address, a real method
+search) and measurements; optional: `-UiX86` (deletes and re-creates the logon
+task around a 32-bit window pass), `-AskNetworkChange` (asks the person to
+cut the network), `-PauseExpiry` (starts the copy in the update hand-over form
+with `--start-paused-for 1`; not the tray command), `-Uninstall` (last step:
+real uninstall with the test copy, then the two folders are re-created with
+the recorded security in one call - a folder that exists again is never
+adopted - and the files come back by hash). Before the installed app is
+started again an owner gate checks every entry of the data and Program Files
+folders (Administrators/SYSTEM; only paths this restore wrote are re-owned);
+on a problem the app is NOT started, the run folder is kept and the exact
+`-RestoreFrom` command is printed. uia_probe `--allow-uninstall <pid>` allows
+invoke-id 412 only for a copy inside an e2e run folder. The update rehearsal
+(`tools/e2e_updtest.ps1`, docs/E2E-UPDTEST.md) runs against the test
+repository farmex441-temp/TurkishDPI-updtest.
 
 ## Releasing
 
@@ -2418,6 +2458,19 @@ likewise first ran in CI only.
   network id; per-root override memory (needs the issuer id in the ini - owner,
   privacy statement). Before the WinDivert pin ever changes: a journal kept for
   retry can be cleared by `stage_clear`.
+  Later the same night (2026-12-08): a failed engine process creation got its
+  own home row ("Koruma başlatılamadı", merge 8119748; reviewed, preview and
+  unit tests only, no real blocked start). Exe size: the CI x64 exe was
+  1,542,136 bytes in rc1 (+383,605 over v2.1.0: 58% code, 27% symbol table);
+  after the size package (section-symbol trim, `-Os` for the window code, no
+  scanf - see "Exe size" in Build & test; reviewed) CI builds 1,280,859 bytes
+  (+122,328 over v2.1.0; x86 1,364,293), `symtrim_check: ok: 3276 section
+  symbols removed, 1287 function names kept` (x86: 1091 removed, 1297 kept),
+  reproducible job and smoke green on 838ca8a. 38 unit tests. The update
+  rehearsal kit (tools/e2e_updtest.ps1, docs/E2E-UPDTEST.md) is on dev/v30;
+  the test repository farmex441-temp/TurkishDPI-updtest holds test releases
+  v2.1.0 and v2.98.0-v2.98.2 built from history-free commits (never real
+  releases). Not run elevated yet.
   Open for 3.0.0: rc2, runs of the published files, VirusTotal, the update
   rehearsal, version.h 3.0.0 and the release notes (draft:
   docs/RELEASE-NOTES-3.0.0.md). For 3.1.0: M1 and A4 (on dev/v31, not run on

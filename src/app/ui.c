@@ -8194,11 +8194,22 @@ static int preview_fill(const char *name) {
         pv_targets(3, t3, unk, NULL);
         pv_driver(1275);
     } else if (!strcmp(name, "error-engine")) {
-        /* refused three times ("Başlatılamadı"): no retry by itself */
+        /* refused three times ("Başlatılamadı", app.c announce): no retry by
+         * itself, no start error of the app's own */
+        pv_targets(3, t3, unk, NULL);
+        g_ui.preset = -1;
+        g_ui.st_packets = 0;
+        pv_state(ST_ERROR, L"Başlatılamadı", L"TurkishDPI'ı kapatıp yeniden açın.");
+    } else if (!strcmp(name, "error-engine-start")) {
+        /* the engine process could not be created (app.c engine_fatal,
+         * ENGINE_ERR_SPAWN; 225 = ERROR_VIRUS_INFECTED): retried by the
+         * watchdog, so the pause toggle is offered */
         pv_targets(3, t3, unk, NULL);
         g_ui.preset = -1; g_ui.app_err = 1;
+        g_ui.retry_due = 1;
         g_ui.st_packets = 0;
-        pv_state(ST_ERROR, L"Başlatılamadı", L"Motor üç kez başlatılamadı; Yeniden dene'ye basın.");
+        pv_state(ST_ERROR, L"Motor başlatılamadı",
+                 L"Motor işlemi başlatılamadı (Windows hatası 225). Antivirüs TurkishDPI.exe'yi engellemiş olabilir.");
     } else if (!strcmp(name, "error-engine-loop")) {
         /* the engine keeps exiting: the controller does not retry by itself */
         pv_targets(3, t3, unk, NULL);
@@ -8208,10 +8219,10 @@ static int preview_fill(const char *name) {
     } else if (!strcmp(name, "error-retrying")) {
         /* an error the controller retries by itself (watchdog): pause offered */
         pv_targets(3, t3, unk, NULL);
-        g_ui.preset = -1; g_ui.app_err = 1;
+        g_ui.preset = -1;
         g_ui.retry_due = 1;
         g_ui.st_packets = 0;
-        pv_state(ST_ERROR, L"Motor başlatılamadı", L"Motor başlatılamadı; biraz sonra yeniden denenecek.");
+        pv_state(ST_ERROR, L"Başlatılamadı", L"Ters bölme (önerilen)");
     } else if (!strcmp(name, "error-engine-fatal")) {
         /* an app-defined start error (ENGINE_ERR_IMAGE): no retry offered */
         pv_targets(3, t3, unk, NULL);
@@ -10272,6 +10283,25 @@ static int lr_report(FILE *f, const char *scenario, const char *theme) {
     return found;
 }
 
+/* "--workarea WxH": two decimal numbers of 1..6 digits joined by 'x', nothing
+ * else (no sign, no spaces). Hand-parsed so the scanf family is not linked. */
+static int parse_wxh(const char *s, int *w, int *h) {
+    int v[2] = { 0, 0 };
+    for (int k = 0; k < 2; k++) {
+        int n = 0;
+        if (k == 1 && *s++ != 'x') return 0;
+        while (*s >= '0' && *s <= '9') {
+            if (++n > 6) return 0;
+            v[k] = v[k] * 10 + (*s++ - '0');
+        }
+        if (!n) return 0;
+    }
+    if (*s) return 0;
+    *w = v[0];
+    *h = v[1];
+    return 1;
+}
+
 /* --page / --from's page names; "status" is home's 2.x name; -1 unknown */
 static int page_by_name(const char *p) {
     if (!strcmp(p, "home") || !strcmp(p, "status")) return PG_HOME;
@@ -10459,8 +10489,8 @@ int ui_preview_main(int argc, char **argv) {
             churn = atoi(argv[++i]);
             churn_out = argv[++i];
         } else if (!strcmp(argv[i], "--workarea") && i + 1 < argc) {
-            if (sscanf(argv[++i], "%dx%d", &g_force_wa_w, &g_force_wa_h) != 2 || g_force_wa_w < 200 ||
-                g_force_wa_h < 200) return 2;
+            if (!parse_wxh(argv[++i], &g_force_wa_w, &g_force_wa_h) || g_force_wa_w < 200 || g_force_wa_h < 200)
+                return 2;
         } else if (!strcmp(argv[i], "--pv-answer") && i + 1 < argc) {
             g_pv_answer = atoi(argv[++i]);
         } else if (!strcmp(argv[i], "--pv-first") && i + 1 < argc) {
