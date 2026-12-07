@@ -588,6 +588,10 @@ static int attn_runs(unsigned long interval, unsigned long show_every, unsigned 
 }
 
 /* The loop closer to app.c (review item 5): rounds take dmin..dmax ms;
+ * after a round the loop top runs the deferred work and M1's DoH contact
+ * (0..gap_max ms, 3.1.0 G4a) before the next wait arms; a pulled round's
+ * length must not include that time: shift_err counts the arms whose kept
+ * due was not exactly the round's own due plus the round's length;
  * wd_ran runs at the round's start (a scheduled round clears the due, the
  * wait after the round arms end + interval; a pulled-forward one keeps old
  * due + interval, moved by its length at the first wait,
@@ -596,13 +600,13 @@ static int attn_runs(unsigned long interval, unsigned long show_every, unsigned 
  * leaves the auto-reset event set with its show time (judged at the next
  * wait: STALE). */
 typedef struct {
-    unsigned long interval, show_every, dmin, dmax;
+    unsigned long interval, show_every, dmin, dmax, gap_max;
     unsigned long long span;
     int announce_pct;
     unsigned seed;
 } sim_in_t;
 typedef struct {
-    int runs, pulled, pulled_ann, stale, three_in_iv;
+    int runs, pulled, pulled_ann, stale, three_in_iv, shift_err, shift_seen;
     unsigned long long min_gap;   /* between a round's end and the next start */
 } sim_out_t;
 
@@ -615,6 +619,7 @@ static sim_out_t attn_sim(const sim_in_t *p) {
     const unsigned long I = p->interval;
     unsigned long long now = 1000000ull, end = now + p->span, due = 0, kept_due = 0, ran_at = 0, ran_end = 0;
     unsigned long long next_show = p->show_every ? now + p->show_every : ~0ull, last_end = now, s1 = 0, s2 = 0;
+    unsigned long long want_due = 0;   /* a pulled round's due after its first arm (0: none to check) */
     unsigned long kept_iv = 0;
     unsigned seed = p->seed;
     int ev = 0;
@@ -630,6 +635,11 @@ static sim_out_t attn_sim(const sim_in_t *p) {
         int pull = 0;
         unsigned long d;
         ctl_wd_arm_step(&due, &kept_due, kept_iv, &ran_at, &ran_end, now, I);   /* app.c wd_arm */
+        if (want_due) {                           /* G4a: moved by the round, not by the gap after it */
+            o.shift_seen++;
+            if (due != want_due) o.shift_err++;
+            want_due = 0;
+        }
         if (ev || next_show < due) {
             ctl_attn_r r;
             if (!ev) {                            /* a show while the loop waits */
@@ -675,10 +685,22 @@ static sim_out_t attn_sim(const sim_in_t *p) {
         if (pull) {                               /* stamped when the pulled round is over (app.c) */
             a.attn_last = now;
             if (ran_at) ran_end = now;            /* the round's end (G4a) */
+            /* the kept due, moved by the round's own length (independent of ctl_wd_kept_shift) */
+            want_due = due + (d < I ? d : I);
         }
         if ((int)(sim_rand(&seed) % 100) < p->announce_pct) {   /* announce -> wd_restart */
             due = kept_due = ran_at = ran_end = 0;
+            want_due = 0;
             if (pull) o.pulled_ann++;
+        }
+        if (p->gap_max) {                         /* the deferred work and the DoH contact */
+            unsigned long g = sim_rand(&seed) % (p->gap_max + 1);
+            while (next_show <= now + g) {        /* shown meanwhile: the event stays set */
+                a.show_tick = next_show;
+                ev = 1;
+                next_show += p->show_every;
+            }
+            now += g;
         }
     }
     return o;
@@ -854,6 +876,38 @@ static void test_attention(void) {
         att = attn_sim(&in);
         CHECK(att.runs >= base.runs - 2 && att.runs <= base.runs + 2 && !att.three_in_iv, "standby: %d vs %d a day",
               att.runs, base.runs);
+        CHECK(att.shift_seen > 0 && att.shift_err == 0, "standby: %d of %d kept dues moved by more than the round",
+              att.shift_err, att.shift_seen);
+        /* 3.1.0 G4a (review of wp/v31-merge): 0..3 s at the loop top after
+         * each round (the deferred work, M1's DoH contact) before the wait
+         * arms. A pulled round's kept due moves by the round alone, never by
+         * that time; the schedule keeps its properties */
+        in.gap_max = 3000ul;
+        for (unsigned iv = 0; iv < 2; iv++) {
+            in.interval = iv ? 3ul * 60000ul : I;
+            for (unsigned sd = 1; sd <= 10; sd++) {
+                in.seed = sd;
+                in.dmin = 20000ul; in.dmax = 90000ul;
+                in.announce_pct = sd % 2 ? 0 : 20;
+                in.show_every = 0;
+                base = attn_sim(&in);
+                in.show_every = 10000ul;
+                att = attn_sim(&in);
+                CHECK(att.pulled > 0 && att.shift_seen > 0 && att.shift_err == 0,
+                      "gap, interval %lu, seed %u: %d of %d kept dues moved by the gap too (%d pulled)", in.interval,
+                      sd, att.shift_err, att.shift_seen, att.pulled);
+                CHECK(att.min_gap >= CTL_ATTN_ROUND_AGE_MS && !att.three_in_iv, "gap, seed %u: gap %llu, %d", sd,
+                      att.min_gap, att.three_in_iv);
+                /* a scheduled round's next due counts the gap (armed after
+                 * it), a pulled round's does not: each pull may gain up to
+                 * gap_max on the schedule, never more */
+                CHECK(att.runs <= base.runs + att.pulled_ann + 2 +
+                                  (int)((unsigned long long)att.pulled * in.gap_max / in.interval) &&
+                      att.runs >= base.runs - 2,
+                      "gap, interval %lu, seed %u: %d vs %d a day (%d pulled)", in.interval, sd, att.runs, base.runs,
+                      att.pulled);
+            }
+        }
     }
 }
 
