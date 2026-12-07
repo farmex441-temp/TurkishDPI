@@ -160,4 +160,19 @@ static inline int uictl_focus_returns(int p, int id) {
     return !(id >= ID_MS_DEL0 && id <= ID_MS_DEL7);
 }
 
+/* B4: 1 if a mouse press on a control (at now) is the second half of a double
+ * click whose first half came before a page change, so it must be ignored:
+ * the page changed at or after the previous press (last, 0: none) and the
+ * press is a double click message (dblclk: the same control was under both
+ * presses) or comes within the double-click time dbl and within the
+ * double-click rectangle cx x cy around the previous one (dx, dy: its
+ * distance) - Windows sends the other control a plain press then. */
+static inline int uictl_press_ignored(unsigned long long now, unsigned long long last, unsigned long long page_at,
+                                      unsigned dbl, int dblclk, int dx, int dy, int cx, int cy) {
+    if (!last || page_at < last) return 0;        /* no page change since the previous press */
+    if (dblclk) return 1;
+    if (now < last || now - last > dbl) return 0;
+    return 2 * (dx < 0 ? -dx : dx) <= cx && 2 * (dy < 0 ? -dy : dy) <= cy;
+}
+
 #endif

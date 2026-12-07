@@ -94,6 +94,20 @@ int main(void) {
                 CHECK(uictl_focus_returns(p, id) == !destructive, "page %d, id %d: restore %d", p, id,
                       uictl_focus_returns(p, id));
     }
+    /* B4: the second press of a double click whose first click changed the
+     * page is ignored; without a page change, later, or elsewhere it counts.
+     * Double-click time 500 ms, rectangle 4 x 4 px. */
+    CHECK(!uictl_press_ignored(1000, 0, 900, 500, 0, 0, 0, 4, 4), "first press ever");
+    CHECK(!uictl_press_ignored(1200, 1000, 900, 500, 1, 0, 0, 4, 4), "double click, no page change: a double click");
+    CHECK(!uictl_press_ignored(1200, 1000, 900, 500, 0, 0, 0, 4, 4), "no page change since the press");
+    CHECK(uictl_press_ignored(1200, 1000, 1080, 500, 1, 0, 0, 4, 4), "double click across a page change (same control)");
+    CHECK(uictl_press_ignored(1200, 1000, 1080, 500, 0, 2, -2, 4, 4), "plain press at the same spot after a page change");
+    CHECK(uictl_press_ignored(1200, 1000, 1000, 500, 0, 0, 0, 4, 4), "page changed in the press's own tick");
+    CHECK(!uictl_press_ignored(1200, 1000, 1080, 500, 0, 3, 0, 4, 4), "another spot (x)");
+    CHECK(!uictl_press_ignored(1200, 1000, 1080, 500, 0, 0, -3, 4, 4), "another spot (y)");
+    CHECK(uictl_press_ignored(1500, 1000, 1080, 500, 0, 0, 0, 4, 4), "just within the double-click time");
+    CHECK(!uictl_press_ignored(1501, 1000, 1080, 500, 0, 0, 0, 4, 4), "after the double-click time");
+    CHECK(!uictl_press_ignored(900, 1000, 1080, 500, 0, 0, 0, 4, 4), "clock behind: counts (never stuck)");
     printf("uictl_test: %d checks, %d failures\n", checks, fails);
     return fails != 0;
 }

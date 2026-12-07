@@ -5766,6 +5766,9 @@ static int g_press_act;                      /* ID_ACTION / ID_ACTION2: g_hout.a
 static wchar_t g_press_host[UI_HOST_CAP];    /* ID_MS_DELk: the site its row was laid out for */
 static int g_press_release;                  /* inside the release (its WM_CAPTURECHANGED is part of it) */
 static unsigned g_press_stale;               /* --sim-keys: releases that ran nothing (changed meanwhile) */
+static unsigned long long g_mpress_at;       /* B4: the last mouse press on a control (0 none) */
+static POINT g_mpress_pt;                    /* B4: where (screen) */
+static unsigned g_mpress_ignored;            /* B4 (--sim-keys DBL): presses ignored after a page change */
 
 static void press_note(int id) {
     g_press_id = id;
@@ -5827,6 +5830,26 @@ static LRESULT btn_proc_inner(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
          * inside its WM_LBUTTONDBLCLK: that click is the mouse's (nav_cues) */
         LRESULT r;
         int mouse = msg == WM_LBUTTONDBLCLK && !g_in_bmclick;
+        if (!g_in_bmclick) {
+            /* B4: the second press of a double click whose first click
+             * changed the page (it lands on the new page's control at that
+             * spot, or on the same back button) is ignored - for every
+             * control, as the Sitelerim trash buttons ignore a row that just
+             * moved (us_click_armed). BM_CLICK's own presses are not the
+             * mouse's and do not count. */
+            POINT sp = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
+            unsigned long long now = GetTickCount64(), last = g_mpress_at;
+            POINT lp0 = g_mpress_pt;
+            ClientToScreen(h, &sp);
+            g_mpress_at = now;
+            g_mpress_pt = sp;
+            if (uictl_press_ignored(now, last, g_page_at, GetDoubleClickTime(), msg == WM_LBUTTONDBLCLK,
+                                    sp.x - lp0.x, sp.y - lp0.y, GetSystemMetrics(SM_CXDOUBLECLK),
+                                    GetSystemMetrics(SM_CYDOUBLECLK))) {
+                g_mpress_ignored++;
+                return 0;              /* no capture, no pushed look: its button-up clicks nothing */
+            }
+        }
         press_note(id);                /* U3g: what the press is on */
         g_focus_by_mouse++;
         g_mouse_click += mouse;
@@ -7752,6 +7775,9 @@ void ui_restore_after_update(int show) {
  *                          blocked / certificate refused, HIDE / HIDEF / MIN
  *                          and SHOW / RESTORE: hidden to the tray / minimized
  *                          while still active, shown / restored again,
+ *                          DBL<id>: a mouse double click on control id (the
+ *                          second press goes to whatever control is then at
+ *                          that point, as Windows delivers it),
  *                          DPI<percent> (100-300): the monitor's scale changes,
  *                          WM_DPICHANGED through the real handler; logs the
  *                          scale, client size and tray icon frame),
@@ -8963,6 +8989,52 @@ static int preview_sim_keys(const char *keys, const char *out) {
             if (g_clicks_run != r0) fprintf(f, "       click: ran id=%d\n", g_click_last);
             if (g_clicks_blocked != b0) fprintf(f, "       click: BLOCKED id=%d (%s)\n", g_click_last, g_click_why);
             if (g_press_stale != s0) fprintf(f, "       press: STALE id=%d (changed while held, ran nothing)\n", cid);
+            continue;
+        }
+        if (!strncmp(k, "DBL", 3) && k[3] >= '0' && k[3] <= '9') {
+            /* B4: a double click in the middle of control id N as Windows
+             * delivers it: down / up on N; the second press goes to the
+             * control now at that point - a WM_LBUTTONDBLCLK if it is the
+             * same window, else a plain WM_LBUTTONDOWN - then its up */
+            int cid = atoi(k + 3);
+            unsigned r0 = g_clicks_run, b0 = g_clicks_blocked, m0 = g_mpress_ignored;
+            ctl_t *cc = uictl_known(cid) ? ctl(cid) : NULL;
+            if (cc && ctl_up(cc->hwnd)) {
+                RECT cr;
+                POINT sp;
+                HWND second = NULL;
+                LPARAM at;
+                GetClientRect(cc->hwnd, &cr);
+                sp.x = (cr.left + cr.right) / 2;
+                sp.y = (cr.top + cr.bottom) / 2;
+                at = MAKELPARAM(sp.x, sp.y);
+                ClientToScreen(cc->hwnd, &sp);
+                SendMessageW(cc->hwnd, WM_LBUTTONDOWN, MK_LBUTTON, at);
+                SendMessageW(cc->hwnd, WM_LBUTTONUP, 0, at);
+                pump_dlg();
+                for (int i = 0; i < NCTL && !second; i++) {
+                    RECT wr;
+                    if (!ctl_up(g_ctl[i].hwnd)) continue;
+                    GetWindowRect(g_ctl[i].hwnd, &wr);
+                    if (PtInRect(&wr, sp)) second = g_ctl[i].hwnd;
+                }
+                if (second) {
+                    POINT cp = sp;
+                    ScreenToClient(second, &cp);
+                    at = MAKELPARAM(cp.x, cp.y);
+                    SendMessageW(second, second == cc->hwnd ? WM_LBUTTONDBLCLK : WM_LBUTTONDOWN, MK_LBUTTON, at);
+                    SendMessageW(second, WM_LBUTTONUP, 0, at);
+                    pump_dlg();
+                }
+                fprintf(f, "%-6s second press on id=%d (%s)%s\n", k, second ? GetDlgCtrlID(second) : 0,
+                        !second ? "nothing" : second == cc->hwnd ? "double click" : "plain press",
+                        g_mpress_ignored != m0 ? ", ignored after the page change" : "");
+            } else {
+                fprintf(f, "%-6s nothing visible to click\n", k);
+            }
+            sim_focus_line(f, k);
+            if (g_clicks_run != r0) fprintf(f, "       clicks: ran %u, last id=%d\n", g_clicks_run - r0, g_click_last);
+            if (g_clicks_blocked != b0) fprintf(f, "       click: BLOCKED id=%d (%s)\n", g_click_last, g_click_why);
             continue;
         }
         if ((!strncmp(k, "MOUSE", 5) && k[5] >= '0' && k[5] <= '9') ||
