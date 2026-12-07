@@ -2,7 +2,7 @@
 
 Tarih: 2026-12-06. Başlangıç noktası: yayımlanmış v2.1.0 (`main` = `bcde852`). Çalışma dalı: `dev/v3`.
 
-Durum: **taslak 2** (dört eleştirmen ajanın tartışmasından sonra düzeltildi; neyin değiştiği bölüm 9'da).
+Durum: **taslak 2** (dört eleştirmen ajanın tartışmasından sonra düzeltildi; neyin değiştiği bölüm 9'da). Son güncelleme: 2026-12-07 gece. Sonradan verilen kararlar bölüm 1'in sonunda, bölüm 8'de ve bölüm 10'da; eski metin bu kararlarla çeliştiği yerde işaretlendi.
 
 Bu plan beş isteğe dayanıyor: (1) program hızlansın, gerekirse Rust'a geçilsin; (2) arayüz Figma ile baştan, daha sade, sade animasyonlu ve profesyonel tasarlansın; (3) programın "yapay zekâsı" insanların internetini daha iyi öğrensin; (4) hatalar düzelsin; (5) okul internetinde açılmayan siteler için araştırma yapılsın ve mümkün olan sağlansın.
 
@@ -15,9 +15,10 @@ Dört araştırma raporu `docs/arastirma/` altında: `rust-gecisi.md`, `okul-agl
 - **Rust: küçük bir pilot, ağdan gelen baytları okuyan kodda** (DNS ayrıştırıcı). Kazancı hız değil bellek güvenliği. Derleyiciyi kurmak için iznin gerekiyor; izin gelmeden başlamaz.
 - **Arayüz baştan tasarlanacak, aynı teknolojiyle çizilecek.** Mevcut arayüz bağımsız değerlendirmede 40 üzerinden 23 aldı. Yeni tasarım: sekmeler yerine tek ana ekran, kırmızı yalnız hata için, açık tema, kısa geçişler. Tasarım Figma'da yapılır; renk/ölçü/süre değerleri depodaki tek bir dosyadan koda üretilir.
 - **Öğrenme sistemi:** önce hataları ve yanlı kayıtları düzelt, sonra teşhisi karara sok ve kullanıcının kendi sitelerini ayrı izle. İlk taslaktaki üç tasarım (sıralama formülü, "yöntem değişti" kuralı, ulaşılamaz hedef kuralı) tartışmada hatalı bulundu ve düzeltildi.
-- **On beş hata bulundu;** ikisi kullanıcıyı doğrudan etkiliyor (kısmi kip çıkmaz sokak; kalıcı açılmayan bir site bütün öğrenmeyi bozuyor). Bunlar v2.2.0 ile hemen çıkacak.
+- **On beş hata bulundu;** ikisi kullanıcıyı doğrudan etkiliyor (kısmi kip çıkmaz sokak; kalıcı açılmayan bir site bütün öğrenmeyi bozuyor). Bunlar v2.2.0 için düzeltildi; ayrı bir 2.2.0 çıkmayacağı için v3.0.0 ile çıkacak.
 - **Okul ağları için dürüst sonuç:** devlet okullarında filtre merkezî ve şifreli bağlantıyı kendi sertifikasıyla denetliyor; bunu hiçbir paket yöntemi aşamaz. Program bu ağı tanıyacak, açıkça söyleyecek ve orada **duracak** (bölüm 2.4). Engel ulusal engelse okulda da evdeki gibi çalışacak.
-- **Üç sürüm:** v2.2.0 (hatalar + ağ teşhisi + tanı raporu), v3.0.0 (yeni arayüz + Sitelerim + teşhisin karara girmesi), v3.1.0 (şifreli DNS, pasif sinyal, sağlayıcı ön bilgisi, yöntem listesi, Rust pilotu).
+- **Sürümler (ilk plan):** v2.2.0 (hatalar + ağ teşhisi + tanı raporu), v3.0.0 (yeni arayüz + Sitelerim + teşhisin karara girmesi), v3.1.0 (şifreli DNS, pasif sinyal, sağlayıcı ön bilgisi, yöntem listesi, Rust pilotu).
+- **Sürümler (7 Aralık 2026'dan beri geçerli):** ayrı bir v2.2.0 çıkmayacak; 2.1.0'dan doğrudan 3.0.0'a geçilir ve 2.2.0 için yazılanlar 3.0.0'ın içindedir. 3.0.0'ın ön sürümü v2.99.0-rc1 yayımlandı; düzeltmeler birikince v2.99.0-rc2 gelir. v3.1.0 daraltıldı (tasarım belgelerinin bölüm 0'ı): şifreli DNS yalnızca ölçüm (M1), öğrenmede yalnızca A4, bir de `ctl.c` + değişmez testleri (C1, 3.0.0'dan buraya alındı); pasif sinyal, sağlayıcı ön bilgisi, yöntem listesi ve DoH bacağı kanıt gelene kadar ertelendi; Rust pilotu iznine bağlı.
 
 ## 2. Kararlar ve gerekçeleri
 
@@ -60,9 +61,9 @@ Geçerli plan:
 
 | # | İş | Sürüm |
 |---|---|---|
-| H0 | **Ölç.** Senin makinendeki günlükte 3 Aralık'tan beri her açılışın `start:` ve `cmd: … served after` satırları var. Bir kez yönetici izniyle (salt okuma) bu satırlar alınır: açılış süresi nereye gidiyor, komutlar kaç ms'de karşılanıyor, kaç örnek var. 567 ms bugün tek ölçüm | 2.2.0 (iznine bağlı) |
+| H0 | **Ölç.** Senin makinendeki günlükte 3 Aralık'tan beri her açılışın `start:` ve `cmd: … served after` satırları var. Bir kez yönetici izniyle (salt okuma) bu satırlar alınır: açılış süresi nereye gidiyor, komutlar kaç ms'de karşılanıyor, kaç örnek var. 567 ms bugün tek ölçüm | **Yapıldı** (7 Aralık 2026; sonuçlar bölüm 10) |
 | H1 | Bilinen ağda bağlantı kontrolü motorun başlatılmasıyla **aynı anda** yapılır; önce Windows'un kendi bağlantı bilgisine bakılır (ağ trafiği yok) | 2.2.0 |
-| H2 | Kullanıcının hissettiği beklemeler: ilk tarama ve site kontrolü. Başarısız bir profil bugün 5–6 sn zaman aşımı bekliyor (`app.c:266`, `1372`); on profil = bir dakikaya yakın. Ölçümden sonra: zaman aşımını aynı turda ölçülen kontrol sitesi süresine göre kısalt | 3.0.0 (H0 ve EV günlük verisiyle) |
+| H2 | Kullanıcının hissettiği beklemeler: ilk tarama ve site kontrolü. Başarısız bir profil bugün 5–6 sn zaman aşımı bekliyor (`app.c:266`, `1372`); on profil = bir dakikaya yakın. Ölçümden sonra: zaman aşımını aynı turda ölçülen kontrol sitesi süresine göre kısalt | Açık: H0 verisi var, EV satırı henüz az (8); 3.0.0'a girmedi |
 | H5 | `--tray` ile başlarken pencere ve GDI+ ilk gösterime kadar kurulmasın | 3.0.0 (yeni arayüzle) |
 | H6 | Tam taramada birkaç profili aynı turda denemek | Yapılmıyor; H2 ölçümü yetersiz kalırsa yeniden bakılır |
 
@@ -136,7 +137,7 @@ Yapılacaklar ve tartışmada düzeltilenler:
 6. **Sitelerim (v2.2.0'da kural, v3.0.0'da arayüz):** yerleşik kontrol siteleri bir yöntemin çalışıp çalışmadığını belirler; kullanıcının yazdığı siteler ayrı izlenir, gösterilir, silinebilir ve "kazanan yöntem" ölçütünü tek başına kilitleyemez.
 7. **Kanıt altyapısı.** İlk taslaktaki "sağlayıcı kurallı benzetim, eskiyle yeniyi karşılaştırır" fikri döngüseldi: kuralları biz yazarsak kendi varsayımlarımızı ölçeriz. Yerine:
    - **v2.2.0:** günlüğe her deneme/kontrol için tek satırlık yapılandırılmış kayıt (`EV …`: tür, yöntem, hedef başına sonuç ve süre, kontrol sonucu, neden). Ad yerine sıra numarası. Gerçek izler böyle birikir.
-   - **v3.0.0:** denetleyicinin karar döngüleri değiştirilmeden `ctl.c`'ye taşınır; bütün yan etkiler bir işlem tablosundan geçer. Testler aynı üretim kodunu sahte bir dünyaya bağlar ve **değişmezleri** rastgele olay dizileriyle sınar: bağlantı yokken kayıt yok; ağ değişirken kayıt yok; günde en çok N motor yeniden başlatma; hedefler açılınca kısmi kipten çıkılır; gün geri gitmez; zorunlu küme boş kalmaz.
+   - **v3.0.0 (7 Aralık 2026 kararıyla v3.1.0 dalında, C1):** denetleyicinin karar döngüleri değiştirilmeden `ctl.c`'ye taşınır; bütün yan etkiler bir işlem tablosundan geçer. Testler aynı üretim kodunu sahte bir dünyaya bağlar ve **değişmezleri** rastgele olay dizileriyle sınar: bağlantı yokken kayıt yok; ağ değişirken kayıt yok; günde en çok N motor yeniden başlatma; hedefler açılınca kısmi kipten çıkılır; gün geri gitmez; zorunlu küme boş kalmaz.
    - Sonra gerçek izlerin yeniden oynatılması. Sınırı: yalnız gerçekten denenmiş yöntemler yargılanabilir.
 8. **v3.1.0'a ertelenenler** (tartışma kazançlarını şüpheli buldu):
    - Pasif sinyal: oran ölçüsü düştü (motor her bağlantıyı böldüğü ve engelsiz siteler zaten açıldığı için sağlayıcı değişimini göremez). Kalan hâli: yalnız kullanıcının kendi siteleri için, motorun ikinci bir **salt dinleme** tutamacıyla (gecikme eklemez, paket düşüremez). Motor ad özeti değil sıra numarası bildirir. Pasif tetik yalnız bir etkin kontrol planlar (10 dakikada en çok bir), öğrenmeye yazmaz.
@@ -155,9 +156,9 @@ Gizlilik: gezinti geçmişi diske yazılmaz, günlüğe girmez, hiçbir yere gö
 
 ### 2.7 Sürümleme
 
-- **v2.2.0 (küçük ve hızlı):** doğrulanmış hatalar, sıralama düzeltmesi, ağ türü teşhisi ve kurum ağında durma, tanı raporu, `EV` günlük satırları, güncelleme günlüğü düzeltmesi, metin düzeltmeleri ("profil" → "yöntem", günlük dosyasına yönlendiren hata metni), H1.
-- **v3.0.0:** yeni arayüz, Sitelerim sayfası, teşhisin karara girmesi, `ctl.c` + değişmez testleri, H2, H5.
-- **v3.1.0:** şifreli DNS, pasif sinyal, sağlayıcı ön bilgisi, yöntem listesi, Rust pilotu.
+- **v2.2.0 (küçük ve hızlı; ayrı sürüm olarak çıkmayacak, v3.0.0'ın içinde):** doğrulanmış hatalar, sıralama düzeltmesi, ağ türü teşhisi ve kurum ağında durma, tanı raporu, `EV` günlük satırları, güncelleme günlüğü düzeltmesi, metin düzeltmeleri ("profil" → "yöntem", günlük dosyasına yönlendiren hata metni), H1.
+- **v3.0.0:** yeni arayüz, Sitelerim sayfası, teşhisin karara girmesi, H5 (ve v2.2.0'ın bütün işleri). `ctl.c` + değişmez testleri v3.1.0'a kaydı; H2 açık.
+- **v3.1.0 (daraltıldı):** M1 (şifreli DNS için yalnızca ölçüm), A4, C1. Pasif sinyal, sağlayıcı ön bilgisi, yöntem listesi ve DoH bacağı kanıt gelene kadar ertelendi; Rust pilotu iznine bağlı.
 
 İlk taslak her şeyi 3.0.0'a koymuştu; iki eleştirmen yeni arayüzün en riskli yeniden düzenlemeye rehin kaldığını gösterdi.
 
@@ -165,24 +166,24 @@ Gizlilik: gezinti geçmişi diske yazılmaz, günlüğe girmez, hiçbir yere gö
 
 | Ölçü | Bugün (v2.1.0) | Hedef | Nasıl ölçülecek | Sürüm |
 |---|---|---|---|---|
-| Bilinen ağda motor hazır | 567 ms (tek ölçüm) | H0'dan sonra belirlenecek; kötüleşmez | Günlükteki `start:` satırları, en az 10 açılış | 2.2.0 |
+| Bilinen ağda motor hazır | 567 ms (tek ölçüm). H0: motor ortanca 552 ms (348–598), koruma ortanca 1094 ms (899–1328); n=8, en az 10 açılış hedefinin altında | H0'dan sonra belirlenecek; kötüleşmez | Günlükteki `start:` satırları, en az 10 açılış | 3.0.0 |
 | Bağlantı yokken "çevrimdışı" kararı | ~5 sn | Kötüleşmez | Aynı | 2.2.0 |
 | Kısmi kipten kendiliğinden çıkış | Yok (hata) | Var | Saf işlev birim testi | 2.2.0 |
-| Bağlantı kopukken yazılan başarısızlık | Var (hata) | 0 | Birim testi (2.2.0), değişmez testi (3.0.0) | 2.2.0 / 3.0.0 |
+| Bağlantı kopukken yazılan başarısızlık | Var (hata) | 0 | Birim testi (2.2.0 işi), değişmez testi (C1, 3.1.0) | 3.0.0 / 3.1.0 |
 | Sertifika hatasında profil araması | Var | Yok | `diag` birim testleri | 2.2.0 |
-| İlk tarama, en kötü durum (hiçbir profil çalışmıyor) | Hesapla ~50 sn (10 × 5 sn); ölçülmedi | Önce ölç, sonra hedef | `EV` satırları | 3.0.0 |
+| İlk tarama, en kötü durum (hiçbir profil çalışmıyor) | Hesapla ~50 sn (10 × 5 sn); ölçülmedi. H0: bir profil denemesi ortanca 5 sn, en çok 32 sn (n=100, eski sürümler dahil) | Önce ölç, sonra hedef | `EV` satırları | H2 ile |
 | Site kontrolü, en kötü durum | Hesapla ~60 sn (10 × 6 sn); ölçülmedi | Önce ölç, sonra hedef | `EV` satırları | 3.0.0 |
 | Çıkış süresi | Ölçülmedi | Önce ölç | Dışarıdan (işlemin bitişi), betikle | 2.2.0 ölçüm |
 | Motorun eklediği gecikme | 0–6 ms | Kötüleşmez | `--selftest` | hepsi |
 | Karşıtlık (WCAG) | Elle | Bütün renk çiftleri otomatik denetimden geçer | `tokens.json` denetleyicisi | 3.0.0 |
 | Taşan yazı / çakışan denetim | Ölçülmüyor | 0 | `--ui-preview` raporu; tam matris %100 koyu ve açık, diğer ölçeklerde örnekleme | 3.0.0 |
 | Ekran okuyucu: adsız odaklanabilir öğe | 0 | 0 | `uia_probe` dökümü, gerçek uygulamada | 3.0.0 |
-| Boşta bellek | 16 MB / 7 MB özel | ≤ 18 MB / ≤ 8 MB | Ölçüm betiği, gerçek uygulama | 3.0.0 |
-| Exe boyutu (x64) | 1.158.531 bayt | ≤ +150 KB | CI | 3.0.0 |
+| Boşta bellek | 16 MB / 7 MB özel | ≤ 18 MB / ≤ 8 MB | Ölçüm betiği, gerçek uygulama | 3.0.0. Tek ölçüm (7 Aralık, yerel derleme, sessiz açılış): karardan sonra 18 MB / 5,7 MB özel |
+| Exe boyutu (x64) | 1.158.531 bayt | ≤ +150 KB | CI | 3.0.0. **Aşıldı:** v2.99.0-rc1'in CI exe'si 1.542.136 bayt (+383.605); nedeni ayrıştırılmadı |
 
 Kapı olmayan yol göstericiler: arayüzün bağımsız ajan puanı (23/40'tan yukarı; tekrarlanabilir değil, bu yüzden kapı değil) ve iki üç gerçek arkadaşla beş dakikalık deneme ("bir site açılmıyor, ne yaparsın?"). İkincisini ancak sen yapabilirsin.
 
-Ölçülemeyeceği için çıkarılanlar: "yeni engelin 30 sn'de fark edilmesi" (istek üzerine sağlayıcı engeli yaratılamaz; v3.1.0'da bekleme kipinde engelli bir site açılarak ölçülecek), "arkadaş raporlarından boşuna arama sayısı".
+Ölçülemeyeceği için çıkarılanlar: "yeni engelin 30 sn'de fark edilmesi" (istek üzerine sağlayıcı engeli yaratılamaz; v3.1.0'da bekleme kipinde ölçülmesi düşünülmüştü, daraltılmış v3.1.0'da yok), "arkadaş raporlarından boşuna arama sayısı".
 
 ## 4. Hatalar
 
@@ -213,7 +214,7 @@ Motor düzeltmeleri (B1–B4) ayrı pakettir; inceleme risk bulursa v3.0.0'a kay
 
 Doğrulanmamış yedi şüphe `ogrenme-ve-hatalar.md` bölüm C'de; ilgili paketlerin "önce doğrula" listesinde.
 
-Devredenler: sürücü dosyası eksik kopyanın açılış görevini silmesi; Pi-hole / `0.0.0.0` kararı; temiz çözücüye ulaşılamazken var olmayan adların yanıtsız kalması.
+Devredenler: Pi-hole / `0.0.0.0` kararı; temiz çözücüye ulaşılamazken var olmayan adların yanıtsız kalması. (Sürücü dosyası eksik kopyanın açılış görevini silmesi 2.1.0'da düzeltildi.)
 
 ## 5. Çalışma düzeni
 
@@ -247,7 +248,7 @@ Senin onayını isteyen adımlar: yönetici izinli ölçüm ve testler (UAC), Vi
 |---|---|---|---|
 | **P1** Başlangıç ve teşhisin bağlanması | Opus | `app.c` (`start_prelude`, `fast_start`, site testi), `ui.c` (metinler, yeni durum), `uictl.h` | H1; N1 kararları başlangıçta ve site testinde; kurum ağı kapısı (motor durur, kayıt yok, proxy onarımı yok); K2 API'sinin bağlanması; `EV` günlük satırları; "profil" → "yöntem" ve hata metinleri |
 | **F1** Tanı raporu | Sonnet | yeni `report.c/.h`, `tests/report_test.c`; düğme P1'den sonra | Yapılandırılmış beyaz listeden üretilir (günlük ayıklanmaz). İçerir: sürüm ve mimari; Windows ana sürümü; ağ türü kararı ve evet/hayır olguları; antivirüs üreticisi (yalnız sabit listeden ad); sağlayıcı etiketi (gömülü tablodan); yerleşik kontrol siteleri için yöntem başına sonuç ve el sıkışmanın bitişi; gecikme aralıkları; engelleyici uzaklığı (yakın/uzak). **İçermez:** hiçbir IP, MAC, ağ adı, site adı (kullanıcının siteleri dahil), kullanıcı/bilgisayar adı, yol, ağ kimliği, mutlak zaman, sertifika sahibinin adı. Kullanıcı kopyalamadan önce metnin tamamını görür |
-| **V22** Sürüm | Ben | `version.h`, sürüm notları, README ("Okulda neden açılmıyor?"), CLAUDE.md | Ölçüm tablosu; yönetici izinli testler (iznine bağlı) |
+| **V22** Sürüm | Ben | `version.h`, sürüm notları, README ("Okulda neden açılmıyor?"), CLAUDE.md | **Yapılmayacak** (7 Aralık 2026: ayrı 2.2.0 yok); belgeler V30'a katıldı |
 
 ### v3.0.0
 
@@ -255,14 +256,16 @@ Senin onayını isteyen adımlar: yönetici izinli ölçüm ve testler (UAC), Vi
 |---|---|
 | **U3a** Arayüz altyapısı | `tokens.json` → `ui_tokens.h` üreteci, açık tema, canlandırma saati, önbellekli katman, önizlemede taşma/çakışma raporu |
 | **U3b–U3e** | Ana ekran + gezinme; Ayrıntılar; Ayarlar + Sitelerim (silme) + "dokunulmayacak siteler"; Site kontrolü sayfası; tepsi menüsü ve "1 saat duraklat" |
-| **C1** `ctl.c` | Karar döngüleri değiştirilmeden taşınır; yan etkiler işlem tablosundan; değişmez testleri |
+| **C1** `ctl.c` | Karar döngüleri değiştirilmeden taşınır; yan etkiler işlem tablosundan; değişmez testleri. **v3.1.0 dalına taşındı** (7 Aralık 2026) |
 | **L2** Teşhis → karar | Bölüm 2.5 madde 4 ve 5 |
-| **H2, H5** | Tarama zaman aşımları (ölçümden sonra); tembel pencere kurulumu |
-| **V30** Sürüm | |
+| **H2, H5** | Tarama zaman aşımları (ölçümden sonra; açık); tembel pencere kurulumu (yapıldı) |
+| **V30** Sürüm | version.h 2.99.0; ön sürüm v2.99.0-rc1 yayımlandı (7 Aralık 2026); rc2 düzeltmeler birikince; sürüm notları taslağı `docs/RELEASE-NOTES-3.0.0.md`. Asıl 3.0.0 için version.h 3.0.0 olmalı |
 
 ### v3.1.0
 
-D1 (şifreli DNS tasarımı) → D2; pasif sinyal (salt dinleme tutamacı); sağlayıcı ön bilgisi; yöntem listesi (G1 kimlik/geçerlilik aracıyla); R1 Rust pilotu (iznine bağlı).
+İlk plan: D1 (şifreli DNS tasarımı) → D2; pasif sinyal (salt dinleme tutamacı); sağlayıcı ön bilgisi; yöntem listesi (G1 kimlik/geçerlilik aracıyla); R1 Rust pilotu (iznine bağlı).
+
+Geçerli kapsam (eleştiriden ve 7 Aralık kararlarından sonra): **M1** (şifreli DNS yalnızca ölçülür, DoH bacağı kanıt gelene kadar yok; `docs/design/D1-SIFRELI-DNS.md` bölüm 0), **A4** (D3 tasarımının bölüm 0'ı, `dev/v31` dalında), **C1**, 3.0.0'ın hata avından ertelenenler (bölüm 10). Pasif sinyal, sağlayıcı ön bilgisi ve yöntem listesi ertelendi; R1 iznine bağlı.
 
 ### Yapılmayacaklar
 
@@ -288,16 +291,18 @@ D1 (şifreli DNS tasarımı) → D2; pasif sinyal (salt dinleme tutamacı); sağ
 
 | Konu | Varsayılan | Değiştirmek için |
 |---|---|---|
-| Günlükten açılış sürelerini okumak (H0; bir kez yönetici izni, salt okuma) | Yapılmadı | Uygun olduğunda "ölç" de |
+| Günlükten açılış sürelerini okumak (H0; bir kez yönetici izni, salt okuma) | **Yapıldı** (7 Aralık 2026, uçtan uca test takımıyla) | — |
 | Rust derleyicisinin bu makineye kurulması | Kurulmuyor, pilot bekliyor | "Rust'ı kur" de |
 | Windows 7/8.1 desteği | Korunuyor | Bırakmak istersen söyle |
 | Okul ağı çizgisi (bölüm 2.4) | Tanı, açıkla, dur | İtirazın varsa konuşalım; tünel eklemeyi yine önermem |
 | BTK "Güvenli İnternet" aile profili | Bugünkü davranış sürüyor (hibrit DNS onu da etkisiz kılıyor olabilir; doğrulanmadı) | Aile profili tespit edilince durmasını istersen kurum ağı kapısına eklenir |
 | Pi-hole gibi yerel reklam engelleyicinin `0.0.0.0` yanıtı | Bugünkü gibi sahte sayılıyor | Kabul edilsin dersen v3.0.0'a girer |
 | Kod imzalama | Yok | Açık kaynak projeler için ücretsiz seçenek var (SignPath Foundation); başvuruyu senin yapman gerekir. Antivirüs yanlış alarmlarının gerçek çözümü bu |
-| GitHub "About" metni hâlâ "GoodbyeDPI tabanlı" diyor | Dokunmadım | Sen değiştirebilirsin ya da bana söyle |
-| Otomatik güncellemenin canlı denemesi, v2.1.0 dosyalarının VirusTotal taraması | Yapılmadı | Uygun olduğunda söyle |
+| GitHub "About" metni "GoodbyeDPI tabanlı" diyordu | **Düzeltildi** (7 Aralık 2026) | — |
+| Otomatik güncellemenin canlı denemesi, v2.1.0 dosyalarının VirusTotal taraması | Yapılmadı; ayrı bir deneme deposuna karşı güncelleme provası hazırlanıyor | Uygun olduğunda söyle |
 | İki üç arkadaşla beş dakikalık arayüz denemesi | — | v3.0.0 önizlemesi hazır olunca haber veririm |
+
+Kapanan kararlar (7 Aralık 2026, sahibi): ayrı bir 2.2.0 sürümü yok (2.1.0 → 3.0.0); C1 3.0.0'da değil 3.1.0 dalında; düzeltmeler birikince ikinci ön sürüm v2.99.0-rc2; GitHub depo açıklaması düzeltildi; yönetici izinli uçtan uca koşulara ve H0 okumasına izin verildi (yapıldı).
 
 ## 9. Tartışma sonucu
 
@@ -328,13 +333,13 @@ Kabul etmediklerim:
 
 Eleştirmenlerin bakmadıkları (kendi beyanları): hiçbir şey derlenmedi ve çalıştırılmadı; uygulama ile motor arasındaki borunun erişim listesi; ServerHello süzgeç kuralının doğruluğu; Güvenli İnternet'in adresleri; `smart.c` sıralama ayrıntıları; ekran görüntülerinin çoğu.
 
-## 10. Durum (2026-12-07)
+## 10. Durum (2026-12-07 gece)
 
-Hiçbir sürüm yayımlanmadı ve sürüm numarası değişmedi: `version.h` hâlâ 2.1.0.
+Yayımlanmış son sürüm hâlâ v2.1.0 (`releases/latest`). `version.h` 2.99.0'dır (3.0.0'ın ön sürüm numarası); 7 Aralık 2026'da **v2.99.0-rc1** ön sürüm olarak yayımlandı (aşağıda).
 
-**v2.2.0** (`dev/v3`, taslak PR 7): dalga 1'den K1, K2, K3, N1, S3 ve UF (yalnızca tasarım), dalga 2'den P1 ve F1 birleşti. Her paketi bir ajan yazdı, başka bir ajan bağımsız olarak inceledi; bulunan hatalar birleştirmeden önce düzeltildi. CI'ın ilk koşusunun bulduğu hatalar düzeltildi; PR 7'nin CI'ı yeşil. Yönetici izinli uçtan uca testler (gerçek açılış, H1'in ölçümü, gerçek bir okul/kurum ağı ya da giriş sayfası olan bir ağ, yarıda kalan bir güncelleme) yapılmadı: sahibini bekliyor.
+**v2.2.0** (`dev/v3`, taslak PR 7): dalga 1'den K1, K2, K3, N1, S3 ve UF (yalnızca tasarım), dalga 2'den P1 ve F1 birleşti. Her paketi bir ajan yazdı, başka bir ajan bağımsız olarak inceledi; bulunan hatalar birleştirmeden önce düzeltildi. CI'ın ilk koşusunun bulduğu hatalar düzeltildi; PR 7'nin CI'ı yeşil. Ayrı sürüm olarak çıkmayacak; kodu `dev/v30`'un içinde ve 7 Aralık'taki yönetici izinli koşularda gerçek hatta çalıştı. Gerçek bir okul/kurum ağı, giriş sayfası olan bir ağ ve yarıda kalan bir güncelleme hâlâ denenmedi.
 
-**v3.0.0** (`dev/v30`, taslak PR 8): yeni arayüzün paketleri U3a (tasarım belirteçleri, hareket), A3 (süreli duraklatma ve site kaldırma için denetleyici kancaları), U3b (ana ekran, sayfa geçişleri), U3c (kaydırılan Ayrıntılar sayfası), U3d (Ayarlar, Sitelerim, kaldırma onay sayfası, sürüm satırı) ve U3e (Site kontrolü sayfası, tepsi menüsü ve "1 saat duraklat") birleşti; her biri ayrı bir ajanca incelendi ve düzeltildi. Birim testleri 36'ya çıktı. Yalnızca birim testleri ve sahte verili önizleme penceresi (`--ui-preview`) ile denetlendi; gerçek uygulama olarak, yönetici izniyle ya da bir ekran okuyucuyla denenmedi. Belgeler (CLAUDE.md, README, BENIOKU) 3.0.0 için "henüz yayımlanmadı" diye işaretlenmiş metinlerle güncellendi.
+**v3.0.0** (`dev/v30`, taslak PR 8): yeni arayüzün paketleri U3a (tasarım belirteçleri, hareket), A3 (süreli duraklatma ve site kaldırma için denetleyici kancaları), U3b (ana ekran, sayfa geçişleri), U3c (kaydırılan Ayrıntılar sayfası), U3d (Ayarlar, Sitelerim, kaldırma onay sayfası, sürüm satırı) ve U3e (Site kontrolü sayfası, tepsi menüsü ve "1 saat duraklat") birleşti; her biri ayrı bir ajanca incelendi ve düzeltildi. Birim testleri 36'ya, L2 ile 37'ye çıktı. O aşamada yalnızca birim testleri ve sahte verili önizleme penceresi (`--ui-preview`) ile denetlenmişti; gerçek uygulama koşuları aşağıda. Belgeler (CLAUDE.md, README, BENIOKU) 3.0.0 için "henüz yayımlanmadı" diye işaretlenmiş metinlerle güncellendi.
 
 Sonradan birleşenler (aynı gün):
 - **L2** (tanının kararlara bağlanması, açılamayan test siteleri, "Doğrulanamıyor" durumu, ağa özel engel sayfası listesi).
@@ -349,7 +354,7 @@ Sonradan birleşenler (aynı gün):
 
 Sürmekte olanlar:
 - **D1** eleştiriden sonra yalnızca ölçüme indirildi: **M1** yazıldı ve incelendi, `dev/v31` dalında (taslak PR 9); bkz. `docs/design/D1-SIFRELI-DNS.md` bölüm 0.
-- **D3** (3.1.0 öğrenme tasarımı) eleştiriden sonra tek pakete indirildi: **A4** (pencere gösterilince sıradaki denetimin öne çekilmesi, bekleme kipinde kısa aralık), `dev/v31` için; bkz. `docs/design/D3-OGRENME-31.md` bölüm 0.
+- **D3** (3.1.0 öğrenme tasarımı) eleştiriden sonra tek pakete indirildi: **A4** (pencere gösterilince sıradaki denetimin öne çekilmesi, bekleme kipinde kısa aralık), `dev/v31` için; bkz. `docs/design/D3-OGRENME-31.md` bölüm 0 (`dev/v31` dalında).
 - **İlk yönetici izinli koşu** (2026-12-07 17:29, geliştiricinin makinesi, Türk Telekom, Ethernet; c4d5568 kodundan 2.0.99 etiketli yerel derlemeler): 11 adım geçti, 2 adım başarısız, 1 uyarı; kurulu 2.1.0 eksiksiz geri yüklendi.
   - Geçenler: `--selftest` x64 (3/3, 168 ms, ödeme siteleri dokunulmadan, motor farkı 0 ms) ve x86 (3/3, 113 ms, -2 ms); sessiz açılış (simge 73 ms, motor 348 ms, koruma 899 ms; ilk gösterimden önce 4,3 MB özel bellek, gdiplus ve pencere içeriği yok); pencere gezintisi; iki site kontrolü ve iptal; ödeme anahtarı; açılışta başlat anahtarı (görev silinip yeniden kuruldu); kaldırma sayfasından Esc/Vazgeç ile dönüş; tanı raporu; çıkış.
   - İki başarısız adım (site kontrolü, duraklatma) test takımının kusuru, ürün bulgusu değil: PowerShell 5.1'de tek nesnenin `.Count` değeri boş olduğu için motor ve düğme adı denetimleri geçersizdi; yoklama aracı tepsi menüsündeki vurguyu yanlış yerden okuduğu için hiçbir menü öğesini seçmedi. Duraklat/devam et yolunun kod okuması, motor olmadan "Koruma açık" gösteren bir yol bulmadı.
@@ -357,8 +362,17 @@ Sürmekte olanlar:
   - Artık gerçek uygulamada doğrulananlar: tepsi menüsünün bütün komutları (site kontrolü, duraklat, devam et, 1 saat duraklat, çıkış); pencereden ve tepsiden duraklatınca motorun durması, devam edince hızlı yoldan 812-859 ms içinde geri gelmesi; duraklatılmışken düğme ve ipucu metinleri; süreli duraklatmada menüdeki gri satır ve ipucundaki devam saati; Sitelerim'den site silme; tepsi menüsünden çıkış.
   - `--selftest` x64 (3/3, 166 ms, motor farkı -6 ms) ve x86 (3/3, 116 ms, +2 ms); sessiz açılışta koruma 862 ms'de açık, ilk gösterimden önce 4,1 MB özel bellek.
 - Gerçek sistemde hâlâ DOĞRULANMAYANLAR: süreli duraklatmanın kendiliğinden bitmesi (bir saat beklenmedi; kuralı birim testli), yöntem araması gerektiren ya da "açılıyor" dışında sonuçlanan site kontrolü, K4'ün ağ değişimi kuralları (ağ değiştirilmedi), ekran ölçeği değişimi (U3h), fare tekerleği ve canlı tema değişimi, güncelleme devri, kaldırma (yalnızca sayfasından geri dönüş denendi), IPv6, başka sağlayıcılar, Windows 7/8.1, ekran okuyucu. 3.1.0 paketleri (M1, A4) gerçek hatta hiç çalışmadı.
+- **H0** (ikinci koşunun `h0` adımı; kurulu uygulamanın günlüğü, salt okuma; yalnızca süreler): 47 açılış (39 uygulama, 8 kendi kendine test; 1.9.9–2.1.0 ve deneme derlemeleri). Süreleri günlüğe yazılmış 8 uygulama açılışında (altısı 2.1.0): koruma ortanca 1094 ms (899–1328), motor ortanca 552 ms (348–598), hızlı yol ortanca 492 ms; ayrıca hızlı başlangıç satırları ortanca 993 ms (828–1140, n=10). Süre satırı olmayan eski sürümlerde açılıştan ilk karara ortanca 2 sn (1–184 sn, n=37; en uzunu bir 2.0.2 açılışı). Profil denemesi ortanca 5 sn, en çok 32 sn (n=100). `cmd: … served after` yalnızca 2 satır, EV satırı 8: H2 için veri hâlâ az.
+
+**Akşam ve gece (7 Aralık 2026):**
+- **v2.99.0-rc1 yayımlandı** (GitHub ön sürümü, "latest" değil; kurulu 2.1.0 kopyaları ona güncellenmez). Etiket `dev/v30` dalında değil, `main`'in üstündeki tek bir birleştirilmiş commit'tedir (o anki `dev/v30` ile aynı ağaç): etiketler silinmez, çalışma dalının geçmişini taşımamalı. Yayımlanan dosyalarda bakılanlar: iki zip `SHA256SUMS.txt` ile uyuşuyor, WinDivert dosyaları sabitlenen 2.2.2-A dosyalarıyla bayt bayt aynı, iki exe'nin sürümü 2.99.0, önizleme kipinde çiziliyor; CI yeşil (yayından önceki turda `engproc_test` zamanlamaya bağlı olarak bir kez düştü, yeniden çalıştırmada geçti; nedeni sonra düzeltildi); yerel Defender taraması temiz. Yapılmayanlar: yayımlanan dosyalar yönetici izniyle gerçek uygulama olarak çalıştırılmadı, VirusTotal'a bakılmadı.
+- **Dört bağımsız hata avı** (denetleyici; pencere; güncelleme/sistem; motor/DNS/ağ türü), her bulgu ikinci bir mühendisçe denetlendi. `dev/v30`'a birleşenler (incelendi, yönetici izniyle çalıştırılmadı): "Filter activated" deyip hemen kapanan motor artık başlamış sayılır, ölümü olağan çökme yolundan geçer; nöbetçinin "İnternet yok" kararı da ağ türü tanısını çalıştırır; "Bu ağda kapalı" metinleri ağın yanında bilgisayardaki bir filtre programını da anar; tanı raporunda IPv6 yolu ve sahte DNS alanları dolduruldu, ölçülmeyen sağlayıcı ve gecikme satırları kaldırıldı; kaldırma sayfası WinDivert hizmetini başka programların da kullanabileceğini söyler; yorum düzeltmeleri.
+- Pencere avının beş bulgusu (B1-B5) gerçekti (her biri önizleme kipinde benzetilmiş tuş ve tıklamalarla yeniden üretildi) ve düzeltildi (`wp/y1-window`, `dev/v30`'a birleşti): kaldırma onayına her gelişte odak "Vazgeç"te; sayfayı değiştiren çift ya da üçlü tıklamanın sonraki basışları yok sayılır (en çok 500 ms); basılı tutulan Esc ve Alt+Sol yalnızca bir sayfa geri gider; onay kutusu açıkken gelen tanı raporu kutunun kapanmasını bekler; kutu açılmadan önce kuyruğa girmiş bir tıklama hiçbir şey çalıştırmaz. İkinci bir mühendis inceledi (onay; küçük notlar düzeltildi); duman testine 15 gerileme denetimi eklendi. Gerçek uygulamada, gerçek fare, gerçek tuş tekrarı, dokunmatik ekran ya da ekran okuyucuyla denenmedi. Yerel doğrulama zinciri ve CI sonucu: [YER TUTUCU: zincir/CI sonucu].
+- Güncelleme/sistem avı hata bulmadı: kod okuması ve birim testlerine göre 2.1.0 → 3.0 devri uyumlu (devir çekirdeği v2.1.0 ile bayt bayt aynı; yeni seçenek denetimi 2.1.0'ın yazdığı her komut satırını kabul ediyor). Gerçek dosyalarla sürümler arası bir deneme henüz yok; ayrı bir deneme deposuna karşı prova hazırlanıyor.
+- Araştırmalar: 2.0.2'deki "exe'de ~0,9 MB sıfır dolu veri" sorunu 2.1.0'dan beri yok (rc1 exe'sinde `.data` 6 KB). Nöbetçi her turda Windows'un bütün DNS önbelleğini boşaltıyor (varsayılan aralıkla günde yaklaşık 144 kez); 3.1.0'da değişecek. Güncelleme indirmesinde her engelleyen çağrının kendi zaman aşımı var, en kötü durum toplam sürenin yaklaşık 55 sn fazlası; indirme güncelleme iş parçacığında, pencereyi bekletmez.
+- 3.1.0'a ertelenenler (küçük ya da kendi incelemesini isteyen davranış değişiklikleri): etkinleşir etkinleşmez ölen motorun çökme kuralına girmesi (C1 ile), nöbetçideki DNS önbelleği boşaltması, ağ türü tanısındaki DNS sorgularının süreye bağlanması, IPv6 hızlı geri dönüş, nöbetçinin çevrimdışı dalında denetimin motor durduktan sonra yinelenmesi, paylaşılan ağ kimliğinde "Bu seçim bu ağ için hatırlanır" cümlesi, kök başına "Yine de çalıştır" belleği (sahibinin kararı: ini'ye sertifika kimliği yazmak gerekir). WinDivert sabitlemesi değişmeden önce: yeniden denenmek üzere tutulan güncelleme günlüğünün silinebilmesi.
 
 Açık kalanlar:
-- **H2**: ölçümü bekliyor.
-- **C1**: 2.2.0'ın gerçek hatta çalışmasını bekliyor.
-- Sürüm kararları (2.2.0 ve 3.0.0 için sürüm numarası, sürüm notları, yayın): sahibinin onayını bekliyor.
+- **3.0.0:** rc2; yayımlanan dosyaların yönetici izinli koşusu; VirusTotal; güncelleme provası; `version.h` 3.0.0 ve sürüm notları (taslak `docs/RELEASE-NOTES-3.0.0.md`); exe boyutu hedefinin aşılması (bölüm 3).
+- **H2**: veri birikmesini bekliyor (H0 yapıldı, EV satırları az).
+- **C1**: 3.1.0 dalında (7 Aralık kararı). Planın "önce 2.2.0 gerçek hatta çalışsın" koşulu: 2.2.0'ın kodu 3.0.0'ın yönetici izinli koşularında çalıştı.

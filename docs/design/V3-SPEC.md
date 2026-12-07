@@ -889,9 +889,8 @@ taskbar + tooltip), tray menus 14:309 (protecting/dark, paused/light), motion sh
   written to that.
 - **Ayrıntılar:** clean. The method chooser "Otomatik" got a 16 px chevron-down
   (accent) after a first review showed no menu affordance; the technical counters
-  left the page (decision 16.11): they are currently only in the `--selftest` log
-  lines, and adding them to the diagnostic report is planned for the next package
-  (see 16.23). Built in U3c (decision 16.23)
+  left the page (decision 16.11): they were then only in the `--selftest` log
+  lines; U3d added them to the diagnostic report ("Sayaçlar", decision 24). Built in U3c (decision 16.23)
   as one scrolling page; the chevron numbers of the first draft (button to 368,
   chevron at 362) did not add up and were replaced by one control right-aligned to
   384 (8 + label + 4 + 16 + 8).
@@ -969,9 +968,9 @@ defaults.
     the notice slot is anchored just above the footer. Window stays 400 x 520.
 11. **Targets:** "{n} bildirim daha ›" is 14 px text with a 40 px target; the
     notice close button is 32 x 32. The counters line in Ayrıntılar (it said
-    "paket" and "HTTPS") leaves the page; the counters are currently only in the
-    `--selftest` log lines, and adding them to the diagnostic report is planned
-    for the next package (see 16.23).
+    "paket" and "HTTPS") leaves the page; the counters were then only in the
+    `--selftest` log lines; U3d added them to the diagnostic report (decision
+    24).
 12. **Brand mark:** neutral cut (the notched shield of 2.1), no white tick, so it
     never reads as "ok" beside an error ring.
 13. **Kept:** standby headline "Engel görünmüyor".
