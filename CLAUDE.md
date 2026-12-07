@@ -373,6 +373,25 @@ src/app/            the app (controller, UI, probes, learning)
                     readers; sims HIDE/HIDEF/MIN/SHOW/RESTORE/MOUSEX, and
                     DRAG/MENU/MOUSEX hold the mouse only in the simulation
                     (`g_pv_hold`, never a real capture).
+                    3.0.0 WIP (U3h, decision 16.28): the tray icon's frame is
+                    the small-icon size of the taskbar's DPI (`tray_icon_px`:
+                    GetDpiForWindow / GetSystemMetricsForDpi through
+                    GetProcAddress, SM_CXSMICON without them), checked on
+                    every tray update and on WM_DPICHANGED /
+                    WM_DISPLAYCHANGE, and replaced after NIM_MODIFY (old
+                    handles destroyed, a partly failed reload keeps the old
+                    set; the class small icon is its own shared handle);
+                    "Tanı raporu" keeps its own scale (`g_rpt_scale`, `RS()`)
+                    and remakes fonts, controls and size on its own
+                    WM_DPICHANGED; while its modal loop runs, every show
+                    request (tray click, the tray menu's "Aç" / "Bir siteyi
+                    kontrol et…", a second start) only brings the report
+                    forward (`rpt_front`, which also shows a report hidden by
+                    a rolled-back update hand-over), the report gets the
+                    foreground back after the tray menu, and an exit closes
+                    it first; `--sim-keys DPI<percent>` and `--sim-report`
+                    cover both. A real DPI change (second monitor, Settings)
+                    was not tried.
                     3.0.0 WIP (U3a): dark and light
                     palettes from ui_tokens.h (Windows app mode, re-checked on
                     WM_SETTINGCHANGE "ImmersiveColorSet", show and activation;
@@ -2242,7 +2261,8 @@ likewise first ran in CI only.
   longer depends on thread scheduling under heavy CPU load (it failed there,
   not a product bug). All of this: unit tests, preview, local builds,
   MSVC/ASan and CI only - nothing run elevated or on a real line.
-  Not fixed: tray icons and report fonts are not rescaled on a DPI change.
+  U3h (reviewed, "safe to include") makes the tray icon and the report window
+  follow a DPI change and keeps the app reachable while the report is open.
   Open: the elevated end-to-end run of 3.0.0 (and of 2.2.0), M1 and A4 (on
   dev/v31 for 3.1.0), H2, C1; the release decisions (owner).
 - Size and memory of the released v2.0.1 (measured 2026-11-14, idle): exe

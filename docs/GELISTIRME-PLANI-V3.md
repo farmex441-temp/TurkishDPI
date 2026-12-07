@@ -345,6 +345,7 @@ Sonradan birleşenler (aynı gün):
   - **U3g** (pencere): gizli ya da simge durumundaki pencere girdi almaz, tepsi çift tıklaması, kaldırma sayfasının yeniden kurulması, basıldığı andaki eylemin çalışması, sayfa yığını, ekran okuyucu için geçiş katmanı, `oleacc`'in yalnız System32'den yüklenmesi.
 - **Yönetici izinli uçtan uca test takımı** (`tools/e2e_v30.ps1`, `docs/E2E-V30.md`): yazıldı, kurulu kopyanın güvenliği açısından iki kez incelendi. Yalnızca deneme koşusu ve önizlemeyle denendi; gerçek koşu sahibin onayını bekliyor.
 - `probe_loop_test`, ağır işlemci yükü altında iş parçacığı zamanlamasına bağlı olmaktan çıkarıldı (ürün hatası değildi).
+- **U3h** (pencere, incelendi): tepsi simgesi ve tanı raporu penceresi ekran ölçeği (DPI) değişimini izler; rapor açıkken tepsi menüsü devre dışı ana pencereyi değil raporu öne getirir. Yalnızca önizleme benzetimleriyle denetlendi (`--sim-keys DPI<yüzde>`, `--sim-report`); pencere gerçekten başka ölçekli bir ekrana taşınarak denenmedi.
 
 Sürmekte olanlar:
 - **D1** eleştiriden sonra yalnızca ölçüme indirildi: **M1** yazıldı ve incelendi, `dev/v31` dalında (taslak PR 9); bkz. `docs/design/D1-SIFRELI-DNS.md` bölüm 0.

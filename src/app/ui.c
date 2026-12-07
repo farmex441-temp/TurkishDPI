@@ -5170,7 +5170,78 @@ static void tray_tip(const ui_state_t *st, wchar_t *tip, int n) {
     tray_tooltip(uo.head, st->kind != ST_OFFLINE && ud_network_known(st->network) ? st->network : L"", at, tip, n);
 }
 
+/* U3h: the tray icon's frame follows the notification area's DPI. The
+ * icons were loaded once at SM_CXSMICON - the system DPI of the session,
+ * which a per-monitor-aware process keeps after the user changes the scale
+ * - so after a change the shell scaled the 16 px frame up (blurry). The
+ * size is asked anew on every tray update (cheap: one FindWindow): the
+ * taskbar's DPI (GetDpiForWindow works across processes), else the system
+ * metric (Windows 7/8.1 and Windows 10 before 1607 have no per-window
+ * DPI). --ui-preview: the simulated monitor's DPI (g_sim_dpi). */
+static int g_tray_px;                /* the frame size g_tray_icons hold (0: none yet) */
+
+static int tray_icon_px(void) {
+    typedef UINT (WINAPI *dpi_fn)(HWND);
+    typedef int (WINAPI *met_fn)(int, UINT);
+    static dpi_fn dpi_of;
+    static met_fn met_for;
+    static int looked;
+    UINT dpi = g_sim_dpi;
+    if (!looked) {
+        HMODULE u = GetModuleHandleW(L"user32.dll");
+        dpi_of = u ? (dpi_fn)(void *)GetProcAddress(u, "GetDpiForWindow") : NULL;
+        met_for = u ? (met_fn)(void *)GetProcAddress(u, "GetSystemMetricsForDpi") : NULL;
+        looked = 1;
+    }
+    if (!dpi && dpi_of) {
+        HWND bar = FindWindowW(L"Shell_TrayWnd", NULL);
+        if (bar) dpi = dpi_of(bar);
+    }
+    if (dpi && met_for) {
+        int px = met_for(SM_CXSMICON, dpi);
+        if (px > 0) return px;
+    }
+    return GetSystemMetrics(SM_CXSMICON);
+}
+
+/* (Re)loads the six tray icons when the wanted frame size changed; 1 = they
+ * were replaced and old[] holds the previous handles, which the caller
+ * destroys once the shell has the new icon (Shell_NotifyIcon copies it).
+ * Loaded without LR_SHARED, so they are ours to destroy; [5] may be [2]. */
+static int tray_icons_fit(HICON old[6]) {
+    HICON nw[6];
+    int px = tray_icon_px();
+    if (px == g_tray_px && g_tray_icons[0]) return 0;
+    for (int i = 0; i < 6; i++)
+        nw[i] = (HICON)LoadImageW(g_inst, MAKEINTRESOURCEW(i == 0 ? 1 : 10 + i), IMAGE_ICON, px, px, 0);
+    if (!nw[5]) nw[5] = nw[2];
+    if (g_tray_icons[0] && (!nw[0] || !nw[1] || !nw[2] || !nw[3] || !nw[4])) {   /* keep the set that works */
+        for (int i = 0; i < 6; i++)
+            if (nw[i] && (i != 5 || nw[5] != nw[2])) DestroyIcon(nw[i]);
+        g_tray_px = px;                /* not asked again until the size changes once more */
+        return 0;
+    }
+    memcpy(old, g_tray_icons, sizeof(g_tray_icons));
+    memcpy(g_tray_icons, nw, sizeof(g_tray_icons));
+    g_tray_px = px;
+    return 1;
+}
+
+static void tray_icons_free(HICON old[6]) {
+    for (int i = 0; i < 6; i++)
+        if (old[i] && (i != 5 || old[5] != old[2])) DestroyIcon(old[i]);
+}
+
+static void tray_send(void);
+
 static void tray_update(void) {
+    HICON old[6];
+    int re = tray_icons_fit(old);
+    tray_send();
+    if (re) tray_icons_free(old);      /* the shell has the new frame (or none of ours) */
+}
+
+static void tray_send(void) {
     ui_state_t st;
     HICON icon;
     wchar_t tip[128];
@@ -5405,6 +5476,8 @@ static void tray_menu_fill(HMENU m) {
     }
 }
 
+static int rpt_front(void);           /* U3h: the "Tanı raporu" window, if open, to the front */
+
 static void tray_menu_at(long x, long y) {
     HMENU m = CreatePopupMenu();
     tray_menu_fill(m);
@@ -5437,6 +5510,9 @@ static void tray_menu_at(long x, long y) {
             if (tb) SetForegroundWindow(tb);
         }
         if (cmd) SendMessageW(g_wnd, WM_COMMAND, MAKEWPARAM(cmd, 0), 0);
+        /* U3h: the menu made the (disabled) main window the foreground one:
+         * an open report gets it back (a choice that showed it already did) */
+        if (cmd != IDM_SHOW && cmd != IDM_SITECHECK) (void)rpt_front();
     }
     g_tray_menu_open = 0;
     DestroyMenu(m);
@@ -5888,6 +5964,7 @@ static void sim_mouse_press(HWND hb, int id, int down) {
 
 static void command(int id);
 static RECT work_area_near(const RECT *r);
+static UINT window_dpi(HWND h);
 
 /* ---------- "Tanı raporu" window ----------
  * The whole report is shown before anything is copied: a small modal window
@@ -5903,6 +5980,53 @@ enum { RPT_NOTE = 101, RPT_EDIT, RPT_DONE, RPT_COPY };
 static HWND g_rpt_wnd, g_rpt_edit;
 static HFONT g_rpt_font, g_rpt_mono;
 static WNDPROC g_rpt_edit_proc;
+static const struct { int id; const wchar_t *cls, *txt; DWORD st; int x, y, w, h; } RPT_C[] = {
+    { RPT_NOTE, L"STATIC", L"Bu metinde adres, site adı ya da kişisel bilgi yoktur. İsterseniz "
+                           L"geliştiriciye gönderebilirsiniz.", SS_LEFT, 16, 12, RPT_W - 32, 36 },
+    { RPT_EDIT, L"EDIT", L"", WS_TABSTOP | WS_VSCROLL | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL,
+      16, 52, RPT_W - 32, RPT_H - 52 - 60 },
+    { RPT_DONE, L"STATIC", L"", SS_LEFT | SS_CENTERIMAGE, 16, RPT_H - 46, RPT_W - 32 - 266, 30 },
+    { RPT_COPY, L"BUTTON", L"Panoya kopyala", WS_TABSTOP | BS_PUSHBUTTON, RPT_W - 16 - 104 - 146, RPT_H - 46,
+      138, 30 },
+    { IDCANCEL, L"BUTTON", L"Kapat", WS_TABSTOP | BS_PUSHBUTTON, RPT_W - 16 - 104, RPT_H - 46, 104, 30 },
+};
+#define RPT_STYLE (WS_POPUP | WS_CAPTION | WS_SYSMENU)
+#define RPT_EXSTYLE (WS_EX_DLGMODALFRAME | WS_EX_CONTROLPARENT)
+
+/* U3h: the window's own scale. It opens at the main window's (S()) and
+ * follows its own WM_DPICHANGED (another monitor, the scale changed in
+ * Settings): fonts and child positions are made again for the new DPI, as
+ * the main window does for its own. */
+static float g_rpt_scale = 1.0f, g_rpt_scale0 = 1.0f;
+static UINT g_rpt_dpi0 = 96;
+static int RS(int v) { return (int)(v * g_rpt_scale + 0.5f); }
+static unsigned g_rpt_fronted;       /* --sim-report: times a show request brought the report forward */
+
+/* new fonts at g_rpt_scale, given to the children (if any), old ones freed */
+static void rpt_fonts(HWND h) {
+    HFONT of = g_rpt_font, om = g_rpt_mono;
+    g_rpt_font = CreateFontW(-RS(12), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
+                             CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
+    g_rpt_mono = CreateFontW(-RS(12), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
+                             CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, FIXED_PITCH | FF_MODERN, L"Consolas");
+    for (size_t i = 0; h && i < sizeof(RPT_C) / sizeof(RPT_C[0]); i++) {
+        HWND c = GetDlgItem(h, RPT_C[i].id);
+        if (c) SendMessageW(c, WM_SETFONT, (WPARAM)(RPT_C[i].id == RPT_EDIT && g_rpt_mono ? g_rpt_mono : g_rpt_font), TRUE);
+    }
+    if (of) DeleteObject(of);
+    if (om) DeleteObject(om);
+}
+
+/* the window's outer size for a client area of RPT_W x RPT_H at g_rpt_scale
+ * on a monitor of this DPI */
+static void rpt_outer(UINT dpi, int *w, int *hh) {
+    typedef BOOL (WINAPI *adj_fn)(LPRECT, DWORD, BOOL, DWORD, UINT);
+    RECT r = { 0, 0, RS(RPT_W), RS(RPT_H) };
+    adj_fn adj = (adj_fn)(void *)GetProcAddress(GetModuleHandleW(L"user32.dll"), "AdjustWindowRectExForDpi");
+    if (!adj || !adj(&r, RPT_STYLE, FALSE, RPT_EXSTYLE, dpi)) AdjustWindowRectEx(&r, RPT_STYLE, FALSE, RPT_EXSTYLE);
+    *w = r.right - r.left;
+    *hh = r.bottom - r.top;
+}
 
 static LRESULT CALLBACK rpt_edit_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     if (msg == WM_GETDLGCODE) {
@@ -5985,6 +6109,21 @@ static LRESULT CALLBACK rpt_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         }
         return 0;
     }
+    case WM_DPICHANGED: {              /* U3h: its own monitor's DPI changed (moved, or the scale in Settings) */
+        const RECT *r = (const RECT *)lp;
+        int w, hh;
+        if (g_force_scale > 0 || !HIWORD(wp)) return 0;   /* preview pins the scale */
+        g_rpt_scale = g_rpt_scale0 * HIWORD(wp) / (float)g_rpt_dpi0;
+        rpt_outer(HIWORD(wp), &w, &hh);
+        SetWindowPos(h, NULL, r->left, r->top, w, hh, SWP_NOZORDER | SWP_NOACTIVATE);
+        for (size_t i = 0; i < sizeof(RPT_C) / sizeof(RPT_C[0]); i++) {
+            HWND c = GetDlgItem(h, RPT_C[i].id);
+            if (c) MoveWindow(c, RS(RPT_C[i].x), RS(RPT_C[i].y), RS(RPT_C[i].w), RS(RPT_C[i].h), FALSE);
+        }
+        rpt_fonts(h);
+        RedrawWindow(h, NULL, NULL, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
+        return 0;
+    }
     case WM_CLOSE:
         rpt_close(h);
         return 0;
@@ -5999,19 +6138,8 @@ static LRESULT CALLBACK rpt_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
  * may free it at once) and returns it, not yet shown. If it is open already,
  * only its text is replaced and NULL is returned. */
 static HWND rpt_open(const wchar_t *text) {
-    static const struct { int id; const wchar_t *cls, *txt; DWORD st; int x, y, w, h; } C[] = {
-        { RPT_NOTE, L"STATIC", L"Bu metinde adres, site adı ya da kişisel bilgi yoktur. İsterseniz "
-                               L"geliştiriciye gönderebilirsiniz.", SS_LEFT, 16, 12, RPT_W - 32, 36 },
-        { RPT_EDIT, L"EDIT", L"", WS_TABSTOP | WS_VSCROLL | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL,
-          16, 52, RPT_W - 32, RPT_H - 52 - 60 },
-        { RPT_DONE, L"STATIC", L"", SS_LEFT | SS_CENTERIMAGE, 16, RPT_H - 46, RPT_W - 32 - 266, 30 },
-        { RPT_COPY, L"BUTTON", L"Panoya kopyala", WS_TABSTOP | BS_PUSHBUTTON, RPT_W - 16 - 104 - 146, RPT_H - 46,
-          138, 30 },
-        { IDCANCEL, L"BUTTON", L"Kapat", WS_TABSTOP | BS_PUSHBUTTON, RPT_W - 16 - 104, RPT_H - 46, 104, 30 },
-    };
     static ATOM atom;
-    DWORD st = WS_POPUP | WS_CAPTION | WS_SYSMENU, ex = WS_EX_DLGMODALFRAME | WS_EX_CONTROLPARENT;
-    RECT r = { 0, 0, S(RPT_W), S(RPT_H) }, o, wa;
+    RECT o, wa;
     int w, hh, x, y;
     HWND h;
 
@@ -6034,15 +6162,11 @@ static HWND rpt_open(const wchar_t *text) {
         atom = RegisterClassExW(&wc);
         if (!atom) return NULL;
     }
-    if (g_rpt_font) DeleteObject(g_rpt_font);
-    if (g_rpt_mono) DeleteObject(g_rpt_mono);
-    g_rpt_font = CreateFontW(-S(12), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
-                             CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
-    g_rpt_mono = CreateFontW(-S(12), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
-                             CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, FIXED_PITCH | FF_MODERN, L"Consolas");
-    AdjustWindowRectEx(&r, st, FALSE, ex);
-    w = r.right - r.left;
-    hh = r.bottom - r.top;
+    g_rpt_scale = g_rpt_scale0 = g_scale;   /* the main window's scale, at its DPI (U3h) */
+    g_rpt_dpi0 = g_wnd ? window_dpi(g_wnd) : 96;
+    if (!g_rpt_dpi0) g_rpt_dpi0 = 96;
+    rpt_fonts(NULL);                    /* no children yet: they get them below */
+    rpt_outer(g_rpt_dpi0, &w, &hh);
     if (g_preview_shot) {
         x = y = -32000;                     /* off-screen, like the preview's main window */
     } else {
@@ -6055,21 +6179,37 @@ static HWND rpt_open(const wchar_t *text) {
         if (x < wa.left) x = wa.left;
         if (y < wa.top) y = wa.top;
     }
-    h = CreateWindowExW(ex | (g_preview_shot ? WS_EX_TOOLWINDOW : 0), (LPCWSTR)(ULONG_PTR)atom, L"Tanı raporu", st,
-                        x, y, w, hh, g_wnd, NULL, g_inst, NULL);
+    h = CreateWindowExW(RPT_EXSTYLE | (g_preview_shot ? WS_EX_TOOLWINDOW : 0), (LPCWSTR)(ULONG_PTR)atom,
+                        L"Tanı raporu", RPT_STYLE, x, y, w, hh, g_wnd, NULL, g_inst, NULL);
     if (!h) return NULL;
-    for (size_t i = 0; i < sizeof(C) / sizeof(C[0]); i++) {
-        HWND c = CreateWindowExW(C[i].id == RPT_EDIT ? WS_EX_CLIENTEDGE : 0, C[i].cls, C[i].txt,
-                                 WS_CHILD | WS_VISIBLE | C[i].st, S(C[i].x), S(C[i].y), S(C[i].w), S(C[i].h),
-                                 h, (HMENU)(INT_PTR)C[i].id, g_inst, NULL);
+    for (size_t i = 0; i < sizeof(RPT_C) / sizeof(RPT_C[0]); i++) {
+        HWND c = CreateWindowExW(RPT_C[i].id == RPT_EDIT ? WS_EX_CLIENTEDGE : 0, RPT_C[i].cls, RPT_C[i].txt,
+                                 WS_CHILD | WS_VISIBLE | RPT_C[i].st, RS(RPT_C[i].x), RS(RPT_C[i].y), RS(RPT_C[i].w),
+                                 RS(RPT_C[i].h), h, (HMENU)(INT_PTR)RPT_C[i].id, g_inst, NULL);
         if (!c) { DestroyWindow(h); return NULL; }
-        SendMessageW(c, WM_SETFONT, (WPARAM)(C[i].id == RPT_EDIT && g_rpt_mono ? g_rpt_mono : g_rpt_font), 0);
-        if (C[i].id == RPT_EDIT) g_rpt_edit = c;
+        SendMessageW(c, WM_SETFONT, (WPARAM)(RPT_C[i].id == RPT_EDIT && g_rpt_mono ? g_rpt_mono : g_rpt_font), 0);
+        if (RPT_C[i].id == RPT_EDIT) g_rpt_edit = c;
     }
     g_rpt_edit_proc = (WNDPROC)SetWindowLongPtrW(g_rpt_edit, GWLP_WNDPROC, (LONG_PTR)rpt_edit_proc);
     SetWindowTextW(g_rpt_edit, text);
     g_rpt_wnd = h;
     return h;
+}
+
+/* U3h: the report is modal, but its loop dispatches everything, WM_TRAY and
+ * the second start's message included. A request that would show or act on
+ * the main window (tray click, the tray menu's "Aç" or "Bir siteyi kontrol
+ * et…", a second start) brings the report to the front instead: its owner
+ * is disabled and would take no keyboard, and no page opens behind it.
+ * 1 = the report is open. */
+static int rpt_front(void) {
+    if (!g_rpt_wnd) return 0;
+    g_rpt_fronted++;
+    /* hidden for an update hand-over that was rolled back: its loop still
+     * runs and the main window is still disabled, so it must come back */
+    if (!IsWindowVisible(g_rpt_wnd)) ShowWindow(g_rpt_wnd, SW_SHOW);
+    SetForegroundWindow(g_rpt_wnd);
+    return 1;
 }
 
 /* Shows the window modally (owner disabled, own loop) until it is closed. A
@@ -6102,6 +6242,7 @@ static void rpt_show(const wchar_t *text) {
 }
 
 static void preview_report(void);   /* --ui-preview: the sample report */
+static wchar_t *preview_report_text(void);
 
 static int g_pv_paygate;             /* --sim-paygate: the preview asks before payment protection goes off */
 
@@ -6457,6 +6598,17 @@ static void ms_remove(int k) {
 }
 
 static void command(int id) {
+    /* U3h: the modal report is open (its loop runs the tray menu's choice):
+     * "Aç" and "Bir siteyi kontrol et…" bring it forward and open nothing
+     * behind it; an exit closes it first, then goes on. In the preview too,
+     * so --sim-report sees the same. */
+    if (g_rpt_wnd && !g_pv_menu_record) {
+        if (id == IDM_SHOW || id == IDM_SITECHECK) {
+            ui_show_as(1);
+            return;
+        }
+        if (id == IDM_EXIT) rpt_close(g_rpt_wnd);
+    }
     if (g_ui_preview) {
         /* Single gate: no menu or banner action runs in preview, including
          * ones added later (ini writes, schtasks, uninstall, URLs, exit). */
@@ -7005,6 +7157,7 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     case WM_DPICHANGED: {
         RECT *r = (RECT *)lp;
+        tray_update();                     /* U3h: the scale changed: the tray's frame may have too */
         if (g_force_scale > 0) return 0;   /* preview pins the scale */
         xf_end();
         SetWindowPos(h, NULL, r->left, r->top, r->right - r->left, r->bottom - r->top,
@@ -7031,6 +7184,7 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         focus_apply(0);                   /* U3f: a focus move the drag held back */
         return 0;
     case WM_DISPLAYCHANGE:
+        tray_update();                    /* U3h: the tray's frame, also while the window is hidden */
         if (IsWindowVisible(h) && !g_moving) refit_window(0, 0, 0);   /* hidden / minimized: ui_show / restore */
         break;
     case WM_SETTINGCHANGE:
@@ -7371,17 +7525,20 @@ int ui_init(HINSTANCE inst) {
     palette_refresh();
     menu_theme();
     reduced_refresh();
-    for (int i = 0; i < 6; i++)
-        g_tray_icons[i] = (HICON)LoadImageW(inst, MAKEINTRESOURCEW(i == 0 ? 1 : 10 + i), IMAGE_ICON,
-                                            GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), 0);
-    if (!g_tray_icons[5]) g_tray_icons[5] = g_tray_icons[2];
+    {
+        HICON none[6];
+        (void)tray_icons_fit(none);    /* the first set: nothing to free (U3h) */
+    }
 
     ZeroMemory(&wc, sizeof(wc));
     wc.cbSize = sizeof(wc);
     wc.lpfnWndProc = wndproc;
     wc.hInstance = inst;
     wc.hIcon = LoadIconW(inst, MAKEINTRESOURCEW(1));
-    wc.hIconSm = g_tray_icons[0];
+    /* its own handle (shared, never destroyed): the tray's set is replaced
+     * when the notification area's DPI changes (U3h) */
+    wc.hIconSm = (HICON)LoadImageW(inst, MAKEINTRESOURCEW(1), IMAGE_ICON, GetSystemMetrics(SM_CXSMICON),
+                                   GetSystemMetrics(SM_CYSMICON), LR_SHARED);
     wc.hCursor = LoadCursor(NULL, IDC_ARROW);
     /* the preview must not be found by the real app's FindWindowW() */
     wc.lpszClassName = g_ui_preview ? L"TurkishDPI_preview" : L"TurkishDPI_main";
@@ -7443,6 +7600,10 @@ static int ui_show_as(int say) {
     }
     spinner_update();                    /* the ring turns from the first frame on */
     un_rearm();                          /* U3g: "Kaldır" armed only a double-click time after this show */
+    if (rpt_front()) {                   /* U3h: the modal report is open: it is the one in front */
+        PostMessageW(g_wnd, WM_STATUS, 0, 0);
+        return 1;
+    }
     SetForegroundWindow(g_wnd);
     focus_want(page_safe(g_page));       /* already active: no WM_ACTIVATE; else on the activation */
     PostMessageW(g_wnd, WM_STATUS, 0, 0);
@@ -7457,7 +7618,8 @@ static int g_tray_show_valid;
 /* a click (ev: TRAY_EV_LBUTTONUP / _LBUTTONDBLCLK) on the tray icon:
  * traypolicy.h's tray_toggle_action decides */
 static void ui_tray_toggle(unsigned ev) {
-    int front = IsWindowVisible(g_wnd) && !IsIconic(g_wnd) && GetForegroundWindow() == g_wnd;
+    /* U3h: never hidden under an open report (its loop takes the click): shown, which fronts the report */
+    int front = !g_rpt_wnd && IsWindowVisible(g_wnd) && !IsIconic(g_wnd) && GetForegroundWindow() == g_wnd;
     switch (tray_toggle_action(ev, front, GetTickCount(), g_tray_show_valid, g_tray_show_at, GetDoubleClickTime())) {
     case TRAY_ACT_HIDE:
         PostMessageW(g_wnd, WM_CLOSE, 0, 0);
@@ -7546,7 +7708,10 @@ void ui_restore_after_update(int show) {
  *                          ENDB / ENDC: the mock's running site test ends
  *                          blocked / certificate refused, HIDE / HIDEF / MIN
  *                          and SHOW / RESTORE: hidden to the tray / minimized
- *                          while still active, shown / restored again),
+ *                          while still active, shown / restored again,
+ *                          DPI<percent> (100-300): the monitor's scale changes,
+ *                          WM_DPICHANGED through the real handler; logs the
+ *                          scale, client size and tray icon frame),
  *                          focus log (on Ayrıntılar with its scroll offset, on
  *                          Site kontrolü with the card, buttons, field and
  *                          accessible descriptions)
@@ -7562,6 +7727,9 @@ void ui_restore_after_update(int show) {
  *                          it (letters must do nothing; arrows + Enter work)
  *     --sim-tray out.txt   the tray menu's items (label, id, default / grayed)
  *                          and the tooltip for the scenario's state
+ *     --sim-report out.txt the "Tanı raporu" window's modal loop: its own DPI
+ *                          changes, then tray click / show / tray menu / a
+ *                          second report / exit while it is open (no --scale)
  *     --sim-unthemed       visual styles off for the preview process only (the
  *                          common controls draw as on Windows 7 Classic / HC)
  *     --pv-drop            the mock controller drops every post (ticket 0)
@@ -8640,6 +8808,7 @@ static void sim_focus_line(FILE *f, const char *key) {
  * uninstall confirmation; no key: show_page); WAIT<ms> (the mock controller
  * answers queued commands meanwhile); PGUP PGDN
  * HOME END, WHEELUP WHEELDN (a notch) WHEELHR (a quarter notch down);
+ * DPI<percent> (U3h: the monitor's scale changes; scale, client, tray frame);
  * DEACT / ACT (the window loses / regains activation); HIDE (to the tray) /
  * MIN (minimized) while staying the active window, HIDEF (HIDE with the focus
  * left on the bare window), SHOW (ui_show, as the tray's "Aç") / RESTORE;
@@ -8819,6 +8988,31 @@ static int preview_sim_keys(const char *keys, const char *out) {
             LeaveCriticalSection(&g_lock);
             ui_refresh();
             pump_dlg();
+            sim_focus_line(f, k);
+            continue;
+        }
+        if (!strncmp(k, "DPI", 3) && k[3] >= '0' && k[3] <= '9') {
+            /* U3h: DPI<percent>: the monitor's scale changes (Settings, or the
+             * window on another monitor; the "monitor" is the taskbar's too):
+             * WM_DPICHANGED with the rectangle Windows would suggest, through
+             * the real handler; then the scale, client size and tray frame */
+            int pct = atoi(k + 3);
+            UINT dpi = (UINT)MulDiv(96, pct, 100);
+            RECT wr, sug, cr;
+            int fw, fh;
+            if (pct < 100 || pct > 300 || g_force_scale > 0) { fclose(f); return 2; }
+            if (!g_force_wa_w) { g_force_wa_w = 3840; g_force_wa_h = 2160; }   /* 300 % fits: no clamp */
+            GetWindowRect(g_wnd, &wr);
+            g_sim_dpi = dpi;
+            frame_size(dpi, &fw, &fh);
+            sug.left = wr.left;
+            sug.top = wr.top;
+            sug.right = sug.left + MulDiv(BASE_W, (int)dpi, 96) + fw;
+            sug.bottom = sug.top + MulDiv(BASE_H, (int)dpi, 96) + fh;
+            SendMessageW(g_wnd, WM_DPICHANGED, MAKEWPARAM(dpi, dpi), (LPARAM)&sug);
+            pump_dlg();
+            GetClientRect(g_wnd, &cr);
+            fprintf(f, "%-6s scale=%.2f client=%ldx%ld tray_px=%d\n", k, g_scale, cr.right, cr.bottom, g_tray_px);
             sim_focus_line(f, k);
             continue;
         }
@@ -9143,6 +9337,118 @@ static int preview_sim_menu(const char *out) {
     g_pv_menu_nofilter = 0;
     g_pv_menu_record = 0;
     return fclose(f) == 0 ? 0 : 4;
+}
+
+/* --sim-report out.txt (U3h): the "Tanı raporu" window opened as the
+ * "Göster" click opens it (rpt_show: its own modal loop); a thread timer then
+ * runs, inside that loop, what can arrive meanwhile and logs after each step
+ * how many report windows exist, whether the main window is enabled, its
+ * page and how often the report was brought forward: the report's own DPI
+ * changes (144, 192, back to 96; its scale, font height, client size and two
+ * controls), a tray click, a second start / the tray's "Aç" (ui_show), the
+ * tray menu's "Bir siteyi kontrol et…", the real tray menu over the disabled
+ * main window closed with Esc, a second report, an exit request. Then the
+ * modal loop's return. The "monitor" is 96 dpi, the work area 3840x2160. */
+static FILE *g_sr_f;
+
+static BOOL CALLBACK sr_count(HWND w, LPARAM lp) {
+    wchar_t cls[40];
+    if (GetClassNameW(w, cls, 40) && !wcscmp(cls, L"TurkishDPI_preview_report")) (*(int *)lp)++;
+    return TRUE;
+}
+
+static void sr_line(const char *what) {
+    int n = 0;
+    EnumThreadWindows(GetCurrentThreadId(), sr_count, (LPARAM)&n);
+    fprintf(g_sr_f, "%-40s reports=%d main_enabled=%d page=%d fronted=%u\n", what, n, IsWindowEnabled(g_wnd) != 0,
+            g_page, g_rpt_fronted);
+}
+
+static void sr_geom(const char *what) {
+    LOGFONTW lf;
+    RECT cr, er, br;
+    HWND b = GetDlgItem(g_rpt_wnd, IDCANCEL);
+    ZeroMemory(&lf, sizeof(lf));
+    GetObjectW(g_rpt_font, sizeof(lf), &lf);
+    GetClientRect(g_rpt_wnd, &cr);
+    GetWindowRect(g_rpt_edit, &er);
+    MapWindowPoints(NULL, g_rpt_wnd, (POINT *)&er, 2);
+    GetWindowRect(b, &br);
+    MapWindowPoints(NULL, g_rpt_wnd, (POINT *)&br, 2);
+    fprintf(g_sr_f, "%-40s scale=%.2f font=%ld client=%ldx%ld edit=%ld,%ld %ldx%ld close=%ld,%ld %ldx%ld\n", what,
+            g_rpt_scale, -lf.lfHeight, cr.right, cr.bottom, er.left, er.top, er.right - er.left, er.bottom - er.top,
+            br.left, br.top, br.right - br.left, br.bottom - br.top);
+}
+
+static void CALLBACK sr_timer(HWND h, UINT msg, UINT_PTR id, DWORD t) {
+    static const UINT dpis[] = { 144, 192, 96 };
+    RECT r;
+    UINT was = 96;
+    int shown;
+    (void)h; (void)msg; (void)t;
+    KillTimer(NULL, id);
+    if (!g_rpt_wnd) return;
+    sr_line("report open (modal loop)");
+    sr_geom("report at 96 dpi");
+    for (size_t i = 0; i < sizeof(dpis) / sizeof(dpis[0]); i++) {
+        RECT sug;
+        char what[40];
+        GetWindowRect(g_rpt_wnd, &r);
+        g_sim_dpi = dpis[i];
+        sug.left = r.left;               /* what Windows suggests: the old size times the DPI ratio */
+        sug.top = r.top;
+        sug.right = r.left + MulDiv(r.right - r.left, (int)dpis[i], (int)was);
+        sug.bottom = r.top + MulDiv(r.bottom - r.top, (int)dpis[i], (int)was);
+        SendMessageW(g_rpt_wnd, WM_DPICHANGED, MAKEWPARAM(dpis[i], dpis[i]), (LPARAM)&sug);
+        was = dpis[i];
+        _snprintf(what, sizeof(what) - 1, "report WM_DPICHANGED %u", dpis[i]);
+        what[sizeof(what) - 1] = 0;
+        sr_geom(what);
+    }
+    ui_tray_toggle(TRAY_EV_LBUTTONUP);
+    sr_line("tray click");
+    ui_show();
+    sr_line("second start / tray Aç (ui_show)");
+    command(IDM_SITECHECK);
+    sr_line("tray menu: Bir siteyi kontrol et");
+    GetWindowRect(g_wnd, &r);
+    g_pv_menu_record = 1;
+    g_pv_menu_cmd = 0;
+    g_sm_still_open = 0;
+    g_sm_keys = "ESC";
+    SetTimer(NULL, 0, 150, sm_timer);
+    tray_menu_at(r.left + 60, r.top + 300);   /* returns when the menu closes */
+    shown = g_sm_keys == NULL || !*g_sm_keys;   /* the Esc was typed into an open menu */
+    g_sm_keys = NULL;                    /* never opened: the timer stops itself */
+    g_pv_menu_record = 0;
+    fprintf(g_sr_f, "tray menu over the modal report: shown=%d command=%d\n", shown, g_pv_menu_cmd);
+    sr_line("tray menu closed with Esc");
+    {
+        wchar_t *tx = preview_report_text();
+        if (tx) {
+            rpt_show(tx);                /* WM_REPORT's path: the open one only gets the text */
+            HeapFree(GetProcessHeap(), 0, tx);
+        }
+    }
+    sr_line("second report (WM_REPORT)");
+    command(IDM_EXIT);
+    sr_line("exit request");
+}
+
+static int preview_sim_report(const char *out) {
+    if (g_force_scale > 0) return 2;     /* the report's DPI change needs an unpinned scale */
+    g_sr_f = fopen(out, "wb");
+    if (!g_sr_f) return 4;
+    if (!g_force_wa_w) { g_force_wa_w = 3840; g_force_wa_h = 2160; }
+    g_sim_dpi = 96;
+    ui_show();
+    refit_window(0, 0, 0);
+    pump();
+    sr_line("before");
+    SetTimer(NULL, 0, 200, sr_timer);
+    preview_report();                    /* returns when the report window is gone */
+    sr_line("modal loop returned");
+    return fclose(g_sr_f) == 0 ? 0 : 4;
 }
 
 /* --sim-tray out.txt (U3e): the scenario's tray menu as the shell would get
@@ -9860,7 +10166,7 @@ static void preview_lazy(const char *scenario, int page, int theme, int report) 
 int ui_preview_main(int argc, char **argv) {
     const char *scenario, *shot = NULL, *churn_out = NULL, *sim_dpi = NULL, *sim_focus = NULL;
     const char *sim_keys = NULL, *sim_keys_out = NULL, *sim_pend = NULL, *sim_hc = NULL, *sim_menu = NULL, *sim_paygate = NULL;
-    const char *sim_motion = NULL, *sim_tray = NULL;
+    const char *sim_motion = NULL, *sim_tray = NULL, *sim_report = NULL;
     int page = PG_HOME, churn = 0, churn_hidden = 0, hc_arg = 0, unthemed = 0, report = 0;
     int theme = 1, layout_report = 0, from_page = -1, from_theme = -1, lazy = 0, realize_rep = 0;
     float from_scale = 0.0f;
@@ -9911,6 +10217,8 @@ int ui_preview_main(int argc, char **argv) {
             if (!hc_arg) return 2;
         } else if (!strcmp(argv[i], "--sim-menu") && i + 1 < argc) {
             sim_menu = argv[++i];
+        } else if (!strcmp(argv[i], "--sim-report") && i + 1 < argc) {
+            sim_report = argv[++i];
         } else if (!strcmp(argv[i], "--sim-tray") && i + 1 < argc) {
             sim_tray = argv[++i];
         } else if (!strcmp(argv[i], "--sim-paygate") && i + 1 < argc) {
@@ -10094,6 +10402,7 @@ int ui_preview_main(int argc, char **argv) {
     if (sim_hc) return preview_sim_hc(sim_hc, hc_arg);
     if (sim_menu) return preview_sim_menu(sim_menu);
     if (sim_tray) return preview_sim_tray(sim_tray);
+    if (sim_report) return preview_sim_report(sim_report);
     if (sim_paygate) return preview_sim_paygate(sim_paygate);
     if (sim_motion) return preview_sim_motion(sim_motion);
     if (report && shot) {
