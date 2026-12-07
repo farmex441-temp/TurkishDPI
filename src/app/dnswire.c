@@ -92,7 +92,7 @@ int dnsw_read_name(const unsigned char *m, int len, int off, char *out, int cap)
 
 int dnsw_bogus_ipv4(const unsigned char *a) {
     static const unsigned char block_pages[][4] = {
-        { 195, 175, 254, 2 },     /* BTK / Turk Telekom block page */
+        { 195, 175, 254, 2 },     /* block page seen on Turk Telekom (2026); others not verified */
         { 193, 192, 98, 43 },
     };
     if (a[0] == 0 || a[0] == 127 || a[0] == 10 || a[0] >= 224) return 1;
