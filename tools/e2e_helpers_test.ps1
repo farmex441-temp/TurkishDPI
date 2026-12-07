@@ -487,6 +487,24 @@ if (Test-Path -LiteralPath $lib) {
     Is ((Get-TagDecision (ConvertFrom-LatestAnswer 200 '{"tag_name":"v2.98.1"}' '3' '') 'v2.98.1' 10) -eq 'low-quota') 'decision: right tag but too few API requests left -> low-quota'
     Is ((Get-TagDecision (ConvertFrom-LatestAnswer 200 '{"tag_name":"v2.98.1"}') 'v2.98.1' 10) -eq 'reached') 'decision: no quota header -> reached'
     Is ((Get-PollDelay $ok 1764999000 10 20) -eq 20 -and (Get-PollDelay $rl 1764999000 10 20) -eq 1005 -and (Get-PollDelay $nf 0 10 20) -eq 20) 'poll delay: 20 s normally, until the reset when the quota is used up'
+    # review round: ETag/304, flip line, exit-2 classification, %TEMP% paths
+    $u1 = ConvertFrom-LatestAnswer 304 '' '40' '' $ok
+    Is ($u1.Ok -and $u1.Kind -eq 'unchanged' -and $u1.Tag -eq 'v2.98.1' -and $u1.Remaining -eq 40) '304: unchanged = the last parsed tag'
+    Is ((Get-TagDecision $u1 'v2.98.1') -eq 'reached' -and (Get-TagDecision $u1 'v2.98.2') -eq 'other') '304: reached only when the last tag is the wanted one'
+    Is (-not (ConvertFrom-LatestAnswer 304 '' '' '' $null).Ok -and -not (ConvertFrom-LatestAnswer 304 '' '' '' $nf).Ok) '304 without an earlier usable answer: not ok (retry)'
+    Is ((Get-TagDecision (ConvertFrom-LatestAnswer 304 '' '' '' $null) 'v2.98.1') -eq 'retry') '304 without an earlier answer never counts as reached'
+    Is ((Get-FlipLine 'running' 'S3') -eq 'state=running scenario=S3 flip=NO (wait for state=waiting)') 'flip line: running says flip=NO'
+    Is ((Get-FlipLine 'waiting' '' 'v2.98.1') -eq 'state=waiting want=v2.98.1 flip=YES') 'flip line: waiting says flip=YES'
+    Is (@('settling', 'lowquota', 'finished', 'dry-run' | Where-Object { (Get-FlipLine $_ '' 'v2.98.1') -notmatch 'flip=NO' }).Count -eq 0) 'flip line: settling, low quota, finished, dry run say flip=NO'
+    $jPass = '{"steps":[{"name":"S1","status":"PASS"},{"name":"restore","status":"PASS"}]}'
+    $jFail = '{"steps":[{"name":"S1","status":"FAIL"},{"name":"restore","status":"FAIL"}]}'
+    Is ((Get-ScenarioOutcome 0 $jPass).Kind -eq 'pass') 'outcome: exit 0 + restore PASS = pass'
+    Is ((Get-ScenarioOutcome 2 '').Kind -eq 'refused' -and (Get-ScenarioOutcome 2 $null).Kind -eq 'refused' -and (Get-ScenarioOutcome 2 "  `r`n").Kind -eq 'refused') 'outcome: exit 2 with an empty/absent .json = refused before touching anything'
+    Is ((Get-ScenarioOutcome 2 $jFail).Kind -eq 'fail' -and (Get-ScenarioOutcome 2 $jFail).Restore -eq 'FAIL') 'outcome: exit 2 with a .json = fail (restore status kept)'
+    Is ((Get-ScenarioOutcome 1 '').Kind -eq 'fail' -and (Get-ScenarioOutcome 0 '').Kind -eq 'fail' -and (Get-ScenarioOutcome 0 '{x').Kind -eq 'fail' -and (Get-ScenarioOutcome 1 $jPass).Kind -eq 'fail') 'outcome: exit 1, exit 0 without/with a broken .json, exit 1 with restore PASS = fail'
+    Is ((Get-ScenarioOutcome 0 '{"steps":[{"name":"S1","status":"PASS"}]}').Restore -eq 'no restore step') 'outcome: no restore step reported'
+    Is ((Format-TempPath 'C:\Users\x\AppData\Local\Temp\TurkishDPI-e2e-results\a.txt' 'C:\Users\x\AppData\Local\Temp\') -eq '%TEMP%\TurkishDPI-e2e-results\a.txt') 'temp path: shown as %TEMP%\...'
+    Is ((Format-TempPath 'C:\ProgramData\TurkishDPI-e2e\out' 'C:\Users\x\AppData\Local\Temp') -eq 'C:\ProgramData\TurkishDPI-e2e\out' -and (Format-TempPath 'C:\Users\x\AppData\Local\Temp2\a' 'C:\Users\x\AppData\Local\Temp') -eq 'C:\Users\x\AppData\Local\Temp2\a') 'temp path: other paths (and a look-alike prefix) unchanged'
 } else { 'note: e2e_updtest_lib.ps1 not present (not the updtest branch)' }
 
 (Get-Item $t).Attributes = 'Directory'

@@ -11,7 +11,7 @@
 
   It never changes anything on GitHub. Before each phase it reads
     https://api.github.com/repos/farmex441-temp/TurkishDPI-updtest/releases/latest
-  (unauthenticated GET, generic User-Agent, nothing about the user) every -PollSec seconds and waits up to
+  (unauthenticated GET, generic User-Agent, nothing about the user) every -PollSec (60) seconds, with If-None-Match (a 304 is not counted), and waits up to
   -PhaseWaitMin minutes until tag_name is the tag the phase needs; meanwhile it prints which tag it waits
   for (English + Turkish) and keeps the same state in a status file in %TEMP%\TurkishDPI-e2e-results, so
   the lead can flip "latest" with gh from a normal console. When the tag is seen it waits -SettleSec more
@@ -49,9 +49,9 @@ param(
     [string[]]$Scenarios = @(),
     [string]$StartAt = '',
     [int]$PhaseWaitMin = 20,
-    [int]$PollSec = 20,
+    [int]$PollSec = 60,
     [int]$SettleSec = 70,
-    [int]$QuotaReserve = 10,
+    [int]$QuotaReserve = 15,
     [switch]$DryRun
 )
 $ErrorActionPreference = 'Continue'
@@ -91,26 +91,33 @@ function Set-Status([string[]]$Lines) {
 
 # ---------- reading releases/latest (GET only) ----------
 try { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12 } catch { }
+# polling sends If-None-Match with the last ETag: a 304 does not count against the hourly limit and means
+# "unchanged" = the last parsed answer's tag (ConvertFrom-LatestAnswer -Last)
+$script:LastEtag = ''
+$script:LastAnswer = $null
 function Read-Latest {
     $h = @{ Accept = 'application/vnd.github+json' }
+    if ($script:LastEtag -and $script:LastAnswer -and $script:LastAnswer.Ok) { $h['If-None-Match'] = $script:LastEtag }
     try {
         $r = Invoke-WebRequest -Uri $script:LatestApiUrl -UseBasicParsing -UserAgent 'e2e-release-poll' -Headers $h -TimeoutSec 20 -ErrorAction Stop
         $c = $r.Content; if ($c -is [byte[]]) { $c = [Text.Encoding]::UTF8.GetString($c) }
-        return (ConvertFrom-LatestAnswer ([int]$r.StatusCode) ([string]$c) ([string]$r.Headers['X-RateLimit-Remaining']) ([string]$r.Headers['X-RateLimit-Reset']))
+        $a = ConvertFrom-LatestAnswer ([int]$r.StatusCode) ([string]$c) ([string]$r.Headers['X-RateLimit-Remaining']) ([string]$r.Headers['X-RateLimit-Reset']) $script:LastAnswer
+        if ($a.Ok -and [int]$r.StatusCode -eq 200) { $script:LastAnswer = $a; $script:LastEtag = [string]$r.Headers['ETag'] }
+        return $a
     } catch {
         $resp = $null
         try { $resp = $_.Exception.Response } catch { }
         if ($resp -and $resp.StatusCode) {
             $body = ''
             try { $sr = New-Object IO.StreamReader($resp.GetResponseStream()); $body = $sr.ReadToEnd(); $sr.Dispose() } catch { }
-            return (ConvertFrom-LatestAnswer ([int]$resp.StatusCode) $body ([string]$resp.Headers['X-RateLimit-Remaining']) ([string]$resp.Headers['X-RateLimit-Reset']))
+            return (ConvertFrom-LatestAnswer ([int]$resp.StatusCode) $body ([string]$resp.Headers['X-RateLimit-Remaining']) ([string]$resp.Headers['X-RateLimit-Reset']) $script:LastAnswer)
         }
         return (ConvertFrom-LatestAnswer 0 ([string]$_.Exception.Message))
     }
 }
 function Format-Answer($a) {
     $q = $(if ($null -ne $a.Remaining) { ", API requests left this hour: $($a.Remaining)" } else { '' })
-    if ($a.Ok) { return "latest is $($a.Tag)$q" }
+    if ($a.Ok) { return "latest is $($a.Tag)$(if ($a.Kind -eq 'unchanged') { ' (unchanged, 304)' })$q" }
     return "no usable answer ($($a.Why))$q"
 }
 function Get-Epoch { return [long]([DateTimeOffset]::UtcNow.ToUnixTimeSeconds()) }
@@ -125,21 +132,29 @@ function Wait-Latest([string]$Want, [string]$Phase, [string]$Next, [bool]$Settle
         $d = Get-TagDecision $a $Want $QuotaReserve
         $polls++
         if ($d -eq 'reached' -and $Settle) {
-            Say "   $Want is latest; waiting $SettleSec s (GitHub may still serve the old answer) and reading once more"
-            Set-Status @("state=settling want=$Want phase=$Phase next=$Next", (Format-Answer $a))
+            Say "   $Want is latest; waiting $SettleSec s (GitHub may still serve the old answer) and reading once more - do NOT flip latest now"
+            Say (Tr "   $Want art\u0131k 'latest'; $SettleSec sn bekleniyor - 'latest' \u015fimdi DE\u011e\u0130\u015eT\u0130R\u0130LMES\u0130N")
+            Set-Status @((Get-FlipLine 'settling' '' $Want), "phase=$Phase next=$Next", (Format-Answer $a))
             Start-Sleep -Seconds $SettleSec
             $a = Read-Latest
             $d = Get-TagDecision $a $Want $QuotaReserve
             if ($d -eq 'reached') { Say "   confirmed: $(Format-Answer $a)"; return $true }
             Say "   after the wait: $(Format-Answer $a) - waiting again"
         } elseif ($d -eq 'reached') { Say "   $(Format-Answer $a)"; return $true }
-        $en = "WAITING: the test repo's latest release must be $Want for phase $Phase (next: $Next); now: $(Format-Answer $a)"
-        $tr = Tr "BEKLEN\u0130YOR: faz $Phase i\u00e7in test deposunun 'latest' s\u00fcr\u00fcm\u00fc $Want olmal\u0131 (s\u0131radaki: $Next)"
-        $hint = "lead, in a normal console: gh release edit $Want -R $($script:UpdtestRepo) --latest"
-        if ($d -eq 'low-quota') { $en = "WAITING: $Want is latest but only $($a.Remaining) API requests are left this hour (reserve $QuotaReserve for the app's own checks)" }
-        Set-Status @("state=waiting want=$Want phase=$Phase next=$Next decision=$d deadline=$($deadline.ToString('s'))", $en, $tr, $hint)
+        if ($d -eq 'low-quota') {
+            $line = Get-FlipLine 'lowquota' '' $Want
+            $en = "WAITING (do NOT flip): $Want is latest but only $($a.Remaining) API requests are left this hour (reserve $QuotaReserve for the app's own checks)"
+            $tr = Tr "BEKLEN\u0130YOR ('latest' DE\u011e\u0130\u015eT\u0130R\u0130LMES\u0130N): $Want zaten 'latest', saatlik API kotas\u0131 bekleniyor"
+            $hint = 'nothing to do: it starts by itself after the quota reset'
+        } else {
+            $line = Get-FlipLine 'waiting' '' $Want
+            $en = "WAITING - FLIP NOW: the test repo's latest release must be $Want for phase $Phase (next: $Next); now: $(Format-Answer $a)"
+            $tr = Tr "BEKLEN\u0130YOR - \u015e\u0130MD\u0130 DE\u011e\u0130\u015eT\u0130R\u0130N: faz $Phase i\u00e7in test deposunun 'latest' s\u00fcr\u00fcm\u00fc $Want olmal\u0131 (s\u0131radaki: $Next)"
+            $hint = "lead, in a normal console: gh release edit $Want -R $($script:UpdtestRepo) --latest"
+        }
+        Set-Status @($line, "phase=$Phase next=$Next decision=$d deadline=$($deadline.ToString('s'))", $en, $tr, $hint)
         $shown = "$d|$($a.Tag)|$($a.Kind)"
-        if ($shown -ne $lastShown -or ($polls % 6) -eq 0) { Say $en 'Yellow'; Say $tr 'Yellow'; Say "   ($hint)"; $lastShown = $shown }
+        if ($shown -ne $lastShown -or ($polls % 6) -eq 0) { Say $line 'Yellow'; Say $en 'Yellow'; Say $tr 'Yellow'; Say "   ($hint)"; $lastShown = $shown }
         $left = ($deadline - (Get-Date)).TotalSeconds
         if ($left -le 0) { return $false }
         $delay = Get-PollDelay $a (Get-Epoch) $QuotaReserve $PollSec
@@ -164,20 +179,12 @@ function Join-CmdLine([string[]]$A) {
         if ($_ -match '\s' -or $_ -eq '') { '"' + $_.TrimEnd('\') + '"' } else { $_ }
     }) -join ' ')
 }
-function Get-RestoreStatus([string]$Json) {
-    try {
-        $j = Get-Content -LiteralPath $Json -Raw -ErrorAction Stop | ConvertFrom-Json
-        $r = @($j.steps | Where-Object { $_.name -eq 'restore' })
-        if ($r.Count -eq 0) { return 'no restore step' }
-        return [string]$r[-1].status
-    } catch { return 'no readable .json' }
-}
 
 # ---------- plan ----------
 Say "== TurkishDPI update rehearsal, all scenarios in one console $(Get-Date -Format s)$(if ($DryRun) { ' (DRY RUN: nothing is stopped, started, changed or waited for)' })"
 Say "polling (GET only, never changed by this script): $($script:LatestApiUrl)"
-Say "wrapper log: $LogFile"
-Say "status file for the lead: $StatusFile"
+Say "wrapper log: $(Format-TempPath $LogFile)"
+Say "status file for the lead: $(Format-TempPath $StatusFile)  (flip latest only while it says flip=YES)"
 foreach ($r in $runs) { Say ("   phase {0}  latest {1}  {2,-4} e2e_updtest.ps1 -Scenario {3}" -f $r.Phase, $r.Latest, $r.Id, $r.Label) }
 
 if ($DryRun) {
@@ -191,7 +198,7 @@ if ($DryRun) {
         Say ("   {0,-4} dry run exit {1}" -f $r.Id, $code)
         $o | Where-Object { $_ -match '^(from:|prerequisites:|PREREQUISITE|ERROR)|^   v\d' -or $_ -match 'must be newer|missing|refused|does not match' } | ForEach-Object { Say "        $_" }
     }
-    Set-Status @('state=dry-run (nothing waited for)')
+    Set-Status @((Get-FlipLine 'dry-run'), 'nothing was waited for')
     Say $(if ($bad) { "dry run: $bad scenario(s) with problems" } else { 'dry run: every scenario''s prerequisites OK' })
     exit $(if ($bad) { 2 } else { 0 })
 }
@@ -215,7 +222,11 @@ try {
         $confirmedPhase = $r.Phase
         $out = New-ResultFile "e2e-updtest-$($r.Id)-$stamp"
         $res.Result = $out
-        Set-Status @("state=running $($r.Id) phase=$($r.Phase) latest=$($r.Latest)", "result file: $out")
+        $runLine = Get-FlipLine 'running' $r.Id
+        Set-Status @($runLine, "phase=$($r.Phase) latest=$($r.Latest)", "result file: $(Format-TempPath $out)")
+        Say $runLine 'Cyan'
+        Say "RUNNING $($r.Id): do NOT flip latest now (wait until the status says state=waiting)" 'Cyan'
+        Say (Tr "\u00c7ALI\u015eIYOR $($r.Id): 'latest' \u015fimdi DE\u011e\u0130\u015eT\u0130R\u0130LMES\u0130N (durum state=waiting olana kadar bekleyin)") 'Cyan'
         $t0 = Get-Date
         $res.Status = 'RUNNING'
         $p = Start-Process -FilePath (Join-Path $PSHOME 'powershell.exe') -ArgumentList (Join-CmdLine (Get-ChildArgs $r $out $false)) -NoNewWindow -PassThru
@@ -227,16 +238,25 @@ try {
         }
         $res.Minutes = [Math]::Round(((Get-Date) - $t0).TotalMinutes, 1)
         $res.Exit = $p.ExitCode
-        $res.Restore = Get-RestoreStatus ([IO.Path]::ChangeExtension($out, '.json'))
+        $jt = ''
+        try { $jt = [IO.File]::ReadAllText([IO.Path]::ChangeExtension($out, '.json')) } catch { $jt = '' }
+        $oc = Get-ScenarioOutcome ([int]$res.Exit) $jt
+        $res.Restore = $oc.Restore
         $wk = $(if ($Work) { $Work } else { Join-Path $env:ProgramData 'TurkishDPI-e2e' })
         $od = @(Get-ChildItem -LiteralPath $wk -Directory -Filter "out-updtest-$($r.Scenario)-*" -ErrorAction SilentlyContinue | Where-Object { $_.CreationTime -ge $t0.AddSeconds(-5) } | Sort-Object CreationTime)
         if ($od.Count) { $res.Folder = $od[-1].FullName }
         $p = $null
-        if ($res.Exit -eq 0 -and $res.Restore -eq 'PASS') { $res.Status = 'PASS'; Say "$($r.Id): PASS ($($res.Minutes) min, restore verified)" 'Green'; continue }
+        if ($oc.Kind -eq 'pass') { $res.Status = 'PASS'; Say "$($r.Id): PASS ($($res.Minutes) min, restore verified)" 'Green'; continue }
+        if ($oc.Kind -eq 'refused') {
+            $res.Status = 'REFUSED'
+            $res.Note = 'exit 2 before touching anything'
+            Say "$($r.Id): refused before touching anything (exit 2): see $(Format-TempPath $out) - the sequence stops here." 'Red'
+            $exitCode = 2; break
+        }
         $res.Status = 'FAIL'
         $res.Note = "exit $($res.Exit), restore $($res.Restore)"
         Say "$($r.Id): FAIL (exit $($res.Exit), restore step: $($res.Restore)) - the sequence stops here." 'Red'
-        Say "   result: $out$(if ($res.Folder) { " ; run output: $($res.Folder)" })"
+        Say "   result: $(Format-TempPath $out)$(if ($res.Folder) { " ; run output: $($res.Folder)" })"
         if ($res.Restore -ne 'PASS') { Say '   the restore was NOT verified: do NOT start TurkishDPI; follow the PROBLEM lines above (-RestoreFrom).' 'Red' }
         $exitCode = $(if ($res.Exit -eq 2) { 2 } else { 1 }); break
     }
@@ -247,7 +267,7 @@ try {
     $sum = @('', "== summary $(Get-Date -Format s)")
     foreach ($x in $results) {
         $sum += ('   {0,-11} {1,-4} {2,-22} {3,6} min  {4}' -f $x.Status, $x.Id, $x.Label, $x.Minutes, $(if ($x.Note) { $x.Note } else { '' }))
-        if ($x.Result) { $sum += "               result: $($x.Result)" }
+        if ($x.Result) { $sum += "               result: $(Format-TempPath $x.Result)" }
         if ($x.Folder) { $sum += "               run output (admin-only): $($x.Folder)" }
     }
     $nr = @($results | Where-Object { $_.Status -eq 'NOT RUN' } | ForEach-Object { $_.Id })
@@ -255,7 +275,7 @@ try {
     $sum += "   exit code: $exitCode"
     foreach ($l in $sum) { Say $l }
     try { [IO.File]::WriteAllLines($SummaryFile, [string[]]@($sum | ForEach-Object { Hide-Sensitive $_ })) } catch { }
-    Set-Status (@("state=finished exit=$exitCode") + $sum)
-    Say "summary: $SummaryFile"
+    Set-Status (@((Get-FlipLine 'finished'), "exit=$exitCode") + $sum)
+    Say "summary: $(Format-TempPath $SummaryFile)"
 }
 exit $exitCode

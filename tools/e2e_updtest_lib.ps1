@@ -183,7 +183,10 @@ function Select-UpdtestRuns($Seq, [string[]]$Scenarios, [string]$StartAt) {
 # One answer of the releases/latest API -> @{ Ok; Tag; Kind ('ok' | 'ratelimit' | 'error'); Why; Remaining; Reset }.
 # $Status 0 = no HTTP answer (network error, $Body holds the reason). Remaining/Reset come from the
 # X-RateLimit-* headers ($null when absent). Never Ok without a well-formed tag_name.
-function ConvertFrom-LatestAnswer([int]$Status, [string]$Body, [string]$Remaining = '', [string]$Reset = '') {
+# $Last: the previous parsed answer (polling sends If-None-Match with its ETag). 304 Not Modified = "unchanged":
+# the last parsed tag again (Kind 'unchanged'); without an earlier usable answer it is an error. So a 304 is
+# "reached" only when the last parsed tag already was the wanted one (Get-TagDecision).
+function ConvertFrom-LatestAnswer([int]$Status, [string]$Body, [string]$Remaining = '', [string]$Reset = '', $Last = $null) {
     $a = @{ Ok = $false; Tag = $null; Kind = 'error'; Why = ''; Remaining = $null; Reset = $null }
     $n = 0L
     if ($Remaining -and [long]::TryParse($Remaining, [ref]$n)) { $a.Remaining = $n }
@@ -192,6 +195,10 @@ function ConvertFrom-LatestAnswer([int]$Status, [string]$Body, [string]$Remainin
     if ($Body) { try { $j = $Body | ConvertFrom-Json -ErrorAction Stop } catch { $j = $null } }
     $msg = $(if ($j -and $j.PSObject.Properties['message']) { [string]$j.message } else { '' })
     if ($Status -eq 0) { $a.Why = 'no answer: ' + $(if ($Body) { $Body } else { 'network error' }); return $a }
+    if ($Status -eq 304) {
+        if ($Last -and $Last.Ok -and $Last.Tag) { $a.Ok = $true; $a.Kind = 'unchanged'; $a.Tag = $Last.Tag; return $a }
+        $a.Why = 'HTTP 304 without an earlier usable answer'; return $a
+    }
     if (($Status -eq 403 -or $Status -eq 429) -and ($msg -match '(?i)rate limit' -or $a.Remaining -eq 0)) {
         $a.Kind = 'ratelimit'; $a.Why = "HTTP $Status rate limit" + $(if ($msg) { ": $msg" } else { '' }); return $a
     }
@@ -221,4 +228,42 @@ function Get-PollDelay($Answer, [long]$NowEpoch, [int]$Reserve = 10, [int]$Base 
         return [int][Math]::Max($Base, [Math]::Min(3600, $Answer.Reset - $NowEpoch + 5))
     }
     return $Base
+}
+
+# The status-file / console line telling the lead whether "latest" may be flipped now. Only 'waiting' (the
+# wrapper really waits for the next phase's tag) says flip=YES; running, settling, low quota, finished: NO.
+function Get-FlipLine([string]$State, [string]$Scenario = '', [string]$Want = '') {
+    switch ($State) {
+        'running'  { return "state=running scenario=$Scenario flip=NO (wait for state=waiting)" }
+        'waiting'  { return "state=waiting want=$Want flip=YES" }
+        'settling' { return "state=settling want=$Want flip=NO (it is already $Want; leave it)" }
+        'lowquota' { return "state=waiting-quota want=$Want flip=NO (it is already $Want; leave it)" }
+        default    { return "state=$State flip=NO" }
+    }
+}
+
+# How a finished scenario child is classified: @{ Kind = 'pass' | 'refused' | 'fail'; Restore }.
+# $JsonText: the .json result ('' or $null when empty/absent). 'refused' = exit 2 with an empty or absent
+# .json: the scenario script stopped before its snapshot (it writes the .json only in Complete-Run), so
+# nothing was touched. 'pass' needs exit 0 AND the step restore = PASS. Everything else is 'fail'.
+function Get-ScenarioOutcome([int]$Exit, [string]$JsonText) {
+    $restore = 'no .json'
+    if ($JsonText -and $JsonText.Trim()) {
+        try {
+            $j = $JsonText | ConvertFrom-Json -ErrorAction Stop
+            $r = @($j.steps | Where-Object { $_.name -eq 'restore' })
+            $restore = $(if ($r.Count) { [string]$r[-1].status } else { 'no restore step' })
+        } catch { $restore = 'unreadable .json' }
+    } elseif ($Exit -eq 2) { return @{ Kind = 'refused'; Restore = 'not needed (nothing touched)' } }
+    if ($Exit -eq 0 -and $restore -eq 'PASS') { return @{ Kind = 'pass'; Restore = $restore } }
+    return @{ Kind = 'fail'; Restore = $restore }
+}
+
+# A path under $Temp shown as %TEMP%\... (the masking would turn C:\Users\<name> into <user>, which cannot be
+# opened); other paths unchanged.
+function Format-TempPath([string]$Path, [string]$Temp = $env:TEMP) {
+    if (-not $Path -or -not $Temp) { return $Path }
+    $t = $Temp.TrimEnd('\')
+    if ($Path.Length -gt $t.Length -and $Path.StartsWith($t + '\', [StringComparison]::OrdinalIgnoreCase)) { return '%TEMP%' + $Path.Substring($t.Length) }
+    return $Path
 }
