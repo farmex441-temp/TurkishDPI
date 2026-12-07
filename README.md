@@ -273,10 +273,10 @@ TurkishDPI.exe --selftest            :: tara, ödeme korumasını doğrula, gün
 TurkishDPI.exe --help                :: kısa yardım penceresi (-h, /?)
 TurkishDPI.exe --engine --help       :: yalnızca motor ve seçenekleri
 TurkishDPI.exe --engine --check-args --desync none --split disorder --split-pos 2 --drop-rst 1   :: seçenekleri ve süzgeci denetler (sürücü açılmaz, yönetici izni gerekmez; WinDivert.dll yanında olmalı; çıkış kodu 0 = geçerli)
-TurkishDPI.exe --engine --desync fakeddisorder --autottl 1 --dns-addr 208.67.222.222 --dns-port 5353 --dns-hybrid
+TurkishDPI.exe --engine --desync fakeddisorder --autottl 1 --resolver 208.67.222.222 --resolver-port 5353 --dns-hybrid
 ```
 
-`--engine` seçenekleri (`TurkishDPI.exe --engine --help` ile de görülür): `--fake-ttl`, `--autottl`, `--drop-rst`, `--split off|on|disorder`, `--split-pos`, `--desync fake|fakedsplit|fakeddisorder|none`, `--seqovl`, `--tlsrec`, `--decoy-name`, `--udp-fake`, `--no-quic-block`, `--dns-addr`, `--dns-port`, `--dnsv6-addr`, `--dnsv6-port`, `--dns-hybrid`, `--dns-block-ip`, `--exclude DOSYA` (her satırda bir alan adı, `#` yorum), `--no-payment-exclude`, `--check-args` (yalnızca denetle), `--stop-on-stdin-eof` (standart girdi kapanınca düzgünce dur; uygulama motoru böyle durdurur). `--check-args` çıkış kodları: 0 geçerli, 1 süzgeç çok uzun, 2 geçersiz seçenek, 3 süzgeç reddedildi, 4 WinDivert.dll kullanılamıyor, 5 bir paket sınıfı yanlış yakalanıyor. `--ui-preview` gibi geliştirici seçenekleri `--help`'te yer almaz.
+`--engine` seçenekleri (`TurkishDPI.exe --engine --help` ile de görülür): `--fake-ttl`, `--autottl`, `--drop-rst`, `--split off|on|disorder`, `--split-pos`, `--desync fake|fakedsplit|fakeddisorder|none`, `--seqovl`, `--tlsrec`, `--decoy-name`, `--udp-fake`, `--no-quic-block`, `--resolver`, `--resolver-port`, `--resolver6`, `--resolver6-port`, `--dns-hybrid`, `--dns-block-ip`, `--exclude DOSYA` (her satırda bir alan adı, `#` yorum), `--no-payment-exclude`, `--check-args` (yalnızca denetle), `--stop-on-stdin-eof` (standart girdi kapanınca düzgünce dur; uygulama motoru böyle durdurur). `--check-args` çıkış kodları: 0 geçerli, 1 süzgeç çok uzun, 2 geçersiz seçenek, 3 süzgeç reddedildi, 4 WinDivert.dll kullanılamıyor, 5 bir paket sınıfı yanlış yakalanıyor. `--ui-preview` gibi geliştirici seçenekleri `--help`'te yer almaz.
 
 ## Gizlilik ve güvenlik
 
