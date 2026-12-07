@@ -189,6 +189,15 @@ unsigned long long ctl_wd_arm(unsigned long long due, int kept, unsigned long lo
  * with (kept_iv); 0 for an unarmed due or no mark. */
 int ctl_wd_is_kept(unsigned long long due, unsigned long long kept_due, unsigned long kept_iv,
                    unsigned long interval_ms);
+/* A kept due moved by the pulled-forward round's own length (ran_at: when
+ * it began, now: the first wait after it; at most one interval): a
+ * scheduled round's next due counts from its END (wd_ran clears the due,
+ * the wait after the round arms now + interval), so the round that replaces
+ * it must not gain its length - otherwise each pull-forward would bring the
+ * schedule a round length closer and add rounds over a day. A ran_at after
+ * now adds nothing. */
+unsigned long long ctl_wd_kept_shift(unsigned long long due, unsigned long long ran_at, unsigned long long now,
+                                     unsigned long interval_ms);
 unsigned long long ctl_wd_next(unsigned long long old_due, unsigned long long now, unsigned long interval_ms);
 unsigned long ctl_wd_left(unsigned long long due, unsigned long long now);
 
@@ -196,9 +205,23 @@ unsigned long ctl_wd_left(unsigned long long due, unsigned long long now);
  * WatchdogMinutes (clamped 1..240) in ms; in standby (ST_STANDBY: no engine,
  * a round is only the probes) at most 3 minutes, so a block that appears
  * while standing by is noticed sooner. Every place that needs the watchdog
- * interval (wd_arm, ctl_wd_next, ctl_attention) takes it from here. */
+ * interval (wd_arm, ctl_wd_next, ctl_attention) takes it from here.
+ * backoff (the standby back-off flag, below): the full WatchdogMinutes in
+ * standby too. */
 #define CTL_STANDBY_WATCH_MIN 3
-unsigned long ctl_watch_interval_ms(int standby, int watchdog_min);
+unsigned long ctl_watch_interval_ms(int standby, int backoff, int watchdog_min);
+
+/* The standby back-off (one flag, app.c g_sb_backoff): a flaky line could
+ * otherwise cycle standby -> two failed rounds -> full rescan -> standby
+ * every 3 minutes. The flag after an event:
+ *   CTL_SB_STANDBY  standby was decided (set_state's entry): set when the
+ *                   scan that decided it was a watchdog rescan begun in
+ *                   standby (from_standby_rescan), else cleared;
+ *   CTL_SB_ROUND_OK a watchdog round succeeded: cleared;
+ *   CTL_SB_RESTART  a command, an announced decision, a network change:
+ *                   cleared. */
+enum { CTL_SB_STANDBY = 1, CTL_SB_ROUND_OK, CTL_SB_RESTART };
+int ctl_standby_backoff(int flag, int ev, int from_standby_rescan);
 
 /* ---------- the attention check (3.1.0 A4) ----------
  * When the window is shown (ui_show_as -> app_attention -> g_attn_event)
@@ -209,8 +232,15 @@ unsigned long ctl_watch_interval_ms(int standby, int watchdog_min);
  * check. ctl_attention says whether it is pulled forward now:
  * CTL_ATTN_ACCEPT, or the first reason (in this order) it is not. A refusal
  * changes nothing (the deadline stays, nothing is logged). Ticks are
- * GetTickCount64 values; a stamp later than now (a clock that seems to go
- * back) counts as just now, i.e. refuses - the safe side (no traffic). */
+ * GetTickCount64 values; a round or attention stamp later than now (a clock
+ * that seems to go back) counts as just now, i.e. refuses - the safe side
+ * (no traffic). show_tick is when the window was shown (app_attention): a
+ * show not after the last probe round is STALE (the event was left set
+ * while the loop did not watch it - offline, paused, managed, a scan - and
+ * a round has run since), as is a show never stamped (0). attn_last is the
+ * END of the last pulled-forward round (not its start): "one per interval"
+ * then has the period of the schedule itself (a scheduled round's next due
+ * counts from its end), so a window shown all the time adds no rounds. */
 #define CTL_ATTN_ROUND_AGE_MS 120000ul   /* the last probe round at least this old */
 #define CTL_ATTN_DUE_SOON_MS  30000ul    /* the scheduled round coming anyway */
 typedef struct {
@@ -218,8 +248,9 @@ typedef struct {
     unsigned long long wd_due;       /* the armed deadline; 0 = none */
     unsigned long interval_ms;       /* ctl_watch_interval_ms */
     unsigned long long round_tick;   /* the last probe round's end; 0 = none yet */
-    unsigned long long attn_last;    /* the last accepted attention; 0 = never */
-    int decided;                     /* shown state is active / partial / standby */
+    unsigned long long attn_last;    /* the end of the last pulled-forward round; 0 = never */
+    unsigned long long show_tick;    /* the last show (app_attention); 0 = none */
+    int decided;                    /* shown state is active / partial / standby */
     int paused;                      /* paused, a timed pause included */
     int conflict;                    /* the conflicting-service question is open */
     int net_pending;                 /* a network change waits */
@@ -231,7 +262,8 @@ typedef struct {
 typedef enum {
     CTL_ATTN_ACCEPT = 0,
     CTL_ATTN_PAUSED, CTL_ATTN_CONFLICT, CTL_ATTN_NET, CTL_ATTN_START, CTL_ATTN_BUSY, CTL_ATTN_MANAGED,
-    CTL_ATTN_STATE, CTL_ATTN_NOTHING, CTL_ATTN_UNARMED, CTL_ATTN_FRESH, CTL_ATTN_RECENT, CTL_ATTN_SOON
+    CTL_ATTN_STATE, CTL_ATTN_NOTHING, CTL_ATTN_UNARMED, CTL_ATTN_STALE, CTL_ATTN_FRESH, CTL_ATTN_RECENT,
+    CTL_ATTN_SOON
 } ctl_attn_r;
 ctl_attn_r ctl_attention(const ctl_attn_t *in);
 /* What is left of a wait of total_ms begun at start (the watchdog's re-check
