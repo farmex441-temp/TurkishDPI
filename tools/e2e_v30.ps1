@@ -1256,7 +1256,13 @@ if (-not $runInfo.Ok) {
     if (-not $DryRun) { $problems += "cannot list the earlier run folders in $Work ($($runInfo.Why))" }
 } else {
     $open = @($runInfo.Runs | Where-Object { -not $_.Restored })
-    foreach ($r in $open) { $problems += "an earlier run was NOT restored: $(Format-RunFolder $r). Run -RestoreFrom `"$($r.Dir)`" from an elevated console first (oldest first)" }
+    foreach ($r in $open) {
+        # only a folder whose backups are complete is offered for -RestoreFrom
+        $miss = @('the manifest could not be read')
+        try { $miss = @(Get-MissingBackups (Read-Manifest $r.Dir)) } catch { $miss = @("the manifest could not be read: $($_.Exception.Message)") }
+        if ($miss.Count -eq 0) { $problems += "an earlier run was NOT restored: $(Format-RunFolder $r). Run -RestoreFrom `"$($r.Dir)`" from an elevated console first (oldest first)" }
+        else { $problems += "an earlier run folder is INCOMPLETE: $(Format-RunFolder $r) ($($miss[0])$(if ($miss.Count -gt 1) { ", +$($miss.Count - 1) more" })) - it cannot be restored from; if the installed copy is running and intact, delete it by hand from an elevated console" }
+    }
     $runNote = "earlier run folders in ${Work}: $(@($runInfo.Runs).Count) with a manifest, $($open.Count) not restored"
 }
 

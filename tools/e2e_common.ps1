@@ -870,13 +870,18 @@ function Remove-RunFolder([string]$Path, [string]$Base) {
     $p = (Resolve-Path -LiteralPath $Path).Path.TrimEnd('\')
     $b = (Resolve-Path -LiteralPath $Base).Path.TrimEnd('\')
     if ($p.Length -le $b.Length -or -not $p.StartsWith($b + '\', [StringComparison]::OrdinalIgnoreCase)) { Out-Line "   not removing $p (outside the work folder)"; return }
-    $why = Remove-TreeNoLinks $p
+    # manifest.json goes FIRST (without it the folder is no longer a run folder; if it cannot be removed,
+    # nothing else is: the folder stays complete), the restored marker LAST - a half-deleted folder is
+    # therefore either complete or carries no manifest, never "NOT restored without backups"
+    $why = Remove-TreeNoLinks $p 'manifest.json' $script:RestoredMarker
     if ($why) { Out-Line "   not removing ${p}: $why" }
 }
 # Deletes a folder tree WITHOUT ever following a link: the whole tree is listed first (a directory is
 # entered only when it is not a reparse point) and nothing is deleted when any entry is a link (junction,
-# symlink, mount point). Then files and folders one by one, deepest first. '' or the reason.
-function Remove-TreeNoLinks([string]$Root) {
+# symlink, mount point). Then files and folders one by one, deepest first. $First (a file directly in
+# $Root) is deleted before anything else and, if that fails, nothing else is deleted; $Last (a file
+# directly in $Root) is deleted after everything except $Root itself. '' or the reason.
+function Remove-TreeNoLinks([string]$Root, [string]$First = '', [string]$Last = '') {
     $top = New-Object IO.DirectoryInfo $Root
     if (-not $top.Exists) { return '' }
     if ($top.Attributes -band [IO.FileAttributes]::ReparsePoint) { return 'it is a link itself' }
@@ -889,11 +894,46 @@ function Remove-TreeNoLinks([string]$Root) {
             if ($e -is [IO.DirectoryInfo]) { $todo.Push($e) } else { [void]$files.Add($e) }
         }
     }
-    foreach ($f in $files) { try { $f.Attributes = 'Normal'; $f.Delete() } catch { } }
-    for ($i = $dirs.Count - 1; $i -ge 0; $i--) { try { $dirs[$i].Delete($false) } catch { } }
+    $rootPath = $top.FullName.TrimEnd('\')
+    $isRootFile = { param($f, $n) $n -and $f.Name -ieq $n -and $f.DirectoryName.TrimEnd('\') -ieq $rootPath }
+    $firstF = @($files | Where-Object { & $isRootFile $_ $First })
+    $lastF = @($files | Where-Object { & $isRootFile $_ $Last })
+    foreach ($f in $firstF) {
+        try { $f.Attributes = 'Normal'; $f.Delete() }
+        catch { return "$First could not be removed ($($_.Exception.Message)): nothing else was removed, the folder is complete" }
+        if (Test-Path -LiteralPath $f.FullName) { return "$First is still there (pending delete?): nothing else was removed" }
+    }
+    foreach ($f in $files) { if ($firstF -contains $f -or $lastF -contains $f) { continue }; try { $f.Attributes = 'Normal'; $f.Delete() } catch { } }
+    for ($i = $dirs.Count - 1; $i -ge 1; $i--) { try { $dirs[$i].Delete($false) } catch { } }
+    # $Last only when everything else is gone (a folder that keeps anything keeps its marker too)
+    $rest = @($top.GetFileSystemInfos() | Where-Object { -not ($_ -is [IO.FileInfo] -and $Last -and $_.Name -ieq $Last) })
+    if ($rest.Count -eq 0) { foreach ($f in $lastF) { try { $f.Attributes = 'Normal'; $f.Delete() } catch { } } }
+    try { $dirs[0].Delete($false) } catch { }
     if (Test-Path -LiteralPath $Root) { return 'some entries could not be deleted' }
     return ''
 }
+# the backup files a manifest's restore needs, checked BEFORE anything is stopped: missing files or hash
+# mismatches (a list of strings; empty = complete)
+function Get-MissingBackups($s) {
+    $miss = @()
+    foreach ($k in $s.Pf.Keys) {
+        foreach ($n in $s.Pf[$k].Files.Keys) {
+            $f = Join-Path $s.BackupDir "$k\$n"
+            if (-not (Test-Path -LiteralPath $f)) { $miss += "backup\$k\$n missing" }
+            elseif ((Get-FileSha $f) -ne $s.Pf[$k].Files[$n]) { $miss += "backup\$k\$n does not match its recorded hash" }
+        }
+    }
+    if ($s.TaskPresent) {
+        if (-not (Test-Path -LiteralPath $s.TaskXmlFile)) { $miss += 'backup\task.xml missing' }
+        elseif ((Get-FileSha $s.TaskXmlFile) -ne $s.TaskXmlSha) { $miss += 'backup\task.xml does not match its recorded hash' }
+    }
+    if ($s.IniExisted) {
+        if (-not $s.IniBackup -or -not (Test-Path -LiteralPath $s.IniBackup)) { $miss += "the ini backup ($(Split-Path -Leaf ([string]$s.IniBackup))) missing" }
+        elseif ((Get-FileSha $s.IniBackup) -ne $s.IniSha) { $miss += 'the ini backup does not match its recorded hash' }
+    }
+    return $miss
+}
+$script:IncompleteAdvice = 'this run folder is incomplete and cannot be restored from; nothing was stopped or changed. If the installed copy is running and intact (Program Files files, logon task), delete the folder by hand from an elevated console; otherwise reinstall from the release.'
 
 # ---------- steps: named checks with PASS / FAIL / SKIP and evidence ----------
 $script:Results = New-Object System.Collections.ArrayList
@@ -1045,6 +1085,13 @@ function Invoke-RestoreFromFolder([string]$Dir, [string]$Work, [bool]$DryRun) {
     }
     $s = Read-Manifest $Dir
     Write-Host "manifest saved at $($s.Saved); installed version then: $($s.PfVersion)"
+    # every backup the manifest names must be there and match BEFORE anything is stopped
+    $miss = @(Get-MissingBackups $s)
+    if ($miss.Count -gt 0) {
+        $miss | ForEach-Object { Write-Host "   $_" }
+        Write-Host "ERROR: ${Dir}: $($script:IncompleteAdvice)"
+        return 2
+    }
     Show-State $s 'recorded state'
     # the test builds of THAT run (any exe below the run folder) are ours: Restore-State stops them, app first
     $script:RunRoot = $Dir

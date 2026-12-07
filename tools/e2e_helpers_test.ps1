@@ -167,6 +167,38 @@ Is ((Test-DeletableRunFolder $t) -match 'run-\*') 'a folder that is not named ru
 $rf = Join-Path $t 'run-1'; New-Item -ItemType Directory $rf | Out-Null
 Is ((Test-DeletableRunFolder $rf) -match 'not a protected work folder') 'a run-* folder under an unprotected parent is never deleted'
 
+# --- N6: removing a run folder after a good restore: manifest.json first (stop if it cannot go), restored.txt last
+function New-FakeRun([string]$Path) {
+    New-Item -ItemType Directory -Force (Join-Path $Path 'backup\pf') | Out-Null
+    Set-Content (Join-Path $Path 'manifest.json') '{}' -Encoding ASCII
+    Set-Content (Join-Path $Path 'restored.txt') 'restore complete' -Encoding ASCII
+    [IO.File]::WriteAllBytes((Join-Path $Path 'backup\pf\TurkishDPI.exe'), [byte[]](1, 2, 3))
+    [IO.File]::WriteAllBytes((Join-Path $Path 'backup\task.xml'), [byte[]](4, 5))
+    [IO.File]::WriteAllBytes((Join-Path $Path 'backup\TurkishDPI.ini.afterstop'), [byte[]](6))
+}
+$rn = Join-Path $t 'run-lock'; New-FakeRun $rn
+$lock = [IO.File]::Open((Join-Path $rn 'manifest.json'), 'Open', 'Read', 'Read')   # no delete sharing: as an AV scan or an editor
+try { $why = Remove-TreeNoLinks $rn 'manifest.json' 'restored.txt' } finally { $lock.Close() }
+$left = @(Get-ChildItem $rn -Recurse -File | ForEach-Object { $_.Name } | Sort-Object)
+Is ($why -match 'nothing else was removed' -and $left.Count -eq 5) ("locked manifest: nothing else removed, the folder stays complete ($($left -join ', '); $why)")
+$why = Remove-TreeNoLinks $rn 'manifest.json' 'restored.txt'
+Is ($why -eq '' -and -not (Test-Path $rn)) 'unlocked: the whole run folder is removed'
+$rn = Join-Path $t 'run-lastlock'; New-FakeRun $rn
+$lock = [IO.File]::Open((Join-Path $rn 'backup\task.xml'), 'Open', 'Read', 'Read')   # a backup that cannot go
+try { $why = Remove-TreeNoLinks $rn 'manifest.json' 'restored.txt' } finally { $lock.Close() }
+Is ($why -ne '' -and -not (Test-Path (Join-Path $rn 'manifest.json')) -and (Test-Path (Join-Path $rn 'restored.txt'))) 'a locked backup: manifest gone, restored.txt kept (the rest is no longer a run folder)'
+Remove-Item $rn -Recurse -Force
+# the backups a manifest names are checked before anything is stopped
+$rn = Join-Path $t 'run-miss'; New-FakeRun $rn
+$sm = @{ BackupDir = (Join-Path $rn 'backup'); Pf = @{ pf = @{ Files = @{ 'TurkishDPI.exe' = (Get-FileSha (Join-Path $rn 'backup\pf\TurkishDPI.exe')) } } }
+         TaskPresent = $true; TaskXmlFile = (Join-Path $rn 'backup\task.xml'); TaskXmlSha = (Get-FileSha (Join-Path $rn 'backup\task.xml'))
+         IniExisted = $true; IniBackup = (Join-Path $rn 'backup\TurkishDPI.ini.afterstop'); IniSha = (Get-FileSha (Join-Path $rn 'backup\TurkishDPI.ini.afterstop')) }
+Is (@(Get-MissingBackups $sm).Count -eq 0) 'complete backups: nothing missing'
+Remove-Item (Join-Path $rn 'backup\pf\TurkishDPI.exe'); [IO.File]::WriteAllBytes((Join-Path $rn 'backup\task.xml'), [byte[]](9))
+$mb = @(Get-MissingBackups $sm)
+Is ($mb.Count -eq 2 -and ($mb -join ' ') -match 'TurkishDPI.exe missing' -and ($mb -join ' ') -match 'task.xml does not match') ("missing / altered backups are reported: $($mb -join '; ')")
+Remove-Item $rn -Recurse -Force
+
 # --- M3: -Work location rule
 Is ((Test-WorkLocation (Join-Path $env:ProgramData 'TurkishDPI-e2e')) -eq '') 'default work folder location accepted'
 Is ((Test-WorkLocation (Join-Path $env:TEMP 'foo')) -match 'neither') 'a work folder directly in TEMP is refused'
