@@ -166,7 +166,9 @@ $script:Expect = [ordered]@{
         @('207', 'Button', '^Ayr\u0131nt\u0131lar$', 1),
         @('208', 'Button', '^Ayarlar$', 1),
         @('206', 'Button', '^(Duraklat|Devam et)$', 0),
-        @('', 'Text', '.', 1))
+        @('201', 'Button', '^Bir site a\u00e7\u0131lm\u0131yor mu\?$', 0),
+        @('', 'Text', '^Koruma a\u00e7\u0131k\. ', 0),
+        @('', 'Text', '\S.*\.$', 1))
     details   = @(
         @('200', 'Button', '^Geri$', 1),
         @('', 'Text', '^Ayr\u0131nt\u0131lar$', 1),
@@ -301,7 +303,7 @@ function Write-OutFile([string]$Name, $Lines, [switch]$Private) {
     $f = Join-Path $dir $Name
     $sub = Split-Path -Parent $f
     if (-not (Test-Path -LiteralPath $sub)) { New-Item -ItemType Directory -Force $sub | Out-Null }
-    $l = @($Lines | ForEach-Object { if ($Private) { [string]$_ } else { Hide-Sensitive ([string]$_) } })
+    $l = @($Lines | ForEach-Object { if ($Private -and $script:Private) { [string]$_ } else { Hide-Sensitive ([string]$_) } })   # no admin-only folder (preview): masked too
     [IO.File]::WriteAllLines($f, [string[]]$l, (New-Object Text.UTF8Encoding($false)))
     return $f
 }
@@ -1093,7 +1095,7 @@ function Step-Report {
     $r = Uia @('text-id', '102') -Class $script:ReportCls
     $text = (($r.Out | Where-Object { $_ -notmatch '^(name|help): ' -and $_ -notmatch '^(value|text):$' }) -join "`n")
     [void](Write-OutFile 'report.txt' @($text) -Private)
-    Chk ($text.Length -gt 200) "report text read through UIA ($($text.Length) characters, saved as report.txt in the admin-only folder)"
+    Chk ($text.Length -gt 200) "report text read through UIA ($($text.Length) characters, saved as report.txt $(if ($script:Private) { 'in the admin-only folder' } else { '(masked)' }))"
     $bad = @()
     $words = @($BlockedSite, $OpenSite, $SeedSite, $SlowSite, 'discord', 'roblox', 'wattpad', $env:USERNAME, $env:COMPUTERNAME, $env:USERDOMAIN, $script:NetName)
     foreach ($w in $words) { if ($w -and $w.Length -ge 3 -and $text -match [regex]::Escape($w)) { $bad += "names '$w'" } }
