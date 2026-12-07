@@ -4451,12 +4451,16 @@ static int site_run(const wchar_t *h) {
         interrupted = site_test_plain(h, 1);   /* ... nor on a managed network */
         if (!interrupted && g_scan_aborted && !g_quitting) {
             /* the test cancelled a start (e.g. a rescan's re-check of the
-             * managed state): finishing it here is the managed state again -
-             * nothing runs, nothing is searched (otherwise "Bağlantı kontrol
-             * ediliyor…" stayed with no engine and the controller never idle) */
-            InterlockedExchange(&g_scan_aborted, 0);
-            log_line("site test on a managed network: the interrupted start ends in the managed state");
-            managed_show();
+             * managed state): it is finished as any other (otherwise
+             * "Bağlantı kontrol ediliyor…" stayed with no engine and the
+             * controller never idle). Its prelude re-checks the managed state
+             * - one network-kind round - and shows it, or starts normally if
+             * the network was left. An interrupted RESTART is finished as a
+             * scan: restart_redo would start its preset without that check.
+             * Nothing here runs a site test again. */
+            if (g_scan_aborted == SCAN_ABORT_RESTART) InterlockedExchange(&g_scan_aborted, SCAN_ABORT_FULL);
+            log_line("site test on a managed network: the interrupted start is finished (its prelude re-checks)");
+            finish_interrupted_scan();
         }
     } else {
         set_reason(WHY_SITE_TEST);
