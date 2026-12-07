@@ -688,6 +688,20 @@ int engine_start(int preset, int dns) {
     waits[1] = wproc;
     if (cancel) waits[nw++] = cancel;
     r = WaitForMultipleObjects(nw, waits, FALSE, ENGINE_START_WAIT_MS);
+    /* The engine exited: let the reader finish the pipe first - before
+     * g_engine_err is read (otherwise the reason is lost), and before the
+     * outcome is decided: an engine that printed "Filter activated" and died
+     * at once may exit before its reader has reached that line. Confirmed is
+     * confirmed: it counts as started, whichever the wait saw first, and its
+     * death is then seen by the normal exit path (the controller's wait on
+     * engine_wait_handle: "engine exited unexpectedly", the crash rule). */
+    if (r == WAIT_OBJECT_0 + 1) {
+        WaitForSingleObject(wreader, 2000);
+        if (WaitForSingleObject(g_engine_active, 0) == WAIT_OBJECT_0) {
+            log_line("engine: filter activated, then exited at once");
+            r = WAIT_OBJECT_0;
+        }
+    }
     /* "Engine: stdin watch active" comes before "Filter activated" on the
      * same pipe, read by one thread in order: decided here, at activation */
     if (r == WAIT_OBJECT_0 && g_watch_confirmed != ctx_gen) {
@@ -718,9 +732,6 @@ int engine_start(int preset, int dns) {
         engine_stop_ex(0, 2000);
         return ENGINE_START_CANCELLED;
     }
-    /* The engine printed its error and exited: let the reader finish the
-     * pipe before g_engine_err is read, otherwise the reason is lost. */
-    if (r == WAIT_OBJECT_0 + 1) WaitForSingleObject(wreader, 2000);
     CloseHandle(wproc); CloseHandle(wreader);
     log_line("engine did not start (wait=%lu, err=%ld)", r, g_engine_err);
     /* one bounded reader wait in total: already done above when it exited */

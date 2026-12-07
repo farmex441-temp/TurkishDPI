@@ -29,9 +29,6 @@ static const char *const T_MODE[]   = { "bilinmiyor", "otomatik", "elle" };
 static const char *const T_CAPTIVE[] = { "unknown", "open", "portal" };
 static const char *const T_CLOCK[]  = { "unknown", "ok", "off" };
 static const char *const T_ROOT[]   = { "none", "public", "local_filter", "foreign", "unknown" };
-static const char *const T_PROV[REPORT_PROV_COUNT] = {
-    "bilinmiyor", "Turk Telekom", "Turkcell Superonline", "Vodafone", "TurkNet", "Kablonet", "diger"
-};
 static const char *const T_CLASS[]  = { "calisti", "yok", "basarisiz" };
 static const char *const T_RESULT[] = { "denenmedi", "ok", "basarisiz" };
 static const char *const T_OUTCOME[] = { "yok", "acildi", "asilamaz", "bulunamadi", "iptal" };
@@ -118,8 +115,8 @@ static const char *traffic_bucket(unsigned long n) {
     return ">1 milyon";
 }
 
-static const char *hops_bucket(long h) {
-    if (h <= 0) return "bilinmiyor";
+static const char *hops_bucket(int known, long h) {
+    if (!known || h < 0) return "bilinmiyor";
     if (h <= 3) return "yakin";
     if (h <= 8) return "orta";
     return "uzak";
@@ -273,7 +270,7 @@ static void build_body(sb_t *b, const report_in_t *in) {
     line(b, "proxy çözümlenemedi", yes_no(in->proxy_unknown));
     line(b, "ağ trafik taşıyor", yes_no(in->net_up));
     line(b, "ağ tanı denemesi (aynı sonuç)", few_bucket(in->netkind_runs));
-    line(b, "IPv6 bağlantısı", tri(in->ipv6));
+    line(b, "IPv6 yolu", tri(in->ipv6));
     line(b, "bozuk proxy onarıldı", tri(in->proxy_repaired));
     line(b, "başka DPI aracı", few_bucket(clampl(in->rivals, 0, 9)));
     if (in->av_vendor > 0 && in->av_vendor <= netkind_av_count()) {
@@ -282,7 +279,6 @@ static void build_body(sb_t *b, const report_in_t *in) {
     } else {
         line(b, "güvenlik yazılımı", in->av_vendor == 0 ? "yok" : "?");
     }
-    line(b, "sağlayıcı", pick(T_PROV, NELEM(T_PROV), in->provider));
 
     heading(b, "Kontrol siteleri");
     n = (int)clampl(in->nsites, 0, REPORT_MAX_CTL);
@@ -393,10 +389,8 @@ static void build_body(sb_t *b, const report_in_t *in) {
         else sb_put(b, "diger");
     }
     sb_put(b, "\r\n");
-    line(b, "engelleyici uzaklığı", hops_bucket(in->reset_hops));
+    line(b, "engelleyici uzaklığı", hops_bucket(in->reset_known, in->reset_hops));
     line(b, "sunucu biliniyor", yes_no(in->server_known));
-    line(b, "gecikme (motorlu)", speed_bucket(in->lat_with_ms));
-    line(b, "gecikme (motorsuz)", speed_bucket(in->lat_without_ms));
 
     heading(b, "Sayaçlar");
     line(b, "paket", in->counters_known ? traffic_bucket(in->cnt_packets) : "bilinmiyor");

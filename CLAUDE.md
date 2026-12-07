@@ -10,6 +10,10 @@ removed entirely (trust), so no GoodbyeDPI code or GoodbyeDPI-style command
 line remains - do not reintroduce it.
 
 - Repo: https://github.com/farmex441-temp/TurkishDPI (public, account `farmex441-temp`)
+- Releases (2026-12-07): v2.1.0 is `releases/latest`; 3.0.0 is next (code on
+  `dev/v30`; pre-release `v2.99.0-rc1` published 2026-12-07). There is no 2.2.0
+  release: what this guide labels "2.2.0" was built on `dev/v3` and ships inside
+  3.0.0 (owner decision 2026-12-07).
 - User-facing docs are Turkish (`README.md`, `docs/BENIOKU.txt`, UI strings).
   Code, comments and commit messages are English.
 
@@ -100,9 +104,11 @@ on Ayrıntılar each focus line ends with
 `do_click` adds "click: ran id=N" or "click: BLOCKED id=N (<why>)" (why: out of
 view / not on this page, hidden or disabled / not armed yet); U3d (Ayarlar,
 Sitelerim, uninstall page) added `--page mysites|uninstall`, the `--sim-keys`
-keys `BKSP` (Backspace), `RBKSP` (a held Backspace: repeats only) and page jumps
-`P0`-`P5` (home, Ayrıntılar, Ayarlar, Site kontrolü, Sitelerim, uninstall; the
-option list above the preview code still says P0-P3), and the scenarios
+keys `BKSP` (Backspace), `RBKSP` (a held Backspace: repeats only; `RBACK` / `RESC`
+the same for Alt+Left / Esc, `DBL<id>` / `TRIPLE<id>` a double / triple click as
+Windows delivers it - B4/B5 of the 2026-12-07 hunt; `--sim-paygate` has a
+two-queued-clicks case for B3) and page jumps
+`P0`-`P5` (home, Ayrıntılar, Ayarlar, Site kontrolü, Sitelerim, uninstall), and the scenarios
 `autostart-on`, `autostart-off`, `settings-all-off`, `settings-upd-current`,
 `-checking`, `-downloading`, `-offer`, `-staged`, `-failed`, `-checkfail`,
 `mysites-0|1|5|removing|untried|max`, `uninstall`, `uninstall-armed` ("Kaldır"
@@ -627,10 +633,11 @@ Runtime data: `%ProgramData%\TurkishDPI\` (admin-owned, protected DACL):
 `TurkishDPI.ini` (settings + learned data), `TurkishDPI.log` (rotated at 1 MB).
 `[TurkishDPI]` keys read by the app: `Auto`, `Preset`, `Dns`, `PaymentProtection`,
 `DnsHybrid`, `WatchdogMinutes`, `CheckUpdates`, `AutoUpdate`, `Targets`, `Sites`
-(2.2.0), `Control`;
+(2.2.0), `Control`, `AutostartOffered` (3.0.0, see Home codes);
 written by the updater: `UpdateLastCheck`, `UpdateFailedTag`, `UpdateFailedCount`, `UpdateFailedKind`.
 `[net_<id>]`: `e<N>` records, `Dns`, `Name`, `u`, `w`, `bt`, `b0..b7`, `mo` (2.2.0,
-app.c: 1 = the user chose "Yine de çalıştır" on this network).
+app.c: 1 = the user chose "Yine de çalıştır" on this network), `ur` (3.0.0,
+unreachable built-in targets, reach.c).
 
 ## Key behaviours (what was built and why)
 
@@ -662,7 +669,11 @@ app.c: 1 = the user chose "Yine de çalıştır" on this network).
   engine stays on during the measurements and `engine_start` keeps it when the
   arguments are identical, so a re-check that ends on the same preset drops no
   connection. Watchdog every `WatchdogMinutes` (1-240) with a second strike: a
-  failed check is repeated after 20 s, only a repeated failure rescans. Network
+  failed check is repeated after 20 s, only a repeated failure rescans. Every
+  probe round through `targets_score` (watchdog, `health_ok`, scans) first
+  flushes the WHOLE Windows DNS cache (`probe_flush_dns_cache`): at the default
+  10 minutes about 144 flushes a day - current behaviour, to change in 3.1.0
+  (ask for the test names with a cache-bypassing query instead). Network
   changes are debounced (4 s quiet, 20 s max). Partial mode: see its own
   bullet. Only every 6th successful check counts in the learning
   stats (`health_record`; one counter shared by the watchdog and the
@@ -817,8 +828,12 @@ app.c: 1 = the user chose "Yine de çalıştır" on this network).
   - *Download/stage* (automatic: at once after a check that finds a newer tag):
     `SHA256SUMS.txt` (30 s total) and `TurkishDPI-<tag>-<x64|x86>.zip` (3 min total)
     from github.com through `http_get`, which follows redirects itself (each target
-    https on github.com or *.githubusercontent.com, at most 3, every blocking call
-    bounded by the deadline). Checks: zip SHA-256 against SHA256SUMS.txt, the exe's
+    https on github.com or *.githubusercontent.com, at most 3; every blocking call
+    has its own WinHTTP timeout capped by the time left - resolve 10, connect 15,
+    send/receive 30 s - so the worst case is about the total deadline plus ~55 s;
+    a server that drips handshake bytes is not bounded by a measured figure). It
+    runs on the update thread, never the controller or the UI; exit waits for it
+    at most 3 s, uninstall 10 s. Checks: zip SHA-256 against SHA256SUMS.txt, the exe's
     PE machine, PE file version == tag and newer than the running build
     (`upd_pe_file_version`); the WinDivert files must include WinDivert.dll and the
     driver this system loads (`updplan_swap_plan`: replace what differs, add what
@@ -1059,7 +1074,8 @@ app.c: 1 = the user chose "Yine de çalıştır" on this network).
   control or menu reaches them, so the window no longer opens the ini at all.
   "Kaldır…" pushes the confirmation page (what is deleted: settings / learned
   data / log, the logon task, the Program Files copy, the WinDivert service;
-  what stays: the downloaded folder). It is the ONLY confirmation (the 2.x
+  what stays: the downloaded folder; `US_UN_NOTE` adds that other programs, e.g.
+  other DPI tools, may use the same driver service). It is the ONLY confirmation (the 2.x
   message box is gone): "Vazgeç" has the focus on entry; "Kaldır"
   (`ID_UN_OK`, danger) runs `IDM_UNINSTALL` at once but is ARMED only once
   the page has been fully shown (crossfade over) for one double-click time
@@ -1286,14 +1302,18 @@ app.c: 1 = the user chose "Yine de çalıştır" on this network).
   because a wrong "managed" verdict at home would switch the program off, the
   evidence is strict and every doubtful case fails open (today's behaviour).
   *When*: only after a failure - a confirmed control-site failure (start
-  prelude, network change, H1, a scan trial with the link down) or a site test
+  prelude, network change, H1, a scan trial with the link down, the watchdog's
+  offline verdict after two failed checks: `link_down_offline("watchdog")`, engine
+  already stopped) or a site test
   whose control check failed or whose site got a certificate error - and while
   managed, for its re-checks. Never on the healthy path, never periodically
   while everything works. Not without a route out (`route_up`). *Cost*: at
   most 5 connections under one 5 s deadline: a plain HTTP GET of
   `www.msftconnecttest.com/connecttest.txt` (captive portal + the server's Date
   for the clock) and one HTTPS HEAD per control site, plus one DNS query per
-  control site to the network's resolver (TCP first, then UDP) and local reads
+  control site to the network's resolver (TCP first, then UDP), one after
+  another and NOT bounded by the 5 s deadline (a silent resolver can add tens of
+  seconds; a command cancels it; to be bounded in 3.1.0), and local reads
   (the user's proxy settings, Microsoft's root list in HKLM, the adapters' DNS
   servers). Control sites: exactly `www.google.com`, `www.microsoft.com`,
   `www.apple.com` (`NETKIND_CTL` in app.c; never the user's sites, never the
@@ -1358,8 +1378,15 @@ app.c: 1 = the user chose "Yine de çalıştır" on this network).
   certificate reads as managed until the login (the re-checks then leave);
   local filter vendors' CORPORATE gateways (Kaspersky, ESET, McAfee, Trend
   Micro, Bitdefender name them too; "comodo" was a public CA) read as local
-  software, i.e. not managed. None of this was run on a real managed, captive
-  or proxy network.
+  software, i.e. not managed; the reverse: locally installed HTTPS-filtering
+  software whose root name is not in the vendor table reads as managed after a
+  failure-triggered run - the texts name both causes ("Bu ağ ya da
+  bilgisayardaki bir güvenlik/filtre programı…") and the override is asked once
+  per network and remembered (`mo=1`; memory-only for a shared id); a dead IPv6
+  path eats the probe round (WinHTTP's connect timeout is per address, no IPv6
+  fast fallback set), so such a line reads offline as in 2.1.0, and "Bu ağda
+  kapalı" if a remote proxy/PAC is also set (fix planned for 3.1.0). None of
+  this was run on a real managed, captive or proxy network.
 - **EV log lines** (2.2.0; format block in app.h, formatter evline.c): one
   structured `EV type=<trial|fast|watch|site|netkind> key=value …` line per scan
   trial, fast start, watchdog round, site test and network-kind run, so the
@@ -1434,9 +1461,12 @@ app.c: 1 = the user chose "Yine de çalıştır" on this network).
   struct having no text; `report_selfcheck` (rejects address-, path-, mail-,
   host-, MAC/IPv6- and identifier-like text, long digit/hex runs, overlong
   lines) is defence in depth, run on every output (a failure returns a fixed
-  fallback report). Still left 0 (unknown) by report_fill: provider, ipv6,
-  lat_with_ms / lat_without_ms (only the self-test measures latency).
-  `dns_forged`, `udp_clean_ok`, `doh_ok`: M1 (3.1.0, see above).
+  fallback report). Since 2026-12-07 (dev/v30): `ipv6` = a route look-up toward
+  a public IPv6 address (GetBestRoute2, nothing sent; line "IPv6 yolu");
+  `dns_forged` = YES only when this network has learned block pages, never NO;
+  the provider and latency lines were removed (only the self-test measures
+  latency); a forged reset from 0 hops prints "yakin" (`reset_known` flag).
+  `udp_clean_ok`, `doh_ok`: M1 (3.1.0, see above).
   3.0.0 (dev/v30, not released): a "Sayaçlar" section with paket / https /
   http / dns as `traffic_bucket` buckets (no payment counter). They are
   "bilinmiyor" until the running engine's first STATS line arrived
@@ -1565,8 +1595,11 @@ app.c: 1 = the user chose "Yine de çalıştır" on this network).
   errors (`ENGINE_ERR_JOB/IMAGE/SPAWN`, bit 29) are never Windows codes and are
   fatal like driver errors; the window shows "Motor başlatılamadı (JOB|IMAGE|
   SPAWN)". `engine_start` returns 1/0/-1 (cancelled: test `== ENGINE_START_OK`,
-  -1 is non-zero). A stop that cannot be graceful (no confirmed watch) is
-  killed by the job.
+  -1 is non-zero). An engine that prints `Filter activated` and exits at once
+  counts as started ("engine: filter activated, then exited at once"): the
+  activation event is checked again after the reader drained the pipe, and the
+  exit is handled by the controller's normal crash path. A stop that cannot be
+  graceful (no confirmed watch) is killed by the job.
 - **Logon task** (`autostart.c`, `sys_autostart_plan`): after `sys_install_copy`
   the task is registered when the copy succeeded; when it failed, the task is
   KEPT (re-registered) only if the existing Program Files copy was verified (2.0.0
@@ -1576,6 +1609,14 @@ app.c: 1 = the user chose "Yine de çalıştır" on this network).
   `autostart_enabled()` is tri-state (1 exists, 0 not, -1 not known yet:
   compare with `== 1`). The query runs on its own thread from the start;
   everything that changes the task waits for it.
+- **Window input rules from the 2026-12-07 hunt** (`uictl.h`, ui.c): every
+  arrival on the uninstall confirmation starts on Vazgeç; no page restores focus
+  to Kaldır or a Sitelerim trash button (`uictl_focus_returns`). The second and
+  third press of a multiple click that changed the page are ignored (window:
+  min(double-click time, 500 ms), `uictl_press_ignored`, `UICTL_DBL_CAP_MS`).
+  Held Esc and Alt+Left go back one page. A report that arrives during a
+  confirmation box waits for it (`TIMER_RPT_HELD`; dropped if a report window is
+  already open). A click queued before a box opened runs nothing.
 - **Accessibility and tray** (`ui.c`, `traypolicy.h`): switches are check boxes
   and tabs radio buttons whose state is set from what is shown (a click only
   posts: `WM_UI_CLICK`, so no modal box opens while a control's region is empty);
@@ -1627,7 +1668,9 @@ follow; releases never use it, and the CI tag guard reads the unchanged
 `-fdata-sections` (GNU ld then stored ~0.9 MB of zeros in `.data`).
 
 Unit tests: the one list of tests lives in `.github/scripts/build-tests.sh`
-(31 tests in 2.2.0, 37 on the 3.0.0 work: motion_test, uihome_test, uidetails_test, uisite_test, uisettings_test and reach_test added; 39 with 3.1.0's m1_test and dohreq_test; `<exe>|<sources>|<flags>|<libs>` per line, `-Wall -Wextra
+(37 on dev/v30: the 31 of the 2.2.0 work plus motion, uihome, uidetails, uisite,
+uisettings and reach; 39 on dev/v31 with 3.1.0's m1_test and dohreq_test;
+`<exe>|<sources>|<flags>|<libs>` per line, `-Wall -Wextra
 -Werror`, the same script for the native, cross (-static, x64/x86) and
 sanitizer builds; the Linux sanitizer job's `TEST_ONLY` in build.yml lists the
 tests without Windows headers - add a new pure test there too):
@@ -1673,9 +1716,10 @@ Real end-to-end tests (admin, UAC prompt; close any running instance first; the
 scripts refuse to run when another TurkishDPI runs and restore everything they
 touch - read the safety rules in `tools/README.md` first):
 `TurkishDPI.exe --selftest` then the `SELFTEST` lines in the log;
-`tools/e2e.ps1` (release check: logon-task round trip, selftest x64/x86, engine
+`tools/e2e.ps1` (2.x release check: logon-task round trip, selftest x64/x86, engine
 alone, window/UIA pages, tray, second start, pause/resume, autostart toggle,
-exit, copy without driver; `-DryRun` first), `tools/e2e_update.ps1` (a
+exit, copy without driver; `-DryRun` first; it walks the 2.x tab pages, so for
+the 3.0 window use `tools/e2e_v30.ps1`, docs/E2E-V30.md), `tools/e2e_update.ps1` (a
 relabelled older build updates itself to the published release),
 `tools/measure.ps1` (start/pause/exit timings, diverted packets per connection,
 latency). They replace the old `tools/uia_e2e.ps1`. The UIA probe they use is
@@ -1686,7 +1730,15 @@ built by hand (`tests/uia_probe.c`; the scripts never compile).
 Bump `src/app/version.h` (string macros AND the three numeric
 `TURKISHDPI_VER_*` macros: the updater compares the numbers, the exe's file
 version comes from them), commit, push `main`, push a tag `vX.Y.Z` (tags with a
-`-`, e.g. `v1.1.0-rc2`, become pre-releases). CI refuses a tag that differs from
+`-`, e.g. `v1.1.0-rc2`, become pre-releases). Since the one-click updater
+exists, a pre-release carries a number BELOW the final version (the updater
+compares three numbers; 3.0.0's pre-releases are `v2.99.0-rcN` with version.h
+2.99.0): a copy labelled 3.0.0 would never see the final 3.0.0 as newer and the
+Program Files copy would not be replaced by it. A pre-release tag sits on ONE
+squashed commit on top of `main` with the working branch's tree at that time
+(v2.99.0-rc1: dev/v30's tree), not on the working branch: tags are never
+deleted, so they must not carry working-branch history. A pre-release is never
+"latest", so released copies do not update to it. CI refuses a tag that differs from
 version.h (a `-suffix` of the tag is ignored for the comparison), builds with
 `SOURCE_DATE_EPOCH` = the commit time, runs the tests and the shipped exes
 ("smoke"), and the release job creates the GitHub Release as a DRAFT with
@@ -2037,9 +2089,10 @@ likewise first ran in CI only.
     created the draft, verified the three assets and published it.
   - Release exe built by CI (GNU ld, msvcrt): x64 1,842,861 bytes, x86
     1,834,600 bytes (v2.0.1 x64: 2,159,187); zips 392,039 (x64) and 438,314
-    (x86) bytes. About 0.9 MB of the exe is still a zero-filled `.data` section
+    (x86) bytes. About 0.9 MB of that exe was a zero-filled `.data` section
     (objdump: .data 0xdb980, .bss 0xc40) - GNU ld with -fdata-sections; removed
-    in 2.1.0 (no `-fdata-sections`; CI prints the sections).
+    in 2.1.0 (no `-fdata-sections`; CI prints the sections, warning only; the
+    CI-built v2.99.0-rc1 x64 exe stores 6 KB of `.data`).
   - Verified with the PUBLISHED files on the developer's machine, elevated:
     `--selftest` of the release exes PASS for x64 (3/3, 155 ms, latency -10 ms)
     and x86 (3/3, 110 ms, -5 ms); the installed v2.0.1 (Program Files copy
@@ -2153,8 +2206,8 @@ likewise first ran in CI only.
   confirmation, rollback (tools/e2e_update.ps1 with builds labelled 1.9.9 and
   9.9.9 can do it now that a release >= 2.1.0 exists); x86 on a real system;
   VirusTotal and a Defender scan of the 2.1.0 files.
-- v2.2.0 (in progress on `dev/v3`, NOT released; `version.h` still says 2.1.0
-  until the owner approves a release). Plan: docs/GELISTIRME-PLANI-V3.md (wave
+- v2.2.0 (built on `dev/v3`; never released on its own: on 2026-12-07 the
+  owner decided that it ships inside 3.0.0, and `dev/v30` contains it). Plan: docs/GELISTIRME-PLANI-V3.md (wave
   1: K1, K2, K3, N1, S3, UF; wave 2: P1, F1). Merged, each package written by
   one agent and reviewed independently by another, with fix rounds:
   - K3 engine (dns.c, decide.c/.h, engine.c/.h, engine_args.c): a repeated DNS
@@ -2187,16 +2240,12 @@ likewise first ran in CI only.
   the report window were looked at; the manual tool `tests/probe_test.c` run
   unelevated on the developer's line gave verdict `open` for the three control
   sites; the three control sites' issuers were checked to differ on 2026-12-06.
-  NOT verified: nothing of this was run elevated or with the real app on a real
-  line (no real start with H1, no real managed / captive / proxy / school
-  network, no antivirus HTTPS scanning, no real interrupted update, no real
-  over-the-shoulder UAC case); the 20 s confirmation and the 2/30 min re-checks
-  only in unit scenarios; Windows 7/8.1; other ISPs; IPv6.
-  Open: elevated end-to-end tests (tools/e2e.ps1, measure.ps1 for the H1
-  start time); the release decision (version bump, release notes); the v3.0.0 UI is not
-  started (spec in docs/design/V3-SPEC.md and the Figma file
-  `egLE8rp74Z64lN1VhLkXXg` exist); report fields still unknown (provider,
-  ipv6, dns_forged, latencies). Known gaps the reviewers accepted: the update
+  Its code first ran elevated, on a real line, inside the 3.0.0 runs of
+  2026-12-07 (below; real starts with H1). Still NOT verified: a real managed /
+  captive / proxy / school network, antivirus HTTPS scanning, a real
+  interrupted update, a real over-the-shoulder UAC case; the 20 s confirmation
+  and the 2/30 min re-checks only in unit scenarios; Windows 7/8.1; other ISPs;
+  IPv6. Known gaps the reviewers accepted: the update
   repair on FAT/exFAT fails safe (no repair); a 2.1.0 copy running while a
   journal is kept acts on it by 2.1.0's rules; during the grace after a
   partial recovery a different target failing is masked for a few checks; an
@@ -2212,9 +2261,8 @@ likewise first ran in CI only.
   reproducible) except CodeQL, which flagged two "offset used before range
   check" loops in `ev_str`; the bound is tested first since then. A local
   `tools/msvc_check.ps1` run (every source, all 31 tests under ASan) was clean.
-  (Since then the v3.0.0 UI has been started on `dev/v30`, see below.)
-- v3.0.0 (in progress on `dev/v30`, draft PR 8, NOT released; `version.h`
-  still says 2.1.0, no version bump). The new window of docs/design/V3-SPEC.md
+- v3.0.0 (on `dev/v30`, draft PR 8, NOT released; `version.h` says 2.99.0
+  since b98ba10, the number of the pre-releases). The new window of docs/design/V3-SPEC.md
   in work packages, each written by one agent, reviewed by another and fixed
   in review rounds before merging: U3a (design tokens, motion_test), A3
   (controller hooks: timed pause `CMD_PAUSE_FOR`, user-site removal
@@ -2236,12 +2284,8 @@ likewise first ran in CI only.
   reports, `--sim-keys` runs and screenshots of the scenarios were looked at
   by the authors and reviewers; CI ran on earlier heads of the branch (the
   result for the latest head is in PR 8, not repeated here).
-  NOT verified: nothing of 3.0.0 was run as the real app or elevated - no real
-  controller behind the pages, no real site check, removal or uninstall from
-  the new pages, no real tray menu / tooltip / timed pause, no real theme
-  switch, mouse wheel or DPI change on a real monitor, no screen reader
-  (Narrator / NVDA) on the new pages (only the preview's mirror texts and the
-  unit tests), Windows 7/8.1 not at all.
+  (Nothing of this had run as the real app at that point; the two elevated
+  runs below say what has been verified since and what still has not.)
   The controller-side bookkeeping in app.c (site codes, cancel paths,
   `site_remove_command`) has no unit test; it was checked by review only.
   Merged after that: L2 (unreachable built-in targets, method-change
@@ -2262,8 +2306,8 @@ likewise first ran in CI only.
   build must be labelled lower than the installed version: `make
   VERSION=2.0.99`) is merged after two safety reviews (its two real runs are below). probe_loop_test no
   longer depends on thread scheduling under heavy CPU load (it failed there,
-  not a product bug). All of this: unit tests, preview, local builds,
-  MSVC/ASan and CI only - nothing run elevated or on a real line.
+  not a product bug). Until the runs below, all of this was checked by unit
+  tests, preview, local builds, MSVC/ASan and CI only.
   U3h (reviewed, "safe to include") makes the tray icon and the report window
   follow a DPI change and keeps the app reachable while the report is open.
   First elevated run of 3.0.0 on the real line (2026-12-07 17:29, developer's
@@ -2285,21 +2329,12 @@ likewise first ran in CI only.
     re-created with the expected principal, trigger, no battery or time
     limit, Program Files copy), the uninstall page left by Esc and "Vazgeç",
     the report window (no site/user/computer/network name in the text), exit.
-  - The two FAILs are kit faults, not product findings (analysed from the
-    code and reproduced): in Windows PowerShell 5.1 a single object returned
-    from a function or script block has no `.Count`, so every "engine
-    running" check and every toggle-name read failed and every "engine
-    stopped" check passed vacuously; the probe read the tray menu's highlight
-    through the UIA focused element, which is the owner's menu bar in menu
-    mode, so every tray menu choice was refused (nothing was chosen); the
-    Sitelerim row check ran against a hidden window. A code reading of
-    pause/resume found no path that shows ST_ACTIVE without a live engine.
-  - So that run did not verify the tray menu commands, the engine stopping
-    and returning on pause/resume, the paused texts or removing a site.
+  - The two FAILs were kit faults (PowerShell 5.1's `.Count` of a single
+    object; the tray-menu highlight read through UIA focus; a check against a
+    hidden window), so that run did not verify the tray menu, pause/resume or
+    removing a site - the second run did.
   Second elevated run, same day 18:19, same builds, kit repaired
-  (wp/e2e-v30-fixes, two safety reviews; counts through `@()` helpers, menu
-  highlight read from the menu itself with MN_GETHMENU + MF_HILITE, per-step
-  masked `[app]` log lines, IP addresses and user paths masked): PASS=14,
+  (wp/e2e-v30-fixes, two safety reviews; docs/E2E-V30.md): PASS=14,
   FAIL=0, no WARN, no NOT TESTED line, 2 min 20 s; installed 2.1.0 restored
   (all SAME) and protecting again.
   - `--selftest` x64 PASS (3/3, 166 ms, excluded=3, -6 ms), x86 PASS (3/3,
@@ -2324,8 +2359,65 @@ likewise first ran in CI only.
     (only the way back out of its page), IPv6, other ISPs, Windows 7/8.1, a
     screen reader. The elevated run of 2.2.0 alone (dev/v3) was not made;
     dev/v30 contains it.
-  Open: M1 and A4 (on dev/v31 for 3.1.0; not run on the real line), H2, C1;
-  the release decisions (owner).
+- 2026-12-07 evening/night (dev/v30). Pre-release `v2.99.0-rc1` published
+  (GitHub pre-release, not latest; installed 2.1.0 copies do not update to it):
+  tag a71beaa = one squashed commit on `main` (bcde852 = v2.1.0) with b98ba10's
+  tree. Checked on the published files: both zips match SHA256SUMS.txt, their
+  WinDivert files are byte-identical to the pinned 2.2.2-A ones, both exes
+  carry file version 2.99.0 and draw in `--ui-preview`; CI green (in the round
+  before publishing `engproc_test` failed once on timing and passed on re-run;
+  cause fixed in 198d375, below); local Defender scan (signatures of
+  2026-12-07, real-time protection on) clean. NOT done: the published exes were
+  not run elevated as the real app (the two runs above used local builds of
+  c4d5568: same `src/`, only version.h differs), VirusTotal not checked, no
+  update from 2.1.0.
+  Owner decisions that day: no separate 2.2.0 release (2.1.0 -> 3.0.0); C1
+  (`ctl.c` move + random-event invariant tests) goes to the 3.1.0 branch; a
+  second pre-release `v2.99.0-rc2` when fixes accumulate; the GitHub repository
+  description no longer calls the project GoodbyeDPI-based.
+  Four independent bug hunts over everything changed since v2.1.0
+  (controller; window; update/system; engine/DNS/network kind), each finding
+  checked by a second engineer. Merged after rc1 (b98ba10..dea0b44, reviewed,
+  none of it run elevated): `engine_start` counts an engine that confirmed and
+  died at once as started (198d375; `engproc_test` forces the losing order);
+  the watchdog's offline verdict runs the network-kind diagnosis (07c711e);
+  the managed-network texts name both the network and a filtering program on
+  this PC (a02c5da); report `ipv6` / `dns_forged` filled, provider and latency
+  lines removed, 0 hops = "yakin" (433daac, bf4395d); the uninstall note says
+  other programs may use the WinDivert service (9495d8f); comments (the
+  Türk Telekom block page and port-53 interception seen only on that ISP;
+  decide.c's dropped-fragment cost).
+  The five window findings (B1-B5) were real (each reproduced in preview mode
+  with simulated keys/clicks) and are fixed on wp/y1-window (239570c, 7306c23,
+  ce0f415, 4fcc969, 971305c; merged 03c4f84): see "Window input rules" in Key
+  behaviours. A second engineer reviewed them (GO; nits fixed in d15fe5a:
+  triple click, ignore window capped at 500 ms, a held report dropped when a
+  report window is open); 16 new preview runs in smoke.ps1 (a477ded). NOT
+  tried in the real app, with a real mouse, real key auto-repeat, touch or a
+  screen reader. Local verification chain on a477ded (37 unit tests x64/x86, both
+  exes 0 warnings, token checks, MSVC check): all good; the CI result for
+  the head is in PR 8. Older behaviour kept: the tray `command()` still runs while a
+  confirmation box is open.
+  The update/system hunt found no defect: by code reading and unit tests the
+  2.1.0 -> 3.0 hand-over is compatible (hand-over core byte-identical to
+  v2.1.0; `startplan_args` accepts every command line 2.1.0 writes); no
+  cross-version run of real binaries exists yet (a rehearsal against a
+  separate test repository is being prepared). The final tag needs version.h
+  3.0.0.
+  Deferred to 3.1.0 (minor, or behaviour changes that need their own review): an engine that dies right
+  after activation should feed the crash rule instead of recording failures
+  (with C1); no system-wide DNS flush on the watchdog path; bound the
+  network-kind DNS look-ups; IPv6 fast fallback / shorter per-address connect
+  timeout; the watchdog's offline branch re-checking control after
+  `engine_stop`; "Bu seçim bu ağ için hatırlanır" is untrue for a shared
+  network id; per-root override memory (needs the issuer id in the ini - owner,
+  privacy statement). Before the WinDivert pin ever changes: a journal kept for
+  retry can be cleared by `stage_clear`.
+  Open for 3.0.0: rc2, runs of the published files, VirusTotal, the update
+  rehearsal, version.h 3.0.0 and the release notes (draft:
+  docs/RELEASE-NOTES-3.0.0.md). For 3.1.0: M1 and A4 (on dev/v31, not run on
+  the real line), C1. H2 (scan timeouts) waits for data: H0 is read
+  (docs/GELISTIRME-PLANI-V3.md section 10) but there are only 8 EV lines.
 - Size and memory of the released v2.0.1 (measured 2026-11-14, idle): exe
   2.16 MB, x64 zip about 0.57 MB; app process 16 MB working set / 7 MB private,
   engine process 3 MB / 2 MB (README quotes these; do not quote older figures).

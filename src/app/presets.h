@@ -52,7 +52,8 @@ static const preset_t PRESETS[] = {
 };
 #define PRESET_COUNT ((int)(sizeof(PRESETS) / sizeof(PRESETS[0])))
 
-/* DNS resolvers on non-standard ports (Turkish ISPs hijack port 53). */
+/* DNS resolvers on non-standard ports (port 53 can be intercepted by the
+ * ISP; seen on Turk Telekom, other providers not verified). */
 typedef struct {
     const char *v4;
     const char *v6;

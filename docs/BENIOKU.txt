@@ -30,7 +30,8 @@ KULLANIM
    kullanılabilir. Anahtarlar gerçek onay kutusu, sekmeler gerçek seçenek
    düğmesi olarak okunur. Saat yanındaki simgeye de klavyeyle ulaşılır
    (Windows+B, ok tuşları, Enter ya da Boşluk pencereyi açar).
-6) Yeni sürüm çıkınca pencerenin üstünde "Yeni sürüm hazır" yazar.
+6) Yeni sürüm çıkınca pencerenin üstünde "Yeni sürüm hazır" yazar (2.1.0;
+   3.0.0'da Ayarlar'daki sürüm satırında).
    "Güncelle" düğmesine basın: TurkishDPI yeni sürümü GitHub'dan indirir,
    doğrular, kendini aynı klasörde değiştirir ve yeniden açılır. Ayarlarınız
    korunur. Güncelleme yapılamazsa pencere "Yeniden dene" der (aşağıda
@@ -48,8 +49,9 @@ KULLANIM
    basarak geçer. Dosyalar kod imzalı değildir: zincir bozuk ya da
    değiştirilmiş indirmeyi yakalar, indirme kaynağı hesabının ele
    geçirilmesine karşı koruma sağlamaz; otomatik güncelleme açıkken öyle bir
-   sürüm onay istemeden kurulurdu. Bu akış yayından önce gerçek bir sistemde
-   denenmedi.
+   sürüm onay istemeden kurulurdu. Otomatik (tıklamasız) kurulum gerçek bir
+   sistemde henüz denenmedi; "Güncelle" düğmesiyle 2.0.2'den 2.1.0'a geçiş
+   denendi.
 7) TurkishDPI zaten çalışırken TurkishDPI.exe'yi yeniden başlatırsanız
    çalışan pencere öne gelir.
 
@@ -72,9 +74,19 @@ KULLANIM
   yazın. (Gerçek bir hatta, uygulamanın içinden henüz denenmedi.)
 
 3.0.0'DA NE YENİ (henüz yayımlanmadı)
-  3.0.0 geliştirme dalındadır; yayımlanmadı, sürüm numarası hâlâ 2.1.0'dır.
-  Hiçbir parçası gerçek uygulama olarak, yönetici izniyle denenmedi
-  (yalnızca birim testleri ve sahte verili deneme penceresi).
+  3.0.0 henüz yayımlanmadı. 7 Aralık 2026'da bir ön sürüm yayımlandı:
+  v2.99.0-rc1 (GitHub'da "Pre-release"; numarası 3.0.0'dan küçüktür ki asıl
+  3.0.0 ondan yeni sayılsın; kurulu 2.1.0 ona kendiliğinden güncellenmez).
+  Ayrı bir 2.2.0 sürümü çıkmayacak; aşağıdaki "2.2.0 İÇİN YAZILANLAR" da
+  3.0.0'ın içindedir.
+  7 Aralık 2026'da geliştiricinin bilgisayarında (Windows 11, Türk Telekom)
+  yerel derlemelerle, yönetici izniyle, gerçek uygulama olarak iki uçtan uca
+  deneme yapıldı; ikincisinde 14 adımın 14'ü geçti (kendi kendine test,
+  sessiz açılış, pencere, site kontrolü, Sitelerim, tepsi menüsü, duraklat /
+  devam et, anahtarlar, tanı raporu, çıkış). Denenmeyenler: ağ değişimi,
+  2.1.0'dan güncelleme, kaldırma, ekran okuyucu, IPv6, başka sağlayıcılar,
+  Windows 7/8.1. Yayımlanan ön sürüm dosyaları yönetici izniyle
+  çalıştırılmadı. Ayrıntı: README.md.
 - Yeni pencere: sekme yoktur. Ana ekranda durum, o anda yapılabilecek bir
   ya da iki düğme, varsa bir bildirim; altta "Duraklat"/"Devam et" ve
   "Ayrıntılar", sağ üstte "Ayarlar". Diğer sayfalar üstüne açılır, "Geri"
@@ -100,7 +112,8 @@ KULLANIM
 - "Kaldır…": önce neyin silineceğini ve indirdiğiniz klasörün kalacağını
   gösteren bir onay sayfası açılır; odak "Vazgeç"tedir. "Kaldır" düğmesi
   sayfa tam açıldıktan kısa süre sonra çalışır (o zamana kadar soluktur).
-  Başka onay kutusu çıkmaz.
+  Başka onay kutusu çıkmaz. Sayfa, WinDivert sürücü hizmetini başka
+  programların da (ör. başka DPI araçları) kullanıyor olabileceğini söyler.
 - Tepsi menüsü: "Aç", "Duraklat" ve "1 saat duraklat" (ya da "Devam et"),
   "Bir siteyi kontrol et…", "Çıkış"; süreli duraklatmada devam saati soluk
   bir satırda yazar. "Yeniden tara" ve "Güncellemeleri denetle" menüden
@@ -121,36 +134,41 @@ KULLANIM
 - Ekran okuyucu metinleri yalnızca deneme penceresi ve birim testleriyle
   denetlendi; Ekran Okuyucusu/NVDA ile denenmedi.
 
-2.2.0'DA NE YENİ
+2.2.0 İÇİN YAZILANLAR (3.0.0'ın içinde, henüz yayımlanmadı)
 - Okul ve iş yeri ağları: bazı ağlar her güvenli bağlantıyı kendisi
   inceler (kendi sertifikasını kurar ya da kendi proxy'sini zorunlu
   kılar). Orada hiçbir yöntem işe yaramaz ve TurkishDPI denemez: pencerede
   "Bu ağda kapalı" yazar, koruma durur, bilgisayarda hiçbir şey
   değiştirilmez (sertifika kurulmaz, proxy ayarına dokunulmaz). Başka bir
-  ağda kendiliğinden yeniden çalışır. Karar yanlışsa (ör. evde) "Yine de
-  çalıştır" düğmesine basın; seçim o ağ için hatırlanır (ağ kesin
-  tanınamıyorsa yalnızca program kapanana kadar). O ağda bir site
+  ağda kendiliğinden yeniden çalışır. Bilgisayara kurulu, TurkishDPI'ın
+  tanımadığı bir HTTPS filtreleme ya da ebeveyn denetimi programı da bir
+  bağlantı kesintisinden sonra bu karara yol açabilir; pencere bu yüzden
+  "Bu ağ ya da bilgisayardaki bir güvenlik/filtre programı..." der. Karar
+  yanlışsa (ör. evde) "Yine de çalıştır" düğmesine basın; seçim o ağ için
+  hatırlanır (ağ kesin tanınamıyorsa yalnızca program kapanana kadar). O ağda bir site
   gerekiyorsa ağın yöneticisine sorun ya da başka bir bağlantı (ör. mobil
   veri) kullanın; ağın kurallarına uyun.
-- "Ağa giriş gerekiyor" (otel/kafe ağının giriş sayfası) ve "Saat yanlış
-  olabilir" ayrıca söylenir; giriş yapınca ya da saati düzeltince
-  kendiliğinden başlar.
+- "Giriş gerekiyor" (otel/kafe ağının giriş sayfası; düğme "Giriş
+  sayfasını aç") ve "Saat yanlış" (düğme "Saat ayarlarını aç") ayrıca
+  söylenir; giriş yapınca ya da saati düzeltince kendiliğinden başlar.
 - Tanı raporu: Ayarlar > "Tanı raporu" > "Göster" > "Panoya kopyala".
   Metinde adres, site adı ya da kişisel bilgi yoktur; program onu
   göndermez, yalnızca siz kopyalarsanız panoya gider.
 - Sizin siteleriniz (ini: Sites=) yerleşik test sitelerinden ayrı tutulur;
   açılmamaları yöntem seçimini değiştirmez.
 - Bilinen bir ağda internet denetimi motor başlarken aynı anda yapılır
-  (kazanılan süre henüz ölçülmedi). Öğrenme daha temkinli: az denenmiş bir
+  (yerel derlemeyle iki denemede sessiz açılışta koruma 0,9 saniyede
+  açıktı; 2.1.0 ile düzenli bir karşılaştırma yapılmadı). Öğrenme daha temkinli: az denenmiş bir
   yöntem çok denenmişin önüne geçmez, sürekli başarısız olan yöntem geri
   gelmez.
-- Bu yenilikler yönetici izniyle gerçek bir bilgisayarda ve gerçek bir
-  okul, iş yeri ya da otel ağında henüz denenmedi.
+- Bu yenilikler gerçek bir okul, iş yeri ya da otel ağında henüz
+  denenmedi.
 
 2.1.0'DA NE YENİ
 - Hızlı başlangıç: öğrenilmiş bir ağda tarama yapılmaz, öğrenilmiş yöntem
   hemen başlar ve tek turla doğrulanır. Doğrulama olmazsa her zamanki tam
-  tarama çalışır. (Başlangıç süresi 2.1.0 için henüz ölçülmedi.)
+  tarama çalışır. (Geliştiricinin hattında, günlükteki sekiz açılışta
+  koruma ortanca 1,1 saniyede açıktı.)
 - Duraklat, çıkış, yeniden tara ve site kontrolü taramanın ortasında bile
   yaklaşık bir saniyede yanıtlanır. Yarıda kesilen bir test hiçbir şey
   öğretmez.
@@ -193,8 +211,11 @@ KULLANIM
   zip'i yeniden indirin.
 
 SÜRÜCÜ HATALARI (kod günlükteki "err=" değeridir)
-  Pencerede "Sürücü başlatılamadı" yazar ve altında bir açıklama görünür;
-  kod günlükte ("Error opening filter: <kod>", "... err=<kod>") yazar.
+  2.1.0'da pencerede "Sürücü başlatılamadı" yazar ve altında bir açıklama
+  görünür. 3.0.0'da başlık "Sürücü yüklenemedi"dir (1275 ve 1920'de
+  "Antivirüs engelledi"); 2, 126, 193 ve 1006'da "Nasıl düzeltilir?"
+  düğmesi yeniden indirmeye yönlendirir. Kod günlükte ("Error opening
+  filter: <kod>", "... err=<kod>") yazar.
   Sürücü hatasında program başka yöntem denemez.
   2, 126  WinDivert64.sys (32 bit Windows'ta WinDivert32.sys) /
           WinDivert.dll yok: zip'in tamamını exe ile aynı klasöre
@@ -215,7 +236,8 @@ SÜRÜCÜ HATALARI (kod günlükteki "err=" değeridir)
   der; başka bir WinDivert aracını (GoodbyeDPI, zapret) kapatıp yeniden
   deneyin.
 
-  Uygulamanın kendi güvenlik denetimleri (2.1.0): başlık "Çalışamıyor",
+  Uygulamanın kendi güvenlik denetimleri (2.1.0): başlık "Çalışamıyor"
+  (3.0.0'da "Koruma durdu"),
   altında "Motor başlatılamadı (JOB)", "(IMAGE)" ya da "(SPAWN)" yazar;
   günlükte "engine start error JOB|IMAGE|SPAWN" satırı bulunur. Bunlarda da
   program başka yöntem denemez.
@@ -270,7 +292,10 @@ ELLE KALDIRMA
   (taskkill iki kez: uygulama ile motor aynı adı taşır. Olmayan hizmet
   için "hizmet yok" hatası normaldir. Sondaki satır 32 bit sürümü 64 bit
   Windows'ta kullandıysanız gerekir.) İndirdiğiniz exe ve zip
-  dosyalarını kendiniz silebilirsiniz.
+  dosyalarını kendiniz silebilirsiniz. WinDivert hizmetini başka
+  WinDivert tabanlı programlar (ör. başka DPI araçları) da kullanıyor
+  olabilir; öyleyse kaldırmadan sonra onları yeniden başlatmanız
+  gerekebilir.
 
 KENDİ KENDİNE TEST VE GÜNLÜK
   "TurkishDPI.exe --selftest" komutu (yönetici izni ister; TurkishDPI
@@ -293,7 +318,8 @@ AYARLAR DOSYASI
   kapatıp düzenleyin, sonra yeniden açın). Okunan anahtarlar:
   Auto (1 otomatik, 0 elle seçilen yöntem), Preset (0-9), Dns (0-5),
   PaymentProtection (1/0), DnsHybrid (1/0), WatchdogMinutes (1-240),
-  CheckUpdates (1/0), AutoUpdate (1/0), Targets (yerleşik test siteleri;
+  CheckUpdates (1/0), AutoUpdate (1/0), AutostartOffered (3.0.0; program
+  yazar), Targets (yerleşik test siteleri;
   başka adlar sizin siteniz sayılır), Sites (sizin siteleriniz), Control
   (virgülle ayrılmış site adları; Targets ile Sites birlikte en çok 8;
   yorumu satır sonuna değil ayrı satıra, ; ile yazın). Bir siteyi
@@ -301,7 +327,8 @@ AYARLAR DOSYASI
   Targets'tan da) silin; 3.0.0'da Ayarlar > Sitelerim'deki çöp kutusu
   düğmesi de kaldırır.
   [net_...] bölümleri programın öğrendikleridir; elle düzenlemeyin
-  (mo=1: bu ağda "Yine de çalıştır" seçildi).
+  (mo=1: bu ağda "Yine de çalıştır" seçildi; ur=: 3.0.0'da bu ağda
+  ulaşılamayan yerleşik test siteleri).
   Ayrıntı: README.md.
 
 SINIRLAR
@@ -310,7 +337,16 @@ SINIRLAR
 - Bağlantıları kendisi denetleyen okul/iş yeri ağlarında TurkishDPI
   çalışmaz ("Bu ağda kapalı"). Tanı sıkı kanıt ister: bazı kurum ağlarını
   tanımayabilir; giriş sayfası olan bir ağı nadiren giriş yapılana kadar
-  kurum ağı sanabilir.
+  kurum ağı sanabilir. Bilgisayara kurulu, TurkishDPI'ın tanımadığı bir
+  HTTPS filtreleme ya da ebeveyn denetimi programı, bir bağlantı
+  kesintisinden sonra "Bu ağda kapalı" kararına yol açabilir; "Yine de
+  çalıştır" bu ağ için bir kez sorulur ve hatırlanır.
+- Bekçi her denetimden önce Windows'un bütün DNS önbelleğini boşaltır
+  (varsayılan 10 dakikada bir, günde yaklaşık 144 kez); bunun 3.1.0'da
+  değişmesi planlanıyor.
+- Bozuk bir IPv6 yolu olan hatta, tarayıcılar çalışsa bile TurkishDPI'ın
+  bağlantı denetimleri zaman aşımına uğrayıp "İnternet yok" diyebilir
+  (2.1.0'da da böyleydi).
 - IPv6 bu sürümde yalnızca yapay paketlerle denendi, gerçek bir IPv6
   hattında denenmedi. TLS kaydı bölme yalnızca IPv4'te çalışır.
 - Windows 7/8.1 ve Türk Telekom dışındaki operatörler gerçek hatta

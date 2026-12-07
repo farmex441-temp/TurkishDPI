@@ -44,7 +44,6 @@ static void fill_realistic(report_in_t *in) {
     in->site[2].https = DIAG_HTTPS_RESET;   in->site[2].root = NK_ROOT_NONE;
     in->site[2].dns_poison = 1;
     in->av_vendor = 1;                      /* index 0 + 1: "kaspersky" */
-    in->provider = REPORT_PROV_TURK_TELEKOM;
     in->dns_hybrid = 1;
     in->dns_resolver = 5;                  /* index 4 + 1 */
     in->dns_block_count = 3;
@@ -65,9 +64,8 @@ static void fill_realistic(report_in_t *in) {
     in->has_last_test = 1;
     in->last_diag = DIAG_DNS_POISON; in->last_https = DIAG_HTTPS_NAME; in->last_outcome = REPORT_OUT_OPENED;
     in->driver_error = 0;
-    in->reset_hops = 5;
+    in->reset_known = 1; in->reset_hops = 5;
     in->server_known = 1;
-    in->lat_with_ms = 160; in->lat_without_ms = 95;
     in->payment_protection = 1; in->autostart = 1; in->auto_update = 1;
     in->watchdog_min = 10;
     in->age_last_scan_s = 7200 + 1;
@@ -114,11 +112,10 @@ static const char GOLDEN[] =
     "proxy \xC3\xA7\xC3\xB6z\xC3\xBCmlenemedi: hayir\r\n"
     "a\xC4\x9F trafik ta\xC5\x9F\xC4\xB1yor: evet\r\n"
     "a\xC4\x9F tan\xC4\xB1 denemesi (ayn\xC4\xB1 sonu\xC3\xA7): 2+\r\n"
-    "IPv6 ba\xC4\x9Flant\xC4\xB1s\xC4\xB1: hayir\r\n"
+    "IPv6 yolu: hayir\r\n"
     "bozuk proxy onar\xC4\xB1ld\xC4\xB1: hayir\r\n"
     "ba\xC5\x9Fka DPI arac\xC4\xB1: 1\r\n"
     "g\xC3\xBCvenlik yaz\xC4\xB1l\xC4\xB1m\xC4\xB1: kaspersky\r\n"
-    "sa\xC4\x9Flay\xC4\xB1""c\xC4\xB1: Turk Telekom\r\n"
     "\r\n"
     "== Kontrol siteleri ==\r\n"
     "site say\xC4\xB1s\xC4\xB1: 3\r\n"
@@ -157,8 +154,6 @@ static const char GOLDEN[] =
     "s\xC3\xBCr\xC3\xBC""c\xC3\xBC hata kodu: 0\r\n"
     "engelleyici uzakl\xC4\xB1\xC4\x9F\xC4\xB1: orta\r\n"
     "sunucu biliniyor: evet\r\n"
-    "gecikme (motorlu): 100-300\r\n"
-    "gecikme (motorsuz): <100\r\n"
     "\r\n"
     "== Saya\xC3\xA7lar ==\r\n"
     "paket: 10 bin-100 bin\r\n"
@@ -319,6 +314,22 @@ static void test_basic(void) {
         in.counters_known = 0;
         in.cnt_packets = 0;
     }
+    /* reset distance: "bilinmiyor" until a forged reset was seen; 0 hops (the
+     * home modem itself) is a distance, "yakin" */
+    {
+        static const struct { int known, hops; const char *want; } R[] = {
+            { 0, 0, "bilinmiyor" }, { 0, 5, "bilinmiyor" }, { 1, -1, "bilinmiyor" },
+            { 1, 0, "yakin" }, { 1, 3, "yakin" }, { 1, 4, "orta" }, { 1, 8, "orta" }, { 1, 9, "uzak" } };
+        char want[64];
+        for (size_t k = 0; k < sizeof(R) / sizeof(R[0]); k++) {
+            in.reset_known = R[k].known;
+            in.reset_hops = R[k].hops;
+            n = report_build(&in, out, sizeof(out));
+            snprintf(want, sizeof(want), "engelleyici uzakl\xC4\xB1\xC4\x9F\xC4\xB1: %s\r\n", R[k].want);
+            CHECK(n > 0 && strstr(out, want) != NULL && report_selfcheck(out) == 0);
+        }
+        in.reset_known = in.reset_hops = 0;
+    }
     {
         /* no payment pass-through counter in any form: even a bucket would
          * tell the reader that bank / payment sites were used */
@@ -369,7 +380,7 @@ static void test_basic(void) {
         in.site[i].seen = 1; in.site[i].https = DIAG_HTTPS_OTHER; in.site[i].cert_flags = 0xFFFFFFFFu;
         in.site[i].root = NK_ROOT_UNKNOWN; in.site[i].dns_poison = 1; in.site[i].issuer_group = REPORT_MAX_CTL;
     }
-    in.av_vendor = netkind_av_count(); in.provider = REPORT_PROV_OTHER;
+    in.av_vendor = netkind_av_count();
     in.dns_hybrid = 1; in.dns_resolver = 6; in.dns_block_count = 99; in.dns_forged = REPORT_TRI_YES;
     in.udp_clean_ok = in.doh_ok = REPORT_TRI_YES;
     in.active_method = 10; in.fast_start = 1; in.nmethods = REPORT_MAX_METHODS;
@@ -381,8 +392,7 @@ static void test_basic(void) {
     for (int i = 0; i < REPORT_MAX_TARGETS; i++) { in.target[i].result = REPORT_RES_FAIL; in.target[i].ms = 99999; }
     in.user_sites = 8; in.user_sites_open = 8;
     in.has_last_test = 1; in.last_diag = DIAG_CERT; in.last_https = DIAG_HTTPS_OTHER; in.last_outcome = REPORT_OUT_CANCELLED;
-    in.driver_error = 1920; in.reset_hops = 99; in.server_known = 1;
-    in.lat_with_ms = 99999; in.lat_without_ms = 99999;
+    in.driver_error = 1920; in.reset_known = 1; in.reset_hops = 99; in.server_known = 1;
     in.payment_protection = in.autostart = in.auto_update = 1; in.watchdog_min = 240;
     in.age_last_scan_s = 2000000000; in.age_last_netchange_s = 2000000000;
     in.engine_running = in.filter_open = in.ipv6 = in.proxy_repaired = in.managed_override = REPORT_TRI_YES;

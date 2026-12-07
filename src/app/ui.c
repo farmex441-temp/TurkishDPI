@@ -4154,8 +4154,11 @@ static void page_switch(int p, HWND focus_to, int fade) {
     note_hold();                       /* U3g: the note's hold pauses off home, runs on back on it */
     if (g_cue_req && moved) nav_cues(g_cue_req == CUE_HIDE);
     /* the page's first control (or the one named): at once while the window
-     * is active, else on its next activation (focus_want, U3f) */
-    focus_want(focus_to && ctl_up(focus_to) ? focus_to : page_first(p));
+     * is active, else on its next activation (focus_want, U3f); a remembered
+     * control only where uictl_focus_returns allows it ("Vazgeç" on every
+     * arrival at the uninstall confirmation, never a destructive control) */
+    focus_want(focus_to && ctl_up(focus_to) && uictl_focus_returns(p, GetDlgCtrlID(focus_to)) ? focus_to
+                                                                                              : page_first(p));
     un_ok_timer();                     /* U3d: "Kaldır" armed later; or the timer goes with the page */
     if (!can) return;
     if (!xf_capture(1, cr.right, cr.bottom) || !xf_capture(2, cr.right, cr.bottom)) {
@@ -4344,7 +4347,7 @@ static int nav_key_run(UINT msg, WPARAM wp, LPARAM lp) {
      * window after its tray menu) or minimized takes no shortcut */
     if (!view_visible()) return 0;
     if (msg == WM_SYSKEYDOWN && wp == VK_LEFT && alt && !ctrl) {
-        nav_back();
+        if (!(lp & 0x40000000)) nav_back();   /* B5: held, it goes back once (as Backspace) */
         return 1;
     }
     if (msg != WM_KEYDOWN || alt) return 0;
@@ -5598,12 +5601,15 @@ static void site_cancel(void) {
 
 static LRESULT CALLBACK edit_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     if (msg == WM_GETDLGCODE && lp) {
-        /* an auto-repeated Enter comes here (and is dropped) instead of
-         * becoming the dialog manager's IDOK */
+        /* an auto-repeated Enter / Esc comes here (and is dropped) instead
+         * of becoming the dialog manager's IDOK / IDCANCEL (B5: a held Esc
+         * goes back one page, not page after page) */
         const MSG *m = (const MSG *)lp;
-        if (m->message == WM_KEYDOWN && m->wParam == VK_RETURN && (m->lParam & 0x40000000))
+        if (m->message == WM_KEYDOWN && (m->wParam == VK_RETURN || m->wParam == VK_ESCAPE) &&
+            (m->lParam & 0x40000000))
             return CallWindowProcW(g_edit_proc, h, msg, wp, lp) | DLGC_WANTMESSAGE;
     }
+    if (msg == WM_KEYDOWN && wp == VK_ESCAPE && (lp & 0x40000000)) return 0;
     if (msg == WM_KEYDOWN && wp == VK_RETURN) {
         if (!(lp & 0x40000000)) do_site_test();   /* not on auto-repeat */
         return 0;
@@ -5763,6 +5769,10 @@ static int g_press_act;                      /* ID_ACTION / ID_ACTION2: g_hout.a
 static wchar_t g_press_host[UI_HOST_CAP];    /* ID_MS_DELk: the site its row was laid out for */
 static int g_press_release;                  /* inside the release (its WM_CAPTURECHANGED is part of it) */
 static unsigned g_press_stale;               /* --sim-keys: releases that ran nothing (changed meanwhile) */
+static unsigned long long g_mpress_at;       /* B4: the last mouse press on a control (0 none) */
+static POINT g_mpress_pt;                    /* B4: where (screen) */
+static int g_mpress_last_ignored;            /* B4: that press was ignored (a triple click goes on) */
+static unsigned g_mpress_ignored;            /* B4 (--sim-keys DBL): presses ignored after a page change */
 
 static void press_note(int id) {
     g_press_id = id;
@@ -5811,8 +5821,11 @@ static LRESULT btn_proc_inner(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         /* an auto-repeated Enter (lParam bit 30: the key was already down)
          * comes here instead of the dialog manager's IDOK, and is dropped
          * below: a key held down in another program when our window
-         * appeared must not activate a control */
-        if (m && m->message == WM_KEYDOWN && m->wParam == VK_RETURN && (m->lParam & 0x40000000)) code |= DLGC_WANTMESSAGE;
+         * appeared must not activate a control; B5: an auto-repeated Esc
+         * likewise, so a held Esc goes back one page only */
+        if (m && m->message == WM_KEYDOWN && (m->wParam == VK_RETURN || m->wParam == VK_ESCAPE) &&
+            (m->lParam & 0x40000000))
+            code |= DLGC_WANTMESSAGE;
         return code;
     }
     case WM_LBUTTONDOWN:
@@ -5824,6 +5837,31 @@ static LRESULT btn_proc_inner(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
          * inside its WM_LBUTTONDBLCLK: that click is the mouse's (nav_cues) */
         LRESULT r;
         int mouse = msg == WM_LBUTTONDBLCLK && !g_in_bmclick;
+        if (!g_in_bmclick) {
+            /* B4: the second press of a double click whose first click
+             * changed the page (it lands on the new page's control at that
+             * spot, or on the same back button) is ignored - for every
+             * control, as the Sitelerim trash buttons ignore a row that just
+             * moved (us_click_armed). BM_CLICK's own presses are not the
+             * mouse's and do not count. */
+            POINT sp = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
+            unsigned long long now = GetTickCount64(), last = g_mpress_at;
+            POINT lp0 = g_mpress_pt;
+            ClientToScreen(h, &sp);
+            int was_ignored = g_mpress_last_ignored;
+            g_mpress_at = now;
+            g_mpress_pt = sp;
+            /* a triple click: each press within the time and rectangle of an
+             * ignored one is ignored too (last_ignored) */
+            g_mpress_last_ignored = uictl_press_ignored(now, last, was_ignored, g_page_at, GetDoubleClickTime(),
+                                                        msg == WM_LBUTTONDBLCLK, sp.x - lp0.x, sp.y - lp0.y,
+                                                        GetSystemMetrics(SM_CXDOUBLECLK),
+                                                        GetSystemMetrics(SM_CYDOUBLECLK));
+            if (g_mpress_last_ignored) {
+                g_mpress_ignored++;
+                return 0;              /* no capture, no pushed look: its button-up clicks nothing */
+            }
+        }
         press_note(id);                /* U3g: what the press is on */
         g_focus_by_mouse++;
         g_mouse_click += mouse;
@@ -5873,7 +5911,7 @@ static LRESULT btn_proc_inner(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_KEYDOWN:
         /* auto-repeat of Enter / Space never activates a button (Space only
          * clicks on its key-up after a key-down the button saw) */
-        if ((wp == VK_RETURN || wp == VK_SPACE) && (lp & 0x40000000)) return 0;
+        if ((wp == VK_RETURN || wp == VK_SPACE || wp == VK_ESCAPE) && (lp & 0x40000000)) return 0;
         if (wp == VK_SPACE) press_note(id);   /* U3g: Space clicks on its key-up */
         if (nav_key(msg, wp, lp)) return 0;
         if (details_key(h, wp)) return 0;   /* Page Up / Down, Home, End in Ayrıntılar' content */
@@ -6241,6 +6279,48 @@ static void rpt_show(const wchar_t *text) {
     if (h) rpt_run(h);
 }
 
+/* B2: a report that arrives (WM_REPORT) while the main window is disabled
+ * by something else than the report - a confirmation box (MessageBoxW(g_wnd,
+ * ...)) whose modal loop dispatched it - waits until that box is closed:
+ * opened in the box's loop, the report would enable the main window under
+ * the still open box when it closes. Checked every TIMER_RPT_HELD_MS while
+ * held; a newer report replaces a held one. */
+#define TIMER_RPT_HELD 9
+#define TIMER_RPT_HELD_MS 250
+static wchar_t *g_rpt_held;
+static int g_sr_feed;                /* --sim-report: WM_REPORT in the preview brings the sample report */
+
+/* takes t (HeapAlloc'd; freed here on every path) */
+static void report_arrived(wchar_t *t) {
+    HWND r;
+    if (!t) return;
+    if (g_wnd && !g_rpt_wnd && !IsWindowEnabled(g_wnd)) {
+        if (g_rpt_held) HeapFree(GetProcessHeap(), 0, g_rpt_held);
+        g_rpt_held = t;
+        SetTimer(g_wnd, TIMER_RPT_HELD, TIMER_RPT_HELD_MS, NULL);
+        return;
+    }
+    /* U3g review: a report that arrives after the window was hidden or
+     * minimized is dropped - no report window without a shown owner;
+     * "Rapor" can be clicked again */
+    r = view_visible() ? rpt_open(t) : NULL;   /* the box keeps its own copy */
+    HeapFree(GetProcessHeap(), 0, t);
+    if (r) rpt_run(r);
+}
+
+static void report_held_tick(void) {
+    wchar_t *t;
+    if (g_wnd && !g_rpt_wnd && !IsWindowEnabled(g_wnd) && g_rpt_held) return;   /* the box is still open */
+    KillTimer(g_wnd, TIMER_RPT_HELD);
+    t = g_rpt_held;
+    g_rpt_held = NULL;
+    if (g_rpt_wnd) {                   /* a newer report is already open: the held text is older */
+        if (t) HeapFree(GetProcessHeap(), 0, t);
+        return;
+    }
+    report_arrived(t);
+}
+
 static void preview_report(void);   /* --ui-preview: the sample report */
 static wchar_t *preview_report_text(void);
 
@@ -6282,8 +6362,12 @@ static void home_action(int k, const ui_state_t *st) {
     case UH_A_AV_HELP:     command(IDM_AVHELP); break;
     case UH_A_NETGATE:
         /* the user's choice for this network, remembered: say what it means */
-        if (MessageBoxW(g_wnd, L"Bu ağ bağlantıları denetliyor olabilir. TurkishDPI bu ağda yine de "
-                               L"çalıştırılsın mı?\n\nBu seçim bu ağ için hatırlanır.",
+        /* the verdict cannot tell the network (school, work) from a filtering
+         * program on this PC: the text says both, and what running means */
+        if (MessageBoxW(g_wnd, L"Bu ağ (okul, iş yeri) ya da bilgisayardaki bir güvenlik/filtre programı "
+                               L"bağlantıları denetliyor olabilir.\n\nYine de çalıştırırsanız TurkishDPI bu ağda "
+                               L"çalışır; denetleyen okul ya da iş yeri ağıysa bu, ağın kurallarına aykırı "
+                               L"olabilir.\n\nÇalıştırılsın mı? Bu seçim bu ağ için hatırlanır.",
                         L"TurkishDPI", MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) == IDYES)
             ui_post(CMD_NETGATE_RUN, 0);
         break;
@@ -6397,6 +6481,10 @@ static void do_click_run(int id) {
          * second start shows the window (ui_show); shortcuts are refused
          * before they get here (nav_key). */
         if (!view_visible()) why = "window not shown";
+        /* B3: a confirmation box (or the report) is open and disabled the
+         * window: a click queued before it opened (a WM_UI_CLICK, a
+         * BM_CLICK) that its modal loop dispatches runs nothing */
+        else if (g_wnd && !IsWindowEnabled(g_wnd)) why = "a confirmation is open";
         else if (!g_click_shortcut) {
             if (k && ctl_scrolls(k) && (g_page != PG_DETAILS || !k->clip_known || IsRectEmpty(&k->clip)))
                 why = "out of view";
@@ -6525,13 +6613,14 @@ static void do_click_run(int id) {
             /* --sim-paygate: the real app's confirmation box before turning
              * payment protection off (command IDM_PAYMENT), so the sim can see
              * the switch while a modal loop runs */
-            if (g_pv_paygate && g_payment_shown &&
+            int to = !g_payment_shown;  /* B3: what the box asks about, decided before it */
+            if (g_pv_paygate && !to &&
                 MessageBoxW(g_wnd, L"Önizleme: \"Banka sitelerine dokunma\" kapatılsın mı?", L"TurkishDPI",
                             MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES) {
                 update_controls();
                 return;
             }
-            g_payment_shown = !g_payment_shown;
+            g_payment_shown = to;
         }
         else if (id == ID_EXIT) { PostMessageW(g_wnd, WM_CLOSE, 0, 0); return; }
         else if (id == ID_REPORT) { preview_report(); return; }
@@ -6628,16 +6717,20 @@ static void command(int id) {
         if (was >= 0) ui_post(CMD_AUTOSTART, !was);   /* never from an unknown state */
         break;
     }
-    case IDM_PAYMENT:
-        if (g_payment_shown &&
+    case IDM_PAYMENT: {
+        /* B3: the setting the user confirms is the one decided before the
+         * box, not the opposite of whatever is shown after it */
+        int to = !g_payment_shown;
+        if (!to &&
             MessageBoxW(g_wnd, L"\"Banka sitelerine dokunma\" kapatılırsa banka ve ödeme sitelerinin "
                                L"trafiği de değiştirilir. Bu, 3D Secure ve ödeme hatalarına yol açabilir.\n\n"
                                L"Yine de kapatılsın mı?", L"TurkishDPI",
                         MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES)
             break;
-        set_payment_protect(!g_payment_shown);   /* shown at once; no pending item, no ticket needed */
+        set_payment_protect(to);   /* shown at once; no pending item, no ticket needed */
         update_controls();
         break;
+    }
     case IDM_LOG:       app_open_file(g_log); break;
     case IDM_EXIT:      app_exit(); break;
     /* only for files the user has to replace by hand (wrong WinDivert
@@ -7229,6 +7322,11 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_UPDATEUISTATE:             /* focus cues shown or hidden: the outside ring */
         ring_invalidate(GetFocus());
         break;
+    case WM_GETDLGCODE:                /* the window itself has the focus (B5) */
+        if (lp && ((const MSG *)lp)->message == WM_KEYDOWN && ((const MSG *)lp)->wParam == VK_ESCAPE &&
+            (((const MSG *)lp)->lParam & 0x40000000))
+            return DLGC_WANTMESSAGE;   /* a repeated Esc: no IDCANCEL (below: DefWindowProc ignores it) */
+        break;
     case WM_KEYDOWN:
     case WM_SYSKEYDOWN:                /* no control has the focus */
         if (nav_key(msg, wp, lp)) return 0;
@@ -7402,6 +7500,7 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         if (wp == TIMER_UNARM) { un_ok_timer(); return 0; }
+        if (wp == TIMER_RPT_HELD) { report_held_tick(); return 0; }
         if (wp == TIMER_MOTION) motion_tick();
         if (wp == TIMER_STILL) {           /* the indeterminate wait has lasted still-trying */
             KillTimer(h, TIMER_STILL);
@@ -7459,16 +7558,9 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         if (!g_ui_preview) app_update_done((int)wp, (int)lp);
         return 0;
     case WM_REPORT: {      /* posted by our own controller thread only; no pointer in it */
-        /* the text is ours once taken (app_report_take hands it over): freed
-         * here on every path. U3g review: a report that arrives after the
-         * window was hidden or minimized is dropped - no report window
-         * without a shown owner; "Rapor" can be clicked again */
-        wchar_t *t = g_ui_preview ? NULL : app_report_take();
-        if (t) {
-            HWND r = view_visible() ? rpt_open(t) : NULL;   /* the box keeps its own copy */
-            HeapFree(GetProcessHeap(), 0, t);
-            if (r) rpt_run(r);
-        }
+        /* the text is ours once taken (app_report_take hands it over):
+         * report_arrived frees it on every path (--sim-report: the sample) */
+        report_arrived(g_ui_preview ? (g_sr_feed ? preview_report_text() : NULL) : app_report_take());
         return 0;
     }
     case WM_DESTROY:
@@ -7709,6 +7801,9 @@ void ui_restore_after_update(int show) {
  *                          blocked / certificate refused, HIDE / HIDEF / MIN
  *                          and SHOW / RESTORE: hidden to the tray / minimized
  *                          while still active, shown / restored again,
+ *                          DBL<id> / TRIPLE<id>: a mouse double / triple click
+ *                          on control id (each later press goes to whatever
+ *                          control is then at that point, as Windows delivers it),
  *                          DPI<percent> (100-300): the monitor's scale changes,
  *                          WM_DPICHANGED through the real handler; logs the
  *                          scale, client size and tray icon frame),
@@ -7722,14 +7817,17 @@ void ui_restore_after_update(int show) {
  *                          motion, spinner repaints per second, spin-max, minimise,
  *                          every home transition and the page crossfade
  *     --sim-paygate out.txt  the payment switch clicked (mouse, BM_CLICK) with a modal
- *                          confirmation box open: region, hit test, repaint
+ *                          confirmation box open: region, hit test, repaint;
+ *                          two queued clicks answered Evet: one box (B3)
  *     --sim-menu out.txt   the tray menu opened from the preview, keys typed into
  *                          it (letters must do nothing; arrows + Enter work)
  *     --sim-tray out.txt   the tray menu's items (label, id, default / grayed)
  *                          and the tooltip for the scenario's state
  *     --sim-report out.txt the "Tanı raporu" window's modal loop: its own DPI
  *                          changes, then tray click / show / tray menu / a
- *                          second report / exit while it is open (no --scale)
+ *                          second report / exit while it is open (no --scale);
+ *                          then a report arriving while a confirmation box is
+ *                          open (held until the box is closed, B2)
  *     --sim-unthemed       visual styles off for the preview process only (the
  *                          common controls draw as on Windows 7 Classic / HC)
  *     --pv-drop            the mock controller drops every post (ticket 0)
@@ -7887,6 +7985,9 @@ static int pv_site_scenario(const char *s) {
           L"ornek-bir-site-adresi-com.com.tr" },
         { "typed",         SR_NONE,          0,                   0, 0,  US_IN_OK,  L"", L"discord.com" },
         { "paused",        SR_PAUSED_FAIL,   0,                   0, 0,  US_IN_OK,  L"discord.com", L"discord.com" },
+        /* the check stopped at a network-kind verdict (managed: the card says
+         * the network or a filtering program may inspect connections) */
+        { "gated",         SR_GATED,         0,                   0, 0,  US_IN_OK,  L"discord.com", L"discord.com" },
     };
     for (size_t i = 0; i < sizeof(t) / sizeof(t[0]); i++) {
         if (strcmp(s, t[i].name)) continue;
@@ -8080,7 +8181,7 @@ static int preview_fill(const char *name) {
         g_ui.st_packets = 0;
         wcscpy(g_ui.network, L"Okul-Ogrenci");
         pv_state(ST_MANAGED, L"Bu ağda kapalı",
-                 L"Okul ya da kurum ağı bağlantıları denetliyor olabilir. TurkishDPI bu ağda kapalı kalır.");
+                 L"Bu ağ ya da bilgisayardaki bir güvenlik/filtre programı bağlantıları denetliyor olabilir.");
     } else if (!strcmp(name, "error-driver")) {
         pv_targets(3, t3, unk, NULL);
         pv_driver(2);
@@ -8311,7 +8412,7 @@ static int preview_fill(const char *name) {
             g_ui.preset = -1;
             g_ui.st_packets = 0;
             pv_state(ST_MANAGED, L"Bu ağda kapalı",
-                     L"Okul ya da kurum ağı bağlantıları denetliyor olabilir. TurkishDPI bu ağda kapalı kalır.");
+                     L"Bu ağ ya da bilgisayardaki bir güvenlik/filtre programı bağlantıları denetliyor olabilir.");
             known = 1;
         } else if (!strcmp(v, "rival-warp") || !strcmp(v, "rival-winws")) {
             /* the longest names system.c reports */
@@ -8919,6 +9020,64 @@ static int preview_sim_keys(const char *keys, const char *out) {
             if (g_press_stale != s0) fprintf(f, "       press: STALE id=%d (changed while held, ran nothing)\n", cid);
             continue;
         }
+        if ((!strncmp(k, "DBL", 3) && k[3] >= '0' && k[3] <= '9') ||
+            (!strncmp(k, "TRIPLE", 6) && k[6] >= '0' && k[6] <= '9')) {
+            /* B4: a double (DBL) or triple (TRIPLE) click in the middle of
+             * control id N as Windows delivers it: each press goes to the
+             * control at that point then - a WM_LBUTTONDBLCLK if it is the
+             * window of the press before and that press was no double click,
+             * else a plain WM_LBUTTONDOWN - followed by its up */
+            int triple = k[0] == 'T', n = triple ? 3 : 2;
+            int cid = atoi(k + (triple ? 6 : 3));
+            unsigned r0 = g_clicks_run, b0 = g_clicks_blocked, m0 = g_mpress_ignored;
+            ctl_t *cc = uictl_known(cid) ? ctl(cid) : NULL;
+            if (cc && ctl_up(cc->hwnd)) {
+                RECT cr;
+                POINT sp;
+                HWND prev = NULL, on[3] = { NULL, NULL, NULL };
+                int prev_dbl = 0, dbl[3] = { 0, 0, 0 };
+                GetClientRect(cc->hwnd, &cr);
+                sp.x = (cr.left + cr.right) / 2;
+                sp.y = (cr.top + cr.bottom) / 2;
+                ClientToScreen(cc->hwnd, &sp);
+                for (int p = 0; p < n; p++) {
+                    HWND w = NULL;
+                    POINT cp = sp;
+                    LPARAM at;
+                    for (int i = 0; i < NCTL && !w; i++) {
+                        RECT wr;
+                        if (!ctl_up(g_ctl[i].hwnd)) continue;
+                        GetWindowRect(g_ctl[i].hwnd, &wr);
+                        if (PtInRect(&wr, sp)) w = g_ctl[i].hwnd;
+                    }
+                    if (p == 0) w = cc->hwnd;
+                    if (!w) { prev = NULL; prev_dbl = 0; continue; }
+                    ScreenToClient(w, &cp);
+                    at = MAKELPARAM(cp.x, cp.y);
+                    dbl[p] = p > 0 && w == prev && !prev_dbl;
+                    on[p] = w;
+                    SendMessageW(w, dbl[p] ? WM_LBUTTONDBLCLK : WM_LBUTTONDOWN, MK_LBUTTON, at);
+                    SendMessageW(w, WM_LBUTTONUP, 0, at);
+                    pump_dlg();
+                    prev = w;
+                    prev_dbl = dbl[p];
+                }
+                if (!triple)
+                    fprintf(f, "%-6s second press on id=%d (%s)%s\n", k, on[1] ? GetDlgCtrlID(on[1]) : 0,
+                            !on[1] ? "nothing" : on[1] == cc->hwnd ? "double click" : "plain press",
+                            g_mpress_ignored != m0 ? ", ignored after the page change" : "");
+                else
+                    fprintf(f, "%-6s presses on id=%d,%d,%d (%s,%s) ignored=%u\n", k, GetDlgCtrlID(on[0]),
+                            on[1] ? GetDlgCtrlID(on[1]) : 0, on[2] ? GetDlgCtrlID(on[2]) : 0,
+                            dbl[1] ? "dblclk" : "down", dbl[2] ? "dblclk" : "down", g_mpress_ignored - m0);
+            } else {
+                fprintf(f, "%-6s nothing visible to click\n", k);
+            }
+            sim_focus_line(f, k);
+            if (g_clicks_run != r0) fprintf(f, "       clicks: ran %u, last id=%d\n", g_clicks_run - r0, g_click_last);
+            if (g_clicks_blocked != b0) fprintf(f, "       click: BLOCKED id=%d (%s)\n", g_click_last, g_click_why);
+            continue;
+        }
         if ((!strncmp(k, "MOUSE", 5) && k[5] >= '0' && k[5] <= '9') ||
             (!strncmp(k, "MOUSEWHEEL", 10) && k[10] >= '0' && k[10] <= '9')) {
             /* a mouse click in the middle of the visible part of control id N;
@@ -9115,6 +9274,8 @@ static int preview_sim_keys(const char *keys, const char *out) {
         else if (!strcmp(k, "BACK")) { vk = VK_LEFT; alt = 1; }
         else if (!strcmp(k, "BKSP")) vk = VK_BACK;
         else if (!strcmp(k, "RBKSP")) { vk = VK_BACK; rep = 1; }     /* held: repeats only */
+        else if (!strcmp(k, "RESC")) { vk = VK_ESCAPE; rep = 1; }    /* B5: held Esc */
+        else if (!strcmp(k, "RBACK")) { vk = VK_LEFT; alt = 1; rep = 1; }   /* B5: held Alt+Left */
         else if (!strcmp(k, "CTRLK")) { vk = 'K'; ctrl = 1; }
         else if (!strcmp(k, "CTRLCOMMA")) { vk = VK_OEM_COMMA; ctrl = 1; }
         else if (!strcmp(k, "F5")) vk = VK_F5;
@@ -9160,8 +9321,13 @@ static int preview_sim_keys(const char *keys, const char *out) {
         } else if (rep) {
             /* three repeats (lParam bit 30 set), then the key-up */
             for (int r = 0; r < 3; r++) {
+                if (alt) {
+                    PostMessageW(to, WM_SYSKEYDOWN, vk, 0x60000001);   /* bits 29 (Alt) and 30 */
+                    continue;
+                }
                 PostMessageW(to, WM_KEYDOWN, vk, 0x40000001);
-                PostMessageW(to, WM_CHAR, vk == VK_SPACE ? L' ' : vk == VK_BACK ? L'\b' : L'\r', 0x40000001);
+                PostMessageW(to, WM_CHAR, vk == VK_SPACE ? L' ' : vk == VK_BACK ? L'\b' : vk == VK_ESCAPE ? 27 : L'\r',
+                             0x40000001);
             }
         } else if (alt) {
             PostMessageW(to, WM_SYSKEYDOWN, vk, 0x20000001);   /* bit 29: Alt is down */
@@ -9435,6 +9601,42 @@ static void CALLBACK sr_timer(HWND h, UINT msg, UINT_PTR id, DWORD t) {
     sr_line("exit request");
 }
 
+/* B2 (after the report's own loop): a confirmation box owned by the main
+ * window; inside its loop a WM_REPORT arrives (stage 0), is looked at
+ * (stage 1) and the box is answered. Then the held report is looked at and
+ * closed (sr_held_timer). */
+static int g_sr_stage, g_sr_done;
+
+static BOOL CALLBACK sr_find_box(HWND w, LPARAM lp) {
+    wchar_t cls[16];
+    if (GetClassNameW(w, cls, 16) && !wcscmp(cls, L"#32770") && IsWindowVisible(w)) { *(HWND *)lp = w; return FALSE; }
+    return TRUE;
+}
+
+static void CALLBACK sr_box_timer(HWND h, UINT msg, UINT_PTR id, DWORD t) {
+    HWND box = NULL;
+    (void)h; (void)msg; (void)t;
+    EnumThreadWindows(GetCurrentThreadId(), sr_find_box, (LPARAM)&box);
+    if (!box) return;                    /* not shown yet */
+    if (g_sr_stage++ == 0) {
+        PostMessageW(g_wnd, WM_REPORT, 0, 0);
+        return;
+    }
+    KillTimer(NULL, id);
+    sr_line("report arrived while a box is open");
+    PostMessageW(box, WM_COMMAND, IDNO, 0);           /* "Hayır" */
+}
+
+static void CALLBACK sr_held_timer(HWND h, UINT msg, UINT_PTR id, DWORD t) {
+    (void)h; (void)msg; (void)t;
+    KillTimer(NULL, id);
+    sr_line("held report after the box");
+    if (g_rpt_wnd) rpt_close(g_rpt_wnd);
+    g_sr_done = 1;
+}
+
+static void sr_box_case(void);
+
 static int preview_sim_report(const char *out) {
     if (g_force_scale > 0) return 2;     /* the report's DPI change needs an unpinned scale */
     g_sr_f = fopen(out, "wb");
@@ -9445,10 +9647,32 @@ static int preview_sim_report(const char *out) {
     refit_window(0, 0, 0);
     pump();
     sr_line("before");
+    sr_box_case();
     SetTimer(NULL, 0, 200, sr_timer);
     preview_report();                    /* returns when the report window is gone */
     sr_line("modal loop returned");
     return fclose(g_sr_f) == 0 ? 0 : 4;
+}
+
+/* B2: a report (WM_REPORT) that arrives while a confirmation box is open
+ * waits; it opens once the box is closed, and closing it leaves the main
+ * window enabled (run before the exit request above destroys the window) */
+static void sr_box_case(void) {
+    g_sr_feed = 1;
+    g_sr_stage = 0;
+    g_sr_done = 0;
+    SetTimer(NULL, 0, 150, sr_box_timer);
+    MessageBoxW(g_wnd, L"Önizleme: onay kutusu", L"TurkishDPI", MB_YESNO);
+    sr_line("confirmation box closed");
+    SetTimer(NULL, 0, 3 * TIMER_RPT_HELD_MS, sr_held_timer);
+    while (!g_sr_done) {
+        MSG m;
+        if (GetMessageW(&m, NULL, 0, 0) <= 0) break;
+        TranslateMessage(&m);
+        DispatchMessageW(&m);
+    }
+    g_sr_feed = 0;
+    sr_line("held report closed");
 }
 
 /* --sim-tray out.txt (U3e): the scenario's tray menu as the shell would get
@@ -9523,6 +9747,28 @@ static void CALLBACK pg_timer(HWND h, UINT msg, UINT_PTR id, DWORD t) {
     PostMessageW(box, WM_COMMAND, IDNO, 0);           /* "Hayır" */
 }
 
+/* every box not answered yet gets "Evet" (B3: boxes may be nested) */
+static int g_pg_boxes;
+static HWND g_pg_answered[4];
+
+static BOOL CALLBACK pg_find_new_box(HWND w, LPARAM lp) {
+    wchar_t cls[16];
+    if (!GetClassNameW(w, cls, 16) || wcscmp(cls, L"#32770") || !IsWindowVisible(w)) return TRUE;
+    for (int i = 0; i < 4; i++)
+        if (g_pg_answered[i] == w) return TRUE;
+    *(HWND *)lp = w;
+    return FALSE;
+}
+
+static void CALLBACK pg_yes_timer(HWND h, UINT msg, UINT_PTR id, DWORD t) {
+    HWND box = NULL;
+    (void)h; (void)msg; (void)id; (void)t;
+    EnumThreadWindows(GetCurrentThreadId(), pg_find_new_box, (LPARAM)&box);
+    if (!box) return;
+    g_pg_answered[g_pg_boxes++ & 3] = box;
+    PostMessageW(box, WM_COMMAND, IDYES, 0);          /* "Evet" */
+}
+
 static int preview_sim_paygate(const char *out) {
     static const char *how[] = { "mouse click", "BM_CLICK (UIA Invoke/Toggle)" };
     FILE *f = fopen(out, "wb");
@@ -9538,8 +9784,9 @@ static int preview_sim_paygate(const char *out) {
         unsigned long d0;
         HRGN rg = CreateRectRgn(0, 0, 0, 0);
         int rgn_after, pending;
+        UINT_PTR tm;
         g_pg_seen = g_pg_rgn = g_pg_hit = g_pg_vis = 0;
-        SetTimer(NULL, 0, 200, pg_timer);
+        tm = SetTimer(NULL, 0, 200, pg_timer);
         GetClientRect(sw, &r);
         if (i == 0) {
             PostMessageW(sw, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(r.right / 2, r.bottom / 2));
@@ -9548,6 +9795,7 @@ static int preview_sim_paygate(const char *out) {
             SendMessageW(sw, BM_CLICK, 0, 0);
         }
         sim_wait(1500);                               /* the posted click, the box, the timer's answer */
+        KillTimer(NULL, tm);                          /* no box (protection off): it must not answer a later one */
         rgn_after = rg ? GetWindowRgn(sw, rg) : -1;
         if (rg) DeleteObject(rg);
         pending = GetUpdateRect(sw, &ur, FALSE) != 0;
@@ -9559,6 +9807,21 @@ static int preview_sim_paygate(const char *out) {
                 rgn_after == NULLREGION ? "EMPTY" : rgn_after == 0 ? "none" : "set", pending, g_cnt_item - d0,
                 (int)SendMessageW(sw, BM_GETCHECK, 0, 0));
     }
+    /* B3: two quick clicks (both queued before the first box opens), every
+     * box answered "Evet": one box only, protection ends off */
+    g_payment_shown = 1;
+    update_controls();
+    g_pg_boxes = 0;
+    ZeroMemory(g_pg_answered, sizeof(g_pg_answered));
+    {
+        UINT_PTR tm = SetTimer(NULL, 0, 200, pg_yes_timer);
+        SendMessageW(sw, BM_CLICK, 0, 0);
+        SendMessageW(sw, BM_CLICK, 0, 0);
+        sim_wait(2500);
+        KillTimer(NULL, tm);
+    }
+    fprintf(f, "%-30s boxes=%d switch=%d\n", "two queued clicks, Evet", g_pg_boxes,
+            (int)SendMessageW(sw, BM_GETCHECK, 0, 0));
     g_pv_paygate = 0;
     return fclose(f) == 0 ? 0 : 4;
 }
@@ -9877,6 +10140,7 @@ static wchar_t *preview_report_text(void) {
     in.dns_hybrid = 1;
     in.dns_resolver = 2;
     in.dns_block_count = 1;
+    in.dns_forged = REPORT_TRI_YES;   /* as report_fill: block pages learned */
     in.nmethods = 2;
     in.method[0].index = 0;
     in.method[0].cls = LEARN_CLASS_WORKED;
@@ -9906,6 +10170,7 @@ static wchar_t *preview_report_text(void) {
     in.engine_running = REPORT_TRI_NO;
     in.filter_open = REPORT_TRI_NO;
     in.proxy_repaired = REPORT_TRI_NO;
+    in.ipv6 = REPORT_TRI_NO;
     in.managed_override = REPORT_TRI_NO;
     in.netkind_runs = 2;
     in.rescans_1h = 1;

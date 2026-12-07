@@ -288,7 +288,25 @@ foreach ($w in 'x64', 'x86') {
                      @('mysites-5', 'P0,MOUSE208,ENTER,ENTER',
                        @('^MOUSE208 +page=2 focus id=200 .*cues=(off|always)', '^ENTER +page=0 focus id=208 .*cues=(on|always)',
                          '^ENTER +page=2 focus id=200 .*cues=(on|always)'), @()),
-                     @('mysites-5', 'P2,DEACT,CLICK220,ACT', @('^DEACT +page=2 focus id=0 ', '^ACT +page=5 focus id=411 '), @()))) {
+                     @('mysites-5', 'P2,DEACT,CLICK220,ACT', @('^DEACT +page=2 focus id=0 ', '^ACT +page=5 focus id=411 '), @()),
+                     # Bug hunt of 2026-12-07 (B1, B4, B5): every arrival on the uninstall
+                     # confirmation starts on Vazgec (411), never on Kaldir (412); a Sitelerim
+                     # trash button never gets the focus back; the second and third press of a
+                     # multiple click that changed the page are ignored; held Esc / Alt+Left
+                     # go back one page.
+                     @('mysites-5', 'P5,TAB,CTRLK,ESC,WAIT,ENTER', @('^ESC +page=5 focus id=411 ', 'click: ran id=411'), @('click: ran id=412')),
+                     @('mysites-5', 'P5,TAB,CTRLK,BACK,WAIT,ENTER', @('^BACK +page=5 focus id=411 ', 'click: ran id=411'), @('click: ran id=412')),
+                     @('mysites-5', 'P5,WAIT,ENTER', @('^P5 +page=5 focus id=411 ', 'click: ran id=411'), @('click: ran id=412')),
+                     @('mysites-5', 'P4,TAB,CTRLK,ESC,ENTER,WAIT1500', @('^ESC +page=4 focus id=200 ', '^WAIT1500 +page=2 '), @('\(removing\)')),
+                     @('mysites-5', 'P4,TAB,TAB,CTRLK,ESC', @('^ESC +page=4 focus id=200 '), @('^ESC .*focus id=40[2-9] ')),
+                     @('notices-several', 'P0,DBL205', @('^DBL205 .*ignored after the page change', '^DBL205 +page=1 '), @('^DBL205 +page=3 ')),
+                     @('notices-several', 'P0,TRIPLE205', @('^TRIPLE205 .*ignored=2', '^TRIPLE205 +page=1 '), @('^TRIPLE205 +page=3 ')),
+                     @('mysites-5', 'P4,DBL200', @('^DBL200 +page=2 '), @('^DBL200 +page=0 ')),
+                     @('mysites-5', 'P4,TRIPLE200', @('^TRIPLE200 +page=2 '), @('^TRIPLE200 +page=0 ')),
+                     @('mysites-5', 'P0,CLICK207,CLICK229,BACK,RBACK', @('^RBACK +page=1 '), @('^RBACK +page=0 ')),
+                     @('mysites-5', 'P0,CLICK207,CLICK229,ESC,RESC', @('^RESC +page=1 '), @('^RESC +page=0 ')),
+                     @('active', 'P1,CTRLCOMMA,CTRLK,ESC,RESC,ESC', @('^RESC +page=2 ', '^ESC +page=1 '), @('^RESC +page=[01] ')),
+                     @('active', 'P1,CTRLCOMMA,CTRLK,RBACK,BACK,RBACK', @('^RBACK +page=3 ', '^BACK +page=2 ', '^RBACK +page=2 '), @('^RBACK +page=[01] ')))) {
         $out = Join-Path $shotDir ("keys-u3d-" + ($k[1] -replace '[^A-Z0-9]', '') + ".txt")
         $code = Invoke-Timed $exe "--ui-preview $($k[0]) --sim-keys $($k[1]) `"$out`"" 60 $null
         if ($code -ne 0 -or -not (Test-Path $out)) { Fail "${w}: --sim-keys $($k[1]) exit code $code"; continue }
@@ -309,7 +327,9 @@ foreach ($w in 'x64', 'x86') {
     # "Site ekle..." opens the page with the field focused and back returns.
     # Per case: scenario, page argument, keys, lines that must appear, lines
     # that must not.
-    foreach ($k in @(@('site-empty', ' --page site', 'T=discord.com,ENTER,ESC,ESC',
+    foreach ($k in @(@('site-empty', ' --page site', 'T=discord.com,ENTER,ESC,RESC',
+                       @('^ESC +page=3 .*busy=0', '^RESC +page=3 '), @('^RESC +page=0 ')),
+                     @('site-empty', ' --page site', 'T=discord.com,ENTER,ESC,ESC',
                        @('^ENTER .*busy=1 .*checkbtn=inert', '^ESC +page=3 .*card=none busy=0', '^ESC +page=0 '), @()),
                      @('site-empty', ' --page site', 'T=discord.com,ENTER,WAIT,TAB,ENDB',
                        @('^ENDB .*focus id=100 .*sel=0-11 '), @()),
@@ -444,7 +464,10 @@ foreach ($w in 'x64', 'x86') {
                          '^tray menu over the modal report: shown=1 command=0$',
                          '^tray menu closed with Esc +reports=1 main_enabled=0 page=0 fronted=4$',
                          '^second report \(WM_REPORT\) +reports=1 main_enabled=0 page=0 fronted=4$',
-                         '^exit request +reports=0 main_enabled=1 ', '^modal loop returned +reports=0 main_enabled=1 ')))) {
+                         '^exit request +reports=0 main_enabled=1 ', '^modal loop returned +reports=0 main_enabled=1 ',
+                         # B2: a report that arrives while a confirmation box is open waits for it
+                         '^report arrived while a box is open +reports=0 main_enabled=0 ', '^confirmation box closed +reports=0 main_enabled=1 ',
+                         '^held report after the box +reports=1 main_enabled=0 ', '^held report closed +reports=0 main_enabled=1 ')))) {
         $out = Join-Path $shotDir $d[1]
         $code = Invoke-Timed $exe "--ui-preview active $($d[0]) `"$out`"" 60 $null
         if ($code -ne 0 -or -not (Test-Path $out)) { Fail "${w}: $($d[0]) exit code $code"; continue }
@@ -453,6 +476,18 @@ foreach ($w in 'x64', 'x86') {
         foreach ($m in $d[2]) { if (-not ($lines -match $m)) { $bad++; Write-Host "missing: $m" } }
         if ($bad) { Fail "${w}: $($d[0]): DPI change / report window not as V3-SPEC 16.28 says"; $lines | Write-Host }
         else { Write-Host "ok  $w $($d[0])" }
+    }
+
+    # B3 (bug hunt of 2026-12-07): a click that was queued before a confirmation
+    # box opened runs nothing; two queued clicks on the payment-protection switch,
+    # each box answered Evet, show ONE box and leave the switch where the user
+    # confirmed it.
+    foreach ($s in 'active', 'payment-off') {
+        $out = Join-Path $shotDir "paygate-$s.txt"
+        $code = Invoke-Timed $exe "--ui-preview $s --sim-paygate `"$out`"" 60 $null
+        $lines = if (Test-Path $out) { @(Get-Content $out -Encoding UTF8) } else { @() }
+        if ($code -ne 0 -or -not ($lines -match '^two queued clicks, Evet +boxes=1 switch=0$')) { Fail "${w}: --sim-paygate ${s}: two queued clicks not as B3 says"; $lines | Write-Host }
+        else { Write-Host "ok  $w sim-paygate $s" }
     }
 
     # H5 (lazy window): a --tray start builds the page only on its first show.

@@ -107,7 +107,7 @@ glued to it; the following word "ağında" is a separate word).
 | offline | offline | İnternet yok | Bağlantı gelince TurkishDPI kendiliğinden başlar. | empty | - | Duraklat |
 | captive | captive (globe) | Giriş gerekiyor | Bu ağa önce giriş yapmanız gerekiyor. | primary "Giriş sayfasını aç" | - | Duraklat |
 | clock-wrong | clock | Saat yanlış | Bilgisayarın saati yanlış; bu yüzden güvenli siteler açılmıyor. | primary "Saat ayarlarını aç" | - | Duraklat |
-| managed-network | managed (shield-off, warn tone); engine stopped | Bu ağda kapalı | Okul ya da kurum ağı bağlantıları denetliyor olabilir. TurkishDPI bu ağda kapalı kalır. | secondary "Yine de çalıştır" (asks for confirmation; then the engine runs on this network and the choice is remembered per network, as in 2.2.0) | - | none (hidden) |
+| managed-network | managed (shield-off, warn tone); engine stopped | Bu ağda kapalı | Bu ağ ya da bilgisayardaki bir güvenlik/filtre programı bağlantıları denetliyor olabilir. | secondary "Yine de çalıştır" (asks for confirmation; then the engine runs on this network and the choice is remembered per network, as in 2.2.0) | - | none (hidden) |
 | error-driver (driver error 2, 126, 193, 1006: files missing or wrong; decision 16.21) | error | Sürücü yüklenemedi | TurkishDPI'ın ağ sürücüsü eksik ya da bozuk. Programı yeniden indirmek sorunu çözer. | primary "Nasıl düzeltilir?" (asks, then opens the download page) | - | none (hidden) |
 | error-driver, any other code (5, 577, 1753, unknown, ...) | error | Sürücü yüklenemedi | the controller's own text for that code (`windivert_error_text`, with "(hata N)"), ended at a word with "…" if it needs more than three lines | empty: no download offer (a new download does not help) | - | none (hidden) |
 | error-antivirus (driver error 1275, 1920) | error | Antivirüs engelledi | Antivirüs programı TurkishDPI'ın sürücüsünü durdurdu. | primary "Nasıl izin verilir?" | - | none (hidden) |
@@ -320,9 +320,11 @@ Title "TurkishDPI'ı kaldır". Lead 24, 64, 352 (`type.body`, `text.primary`)
 "TurkishDPI kapanır ve bu bilgisayardan şunlar silinir:"; four dot items from y 112,
 pitch 28 (`text.secondary`): "Ayarlar, öğrenilen bilgiler ve günlük", "Windows
 açılışında başlatma görevi", "Program Files'taki kopya (varsa)", "WinDivert sürücü
-hizmeti"; note 24, 236, 352, 80 (`type.caption`, `text.tertiary`) "İndirdiğiniz
-TurkishDPI klasörü silinmez; onu sonra kendiniz silebilirsiniz. Başka bir WinDivert
-aracı kullanıyorsanız onu yeniden başlatmanız gerekebilir." Buttons at y 456:
+hizmeti"; note 24, 236, 352, 120 (`type.caption`, `text.tertiary`) "İndirdiğiniz
+TurkishDPI klasörü silinmez; onu sonra kendiniz silebilirsiniz. WinDivert sürücü
+hizmetini başka programlar da (ör. başka DPI araçları) kullanıyor olabilir; bu durumda
+onları yeniden başlatmanız gerekebilir." (The driver service is shared with
+any other WinDivert-based tool, and uninstall stops and deletes it.) Buttons at y 456:
 "Vazgeç" (secondary, 24, 172 wide) and "Kaldır" (danger, 204, 172 wide; tokens
 `button.danger.*`). The focus starts on "Vazgeç"; Esc, Alt+Left, Backspace and back
 return to Ayarlar with the focus on "Kaldır…". "Kaldır" runs the uninstall at once:
@@ -378,7 +380,7 @@ controller reports each as an `SR_*` code (src/app/uisite.h), uisite.c maps it:
 | manual mode | not-found | Seçili yöntem açamıyor | Uygun yöntemi otomatik seçim arar; Ayrıntılar sayfasından açabilirsiniz. |
 | no internet | not-found | İnternet bağlantısı yok | Site denenemedi; bağlantı gelince yeniden deneyin. |
 | link lost while searching | not-found | Bağlantı kesildi | Arama yarıda kaldı; bağlantı gelince yeniden deneyin. |
-| network inspects connections | not-found | Bu ağda kapalı | Bu ağ bağlantıları denetliyor olabilir; site denenemedi. |
+| network inspects connections | not-found | Bu ağda kapalı | Bu ağ ya da bilgisayardaki bir program bağlantıları denetliyor olabilir; site denenemedi. |
 | paused, opens / does not | ok / not-found | {site} açılıyor / açılmadı | Koruma duraklatılmışken TurkishDPI olmadan denendi. / Koruma duraklatıldı. Devam ettirip yeniden deneyin. |
 | managed, opens / does not | ok / not-found | {site} açılıyor / açılmadı | TurkishDPI bu ağda kapalı; site onsuz denendi. / TurkishDPI bu ağda kapalı; site onsuz açılmıyor. |
 | conflict question open | not-found | Kontrol yapılamadı | Önce çakışan program sorusunu yanıtlayın. |
@@ -654,7 +656,7 @@ cannot be met on one line; the limit here is tighter on purpose.
 | home.clock.sub | Bilgisayarın saati yanlış; bu yüzden güvenli siteler açılmıyor. | 63 | 90 | 2 | home |
 | home.clock.action | Saat ayarlarını aç | 18 | 28 | 1 | home (primary) |
 | home.managed.head | Bu ağda kapalı | 14 | 22 | 1 | home |
-| home.managed.sub | Okul ya da kurum ağı bağlantıları denetliyor olabilir. TurkishDPI bu ağda kapalı kalır. | 87 | 90 | 2 | home |
+| home.managed.sub | Bu ağ ya da bilgisayardaki bir güvenlik/filtre programı bağlantıları denetliyor olabilir. | 89 | 90 | 2 | home |
 | home.managed.action | Yine de çalıştır | 16 | 28 | 1 | home (secondary; asks for confirmation) |
 | home.err.driver.head | Sürücü yüklenemedi | 18 | 22 | 1 | home |
 | home.err.driver.sub | TurkishDPI'ın ağ sürücüsü eksik ya da bozuk. Programı yeniden indirmek sorunu çözer. | 84 | 90 | 2 | home |
@@ -713,6 +715,7 @@ cannot be met on one line; the limit here is tighter on purpose.
 | site.noaddr.text | Böyle bir site yok ya da adres yanlış yazılmış. | 47 | 90 | 2 | result |
 | site.notfound.title | Çözüm bulunamadı | 16 | 32 | 1 | result |
 | site.notfound.text | Denenen yöntemlerin hiçbiri bu siteyi açamadı. | 46 | 90 | 2 | result |
+| site.gated.text | Bu ağ ya da bilgisayardaki bir program bağlantıları denetliyor olabilir; site denenemedi. | 89 | 90 | 3 | result (title "Bu ağda kapalı"); 3 card lines at 1x, 1.25x and 2x (`--ui-preview site-gated --page site`) |
 | details.* | Ağ, Yöntem, Otomatik, Elle, Hız, DNS, Öğrenilen, Test siteleri, Yeniden tara, engelli, açık, —, Günlüğü aç | - | - | 1 | Ayrıntılar (technical words allowed) |
 | details.method.name | Yöntem: {Otomatik\|Elle}, değiştir | - | - | - | accessible name of the method control |
 | details.speed | {ms} ms · iyi / orta / yavaş | - | - | 1 | "Hız" value: iyi under 250 ms, orta 250-600, yavaş over 600 |
@@ -743,7 +746,7 @@ cannot be met on one line; the limit here is tighter on purpose.
 | uninstall.title | TurkishDPI'ı kaldır | 19 | 22 | 1 | page title |
 | uninstall.lead | TurkishDPI kapanır ve bu bilgisayardan şunlar silinir: | 54 | 90 | 2 | Kaldır confirmation |
 | uninstall.items | Ayarlar, öğrenilen bilgiler ve günlük / Windows açılışında başlatma görevi / Program Files'taki kopya (varsa) / WinDivert sürücü hizmeti | <= 37 each | 44 | 1 | Kaldır confirmation, dot list |
-| uninstall.note | İndirdiğiniz TurkishDPI klasörü silinmez; onu sonra kendiniz silebilirsiniz. Başka bir WinDivert aracı kullanıyorsanız onu yeniden başlatmanız gerekebilir. | 155 | 4 caption lines | 4 | Kaldır confirmation |
+| uninstall.note | İndirdiğiniz TurkishDPI klasörü silinmez; onu sonra kendiniz silebilirsiniz. WinDivert sürücü hizmetini başka programlar da (ör. başka DPI araçları) kullanıyor olabilir; bu durumda onları yeniden başlatmanız gerekebilir. | 220 | 6 caption lines | 4 | Kaldır confirmation |
 | uninstall.cancel / ok | Vazgeç / Kaldır | 6 / 6 | 16 | 1 | Kaldır confirmation (secondary / danger) |
 | tray.tooltip | TurkishDPI · {durum} · {ağ} | - | 127 | 1 | tray; {durum} = home's headline; in a timed pause {ağ} is replaced by "Saat {ss:dd} olunca devam eder"; without a known network the last part is left out, and it is also left out in the offline state (`ST_OFFLINE`: "TurkishDPI · İnternet yok") (decision 16.25) |
 | tray.open / pause / pause1h / check / exit | Aç / Duraklat (Devam et) / 1 saat duraklat / Bir siteyi kontrol et… / Çıkış | - | - | 1 | tray menu: Aç (default, bold) / separator / [grayed "Saat {ss:dd} olunca devam eder" in a timed pause] / Duraklat or Devam et / 1 saat duraklat (only with Duraklat) / Bir siteyi kontrol et… / separator / Çıkış. The pause items follow home's footer: hidden where home hides "Duraklat" (decision 16.1) |
@@ -886,9 +889,8 @@ taskbar + tooltip), tray menus 14:309 (protecting/dark, paused/light), motion sh
   written to that.
 - **Ayrıntılar:** clean. The method chooser "Otomatik" got a 16 px chevron-down
   (accent) after a first review showed no menu affordance; the technical counters
-  left the page (decision 16.11): they are currently only in the `--selftest` log
-  lines, and adding them to the diagnostic report is planned for the next package
-  (see 16.23). Built in U3c (decision 16.23)
+  left the page (decision 16.11): they were then only in the `--selftest` log
+  lines; U3d added them to the diagnostic report ("Sayaçlar", decision 24). Built in U3c (decision 16.23)
   as one scrolling page; the chevron numbers of the first draft (button to 368,
   chevron at 362) did not add up and were replaced by one control right-aligned to
   384 (8 + label + 4 + 16 + 8).
@@ -936,7 +938,12 @@ defaults.
 3. **Managed network is its own state, not "broken".** Own glyph (shield with a
    slash, warn tone; never the grey minus of standby), headline "Bu ağda kapalı",
    sub-line "Okul ya da kurum ağı bağlantıları denetliyor olabilir. TurkishDPI bu
-   ağda kapalı kalır." (87 characters, inside the 90 limit).
+   ağda kapalı kalır." (87 characters, inside the 90 limit). Changed before the
+   3.0.0 release to "Bu ağ ya da bilgisayardaki bir güvenlik/filtre programı
+   bağlantıları denetliyor olabilir." (89): an HTTPS-filtering program on this PC
+   whose root is not in the vendor table gives the same verdict, so the text no
+   longer blames the network alone; the "Yine de çalıştır" confirmation, the
+   balloon and the site-check card say the same.
 4. **Paused:** primary "Devam et" in the action slot plus the footer toggle;
    "1 saat duraklat" stays tray-only. Timed sub-line: "Saat {ss:dd} olunca
    kendiliğinden devam eder."
@@ -961,9 +968,9 @@ defaults.
     the notice slot is anchored just above the footer. Window stays 400 x 520.
 11. **Targets:** "{n} bildirim daha ›" is 14 px text with a 40 px target; the
     notice close button is 32 x 32. The counters line in Ayrıntılar (it said
-    "paket" and "HTTPS") leaves the page; the counters are currently only in the
-    `--selftest` log lines, and adding them to the diagnostic report is planned
-    for the next package (see 16.23).
+    "paket" and "HTTPS") leaves the page; the counters were then only in the
+    `--selftest` log lines; U3d added them to the diagnostic report (decision
+    24).
 12. **Brand mark:** neutral cut (the notched shield of 2.1), no white tick, so it
     never reads as "ok" beside an error ring.
 13. **Kept:** standby headline "Engel görünmüyor".

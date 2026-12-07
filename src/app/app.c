@@ -1806,6 +1806,20 @@ static void network_identify(void) {
 
 /* ---------- network kind: runs, confirmation, the managed state ---------- */
 
+/* GetBestRoute2 toward a public IPv6 address; its error code (no traffic). */
+static DWORD route_v6(void) {
+    static const unsigned char google6[16] = { 0x20, 0x01, 0x48, 0x60, 0x48, 0x60, 0, 0,
+                                               0, 0, 0, 0, 0, 0, 0x88, 0x88 };
+    MIB_IPFORWARD_ROW2 route;
+    SOCKADDR_INET dst, src;
+    ZeroMemory(&route, sizeof(route));
+    ZeroMemory(&dst, sizeof(dst));
+    ZeroMemory(&src, sizeof(src));
+    dst.Ipv6.sin6_family = AF_INET6;
+    memcpy(&dst.Ipv6.sin6_addr, google6, 16);
+    return GetBestRoute2(NULL, 0, NULL, &dst, 0, &route, &src);
+}
+
 /*
  * Is there a route out at all? GetBestRoute2 to a public address (IPv4, else
  * IPv6), the same look-up the network id uses (smart.c): no traffic, no new
@@ -1813,8 +1827,6 @@ static void network_identify(void) {
  * route): offline at once, nothing a probe could tell.
  */
 static int route_up(void) {
-    static const unsigned char google6[16] = { 0x20, 0x01, 0x48, 0x60, 0x48, 0x60, 0, 0,
-                                               0, 0, 0, 0, 0, 0, 0x88, 0x88 };
     MIB_IPFORWARD_ROW2 route;
     SOCKADDR_INET dst, src;
     ZeroMemory(&route, sizeof(route));
@@ -1823,12 +1835,19 @@ static int route_up(void) {
     dst.Ipv4.sin_family = AF_INET;
     dst.Ipv4.sin_addr.s_addr = htonl(0x08080808);
     if (GetBestRoute2(NULL, 0, NULL, &dst, 0, &route, &src) == NO_ERROR) return 1;
-    ZeroMemory(&route, sizeof(route));
-    ZeroMemory(&dst, sizeof(dst));
-    ZeroMemory(&src, sizeof(src));
-    dst.Ipv6.sin6_family = AF_INET6;
-    memcpy(&dst.Ipv6.sin6_addr, google6, 16);
-    return GetBestRoute2(NULL, 0, NULL, &dst, 0, &route, &src) == NO_ERROR;
+    return route_v6() == NO_ERROR;
+}
+
+/* For the diagnostic report: does Windows have a route to a public IPv6
+ * address? The same local route look-up (nothing is sent, nothing waits).
+ * REPORT_TRI_*: yes, no (no route / unreachable), unknown (any other error,
+ * e.g. the IPv6 stack is off or the call is unavailable). */
+static int ipv6_route_tri(void) {
+    DWORD r = route_v6();
+    if (r == NO_ERROR) return REPORT_TRI_YES;
+    if (r == ERROR_NETWORK_UNREACHABLE || r == ERROR_HOST_UNREACHABLE || r == ERROR_NOT_FOUND)
+        return REPORT_TRI_NO;
+    return REPORT_TRI_UNKNOWN;
 }
 
 /* The user SID of a process token, copied into buf (TOKEN_USER). */
@@ -2022,7 +2041,7 @@ static int netkind_confirm(const char *src) {
 }
 
 #define MANAGED_STATUS L"Bu ağda kapalı"
-#define MANAGED_DETAIL L"Okul ya da kurum ağı bağlantıları denetliyor olabilir. TurkishDPI bu ağda kapalı kalır."
+#define MANAGED_DETAIL L"Bu ağ ya da bilgisayardaki bir güvenlik/filtre programı bağlantıları denetliyor olabilir."
 
 /* The managed state is (still) in force: nothing runs, nothing is started
  * or recorded until it is left (netgate.h) or the user overrides it. */
@@ -2033,7 +2052,7 @@ static void managed_show(void) {
     set_state(ST_MANAGED, MANAGED_STATUS, MANAGED_DETAIL);
     if (wcscmp(g_gate_balloon_net, g_gate.net) != 0) {   /* once per network */
         notify_state(ST_MANAGED, L"TurkishDPI bu ağda kapalı",
-                     L"Okul ya da kurum ağı bağlantıları denetliyor olabilir. Bu karar yanlışsa: Yine de çalıştır.");
+                     L"Bu ağ ya da bilgisayardaki bir güvenlik/filtre programı bağlantıları denetliyor olabilir. Bu karar yanlışsa: Yine de çalıştır.");
         wcsncpy(g_gate_balloon_net, g_gate.net, NETGATE_NET_LEN - 1);
         g_gate_balloon_net[NETGATE_NET_LEN - 1] = 0;
     }
@@ -3512,7 +3531,7 @@ static site_end_t site_test_run(const wchar_t *raw, int prev) {
         switch (site_gate()) {
         case CANCELLED:     goto interrupted;
         case SGATE_MANAGED:
-            site_result(SR_GATED, L"✗ %ls test edilemedi; bu ağ bağlantıları denetliyor olabilir", show);
+            site_result(SR_GATED, L"✗ %ls test edilemedi; bağlantılar denetleniyor olabilir", show);
             return SITE_GATED;
         case SGATE_OFFLINE: return SITE_OFFLINE;
         case SGATE_STOPPED: return SITE_RESTORE;
@@ -4899,9 +4918,12 @@ static int report_tri(int known, int yes) {
 
 /*
  * The ONE mapping from the app's state to report_in_t. Only numbers, flags
- * and indexes - never a name, an address or a network id. Left 0 (unknown):
- * provider, ipv6, lat_with_ms / lat_without_ms (only the self-test measures
- * them); dns_forged is only ever YES (learned block pages), never NO.
+ * and indexes - never a name, an address or a network id. dns_forged is
+ * only ever YES (learned block pages), never NO. ipv6 is a local route
+ * look-up (ipv6_route_tri: nothing sent). The provider and the latency with
+ * / without the engine are not in the report: only the self-test measures
+ * the latency, and nothing names the provider. udp_clean_ok / doh_ok: M1
+ * (3.1.0), this network's last DoH measurement.
  */
 static void report_fill(report_in_t *in) {
     ui_state_t ui;
@@ -4986,9 +5008,10 @@ static void report_fill(report_in_t *in) {
     in->dns_hybrid = g_dns_hybrid != 0;
     in->dns_resolver = g_dns >= 0 && g_dns < DNS_SERVER_COUNT ? g_dns + 1 : 0;
     /* this network's block pages (block_ips_get reloads them after a
-     * network change; 0 while that network's learning has not run). M1: the
-     * system resolver's forgery is known from them (discord.com, M1's name,
-     * is one of the learning's canaries) */
+     * network change; 0 while that network's learning has not run). The
+     * system resolver's forgery is known from them (M1: discord.com, M1's
+     * name, is one of the learning's canaries); no block page learned does
+     * not prove the opposite */
     in->dns_block_count = block_ips_get(NULL, NULL);
     if (in->dns_block_count > 0) in->dns_forged = REPORT_TRI_YES;
     m1_report(smart_network_id(), &in->udp_clean_ok, &in->doh_ok);
@@ -5041,7 +5064,8 @@ static void report_fill(report_in_t *in) {
     {
         int b, s;
         engine_reset_distance(&b, &s);
-        in->reset_hops = b > 0 ? b : 0;
+        in->reset_known = b >= 0;          /* 0 hops is a distance, not "unknown" */
+        in->reset_hops = b >= 0 ? b : 0;
         in->server_known = s >= 0;
     }
     in->payment_protection = g_payment_protect != 0;
@@ -5052,6 +5076,7 @@ static void report_fill(report_in_t *in) {
     in->age_last_netchange_s = report_age(g_netchange_tick);
     in->rivals = ui.rival[0] ? 1 : 0;
     in->proxy_repaired = report_tri(1, g_proxy_repaired != 0);
+    in->ipv6 = ipv6_route_tri();
     {
         ULONGLONG now = GetTickCount64();
         for (int i = 0; i < 8; i++)   /* watchdog, network-change and user rescans only */
@@ -5646,8 +5671,11 @@ static DWORD WINAPI controller(LPVOID unused) {
                     g_partial_rescan_pending = 0;
                     g_sb_rescan = 0;
                 } else {
+                    /* offline, then the network-kind diagnosis, as on the
+                     * prelude, trial and network-change paths: a network
+                     * that started intercepting gets its explanation */
                     engine_stop();
-                    offline_show();
+                    link_down_offline("watchdog");
                 }
                 g_wd_failed = -1;
             }

@@ -139,7 +139,26 @@ static CRITICAL_SECTION log_cs;
 static char logbuf[1 << 20];
 static size_t loglen;
 
+/* t_hold_activation: the reader logs every engine line before it acts on it,
+ * so holding it here on "Filter activated" until the engine process has ended
+ * makes engine_start's wait see the exit before the activation (the kernel
+ * fixes a wait's result when the object is signalled, and the reader is still
+ * held then). t_held: the hold happened and the process had ended. */
+static volatile LONG t_hold_activation, t_held;
+static void hold_activation(void) {
+    HANDLE h = NULL;
+    EnterCriticalSection(&g_lock);
+    if (g_engine.hProcess)
+        DuplicateHandle(GetCurrentProcess(), g_engine.hProcess, GetCurrentProcess(), &h, SYNCHRONIZE, FALSE, 0);
+    LeaveCriticalSection(&g_lock);
+    if (h) {
+        if (WaitForSingleObject(h, 5000) == WAIT_OBJECT_0) InterlockedExchange(&t_held, 1);
+        CloseHandle(h);
+    }
+}
+
 void log_write(const char *data, DWORD len) {
+    if (t_hold_activation && len >= 16 && !memcmp(data, "Filter activated", 16)) hold_activation();
     EnterCriticalSection(&log_cs);
     if (loglen + len < sizeof(logbuf) - 1) {
         memcpy(logbuf + loglen, data, len);
@@ -609,11 +628,24 @@ static void case_engine_error(void) {
     CHECK(g_engine_err == 2, "the engine's error code is read before the pipe closes");
 }
 
-static void case_crash(void) {
+/* "Filter activated", then a crash: started (confirmed is confirmed), and the
+ * death is seen by the normal exit path. hold 1: the engine has ended before
+ * the reader acts on the line, the order a busy machine can produce (it made
+ * a CI run fail once); the outcome must not depend on it. */
+static void crash_check(int hold) {
     HANDLE h;
+    int r;
     log_clear();
     set_mode("crash");
-    if (engine_start(0, 0) == ENGINE_START_OK) {
+    InterlockedExchange(&t_held, 0);
+    InterlockedExchange(&t_hold_activation, hold);
+    r = engine_start(0, 0);
+    InterlockedExchange(&t_hold_activation, 0);
+    if (hold) {
+        CHECK(t_held, "held: the engine had ended before its activation line was acted on");
+        CHECK(log_has("engine: filter activated, then exited at once"), "held: the late activation is logged");
+    }
+    if (r == ENGINE_START_OK) {
         h = engine_wait_handle();
         CHECK(h != NULL, "wait handle");
         if (h) { CHECK(WaitForSingleObject(h, 2000) == WAIT_OBJECT_0, "the crash is seen"); CloseHandle(h); }
@@ -621,8 +653,14 @@ static void case_crash(void) {
         engine_stop();
         CHECK(log_has("engine had ended: exit code 0xC0000005 (crashed)"), "crash logged in hex");
     } else {
-        CHECK(0, "start");
+        CHECK(0, hold ? "start (held)" : "start");
+        engine_stop();
     }
+}
+
+static void case_crash(void) {
+    crash_check(0);
+    crash_check(1);
 }
 
 static void case_noeof(void) {

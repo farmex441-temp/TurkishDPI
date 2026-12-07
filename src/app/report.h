@@ -62,18 +62,6 @@ enum { REPORT_MODE_UNKNOWN = 0, REPORT_MODE_AUTO = 1, REPORT_MODE_MANUAL = 2 };
 /* yes / no / unknown for the tri-state fields; 0 = unknown */
 enum { REPORT_TRI_UNKNOWN = 0, REPORT_TRI_NO = 1, REPORT_TRI_YES = 2 };
 
-/* provider label (index into a fixed table in report.c; never an address) */
-enum {
-    REPORT_PROV_UNKNOWN = 0,
-    REPORT_PROV_TURK_TELEKOM,
-    REPORT_PROV_TURKCELL,
-    REPORT_PROV_VODAFONE,
-    REPORT_PROV_TURKNET,
-    REPORT_PROV_KABLONET,
-    REPORT_PROV_OTHER,
-    REPORT_PROV_COUNT
-};
-
 /* one built-in target's result with the running method */
 enum { REPORT_RES_NOT_TRIED = 0, REPORT_RES_OK = 1, REPORT_RES_FAIL = 2 };
 
@@ -132,7 +120,6 @@ typedef struct {
     int nsites;                /* control sites, 0..REPORT_MAX_CTL          */
     report_site_t site[REPORT_MAX_CTL];
     int av_vendor;             /* netkind_av_name index + 1, 0 = none       */
-    int provider;              /* REPORT_PROV_*                             */
 
     /* DNS */
     int dns_hybrid;
@@ -166,10 +153,11 @@ typedef struct {
     /* engine */
     int driver_error;          /* last driver error code, 0 = none; printed
                                   only if it is on a fixed list, else "diger" */
-    int reset_hops;            /* hops to the blocker's resets, <= 0 = unknown */
+    int reset_known;           /* 1 = a forged reset was dropped and its
+                                  sender's distance estimated, 0 = none seen */
+    int reset_hops;            /* that distance in hops (0 = the next device,
+                                  e.g. the home modem); only with reset_known */
     int server_known;
-    int lat_with_ms;           /* control-site latency with / without the engine, */
-    int lat_without_ms;        /* <= 0 = unknown                            */
 
     /* settings */
     int payment_protection, autostart, auto_update;
@@ -183,7 +171,9 @@ typedef struct {
     int engine_running;        /* tri                                       */
     int filter_open;           /* tri: the engine printed "Filter activated" */
     int rivals;                /* other DPI tools detected, clamped 0..9, printed 0 / 1 / 2+ */
-    int ipv6;                  /* tri: the machine has IPv6 connectivity    */
+    int ipv6;                  /* tri: Windows has a route to a public IPv6
+                                  address (a route look-up, nothing sent; not
+                                  proof of connectivity): "IPv6 yolu"    */
     int proxy_repaired;        /* tri: a broken system proxy was repaired this session */
     int rescans_1h;            /* rescans in the last hour: 0, 1, 2-5, >5   */
     int managed_override;      /* tri: the user chose "Yine de çalıştır" here */

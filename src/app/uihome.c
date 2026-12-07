@@ -421,7 +421,7 @@ void uh_map(const uh_in_t *in, uh_out_t *o) {
         o->head = L"Bu ağda kapalı";
         o->head_id = H_MANAGED;
         o->sub_id = S_MANAGED;
-        sb_add(&sub, L"Okul ya da kurum ağı bağlantıları denetliyor olabilir. TurkishDPI bu ağda kapalı kalır.");
+        sb_add(&sub, L"Bu ağ ya da bilgisayardaki bir güvenlik/filtre programı bağlantıları denetliyor olabilir.");
         set_act(o, UH_A_NETGATE, UH_BTN_SECONDARY, L"Yine de çalıştır");
         o->footer = UH_FOOT_NONE;
         break;
