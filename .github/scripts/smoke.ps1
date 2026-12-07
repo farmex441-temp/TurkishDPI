@@ -17,6 +17,12 @@
     - every --ui-preview scenario of tools/ui_shots.ps1 exits 0 and writes a
       non-empty BMP (2.2.0 added managed, captive, clock there), and so does
       the "Tanı raporu" window (--ui-preview active --report --shot)
+    - H5: pages built lazily (--lazy, as a --tray start builds them on the
+      first show) give the same picture and children as built at once; the
+      tray menu works before the page exists; --realize-report shows a
+      tray-only window without GDI+, controls or fonts; a 1 s slower
+      build-up changes nothing; an unknown argument list ("--lazy
+      --ui-preview active") exits 2 (10 s limit)
   Not run on purpose: --help (message box), --selftest and --engine with real
   arguments (they would open the WinDivert driver on the elevated runner).
 #>
@@ -360,6 +366,83 @@ foreach ($w in 'x64', 'x86') {
         if ($bad) { Fail "${w}: --sim-tray $($t[0]): menu not as V3-SPEC section 10 says"; $lines | Write-Host }
         else { Write-Host "ok  $w sim-tray $($t[0])" }
     }
+
+    # H5 (lazy window): a --tray start builds the page only on its first show.
+    # --lazy builds the preview that way after feeding the mock state while
+    # there is nothing to show (first state, the scenario, the theme, the
+    # page); the picture and the children (reading order, texts, focus) must
+    # equal the ones built in WM_CREATE. Per case: scenario, page, extra args.
+    foreach ($z in @(@('active', 'home', ''), @('active', 'home', ' --theme light'), @('scanning-indeterminate', 'home', ''),
+                     @('banner-update', 'home', ' --theme light'), @('conflict', 'home', ''),
+                     @('error-driver', 'home', ' --scale 1.5'), @('active', 'home', ' --hc black'),
+                     @('notices-several', 'details', ''), @('details-notices-many', 'details', ' --theme light --scroll end'),
+                     @('updated', 'settings', ' --theme light'), @('active', 'settings', ''),
+                     @('site-blocked', 'site', ''), @('site-invalid', 'site', ' --theme light'),
+                     @('mysites-5', 'mysites', ''), @('uninstall', 'uninstall', ' --theme light'))) {
+        $name = "lazy-$($z[0])-$($z[1])" + ($z[2] -replace '[^a-z0-9.]', '')
+        $n = Join-Path $shotDir "$name-normal.bmp"; $l = Join-Path $shotDir "$name-lazy.bmp"
+        $nt = Join-Path $shotDir "$name-normal.txt"; $lt = Join-Path $shotDir "$name-lazy.txt"
+        $c1 = Invoke-Timed $exe "--ui-preview $($z[0]) --page $($z[1])$($z[2]) --shot `"$n`" --tree `"$nt`"" 60 $null
+        $c2 = Invoke-Timed $exe "--ui-preview $($z[0]) --page $($z[1])$($z[2]) --lazy --shot `"$l`" --tree `"$lt`"" 60 $null
+        if ($c1 -ne 0 -or $c2 -ne 0) { Fail "${w}: $name exit codes $c1 / $c2"; continue }
+        if ((Get-FileHash $n).Hash -ne (Get-FileHash $l).Hash) { Fail "${w}: $name picture differs when built lazily" }
+        elseif ((Get-FileHash $nt).Hash -ne (Get-FileHash $lt).Hash) { Fail "${w}: $name children differ when built lazily" }
+        else { Write-Host "ok  $w ${name}: same picture and children built lazily" }
+    }
+    # a slow first show (1 s longer build-up): what counts from the page's
+    # first show ("Kaldır" armed a double-click time later) counts from the
+    # end of the build-up, so the picture is still the one built at once
+    $n = Join-Path $shotDir 'lazy-uninstall-uninstallthemelight-normal.bmp'
+    $l = Join-Path $shotDir 'lazy-uninstall-slow.bmp'
+    $c2 = Invoke-Timed $exe "--ui-preview uninstall --page uninstall --theme light --lazy --realize-delay 1000 --shot `"$l`"" 60 $null
+    if ($c2 -ne 0 -or -not (Test-Path $n)) { Fail "${w}: lazy uninstall with a slow build-up: exit code $c2" }
+    elseif ((Get-FileHash $n).Hash -ne (Get-FileHash $l).Hash) { Fail "${w}: lazy uninstall differs after a slow build-up" }
+    else { Write-Host "ok  $w lazy uninstall after a slow build-up" }
+    # the tray's menu and tooltip before the page exists (exit 5: something built it)
+    foreach ($s in 'active', 'paused-1h', 'error-driver') {
+        $n = Join-Path $shotDir "lazy-tray-$s-normal.txt"; $l = Join-Path $shotDir "lazy-tray-$s-lazy.txt"
+        $c1 = Invoke-Timed $exe "--ui-preview $s --sim-tray `"$n`"" 60 $null
+        $c2 = Invoke-Timed $exe "--ui-preview $s --lazy --sim-tray `"$l`"" 60 $null
+        if ($c1 -ne 0 -or $c2 -ne 0) { Fail "${w}: lazy sim-tray $s exit codes $c1 / $c2"; continue }
+        if ((Get-FileHash $n).Hash -ne (Get-FileHash $l).Hash) { Fail "${w}: lazy sim-tray $s differs" }
+        else { Write-Host "ok  $w lazy sim-tray $s" }
+    }
+    # U3f + H5: the focus sims give the same lines when the page is built on
+    # the first show (no want is made before it exists; the replayed page
+    # switch and ui_show's want give a normal start's focus)
+    foreach ($s in @(@('mysites-5', '', 'P2,DEACT,CLICK220,ACT'),
+                     @('site-empty', ' --page site', 'T=discord.com,ENTER,WAIT,FOCUS231,DRAG,ENDB,DROP,FOCUS200,WAIT'),
+                     @('site-empty', ' --page site', 'T=discord.com,ENTER,WAIT,FOCUS231,MENU,ENDB,UNMENU'),
+                     @('site-empty', ' --page site', 'T=discord.com,ENTER,WAIT,FOCUS231,DRAG,ENDB,FOCUS200,DROP'),
+                     @('details-notices-many', ' --page details', 'TAB,DRAG,WHEELDN,WHEELDN,WHEELDN,DROP'))) {
+        $name = "lazy-keys-$($s[0])-" + ($s[2] -replace '[^A-Z0-9]', '')
+        $n = Join-Path $shotDir "$name-normal.txt"; $l = Join-Path $shotDir "$name-lazy.txt"
+        $c1 = Invoke-Timed $exe "--ui-preview $($s[0])$($s[1]) --sim-keys $($s[2]) `"$n`"" 60 $null
+        $c2 = Invoke-Timed $exe "--ui-preview $($s[0])$($s[1]) --lazy --sim-keys $($s[2]) `"$l`"" 60 $null
+        if ($c1 -ne 0 -or $c2 -ne 0 -or -not (Test-Path $n) -or -not (Test-Path $l)) { Fail "${w}: $name exit codes $c1 / $c2"; continue }
+        if ((Get-FileHash $n).Hash -ne (Get-FileHash $l).Hash) { Fail "${w}: $name differs when built lazily"; Get-Content $l | Write-Host }
+        else { Write-Host "ok  $w ${name}: same focus lines built lazily" }
+    }
+    # what the tray-only window holds: no GDI+, no controls, no fonts; all of it once built
+    $out = Join-Path $shotDir 'realize-report.txt'
+    $code = Invoke-Timed $exe '--ui-preview active --lazy --realize-report' 60 $out
+    $rr = if (Test-Path $out) { @(Get-Content $out) } else { @() }
+    $rr | Write-Host
+    $tray = @($rr -match '^realize-report stage=tray ')
+    $real = @($rr -match '^realize-report stage=realized ')
+    if ($code -ne 0 -or $tray.Count -ne 1 -or $real.Count -ne 1) { Fail "${w}: --realize-report exit $code, lines missing" }
+    elseif ($tray[0] -notmatch ' realized=0 gdiplus_started=0 gdiplus_dll=0 controls=0 mirrors=0 edit=0 tip=0 fonts=0 ') {
+        Fail "${w}: the tray-only window already holds page content: $($tray[0])"
+    } elseif ($real[0] -notmatch ' realized=1 gdiplus_started=1 gdiplus_dll=1 controls=[1-9]') {
+        Fail "${w}: the realized window lacks its content: $($real[0])"
+    } else { Write-Host "ok  $w realize-report" }
+    # an argument list none of our callers writes is refused before anything
+    # starts (startplan_args): exit 2 at once, never a real start - here a
+    # preview flag put before --ui-preview
+    $out = Join-Path $shotDir 'refused-args.txt'
+    $code = Invoke-Timed $exe '--lazy --ui-preview active' 10 $out
+    if ($code -ne 2) { Fail "${w}: '--lazy --ui-preview active' exit code $code (want 2; limit 10 s)" }
+    else { Write-Host "ok  $w unknown arguments refused" }
     Write-Host '::endgroup::'
 }
 

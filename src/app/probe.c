@@ -1580,7 +1580,10 @@ static DWORD WINAPI reach_worker(LPVOID p) {
         if (!ip_in(try_ip, nt, clean_ip[i])) try_ip[nt++] = clean_ip[i];
     }
     for (int i = 0; i < nsys; i++) {
-        if (dnsw_bogus_ipv4((const unsigned char *)&sys_ip[i]) || in_list(sys_ip[i], j->block_ips, j->nblock))
+        /* nblock < 0: this network's block pages are not known - no answer of
+         * the system resolver can be told from one, so none is used */
+        if (j->nblock < 0 || dnsw_bogus_ipv4((const unsigned char *)&sys_ip[i]) ||
+            in_list(sys_ip[i], j->block_ips, j->nblock))
             continue;
         j->f.sys_real++;
         if (nt < REACH_ADDRS && !ip_in(try_ip, nt, sys_ip[i])) try_ip[nt++] = sys_ip[i];
