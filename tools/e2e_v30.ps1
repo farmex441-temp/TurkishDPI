@@ -53,6 +53,17 @@
   -RestoreFrom <run folder | work folder>: the restore alone (work folder: only when it holds exactly
   one run-*). A real run refuses while an earlier run-* folder is not restored (no restored.txt).
 
+  -Published <folder>: test the files of a GitHub release instead of local builds (-X64 / -X86 not
+  given). The folder holds TurkishDPI-<tag>-x64.zip, -x86.zip and SHA256SUMS.txt; the zip sums are
+  verified, every zip entry must be "<top folder>/<plain name>", every WinDivert file must equal
+  -WinDivertDir\<arch>\<name> (the pinned archive), the exe's file version must equal the tag (a -rcN
+  suffix is ignored). Checked on a temporary extraction (also by -DryRun, which prints the
+  -ExpectSha line of the extracted exes); the real run extracts again into run-<time>\published-<arch>
+  and refuses unless every file has the same SHA-256. published.txt and summary.txt list the zips and
+  every file with its SHA-256. A release is newer than the installed copy, so the lower-version rule
+  cannot hold: -AcceptInstalledReplace is required, the app then replaces the Program Files copy
+  (sys_install_copy) and the restore puts the backed-up files back hash-checked (docs\E2E-V30.md).
+
   Modes without elevation:
     -DryRun          every step and every precondition, nothing is stopped or started
     -H0From <log>    only the H0 extractor on given log file(s) (e.g. a synthetic one)
@@ -85,6 +96,8 @@ param(
     [string[]]$H0From = @(),
     [string]$RestoreFrom = '',
     [string[]]$ExpectSha = @(),
+    [string]$Published = '',
+    [switch]$AcceptInstalledReplace,
     [switch]$DryRun
 )
 $ErrorActionPreference = 'Continue'
@@ -92,7 +105,8 @@ $ErrorActionPreference = 'Continue'
 $Repo = Split-Path -Parent $PSScriptRoot
 $WindowClassArg = $WindowClass
 . (Join-Path $PSScriptRoot 'e2e_common.ps1')
-$Only = Split-List $Only; $Skip = Split-List $Skip; $H0From = Split-List $H0From; $ExpectSha = Split-List $ExpectSha
+. (Join-Path $PSScriptRoot 'e2e_v30_lib.ps1')
+$Only =Split-List $Only; $Skip = Split-List $Skip; $H0From = Split-List $H0From; $ExpectSha = Split-List $ExpectSha
 
 # Everything this script writes OUTSIDE the admin-only folder (console, e2e-log.txt, summaries, CSVs, UIA
 # dumps) goes through Hide-Sensitive. It replaces e2e_common's version (same name: Out-Line / Ev use it):
@@ -1449,11 +1463,49 @@ if ($RestoreFrom) {
 if (-not $WinDivertDir) { $WinDivertDir = Join-Path $Repo 'third_party\WinDivert' }
 if (-not $Work) { $Work = Join-Path $env:ProgramData 'TurkishDPI-e2e' }
 if (-not $OutDir) { $OutDir = Join-Path $Repo "build\e2e\$stamp" }
-$pkgs = @{ x64 = (Resolve-Pkg $X64 'x64'); x86 = (Resolve-Pkg $X86 'x86') }
+$problems = @()
+# -Published <folder>: the zips of a GitHub release instead of local builds. Checked here (sums, entry
+# names, WinDivert files against -WinDivertDir, exe version = tag) on a copy extracted into a fresh
+# temporary folder; the real run extracts the zips AGAIN into the protected run folder and requires the
+# same SHA-256 for every file before anything runs (see "published" below).
+$script:Pub = $null
+$script:PubTemp = $null
+if ($Published) {
+    if ($X64 -or $X86) { $problems += '-Published and -X64 / -X86 exclude each other' }
+    $script:Pub = Find-PublishedSet $Published
+    $problems += $script:Pub.Problems
+    $pkgs = @{}
+    foreach ($a in 'x64', 'x86') { $pkgs[$a] = @{ Arch = $a; Ok = $false; Problems = @("no $a package from -Published"); Files = [ordered]@{} } }
+    if ($script:Pub.Ok -and -not $script:Pub.Version) { $problems += "-Published: the tag $($script:Pub.Tag) is not vX.Y.Z[-suffix]" }
+    elseif ($script:Pub.Ok) {
+        $script:PubTemp = Join-Path $env:TEMP ('tdpi-e2e-pub-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+        $script:Pub.Pkg = @{}
+        foreach ($a in 'x64', 'x86') {
+            try {
+                $dir = Expand-PubZip $script:Pub.Zips[$a] (Join-Path $script:PubTemp $a)
+                $t = Test-PubPackage $dir $a $script:Pub.Version $WinDivertDir
+                $script:Pub.Pkg[$a] = $t
+                $problems += $t.Problems
+                $pkgs[$a] = @{ Arch = $a; Ok = $t.Ok; Problems = $t.Problems; Files = $t.Files }
+            } catch { $problems += "-Published: $a zip: $($_.Exception.Message)" }
+        }
+    }
+} else {
+    $pkgs = @{ x64 = (Resolve-Pkg $X64 'x64'); x86 = (Resolve-Pkg $X86 'x86') }
+}
+function Remove-PubTemp { if ($script:PubTemp -and (Test-Path -LiteralPath $script:PubTemp)) { Remove-Item -LiteralPath $script:PubTemp -Recurse -Force -ErrorAction SilentlyContinue } }
+# the lines of the result file that say which published files were tested
+function Get-PubLines {
+    if (-not $script:Pub) { return @() }
+    $l = @("published release: tag $($script:Pub.Tag) (version $($script:Pub.Version)) from -Published")
+    foreach ($a in @($script:Pub.Zips.Keys | Sort-Object)) { $l += ('zip {0} sha256 {1} (matches SHA256SUMS.txt: {2})' -f (Split-Path -Leaf $script:Pub.Zips[$a]), $script:Pub.ZipSha[$a], $(if ($script:Pub.Sums -and $script:Pub.Sums.Map[(Split-Path -Leaf $script:Pub.Zips[$a])] -eq $script:Pub.ZipSha[$a]) { 'yes' } else { 'NO' })) }
+    if ($script:Pub.Pkg) { foreach ($a in 'x64', 'x86') { if ($script:Pub.Pkg[$a]) { $l += Format-PubFiles $a $script:Pub.Pkg[$a].All } } }
+    $l += $script:Pub.Notes
+    return $l
+}
 $script:ProbeExe = Find-ProbeExe
 $wantSteps = @($AllSteps | Where-Object { Test-Selected $_ $Only $Skip })
 $needStop = @($wantSteps | Where-Object { $_ -notin @('preflight', 'h0') }).Count -gt 0
-$problems = @()
 if ($needStop -or $wantSteps -contains 'selftest-x64') { if (-not $pkgs.x64.Ok) { $problems += $pkgs.x64.Problems } }
 if ($wantSteps -contains 'selftest-x86' -and -not $pkgs.x86.Ok) { $problems += $pkgs.x86.Problems }
 if (-not $script:ProbeExe) { $problems += 'a prebuilt uia_probe.exe is needed (-Probe; build: see tests\uia_probe.c header)' }
@@ -1469,9 +1521,15 @@ foreach ($a in 'x64', 'x86') {
     $tv = Get-FileVer $pkgs[$a].Files['TurkishDPI.exe']
     $script:KnownVersions += $tv
     $lower = $false; try { $lower = ([version]$tv -lt [version]$instVer) } catch { }
-    $verLines += "test build ${a}: version $tv, installed $instVer -> $(if ($lower) { 'lower: OK' } else { 'NOT lower' })"
+    $verLines += "test build ${a}: version $tv, installed $instVer -> $(if ($lower) { 'lower: OK' } elseif ($Published -and $AcceptInstalledReplace) { 'NOT lower: accepted (-AcceptInstalledReplace): the app may copy it into Program Files; the restore puts the installed files back hash-checked' } else { 'NOT lower' })"
     $used = ($a -eq 'x64' -and $needStop) -or ($wantSteps -contains "selftest-$a")
-    if ($used -and -not $lower) {
+    if ($used -and -not $lower -and $Published) {
+        # a published release is newer than the installed copy by nature: the app's sys_install_copy (logon
+        # task present -> autostart_migrate at every UI start; the autostart toggle) then REPLACES the Program
+        # Files copy with it. Only with an explicit switch; Restore-State puts every backed-up file back by hash.
+        if (-not $AcceptInstalledReplace) { $problems += "the published $a exe is version $tv, not lower than the installed $instVer$(if (-not $instVer) { ' (installed version unreadable)' }): the test app will replace the Program Files copy with it (restored at the end, hash-checked). Add -AcceptInstalledReplace to allow that" }
+    }
+    elseif ($used -and -not $lower) {
         $problems += "the $a test build has version $tv, which is not lower than the installed $instVer$(if (-not $instVer) { ' (installed version unreadable)' }): the app could replace the installed copy with it. Build it with a lower label, e.g. make ARCH=$(if ($a -eq 'x64') { 'x86_64' } else { 'i686' }) OUT=build/v30-$a VERSION=2.0.99"
     }
 }
@@ -1481,6 +1539,7 @@ function Get-ShaTriple {
              $(if ($pkgs.x86.Ok) { Get-FileSha $pkgs.x86.Files['TurkishDPI.exe'] } else { 'none' }),
              $(if ($script:ProbeExe) { Get-FileSha $script:ProbeExe } else { 'none' }))
 }
+$problems = @($problems | Select-Object -Unique)   # a -Published package problem is listed once
 $shaNow = Get-ShaTriple
 $shaLine = '-ExpectSha ' + ($shaNow -join ',')
 if (-not $DryRun) {
@@ -1547,6 +1606,11 @@ if ($DryRun) {
     if (-not $adm) { Write-Host 'NOTE: not elevated - a real run refuses here (exit 2); process paths of elevated processes, the log and the ini are not readable now' }
     Write-Preflight $adm | ForEach-Object { Write-Host "   $_" }
     $verLines | ForEach-Object { Write-Host "   $_" }
+    if ($Published) {
+        Write-Host 'published files (checked on a temporary extraction, deleted now; the real run extracts again into the run folder and requires the same SHA-256 for every file):'
+        Get-PubLines | ForEach-Object { Write-Host "   $_" }
+        Remove-PubTemp
+    }
     Write-Host "   $runNote"
     Write-Host "output folder (a real run creates it; masked, no site/network/user names): $OutDir"
     Write-Host "admin-only folder for the unmasked copies (log, ini, report text): $Work\out-<time>"
@@ -1582,7 +1646,7 @@ if ($DryRun) {
 
 # ---------- real run ----------
 Assert-Elevated $false
-if ($problems.Count -gt 0) { $problems | ForEach-Object { Write-Host "ERROR: $_" }; exit 2 }
+if ($problems.Count -gt 0) { Remove-PubTemp; $problems | ForEach-Object { Write-Host "ERROR: $_" }; exit 2 }
 Assert-NoForeignProcs
 # output folder: new, not a link; "private" inside it is admin-only (ini / log copies)
 try {
@@ -1608,6 +1672,20 @@ try {
     New-ProtectedDir $run
     $script:RunRoot = $run
     $script:ProbeExe = Copy-Probe $script:ProbeExe $run
+    if ($Published) {
+        # the zips again, each into its own new folder of the protected run folder; every file must have the
+        # SHA-256 the (user-writable) temporary extraction had - what -ExpectSha and the checks above saw
+        foreach ($a in 'x64', 'x86') {
+            $dir = Expand-PubZip $script:Pub.Zips[$a] (Join-Path $run "published-$a")
+            $t = Test-PubPackage $dir $a $script:Pub.Version $WinDivertDir
+            if (-not $t.Ok) { throw "published $a package in the run folder: $($t.Problems -join '; ')" }
+            $was = $script:Pub.Pkg[$a].All
+            if (@($t.All.Keys).Count -ne @($was.Keys).Count -or @($t.All.Keys | Where-Object { $t.All[$_] -ne $was[$_] }).Count -gt 0) { throw "the $a zip changed between the check and the run" }
+            $pkgs[$a] = @{ Arch = $a; Ok = $true; Problems = @(); Files = $t.Files }
+        }
+        Remove-PubTemp
+        [void](Write-OutFile 'published.txt' @(Get-PubLines))
+    }
     $cand = @{}
     foreach ($a in 'x64', 'x86') { if ($pkgs[$a].Ok) { $cand[$a] = Copy-Pkg $pkgs[$a] (Join-Path $run $a) } }
     # the copies that will run are the files -ExpectSha names
@@ -1848,6 +1926,8 @@ finally {
     $sum = New-Object Collections.ArrayList
     [void]$sum.Add("TurkishDPI 3.0 e2e kit - $(Get-Date -Format s) - output $OutDir")
     [void]$sum.Add('')
+    if ($Published) { Get-PubLines | ForEach-Object { [void]$sum.Add($_) }; [void]$sum.Add('') }
+    elseif ($cand) { foreach ($a in @($cand.Keys | Sort-Object)) { [void]$sum.Add("tested $a build: $($cand[$a]) sha256 $(Get-FileSha $cand[$a])") }; [void]$sum.Add('') }
     [void]$sum.Add('step             status   time  first failure / skip reason')
     foreach ($r in $script:Results) {
         $why = $(if ($r.Status -eq 'SKIP') { $r.Error } elseif ($r.Status -eq 'WARN') { @($r.Evidence | Where-Object { $_ -like 'WARN:*' } | Select-Object -First 1) -join '' } else { @($r.Evidence | Where-Object { $_ -like 'FAIL:*' } | Select-Object -First 1) -join '' })
