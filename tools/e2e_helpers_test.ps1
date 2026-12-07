@@ -284,7 +284,7 @@ Is (-not (Test-FirstIs { Get-PageElsT | Where-Object { $_.Id -eq '999' } } 'Name
 Is ((Get-CountOf { Get-PageElsT }) -eq 1) 'Get-CountOf: one page element = 1'
 # the scripts hold no ".Count" taken directly on a call's output any more
 $bad = @()
-foreach ($sf in 'e2e_v30.ps1', 'e2e_common.ps1') {
+foreach ($sf in @('e2e_v30.ps1', 'e2e_common.ps1', 'e2e_updtest.ps1', 'e2e_updtest_lib.ps1') | Where-Object { Test-Path -LiteralPath (Join-Path $Tools $_) }) {
     $n = 0
     foreach ($line in [IO.File]::ReadAllLines((Join-Path $Tools $sf))) {
         $n++
@@ -309,6 +309,55 @@ $script:Results = $saveRes
 # the process listing has one line per TurkishDPI.exe or says none
 $lst = @(Get-TdpiListing)
 Is ($lst.Count -ge 1 -and ($lst[0] -match '^TurkishDPI process') ) ("Get-TdpiListing: $($lst[0])")
+
+# --- e2e_updtest_lib.ps1 (update rehearsal against the test repo; updtest/v3.0 branch only)
+$lib = Join-Path $Tools 'e2e_updtest_lib.ps1'
+if (Test-Path -LiteralPath $lib) {
+    . $lib
+    foreach ($s in 'S1', 'S2', 'S3', 'S4', 'S5', 'S6') {
+        $p = Get-UpdtestPlan $s
+        Is ($p -and (ConvertFrom-Tag $p.To) -gt (ConvertFrom-Tag $p.From) -and @(Get-ScenarioSteps $s).Count -gt 5) "updtest plan $s`: $($p.From) -> $($p.To), steps listed"
+    }
+    Is ((Get-UpdtestPlan 'S3').Broken -and (Get-UpdtestPlan 'S4').Broken -and -not (Get-UpdtestPlan 'S5').Broken) 'updtest: S3/S4 expect the broken build, S5 not'
+    Is ($null -eq (Get-UpdtestPlan 'S9')) 'updtest: unknown scenario gives $null'
+    Is ((ConvertFrom-Tag 'v2.98.10') -gt (ConvertFrom-Tag 'v2.98.9')) 'tag compare is numeric (2.98.10 > 2.98.9)'
+    Is ($null -eq (ConvertFrom-Tag 'v3.0.0-rc1') -and $null -eq (ConvertFrom-Tag '2.1.0')) 'tag parse: pre-release and missing v refused'
+    $sm = Read-SumsText ("{0}  a.zip`r`n{1} *b.zip`nnoise" -f ('ab' * 32), ('CD' * 32))
+    Is ($sm['a.zip'] -eq ('AB' * 32) -and $sm['b.zip'] -eq ('CD' * 32) -and $sm.Count -eq 2) 'SHA256SUMS.txt: both forms read, upper case, noise ignored'
+    # a release folder with a real zip
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $rel = Join-Path $t 'rel'; $rd = Join-Path $rel 'v9.9.1'; New-Item -ItemType Directory $rd | Out-Null
+    $zp = Join-Path $rd 'TurkishDPI-v9.9.1-x64.zip'
+    $za = [IO.Compression.ZipFile]::Open($zp, 'Create')
+    foreach ($n in 'TurkishDPI.exe', 'WinDivert.dll') { $e = $za.CreateEntry("TurkishDPI-v9.9.1-x64/$n"); $w = New-Object IO.StreamWriter($e.Open()); $w.Write("x$n"); $w.Dispose() }
+    $za.Dispose()
+    [IO.File]::WriteAllText((Join-Path $rd 'SHA256SUMS.txt'), ((Get-FileSha $zp).ToLower() + "  TurkishDPI-v9.9.1-x64.zip`n"))
+    $tr = Test-ReleaseDir $rel 'v9.9.1'
+    Is ($tr.Ok) ('release folder: zip matches its sum ' + (@($tr.Problems) -join '; '))
+    $pkg = Expand-ReleaseZip $zp (Join-Path $t 'x1')
+    Is ((Test-Path (Join-Path $pkg 'TurkishDPI.exe')) -and (Split-Path -Leaf $pkg) -ceq 'TurkishDPI-v9.9.1-x64') 'zip extracted into its one top folder (names with capital I under any culture)'
+    [IO.File]::WriteAllText((Join-Path $rd 'SHA256SUMS.txt'), (('0' * 64) + "  TurkishDPI-v9.9.1-x64.zip`n"))
+    Is (-not (Test-ReleaseDir $rel 'v9.9.1').Ok) 'release folder: a wrong sum is refused'
+    Is (-not (Test-ReleaseDir $rel 'v9.9.2').Ok) 'release folder: a missing tag folder is refused'
+    foreach ($bad in @('TurkishDPI-x/../evil.exe', 'a/b/c.exe', '../x.exe', 'C:/x.exe')) {
+        $zb = Join-Path $t ('bad-' + [guid]::NewGuid().ToString('N').Substring(0, 6) + '.zip')
+        $za = [IO.Compression.ZipFile]::Open($zb, 'Create'); $e = $za.CreateEntry($bad); $w = New-Object IO.StreamWriter($e.Open()); $w.Write('x'); $w.Dispose(); $za.Dispose()
+        $threw = $false; try { [void](Expand-ReleaseZip $zb (Join-Path $t ('xb-' + [guid]::NewGuid().ToString('N').Substring(0, 6)))) } catch { $threw = $true }
+        Is $threw "zip entry '$bad' refused"
+    }
+    # what an exe names: test repo (UTF-16 and ASCII), the real repo, the broken marker
+    $fx = Join-Path $t 'fake.exe'
+    $bytes = [Text.Encoding]::Unicode.GetBytes('x/repos/farmex441-temp/TurkishDPI-updtest/releases/latest') + [Text.Encoding]::ASCII.GetBytes('/farmex441-temp/TurkishDPI-updtest/releases/download')
+    [IO.File]::WriteAllBytes($fx, [byte[]]$bytes)
+    $fa = Get-ExeRepoFacts $fx
+    Is ($fa.Updtest -eq 2 -and $fa.Real -eq 0 -and -not $fa.Broken) "exe facts: test repo twice, real repo never ($($fa.Updtest)/$($fa.Real))"
+    $bytes2 = $bytes + [Text.Encoding]::Unicode.GetBytes('https://github.com/farmex441-temp/TurkishDPI/releases/latest') + [Text.Encoding]::ASCII.GetBytes('TEST ONLY: broken update-test build (mode %d)')
+    [IO.File]::WriteAllBytes($fx, [byte[]]$bytes2)
+    $fa = Get-ExeRepoFacts $fx
+    Is ($fa.Updtest -eq 2 -and $fa.Real -eq 1 -and $fa.Broken) "exe facts: a real-repo address is found, the broken marker too ($($fa.Updtest)/$($fa.Real)/$($fa.Broken))"
+    $ns = @(Get-NetSections "[TurkishDPI]`r`nA=1`r`n[net_0a1b2c3d4e5f]`r`nbt=1`r`n [net_ff]`r`n[netx]")
+    Is ($ns.Count -eq 2 -and $ns[0] -eq 'net_0a1b2c3d4e5f') 'ini: [net_*] sections found'
+} else { 'note: e2e_updtest_lib.ps1 not present (not the updtest branch)' }
 
 (Get-Item $t).Attributes = 'Directory'
 cmd /c "rmdir `"$j`"" | Out-Null
