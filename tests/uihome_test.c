@@ -208,7 +208,7 @@ static void test_rows(void) {
 
     base(&in, UH_ST_MANAGED);
     row("managed-network", &in, UH_GL_MANAGED, UH_TONE_WARN, L"Bu ağda kapalı",
-        L"Okul ya da kurum ağı bağlantıları denetliyor olabilir. TurkishDPI bu ağda kapalı kalır.", 1, UH_A_NETGATE,
+        L"Bu ağ ya da bilgisayardaki bir güvenlik/filtre programı bağlantıları denetliyor olabilir.", 1, UH_A_NETGATE,
         UH_BTN_SECONDARY, L"Yine de çalıştır", UH_FOOT_NONE);
 
     base(&in, UH_ST_ERROR);
@@ -676,7 +676,7 @@ static void test_wrap(void) {
     CHECK_W(ln[1], L"saniye sürer.", "short text, line 2");   /* "sürer." alone below */
 
     /* Turkish sentence: balanced halves, never a lone word below */
-    t = L"Okul ya da kurum ağı bağlantıları denetliyor olabilir. TurkishDPI bu ağda kapalı kalır.";
+    t = L"Bu ağ ya da bilgisayardaki bir güvenlik/filtre programı bağlantıları denetliyor olabilir.";
     n = uh_wrap(t, 352, m_prop, NULL, brk, 2);
     CHECK(n == 2, "managed: %d lines", n);
     lines_of(t, n, brk, ln);

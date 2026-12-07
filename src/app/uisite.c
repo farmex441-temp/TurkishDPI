@@ -192,7 +192,7 @@ void usite_map(const usite_in_t *in, usite_out_t *o) {
     case SR_GATED:
         look(o, US_K_NOT_FOUND);
         set(o->title, L"Bu ağda kapalı");
-        set(o->text, L"Bu ağ bağlantıları denetliyor olabilir; site denenemedi.");
+        set(o->text, L"Bu ağ ya da bilgisayardaki bir program bağlantıları denetliyor olabilir; site denenemedi.");
         break;
     case SR_PAUSED_OK:
         look(o, US_K_OK);

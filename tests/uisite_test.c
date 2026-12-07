@@ -118,7 +118,7 @@ static void test_rows(void) {
     row(SR_OFFLINE, US_K_NOT_FOUND, US_GL_BANG, US_TONE_WARN, L"Bağlantı kesildi",
         L"Arama yarıda kaldı; bağlantı gelince yeniden deneyin.", 0, 0);
     row(SR_GATED, US_K_NOT_FOUND, US_GL_BANG, US_TONE_WARN, L"Bu ağda kapalı",
-        L"Bu ağ bağlantıları denetliyor olabilir; site denenemedi.", 0, 0);
+        L"Bu ağ ya da bilgisayardaki bir program bağlantıları denetliyor olabilir; site denenemedi.", 0, 0);
     row(SR_DRIVER, US_K_BLOCKED, US_GL_CROSS, US_TONE_ERROR, L"Koruma başlatılamadı",
         L"Site denenemedi. Ne yapılacağı ana ekranda yazıyor.", 0, 0);
     row(SR_INTERRUPTED, US_K_NONE, 0, 0, L"", L"", 0, 0);
