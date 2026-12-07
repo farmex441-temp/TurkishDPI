@@ -1147,14 +1147,53 @@ app.c: 1 = the user chose "Yine de çalıştır" on this network).
     `ctl_wd_left`), so events arriving more often than the interval cannot
     starve it and a same-id network event does not move it. Every announced
     decision (`announce`) and every command restarts it; a watchdog run
-    restarts it or keeps it in phase through `g_wd_next` / `ctl_wd_next` (the
-    seam for 3.1.0's attention check; no caller yet); it is dropped while
+    restarts it or keeps it in phase through `g_wd_next` / `ctl_wd_next` (used
+    by 3.1.0's attention check, below); it is dropped while
     paused, in the conflict wait, offline or in the managed state. A watchdog
     round, its confirmed-fail record and its 20 s re-check are thrown away
     only for a change to another network; after a same-id wake the re-check
     waits out the remaining time (`ctl_wait_left`) without watching the net
     event, so a later change to another network in that window is noticed up
     to 20 s late (it is re-peeked before anything is recorded).
+  - *Attention check and standby interval* (3.1.0 A4 on dev/v31, not
+    released; not run on a real line): showing the window (`ui_show_as` ->
+    `app_attention`: stamps `g_attn_show` and sets the auto-reset
+    `g_attn_event`; no lock, no command; nothing in `--ui-preview`; the tray's
+    "Bir siteyi kontrol et…" passes `say` 2 and does not signal, its site test
+    would cancel the round) may pull the NEXT scheduled watchdog round
+    forward. The event is in the loop's wait list only while the loop waits
+    for the watchdog's absolute deadline, last (commands, network, resume and
+    the engine win): the offline poll and the managed re-check are relative
+    timeouts a wake would push back. `attention_take` gathers the inputs
+    (`g_ui.kind` copied under `g_lock`) and pure `ctl_attention` refuses, in
+    this order: paused (timed too), conflict wait, network change pending, a
+    start due, an interrupted start waiting, managed state, a state other
+    than active/partial/standby, nothing to verify (`reach_required() == 0`),
+    no deadline armed, a show not after the last probe round (STALE: an event
+    left set while the loop did not watch it; `g_round_tick` is stamped in
+    `round_keep`), a round younger than 120 s, less than one interval since
+    the END of the last pulled round (`g_attn_last`), or the scheduled round
+    due in under 30 s. A refusal changes nothing and logs nothing. Acceptance
+    runs the existing watchdog section as at the deadline (same
+    `watchdog_check`, second strike, `EV type=watch`, no new line) with
+    `g_wd_next` = the old due, so the next due is old due + interval
+    (`ctl_wd_next`), moved by the pulled round's own length at the first wait
+    after it (`g_wd_ran_at`, `ctl_wd_kept_shift`; a scheduled round's next due
+    also counts from its end). It replaces the scheduled round: rounds per
+    day, the every-6th `health_record` and partial mode's thresholds see the
+    same count (simulated with 20-90 s rounds; a pulled round that announces
+    restarts the deadline like any decision). `ctl_wd_arm` clamps a deadline
+    to one interval; only a due marked kept by `wd_ran` (`g_wd_kept` + its
+    interval, `ctl_wd_is_kept`; cleared by `wd_restart`/`wd_drop`) may lie up
+    to two intervals away. Standby: the interval is min(WatchdogMinutes, 3)
+    min (`ctl_watch_interval_ms`, used by every interval computation), and
+    entering ST_STANDBY (`set_state` -> `wd_standby_entered`, the one way in)
+    restarts the deadline. Back-off (`ctl_standby_backoff`, flag
+    `g_sb_backoff`): a watchdog rescan begun in standby that ends in standby
+    again uses the full WatchdogMinutes for the next rounds; a round that
+    succeeded, a command, an announce or a network change bring the 3 minutes
+    back. Known limits: restoring from minimized or Alt-Tab does not signal;
+    a same-id network event also clears the standby back-off.
 - **Site kontrolü** (3.0.0 U3e on dev/v30, not released; V3-SPEC 5, decision
   16.25): a pushed page (home's action slot / Ayrıntılar' "Site kontrolü" row,
   Sitelerim's "Site ekle…", Ctrl+K, tray "Bir siteyi kontrol et…"). The field
@@ -1328,8 +1367,10 @@ app.c: 1 = the user chose "Yine de çalıştır" on this network).
     override, no captive/clock note), no parental-control AV verdict
     (`m1_parental`), known network id, `route_up`, `dohm_due` (24 h, a clock
     set back makes it due), NK_ALLOW_LEARN. The id is fixed at the start; a
-    different id or a pending network change at the end discards the result
-    (log line only). `--selftest`: no contact, nothing M1-related in the ini.
+    different id, a pending change to another network (`ctl_may_record` with
+    `net_class`; a change that peeks as the same id does not count) or a
+    bounded walk at the end discards the result (log line only); the contact
+    never touches the watchdog's deadline (`g_wd_due`). `--selftest`: no contact, nothing M1-related in the ini.
     It does not start while `g_start_due` or a network change is pending.
   - *Outcome* (`dohm_outcome`): either OK -> yes; either `local`
     (winhttp/crypt32 not loadable, out of memory, no readable certificate in
