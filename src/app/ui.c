@@ -6244,6 +6244,44 @@ static void rpt_show(const wchar_t *text) {
     if (h) rpt_run(h);
 }
 
+/* B2: a report that arrives (WM_REPORT) while the main window is disabled
+ * by something else than the report - a confirmation box (MessageBoxW(g_wnd,
+ * ...)) whose modal loop dispatched it - waits until that box is closed:
+ * opened in the box's loop, the report would enable the main window under
+ * the still open box when it closes. Checked every TIMER_RPT_HELD_MS while
+ * held; a newer report replaces a held one. */
+#define TIMER_RPT_HELD 9
+#define TIMER_RPT_HELD_MS 250
+static wchar_t *g_rpt_held;
+static int g_sr_feed;                /* --sim-report: WM_REPORT in the preview brings the sample report */
+
+/* takes t (HeapAlloc'd; freed here on every path) */
+static void report_arrived(wchar_t *t) {
+    HWND r;
+    if (!t) return;
+    if (g_wnd && !g_rpt_wnd && !IsWindowEnabled(g_wnd)) {
+        if (g_rpt_held) HeapFree(GetProcessHeap(), 0, g_rpt_held);
+        g_rpt_held = t;
+        SetTimer(g_wnd, TIMER_RPT_HELD, TIMER_RPT_HELD_MS, NULL);
+        return;
+    }
+    /* U3g review: a report that arrives after the window was hidden or
+     * minimized is dropped - no report window without a shown owner;
+     * "Rapor" can be clicked again */
+    r = view_visible() ? rpt_open(t) : NULL;   /* the box keeps its own copy */
+    HeapFree(GetProcessHeap(), 0, t);
+    if (r) rpt_run(r);
+}
+
+static void report_held_tick(void) {
+    wchar_t *t;
+    if (g_wnd && !g_rpt_wnd && !IsWindowEnabled(g_wnd) && g_rpt_held) return;   /* the box is still open */
+    KillTimer(g_wnd, TIMER_RPT_HELD);
+    t = g_rpt_held;
+    g_rpt_held = NULL;
+    report_arrived(t);
+}
+
 static void preview_report(void);   /* --ui-preview: the sample report */
 static wchar_t *preview_report_text(void);
 
@@ -7405,6 +7443,7 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         if (wp == TIMER_UNARM) { un_ok_timer(); return 0; }
+        if (wp == TIMER_RPT_HELD) { report_held_tick(); return 0; }
         if (wp == TIMER_MOTION) motion_tick();
         if (wp == TIMER_STILL) {           /* the indeterminate wait has lasted still-trying */
             KillTimer(h, TIMER_STILL);
@@ -7462,16 +7501,9 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         if (!g_ui_preview) app_update_done((int)wp, (int)lp);
         return 0;
     case WM_REPORT: {      /* posted by our own controller thread only; no pointer in it */
-        /* the text is ours once taken (app_report_take hands it over): freed
-         * here on every path. U3g review: a report that arrives after the
-         * window was hidden or minimized is dropped - no report window
-         * without a shown owner; "Rapor" can be clicked again */
-        wchar_t *t = g_ui_preview ? NULL : app_report_take();
-        if (t) {
-            HWND r = view_visible() ? rpt_open(t) : NULL;   /* the box keeps its own copy */
-            HeapFree(GetProcessHeap(), 0, t);
-            if (r) rpt_run(r);
-        }
+        /* the text is ours once taken (app_report_take hands it over):
+         * report_arrived frees it on every path (--sim-report: the sample) */
+        report_arrived(g_ui_preview ? (g_sr_feed ? preview_report_text() : NULL) : app_report_take());
         return 0;
     }
     case WM_DESTROY:
@@ -7731,7 +7763,9 @@ void ui_restore_after_update(int show) {
  *                          and the tooltip for the scenario's state
  *     --sim-report out.txt the "Tanı raporu" window's modal loop: its own DPI
  *                          changes, then tray click / show / tray menu / a
- *                          second report / exit while it is open (no --scale)
+ *                          second report / exit while it is open (no --scale);
+ *                          then a report arriving while a confirmation box is
+ *                          open (held until the box is closed, B2)
  *     --sim-unthemed       visual styles off for the preview process only (the
  *                          common controls draw as on Windows 7 Classic / HC)
  *     --pv-drop            the mock controller drops every post (ticket 0)
@@ -9437,6 +9471,42 @@ static void CALLBACK sr_timer(HWND h, UINT msg, UINT_PTR id, DWORD t) {
     sr_line("exit request");
 }
 
+/* B2 (after the report's own loop): a confirmation box owned by the main
+ * window; inside its loop a WM_REPORT arrives (stage 0), is looked at
+ * (stage 1) and the box is answered. Then the held report is looked at and
+ * closed (sr_held_timer). */
+static int g_sr_stage, g_sr_done;
+
+static BOOL CALLBACK sr_find_box(HWND w, LPARAM lp) {
+    wchar_t cls[16];
+    if (GetClassNameW(w, cls, 16) && !wcscmp(cls, L"#32770") && IsWindowVisible(w)) { *(HWND *)lp = w; return FALSE; }
+    return TRUE;
+}
+
+static void CALLBACK sr_box_timer(HWND h, UINT msg, UINT_PTR id, DWORD t) {
+    HWND box = NULL;
+    (void)h; (void)msg; (void)t;
+    EnumThreadWindows(GetCurrentThreadId(), sr_find_box, (LPARAM)&box);
+    if (!box) return;                    /* not shown yet */
+    if (g_sr_stage++ == 0) {
+        PostMessageW(g_wnd, WM_REPORT, 0, 0);
+        return;
+    }
+    KillTimer(NULL, id);
+    sr_line("report arrived while a box is open");
+    PostMessageW(box, WM_COMMAND, IDNO, 0);           /* "Hayır" */
+}
+
+static void CALLBACK sr_held_timer(HWND h, UINT msg, UINT_PTR id, DWORD t) {
+    (void)h; (void)msg; (void)t;
+    KillTimer(NULL, id);
+    sr_line("held report after the box");
+    if (g_rpt_wnd) rpt_close(g_rpt_wnd);
+    g_sr_done = 1;
+}
+
+static void sr_box_case(void);
+
 static int preview_sim_report(const char *out) {
     if (g_force_scale > 0) return 2;     /* the report's DPI change needs an unpinned scale */
     g_sr_f = fopen(out, "wb");
@@ -9447,10 +9517,32 @@ static int preview_sim_report(const char *out) {
     refit_window(0, 0, 0);
     pump();
     sr_line("before");
+    sr_box_case();
     SetTimer(NULL, 0, 200, sr_timer);
     preview_report();                    /* returns when the report window is gone */
     sr_line("modal loop returned");
     return fclose(g_sr_f) == 0 ? 0 : 4;
+}
+
+/* B2: a report (WM_REPORT) that arrives while a confirmation box is open
+ * waits; it opens once the box is closed, and closing it leaves the main
+ * window enabled (run before the exit request above destroys the window) */
+static void sr_box_case(void) {
+    g_sr_feed = 1;
+    g_sr_stage = 0;
+    g_sr_done = 0;
+    SetTimer(NULL, 0, 150, sr_box_timer);
+    MessageBoxW(g_wnd, L"Önizleme: onay kutusu", L"TurkishDPI", MB_YESNO);
+    sr_line("confirmation box closed");
+    SetTimer(NULL, 0, 3 * TIMER_RPT_HELD_MS, sr_held_timer);
+    while (!g_sr_done) {
+        MSG m;
+        if (GetMessageW(&m, NULL, 0, 0) <= 0) break;
+        TranslateMessage(&m);
+        DispatchMessageW(&m);
+    }
+    g_sr_feed = 0;
+    sr_line("held report closed");
 }
 
 /* --sim-tray out.txt (U3e): the scenario's tray menu as the shell would get
