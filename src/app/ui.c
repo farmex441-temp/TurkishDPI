@@ -5425,10 +5425,10 @@ static void tray_menu_at(long x, long y) {
         if (g_menu_hook != (HHOOK)(INT_PTR)1) UnhookWindowsHookEx(g_menu_hook);
         g_menu_hook = NULL;
         g_tray_menu_open = 0;
-        if (!cmd && !g_ui_preview && !IsWindowVisible(g_wnd) && GetForegroundWindow() == g_wnd) {
+        if (!cmd && !g_ui_preview && !view_visible() && GetForegroundWindow() == g_wnd) {
             /* U3g (decision 16.27): closed without a choice (Esc) while the
-             * window is in the tray - SetForegroundWindow above made the
-             * hidden window the foreground one. The foreground goes back to
+             * window is in the tray or minimized - SetForegroundWindow above
+             * made it the foreground one. The foreground goes back to
              * the taskbar the menu was opened from, as a click there leaves
              * it; if the shell refuses (or has no taskbar), the hidden window
              * stays in front, holding no control focus and taking no input
@@ -5854,6 +5854,36 @@ static LRESULT custom_draw(const NMCUSTOMDRAW *cd) {
     if (cd->dwDrawStage != CDDS_PREERASE && cd->dwDrawStage != CDDS_PREPAINT) return CDRF_DODEFAULT;
     paint_custom(cd->hdr.hwndFrom, cd->hdc);
     return CDRF_SKIPDEFAULT;
+}
+
+/* --sim-keys MOUSEX: a mouse press (down 1) and its release (down 0) on the
+ * button hb, without the BUTTON's own SetCapture (U3g review: a preview never
+ * captures the desktop's mouse). The press runs what btn_proc_inner's
+ * WM_LBUTTONDOWN runs - press_note, the focus by the mouse, the pushed look -
+ * and holds the simulated capture (g_pv_hold, read by focus_mouse_busy); the
+ * release runs what its WM_LBUTTONUP runs: the pushed look off, the BN_CLICKED
+ * the button sends for a release on it, inside the release (g_press_release,
+ * a mouse click for the cues), then the press is over and a held-back focus
+ * move runs. */
+static void sim_mouse_press(HWND hb, int id, int down) {
+    if (down) {
+        press_note(id);
+        g_focus_by_mouse++;
+        SetFocus(hb);
+        g_focus_by_mouse--;
+        SendMessageW(hb, BM_SETSTATE, TRUE, 0);
+        g_pv_hold = 1;
+        return;
+    }
+    SendMessageW(hb, BM_SETSTATE, FALSE, 0);
+    g_pv_hold = 0;
+    g_mouse_click++;
+    g_press_release++;
+    SendMessageW(g_wnd, WM_COMMAND, MAKEWPARAM(id, BN_CLICKED), (LPARAM)hb);
+    g_press_release--;
+    g_mouse_click--;
+    if (g_press_id == id) g_press_id = 0;
+    focus_apply(0);
 }
 
 static void command(int id);
@@ -7275,9 +7305,13 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         if (!g_ui_preview) app_update_done((int)wp, (int)lp);
         return 0;
     case WM_REPORT: {      /* posted by our own controller thread only; no pointer in it */
+        /* the text is ours once taken (app_report_take hands it over): freed
+         * here on every path. U3g review: a report that arrives after the
+         * window was hidden or minimized is dropped - no report window
+         * without a shown owner; "Rapor" can be clicked again */
         wchar_t *t = g_ui_preview ? NULL : app_report_take();
         if (t) {
-            HWND r = rpt_open(t);           /* the box keeps its own copy */
+            HWND r = view_visible() ? rpt_open(t) : NULL;   /* the box keeps its own copy */
             HeapFree(GetProcessHeap(), 0, t);
             if (r) rpt_run(r);
         }
@@ -7286,7 +7320,10 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_DESTROY:
         /* the children still exist here: their annotations are removed and
          * the annotation service released (the app itself ends without
-         * destroying the window; the preview destroys it) */
+         * destroying the window; the preview destroys it). A crossfade still
+         * running ends first, so its overlay's annotation is cleared while
+         * the service is still there (U3g review) */
+        xf_free();
         acc_props_release();
         break;
     case WM_CLOSE:
@@ -8692,12 +8729,8 @@ static int preview_sim_keys(const char *keys, const char *out) {
             unsigned r0 = g_clicks_run, b0 = g_clicks_blocked, s0 = g_press_stale;
             ctl_t *cc = uictl_known(cid) ? ctl(cid) : NULL;
             if (cc && cc->hwnd && !ctl_scrolls(cc)) {
-                RECT cr;
-                LPARAM at;
                 int ok;
-                GetClientRect(cc->hwnd, &cr);
-                at = MAKELPARAM((cr.left + cr.right) / 2, (cr.top + cr.bottom) / 2);
-                SendMessageW(cc->hwnd, WM_LBUTTONDOWN, MK_LBUTTON, at);
+                sim_mouse_press(cc->hwnd, cid, 1);   /* no real capture (U3g review) */
                 EnterCriticalSection(&g_lock);
                 ok = preview_fill(strchr(k, '=') + 1);
                 g_ui.cmd_done = g_pv_ticket;
@@ -8705,7 +8738,7 @@ static int preview_sim_keys(const char *keys, const char *out) {
                 if (!ok) { fclose(f); return 2; }
                 ui_refresh();
                 sim_wait(GetDoubleClickTime() + 100);
-                SendMessageW(cc->hwnd, WM_LBUTTONUP, 0, at);
+                sim_mouse_press(cc->hwnd, cid, 0);
                 pump_dlg();
             } else {
                 fprintf(f, "%-6s nothing to press\n", k);
