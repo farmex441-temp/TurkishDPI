@@ -98,6 +98,22 @@ netgate_act_t netgate_result(netgate_t *g, int kind, int n_ok, int confirming) {
     }
 }
 
+netgate_act_t netgate_gap(netgate_t *g, netgate_act_t a, int engine_running, unsigned long long now_ms) {
+    if (a != NG_ACT_CONFIRM || !engine_running || !g->stop_valid) return a;
+    if (now_ms >= g->stop_at && now_ms - g->stop_at >= NETGATE_CONFIRM_GAP_MS) return a;
+    return to_idle(g, NG_ACT_DEFERRED);   /* the pending verdict is dropped */
+}
+
+void netgate_confirmed(netgate_t *g, netgate_act_t a, unsigned long long now_ms) {
+    if (a == NG_ACT_ENTER) {
+        g->stop_valid = 0;
+        g->stop_at = 0;
+        return;
+    }
+    g->stop_valid = 1;
+    g->stop_at = now_ms;
+}
+
 int netgate_managed(const netgate_t *g) {
     return g->phase == NG_MANAGED && !g->override_on;
 }
@@ -137,6 +153,7 @@ const char *netgate_act_code(netgate_act_t a) {
     case NG_ACT_LEAVE_OFFLINE: return "leave_offline";
     case NG_ACT_NOTE:          return "note";
     case NG_ACT_OVERRIDDEN:    return "overridden";
+    case NG_ACT_DEFERRED:      return "deferred";
     default:                   return "?";
     }
 }

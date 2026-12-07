@@ -1832,6 +1832,10 @@ static int netkind_run(const char *src, int confirming) {
     hint = netkind_hint(&f);
     nok = netgate_ok_count(&f);
     a = netgate_result(&g_gate, k, nok, confirming);
+    /* S5: at most one confirmation stop of a running engine per network per
+     * NETGATE_CONFIRM_GAP_MS after a completed one (netgate.h) */
+    if (!confirming) a = netgate_gap(&g_gate, a, engine_pid() != 0, GetTickCount64());
+    if (confirming) netgate_confirmed(&g_gate, a, GetTickCount64());
     gate_sync();
     g_nk_last.f = f;                 /* the report's copy (no names in it, only facts) */
     g_nk_last.kind = (int)k;
@@ -1852,6 +1856,9 @@ static int netkind_run(const char *src, int confirming) {
     ev_str(&e, "act", netgate_act_code(a));
     ev_int(&e, "same_user", same);
     log_line("%s", ev_end(&e));
+    if (a == NG_ACT_DEFERRED)
+        log_line("netkind: first %s verdict within %u min of the last confirmation: noted, the engine keeps running",
+                 netkind_code(k), (unsigned)(NETGATE_CONFIRM_GAP_MS / 60000u));
     return (int)a;
 }
 
