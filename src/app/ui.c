@@ -5425,10 +5425,10 @@ static void tray_menu_at(long x, long y) {
         if (g_menu_hook != (HHOOK)(INT_PTR)1) UnhookWindowsHookEx(g_menu_hook);
         g_menu_hook = NULL;
         g_tray_menu_open = 0;
-        if (!cmd && !g_ui_preview && !IsWindowVisible(g_wnd) && GetForegroundWindow() == g_wnd) {
+        if (!cmd && !g_ui_preview && !view_visible() && GetForegroundWindow() == g_wnd) {
             /* U3g (decision 16.27): closed without a choice (Esc) while the
-             * window is in the tray - SetForegroundWindow above made the
-             * hidden window the foreground one. The foreground goes back to
+             * window is in the tray or minimized - SetForegroundWindow above
+             * made it the foreground one. The foreground goes back to
              * the taskbar the menu was opened from, as a click there leaves
              * it; if the shell refuses (or has no taskbar), the hidden window
              * stays in front, holding no control focus and taking no input
