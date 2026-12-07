@@ -1725,27 +1725,52 @@ function Show-RestoreBanner([string]$What) {
     Ev "restore command shown before '$What': -RestoreFrom <run folder>"
 }
 
-# Owners of a folder, itself and everything below (links are not followed): @{ Path; Sid } ('' = unreadable)
+# Owners of a folder, itself and everything below: @{ Path; Sid; Reparse } (Sid '' = unreadable). Walked by
+# hand, because Windows PowerShell 5.1's Get-ChildItem -Recurse follows directory links: a reparse point is
+# listed (Reparse = $true, a problem for Get-OwnerProblems) but never entered. A folder that cannot be listed
+# is reported as unreadable.
 function Get-TreeOwners([string]$Dir) {
     if (-not (Test-Path -LiteralPath $Dir)) { return @() }
-    $items = @((Get-Item -LiteralPath $Dir -Force)) + @(Get-ChildItem -LiteralPath $Dir -Recurse -Force -ErrorAction SilentlyContinue)
-    return @($items | ForEach-Object {
+    $out = New-Object System.Collections.ArrayList
+    $todo = New-Object System.Collections.Stack
+    $todo.Push((Get-Item -LiteralPath $Dir -Force))
+    while ($todo.Count -gt 0) {
+        $it = $todo.Pop()
+        $rp = [bool]($it.Attributes -band [IO.FileAttributes]::ReparsePoint)
         $sid = ''
-        try { $sid = (Get-Acl -LiteralPath $_.FullName).GetOwner([Security.Principal.SecurityIdentifier]).Value } catch { }
-        @{ Path = $_.FullName; Sid = $sid } })
+        try { $sid = (Get-Acl -LiteralPath $it.FullName).GetOwner([Security.Principal.SecurityIdentifier]).Value } catch { }
+        [void]$out.Add(@{ Path = $it.FullName; Sid = $sid; Reparse = $rp })
+        if ($rp -or -not $it.PSIsContainer) { continue }
+        try { foreach ($c in @(Get-ChildItem -LiteralPath $it.FullName -Force -ErrorAction Stop)) { $todo.Push($c) } }
+        catch { [void]$out.Add(@{ Path = "$($it.FullName)\*"; Sid = ''; Reparse = $false }) }
+    }
+    return @($out)
 }
 # The start gate of every restore (Restore-State's StartGate, after the files / ini / task are back and before
-# schtasks /Run): the ini a restore copied back carries the elevated token's default owner, so it is given
-# to Administrators; then EVERY entry of the data folder and the Program Files folder must be owned by
-# Administrators or SYSTEM (the installed app deletes other data-folder entries at its start). Returns the
-# reasons not to start (empty = start).
-function Invoke-OwnerGate {
+# schtasks /Run): files a restore wrote back (ini, Program Files files after a -Published run) carry the
+# elevated token's default owner, which can be the user's SID. Every entry of the two folders owned by this
+# token's user is given to Administrators first (logged one by one; only the kit can have created those in
+# these admin-only folders); then EVERY entry must be owned by Administrators or SYSTEM and no reparse point
+# may be inside (the installed app deletes other data-folder entries at its start). Any other owner stops
+# the start. Returns the reasons not to start (empty = start), the last one saying what to run.
+function Invoke-OwnerGate([string]$RunDir) {
     $why = @()
-    if (Test-Path -LiteralPath $IniFile) {
-        try { Set-OwnerBa $IniFile } catch { $why += "the ini's owner could not be set to Administrators: $($_.Exception.Message)" }
+    $me = ''
+    try { $me = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value } catch { }
+    $dirs = @($DataDir, $PfDir)
+    $fix = @()
+    foreach ($d in $dirs) { $fix += @(Select-OwnerFixes (Get-TreeOwners $d) $me) }
+    foreach ($e in $fix) {
+        try { Set-OwnerBa $e.Path; Out-Line "   owner set to Administrators (was this token's user $me): $($e.Path)"; Ev "owner fixed: $($e.Path)" }
+        catch { $why += "$($e.Path): owner $me could not be set to Administrators ($($_.Exception.Message)) - give it to Administrators by hand (icacls `"$($e.Path)`" /setowner *S-1-5-32-544)" }
     }
-    foreach ($d in @($DataDir, $PfDir)) { $why += @(Get-OwnerProblems (Get-TreeOwners $d)) }
-    if ($why.Count) { Out-Line '   owner check before the restart: FAILED' } else { Out-Line '   owner check before the restart: every entry of the data and Program Files folders is owned by Administrators or SYSTEM' }
+    if (-not $fix.Count) { Out-Line '   owner check before the restart: no entry owned by this token''s user' }
+    foreach ($d in $dirs) { $why += @(Get-OwnerProblems (Get-TreeOwners $d)) }
+    if ($why.Count) {
+        $rd = $(if ($RunDir) { $RunDir } elseif ($script:RunRoot) { $script:RunRoot } else { '<run folder>' })
+        $why += "then run from an elevated console: powershell -NoProfile -ExecutionPolicy Bypass -File `"$PSCommandPath`" -RestoreFrom `"$rd`""
+        Out-Line '   owner check before the restart: FAILED'
+    } else { Out-Line '   owner check before the restart: every entry of the data and Program Files folders is owned by Administrators or SYSTEM, no links inside' }
     return $why
 }
 
@@ -1932,7 +1957,7 @@ if ($RestoreFrom) {
             if ($up.Count) { Write-Host "the uninstall was NOT fully undone; nothing else restored; the folder is kept: $($rs.RunDir)"; exit 1 }
         }
     }
-    exit (Invoke-RestoreFromFolder $RestoreFrom $Work ([bool]$DryRun) @{ StartGate = { Invoke-OwnerGate } })
+    exit (Invoke-RestoreFromFolder $RestoreFrom $Work ([bool]$DryRun) @{ StartGate = { param($r) Invoke-OwnerGate $r } })
 }
 if (-not $WinDivertDir) { $WinDivertDir = Join-Path $Repo 'third_party\WinDivert' }
 if (-not $Work) { $Work = Join-Path $env:ProgramData 'TurkishDPI-e2e' }
@@ -2413,7 +2438,7 @@ finally {
         foreach ($c in $script:Cmp) { Out-Line "   $c" }
         if (@($script:UnProblems).Count) { throw ('the uninstall was NOT fully undone: ' + ($script:UnProblems -join '; ')) }
     }
-    $before.StartGate = { Invoke-OwnerGate }   # every run: owners checked before schtasks /Run
+    $before.StartGate = { param($r) Invoke-OwnerGate $r }   # every run: owners checked before schtasks /Run
     $before.PostRestart = {
         $sw = [Diagnostics.Stopwatch]::StartNew()
         $ok = Wait-Until { (@(Select-LogSince $script:RestartMark 'decision: ').Count -gt 0) -or (@(Get-AllTdpi | Where-Object { $_.ExecutablePath -ieq $script:PfExe -and $_.CommandLine -match '--engine' }).Count -gt 0) } 90 1000

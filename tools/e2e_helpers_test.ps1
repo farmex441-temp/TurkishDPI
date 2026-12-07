@@ -370,8 +370,16 @@ Is (@((Find-PublishedSet $pub).Problems | Where-Object { $_ -match 'SHA256SUMS.t
 
 # owner check before the restart, pending renames under the two folders
 $op = @(Get-OwnerProblems @(@{ Path = 'C:\D\a.ini'; Sid = 'S-1-5-32-544' }, @{ Path = 'C:\D\b.log'; Sid = 'S-1-5-18' }, @{ Path = 'C:\D\c'; Sid = 'S-1-5-21-1-2-3-1000' }, @{ Path = 'C:\D\d'; Sid = '' }, $null))
-Is ($op.Count -eq 2 -and $op[0] -match 'c: owner S-1-5-21-.*not Administrators or SYSTEM' -and $op[1] -match 'd: owner unreadable') "owner check: Administrators / SYSTEM pass, a user SID and an unreadable owner fail ($($op -join ' / '))"
+Is ($op.Count -eq 2 -and $op[0] -match 'c: owner S-1-5-21-.*neither Administrators nor SYSTEM.*setowner \*S-1-5-32-544' -and $op[1] -match 'd: owner unreadable') "owner check: Administrators / SYSTEM pass, a user SID and an unreadable owner fail ($($op -join ' / '))"
 Is (@(Get-OwnerProblems @()).Count -eq 0) 'owner check: nothing to check is fine'
+$or = @(Get-OwnerProblems @(@{ Path = 'C:\D\link'; Sid = 'S-1-5-32-544'; Reparse = $true }, @{ Path = 'C:\D\f'; Sid = 'S-1-5-18'; Reparse = $false }))
+Is ($or.Count -eq 1 -and $or[0] -match '^C:\\D\\link: a reparse point') "owner check: a reparse point is a problem even when Administrators own it ($($or -join ' / '))"
+$me = 'S-1-5-21-9-9-9-1001'
+$oe = @(@{ Path = 'C:\D\ba'; Sid = 'S-1-5-32-544' }, @{ Path = 'C:\D\sy'; Sid = 'S-1-5-18' }, @{ Path = 'C:\D\mine'; Sid = $me }, @{ Path = 'C:\D\other'; Sid = 'S-1-5-21-9-9-9-1002' },
+        @{ Path = 'C:\D\unread'; Sid = '' }, @{ Path = 'C:\D\mylink'; Sid = $me; Reparse = $true }, $null)
+$of = @(Select-OwnerFixes $oe $me)
+Is ($of.Count -eq 1 -and $of[0].Path -eq 'C:\D\mine') "owner fixes: only the kit user's own entries are re-owned (not BA/SY, a foreign SID, unreadable, a link) ($(@($of | ForEach-Object { $_.Path }) -join ' / '))"
+Is (@(Select-OwnerFixes $oe '').Count -eq 0 -and @(Select-OwnerFixes @() $me).Count -eq 0) 'owner fixes: no user SID or no entries -> nothing'
 $pv = @('\??\C:\Program Files\TurkishDPI\WinDivert64.sys.123.old', '', '\??\C:\Other\x.tmp', '', '\??\C:\ProgramData\TurkishDPI2\y', '\??\C:\ProgramData\TurkishDPI2\z', '!\??\C:\Temp\a', '\??\C:\ProgramData\TurkishDPI\b')
 $ph = @(Select-PendingUnder $pv @('C:\Program Files\TurkishDPI', 'C:\ProgramData\TurkishDPI\'))
 Is ($ph.Count -eq 2 -and $ph[0] -match 'WinDivert64.sys.123.old -> \(delete\)' -and $ph[1] -match 'C:\\Temp\\a -> C:\\ProgramData\\TurkishDPI\\b') "pending renames: entries under the folders (source or target), not a look-alike folder ($($ph -join ' / '))"

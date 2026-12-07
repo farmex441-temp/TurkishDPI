@@ -133,15 +133,26 @@ function Test-PubPackage([string]$PkgDir, [string]$Arch, [string]$TagVersion, [s
 }
 
 # Owner check before the installed app starts again: the app's sys_secure_dir DELETES data-folder entries
-# that are not owned by Administrators or SYSTEM. $Entries: @{ Path; Sid } (Sid '' = unreadable).
-# Returns one problem line per entry that fails (empty = fine).
+# that are not owned by Administrators or SYSTEM. $Entries: @{ Path; Sid; Reparse } (Sid '' = unreadable,
+# Reparse = a link / junction / mount point, never followed and a problem by itself).
+# Returns one problem line per entry that fails, each saying what to do (empty = fine).
 function Get-OwnerProblems($Entries) {
     $bad = @()
     foreach ($e in @($Entries | Where-Object { $null -ne $_ })) {
-        if (-not $e.Sid) { $bad += "$($e.Path): owner unreadable"; continue }
-        if ($e.Sid -notin @('S-1-5-32-544', 'S-1-5-18')) { $bad += "$($e.Path): owner $($e.Sid), not Administrators or SYSTEM" }
+        if ($e.Reparse) { $bad += "$($e.Path): a reparse point (link) inside the folder - not followed; check where it points and remove it"; continue }
+        if (-not $e.Sid) { $bad += "$($e.Path): owner unreadable - check its permissions, give it to Administrators or remove it"; continue }
+        if ($e.Sid -notin @('S-1-5-32-544', 'S-1-5-18')) { $bad += "$($e.Path): owner $($e.Sid), neither Administrators nor SYSTEM - give it to Administrators (icacls `"$($e.Path)`" /setowner *S-1-5-32-544) or remove it" }
     }
     return $bad
+}
+
+# The entries the owner gate gives to Administrators before it checks: those owned by the kit's own
+# (elevated) token user - only the kit can have created them in these admin-only folders (a restored file
+# carries the token's default owner). Reparse points, unreadable owners, Administrators, SYSTEM and any other
+# SID are left alone (the check then reports the foreign ones).
+function Select-OwnerFixes($Entries, [string]$UserSid) {
+    if (-not $UserSid) { return @() }
+    return @(@($Entries | Where-Object { $null -ne $_ }) | Where-Object { -not $_.Reparse -and $_.Sid -and $_.Sid -eq $UserSid })
 }
 
 # PendingFileRenameOperations (REG_MULTI_SZ: source, destination pairs; an empty destination = delete at

@@ -901,12 +901,13 @@ function Restore-State($s) {
         return $problems
     }
     # optional gate of the caller ($s.StartGate, set only by tools\e2e_v30.ps1): returns the reasons the
-    # installed app must NOT be started (empty = start it). Absent: behaviour unchanged.
+    # installed app must NOT be started (empty = start it; called with the run folder, the reasons say what to
+    # do and name the script). Absent: behaviour unchanged.
     if ($s.ContainsKey('StartGate') -and $s.StartGate) {
         $sg = @()
-        try { $sg = @(& $s.StartGate) } catch { $sg = @("the start check threw: $($_.Exception.Message)") }
+        try { $sg = @(& $s.StartGate $s.RunDir) } catch { $sg = @("the start check threw: $($_.Exception.Message)") }
         if ($sg.Count -gt 0) {
-            $problems += ('THE INSTALLED APP WAS NOT STARTED: ' + ($sg -join '; ') + '. Fix this, then run <script> -RestoreFrom "' + $s.RunDir + '" from an elevated console.')
+            $problems += ('THE INSTALLED APP WAS NOT STARTED: ' + ($sg -join '; '))
             Out-Line '   !!! the installed app is NOT started (see PROBLEM lines) !!!'
             return $problems
         }
