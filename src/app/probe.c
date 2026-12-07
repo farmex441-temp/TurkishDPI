@@ -6,6 +6,9 @@
  *    way a browser would see them (idea from Shroudly's blockcheck/autopilot).
  *  - probe_dns(): asks a resolver on a non-standard port for an A record to
  *    find out which DNS server is reachable from this network.
+ *  - probe_collect_netkind(): facts about the network as a whole after a
+ *    failure (captive portal, clock, proxy settings read only, certificate
+ *    failures and the root of the control sites' chains); see probe.h.
  */
 #define WIN32_LEAN_AND_MEAN
 #include <winsock2.h>
@@ -15,10 +18,13 @@
 #include <stdio.h>
 #include <string.h>
 #include <stdint.h>
+#include <stddef.h>
 #include "syslib.h"
 #include "sysdll.h"
 #include "probe.h"
+#include "reach.h"
 #include "dnswire.h"
+#include "netkind.h"
 
 /* ---------- cancellation ---------- */
 
@@ -90,6 +96,22 @@ static DWORD wait_or_cancel(HANDLE h, DWORD ms) {
     return WaitForMultipleObjects(2, w, FALSE, ms);
 }
 
+/* The same with a caller's own stop event too (NULL none): either signal
+ * returns WAIT_OBJECT_0 + 1. */
+static DWORD wait_or_stop(HANDLE h, HANDLE stop, DWORD ms) {
+    HANDLE w[3];
+    DWORD n = 1, r;
+    w[0] = h;
+    if (cancel_event()) w[n++] = cancel_event();
+    if (stop) w[n++] = stop;
+    r = WaitForMultipleObjects(n, w, FALSE, ms);
+    return r > WAIT_OBJECT_0 && r < WAIT_OBJECT_0 + n ? WAIT_OBJECT_0 + 1 : r;
+}
+
+static int stopped(HANDLE stop) {
+    return stop && WaitForSingleObject(stop, 0) == WAIT_OBJECT_0;
+}
+
 static LONGLONG qpc_now(void) {
     LARGE_INTEGER t;
     QueryPerformanceCounter(&t);
@@ -132,12 +154,21 @@ static DWORD ms_until(LONGLONG deadline) {
  * page are left out, otherwise a slow web server would look like a slow
  * bypass.
  */
+#define RD_CAP 64                  /* body bytes a probe ever reads (the captive check) */
+
 typedef struct {
     volatile LONG refs;
     HANDLE ev;                     /* auto-reset: a completion or an error arrived */
     volatile LONG state;           /* 0 none, 1 request sent, 2 headers there, -1 error */
     volatile LONG err;             /* WinHTTP error of state -1 */
+    volatile LONG secflags;        /* WINHTTP_CALLBACK_STATUS_FLAG_* of SECURE_FAILURE */
+    volatile LONG rd_done;         /* the read in flight completed (rd_len bytes) */
+    volatile LONG rd_len;
     LONGLONG connecting, sending;
+    /* WinHttpReadData's target lives here, not on a stack: a read still in
+     * flight when the request handle is closed can only write into memory
+     * that stays allocated until WinHTTP's last callback (HANDLE_CLOSING) */
+    char rdbuf[RD_CAP];
 } req_ctx_t;
 
 static volatile LONG g_live_req;   /* contexts allocated and not yet freed (tests) */
@@ -175,7 +206,7 @@ static void ctx_release(req_ctx_t *c) {
 
 static void CALLBACK status_cb(HINTERNET h, DWORD_PTR ctx, DWORD status, LPVOID info, DWORD len) {
     req_ctx_t *c = (req_ctx_t *)ctx;
-    (void)h; (void)len;
+    (void)h;
     if (!c) return;                                /* the session and connection handles */
     switch (status) {
     case WINHTTP_CALLBACK_STATUS_CONNECTING_TO_SERVER:
@@ -190,6 +221,19 @@ static void CALLBACK status_cb(HINTERNET h, DWORD_PTR ctx, DWORD status, LPVOID 
         break;
     case WINHTTP_CALLBACK_STATUS_HEADERS_AVAILABLE:
         if (c->state >= 0) InterlockedExchange(&c->state, 2);
+        SetEvent(c->ev);
+        break;
+    case WINHTTP_CALLBACK_STATUS_SECURE_FAILURE:
+        /* comes before the REQUEST_ERROR that ends the request */
+        if (info && len >= sizeof(DWORD)) {
+            LONG add = (LONG)*(DWORD *)info, old;
+            do old = c->secflags;
+            while (InterlockedCompareExchange(&c->secflags, old | add, old) != old);
+        }
+        break;
+    case WINHTTP_CALLBACK_STATUS_READ_COMPLETE:
+        InterlockedExchange(&c->rd_len, (LONG)len);
+        InterlockedExchange(&c->rd_done, 1);
         SetEvent(c->ev);
         break;
     case WINHTTP_CALLBACK_STATUS_REQUEST_ERROR:
@@ -222,14 +266,207 @@ static int wait_state(req_ctx_t *c, LONG want, LONGLONG deadline, unsigned long 
     }
 }
 
+/* Waits for the read in flight: 1 done (ctx->rd_len bytes), 0 failed (*err),
+ * PROBE_CANCELLED. */
+static int wait_read(req_ctx_t *c, LONGLONG deadline, unsigned long *err) {
+    for (;;) {
+        DWORD left, r;
+        if (c->rd_done) return 1;
+        if (c->state < 0) { *err = (unsigned long)c->err; return 0; }
+        left = ms_until(deadline);
+        if (left == 0) { *err = ERROR_WINHTTP_TIMEOUT; return 0; }
+        r = wait_or_cancel(c->ev, left);
+        if (r == WAIT_OBJECT_0 + 1) return PROBE_CANCELLED;
+        if (r != WAIT_OBJECT_0 && r != WAIT_TIMEOUT) { *err = ERROR_WINHTTP_TIMEOUT; return 0; }
+    }
+}
+
+/* ---------- the chain's root (network-kind diagnosis) ---------- */
+
+/*
+ * Microsoft's root program as this machine knows it: the authroot CTL that
+ * Windows' automatic root update keeps in HKLM (admin-written). Loaded once
+ * per collection; NULL ctl = not available (auto-update disabled, crypt32
+ * missing): then no root can be called FOREIGN, only UNKNOWN.
+ */
+typedef struct { PCCTL_CONTEXT ctl; } nk_roots_t;
+
+#define AUTHROOT_KEY L"SOFTWARE\\Microsoft\\SystemCertificates\\AuthRoot\\AutoUpdate"
+#define AUTHROOT_MAX (8u << 20)
+
+static void roots_load(nk_roots_t *rt) {
+    HKEY k;
+    DWORD type = 0, size = 0;
+    BYTE *buf;
+    rt->ctl = NULL;
+    if (!sysdll_crypt32()) return;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, AUTHROOT_KEY, 0, KEY_QUERY_VALUE | KEY_WOW64_64KEY, &k) != ERROR_SUCCESS)
+        return;
+    if (RegQueryValueExW(k, L"EncodedCtl", NULL, &type, NULL, &size) == ERROR_SUCCESS && type == REG_BINARY &&
+        size > 0 && size <= AUTHROOT_MAX &&
+        (buf = (BYTE *)HeapAlloc(GetProcessHeap(), 0, size)) != NULL) {
+        DWORD got = size;
+        if (RegQueryValueExW(k, L"EncodedCtl", NULL, &type, buf, &got) == ERROR_SUCCESS && type == REG_BINARY &&
+            got > 0 && got <= size)
+            rt->ctl = sd_CertCreateCTLContext(X509_ASN_ENCODING | PKCS_7_ASN_ENCODING, buf, got);   /* copies */
+        HeapFree(GetProcessHeap(), 0, buf);
+    }
+    RegCloseKey(k);
+}
+
+static void roots_free(nk_roots_t *rt) {
+    if (rt->ctl) sd_CertFreeCTLContext(rt->ctl);
+    rt->ctl = NULL;
+}
+
+/* One name attribute of cert (issuer's when `issuer`) narrowed to ASCII and
+ * matched against the antivirus table; the text is wiped before returning
+ * (it is never stored, logged or returned). -1 if no vendor matched. */
+static int name_vendor(PCCERT_CONTEXT cert, void *oid, int issuer) {
+    wchar_t w[160];
+    char a[160];
+    DWORD n;
+    int v = -1;
+    n = sd_CertGetNameStringW(cert, CERT_NAME_ATTR_TYPE, issuer ? CERT_NAME_ISSUER_FLAG : 0, oid, w, 160);
+    if (n > 1 && n <= 160) {
+        DWORD i;
+        for (i = 0; i + 1 < n && w[i]; i++) a[i] = w[i] > 0 && w[i] < 0x80 ? (char)w[i] : '?';
+        a[i] = 0;
+        v = netkind_av_match(a);
+    }
+    SecureZeroMemory(w, sizeof(w));
+    SecureZeroMemory(a, sizeof(a));
+    return v;
+}
+
+static int cert_vendor(PCCERT_CONTEXT cert, int issuer) {
+    int v = name_vendor(cert, (void *)szOID_ORGANIZATION_NAME, issuer);
+    if (v < 0) v = name_vendor(cert, (void *)szOID_COMMON_NAME, issuer);
+    return v;
+}
+
+/*
+ * The server certificate WinHTTP saw on request r (after an answer, or after
+ * a certificate failure - the handshake got that far), its chain rebuilt
+ * locally and its top classified:
+ *   PUBLIC   the top is a self-signed root listed in the authroot CTL
+ *   AV       the top's (or, for a partial chain, its issuer's) organisation
+ *            or common name names an antivirus vendor (netkind_av_match)
+ *   FOREIGN  a self-signed top that is neither, and the CTL was available
+ *   UNKNOWN  anything that cannot be decided (partial chain without a vendor
+ *            name, no CTL, chain building failed)
+ * The chain is built from what the server sent plus the local stores only:
+ * no AIA fetch, no root auto-update, no revocation check - no network traffic.
+ * Nothing is trusted or changed because of the result.
+ */
+/* FNV-1a, 64 bit: the leaf's issuer name (DER) as an opaque id (0 reserved) */
+static unsigned long long issuer_hash(PCCERT_CONTEXT cert) {
+    unsigned long long h = 1469598103934665603ULL;
+    const CERT_NAME_BLOB *b;
+    if (!cert || !cert->pCertInfo) return 0;
+    b = &cert->pCertInfo->Issuer;
+    if (!b->pbData || b->cbData == 0) return 0;
+    for (DWORD i = 0; i < b->cbData; i++) {
+        h ^= b->pbData[i];
+        h *= 1099511628211ULL;
+    }
+    return h ? h : 1;
+}
+
+static void chain_root(HINTERNET r, const nk_roots_t *rt, int *root, int *av, unsigned long long *issuer) {
+    PCCERT_CONTEXT cert = NULL;
+    PCCERT_CHAIN_CONTEXT chain = NULL;
+    DWORD len = sizeof(cert);
+    CERT_CHAIN_PARA para;
+
+    *root = NK_ROOT_NONE;
+    *av = -1;
+    *issuer = 0;
+    if (!sysdll_crypt32()) return;
+    if (!WinHttpQueryOption(r, WINHTTP_OPTION_SERVER_CERT_CONTEXT, &cert, &len) || !cert) return;
+    *root = NK_ROOT_UNKNOWN;
+    *issuer = issuer_hash(cert);
+    ZeroMemory(&para, sizeof(para));
+    /* the original (Windows 2000) layout: valid on every version */
+    para.cbSize = (DWORD)(offsetof(CERT_CHAIN_PARA, RequestedUsage) + sizeof(CERT_USAGE_MATCH));
+    if (sd_CertGetCertificateChain(NULL, cert, NULL, cert->hCertStore, &para,
+                                   CERT_CHAIN_CACHE_ONLY_URL_RETRIEVAL | CERT_CHAIN_DISABLE_AUTH_ROOT_AUTO_UPDATE,
+                                   NULL, &chain) && chain &&
+        chain->cChain > 0 && chain->rgpChain[0] && chain->rgpChain[0]->cElement > 0) {
+        PCERT_SIMPLE_CHAIN sc = chain->rgpChain[0];
+        PCERT_CHAIN_ELEMENT top = sc->rgpElement[sc->cElement - 1];
+        int self = (top->TrustStatus.dwInfoStatus & CERT_TRUST_IS_SELF_SIGNED) != 0;
+        int v;
+        if (self && rt && rt->ctl &&
+            sd_CertFindSubjectInCTL(X509_ASN_ENCODING | PKCS_7_ASN_ENCODING, CTL_CERT_SUBJECT_TYPE,
+                                    (void *)top->pCertContext, rt->ctl, 0)) {
+            *root = NK_ROOT_PUBLIC;
+        } else if ((v = cert_vendor(top->pCertContext, 0)) >= 0 ||
+                   (!self && (v = cert_vendor(top->pCertContext, 1)) >= 0)) {
+            *root = NK_ROOT_AV;
+            *av = v;
+        } else if (self && rt && rt->ctl) {
+            *root = NK_ROOT_FOREIGN;
+        }
+    }
+    if (chain) sd_CertFreeCertificateChain(chain);
+    sd_CertFreeCertificateContext(cert);
+}
+
+/* ---------- one request ---------- */
+
+typedef struct {
+    /* in */
+    const wchar_t *host;
+    INTERNET_PORT port;
+    int secure;                    /* HTTPS; else plain HTTP */
+    const wchar_t *verb, *path;
+    int want_body, want_date;
+    const nk_roots_t *roots;       /* non-NULL: classify the chain's root (HTTPS) */
+    /* out */
+    unsigned long err;             /* WinHTTP error of a failure, 0 after an answer */
+    unsigned long secflags;        /* SECURE_FAILURE flags seen */
+    DWORD status;
+    char body[RD_CAP + 1];         /* want_body: the first RD_CAP bytes, zero-terminated */
+    int body_len, body_more;       /* body_more: there was more than RD_CAP bytes */
+    char date[72];                 /* want_date: the Date header, ASCII */
+    int has_date;
+    long long local_unix;          /* the system clock when the headers came */
+    int root, av;                  /* nk_root_t, vendor index */
+    unsigned long long issuer_id;  /* leaf issuer hash, 0 = not seen */
+} req_t;
+
+static void req_init(req_t *q, const wchar_t *host, INTERNET_PORT port, int secure, const wchar_t *verb,
+                     const wchar_t *path) {
+    ZeroMemory(q, sizeof(*q));
+    q->host = host;
+    q->port = port;
+    q->secure = secure;
+    q->verb = verb;
+    q->path = path;
+    q->av = -1;
+}
+
+static long long unix_now(void) {
+    FILETIME ft;
+    ULARGE_INTEGER u;
+    GetSystemTimeAsFileTime(&ft);
+    u.LowPart = ft.dwLowDateTime;
+    u.HighPart = ft.dwHighDateTime;
+    return (long long)((u.QuadPart - 116444736000000000ULL) / 10000000ULL);
+}
+
 /* One attempt, until `deadline` (QPC). Returns the connection set-up time in
- * ms (>= 1), -1 on failure (*err: WinHTTP error), or PROBE_CANCELLED. */
-static int https_once(const wchar_t *host, LONGLONG deadline, unsigned long *err) {
+ * ms (>= 1) once an HTTP status came back, -1 on failure (q->err: WinHTTP
+ * error), or PROBE_CANCELLED. No proxy, no redirects followed, no cookies,
+ * no credentials ever sent (autologon policy "high"), keep-alive off. */
+static int req_run(req_t *q, LONGLONG deadline) {
     int ok = 0, res = -1;
     LONGLONG t0 = qpc_now();
     HINTERNET s = NULL, c = NULL, r = NULL;
     req_ctx_t *ctx;
     DWORD left = ms_until(deadline);
+    unsigned long *err = &q->err;
 
     *err = ERROR_WINHTTP_TIMEOUT;
     if (left == 0) return -1;
@@ -247,16 +484,17 @@ static int https_once(const wchar_t *host, LONGLONG deadline, unsigned long *err
     /* set before the request handle exists: it inherits the callback */
     if (WinHttpSetStatusCallback(s, status_cb,
                                  WINHTTP_CALLBACK_FLAG_CONNECT_TO_SERVER | WINHTTP_CALLBACK_FLAG_SEND_REQUEST |
-                                 WINHTTP_CALLBACK_FLAG_ALL_COMPLETIONS | WINHTTP_CALLBACK_FLAG_HANDLES,
+                                 WINHTTP_CALLBACK_FLAG_ALL_COMPLETIONS | WINHTTP_CALLBACK_FLAG_HANDLES |
+                                 WINHTTP_CALLBACK_FLAG_SECURE_FAILURE,
                                  0) == WINHTTP_INVALID_STATUS_CALLBACK) {
         *err = GetLastError();
         goto out;
     }
-    c = WinHttpConnect(s, host, (INTERNET_PORT)g_https_port, 0);
+    c = WinHttpConnect(s, q->host, q->port, 0);
     if (!c) { *err = GetLastError(); goto out; }
-    r = WinHttpOpenRequest(c, L"HEAD", L"/", NULL, WINHTTP_NO_REFERER,
+    r = WinHttpOpenRequest(c, q->verb, q->path, NULL, WINHTTP_NO_REFERER,
                            WINHTTP_DEFAULT_ACCEPT_TYPES,
-                           WINHTTP_FLAG_SECURE | WINHTTP_FLAG_REFRESH);
+                           (q->secure ? WINHTTP_FLAG_SECURE : 0) | WINHTTP_FLAG_REFRESH);
     if (!r) { *err = GetLastError(); goto out; }
     {
         DWORD_PTR cv = (DWORD_PTR)ctx;
@@ -273,9 +511,15 @@ static int https_once(const wchar_t *host, LONGLONG deadline, unsigned long *err
     }
     {
         /* Fresh handshake every time, and the first answer counts: a redirect
-         * already proves the site is reachable, following it only adds time. */
+         * already proves the site is reachable, following it only adds time.
+         * No cookies, and never the user's Windows credentials. */
         DWORD opt = WINHTTP_DISABLE_KEEP_ALIVE | WINHTTP_DISABLE_REDIRECTS;
+        DWORD cookies = WINHTTP_DISABLE_COOKIES;
+        DWORD logon = WINHTTP_AUTOLOGON_SECURITY_LEVEL_HIGH;
         WinHttpSetOption(r, WINHTTP_OPTION_DISABLE_FEATURE, &opt, sizeof(opt));
+        /* separate calls: one the system might refuse cannot take the others with it */
+        WinHttpSetOption(r, WINHTTP_OPTION_DISABLE_FEATURE, &cookies, sizeof(cookies));
+        WinHttpSetOption(r, WINHTTP_OPTION_AUTOLOGON_POLICY, &logon, sizeof(logon));
     }
     if (!WinHttpSendRequest(r, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0,
                             (DWORD_PTR)ctx)) {
@@ -291,12 +535,59 @@ static int https_once(const wchar_t *host, LONGLONG deadline, unsigned long *err
         DWORD status = 0, len = sizeof(status);
         if (WinHttpQueryHeaders(r, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
                                 WINHTTP_HEADER_NAME_BY_INDEX, &status, &len,
-                                WINHTTP_NO_HEADER_INDEX))
+                                WINHTTP_NO_HEADER_INDEX)) {
             ok = status >= 100 && status < 600;
-        else
+            q->status = status;
+        } else {
             *err = GetLastError();
+        }
     }
+    if (ok && q->want_date) {
+        wchar_t w[64];
+        DWORD len = sizeof(w) - sizeof(wchar_t);
+        q->local_unix = unix_now();
+        if (WinHttpQueryHeaders(r, WINHTTP_QUERY_DATE, WINHTTP_HEADER_NAME_BY_INDEX, w, &len,
+                                WINHTTP_NO_HEADER_INDEX)) {
+            DWORD n = len / sizeof(wchar_t), i;
+            if (n > 63) n = 63;
+            for (i = 0; i < n && w[i]; i++) q->date[i] = w[i] > 0 && w[i] < 0x80 ? (char)w[i] : '?';
+            q->date[i] = 0;
+            q->has_date = 1;
+        }
+    }
+    if (ok && q->want_body) {
+        int got = 0;
+        for (;;) {
+            int rr;
+            if (got >= RD_CAP) { q->body_more = 1; break; }
+            InterlockedExchange(&ctx->rd_done, 0);
+            if (!WinHttpReadData(r, ctx->rdbuf + got, (DWORD)(RD_CAP - got), NULL)) {
+                ok = 0;
+                *err = GetLastError();
+                break;
+            }
+            rr = wait_read(ctx, deadline, err);
+            if (rr == PROBE_CANCELLED) { res = PROBE_CANCELLED; ok = 0; goto out; }
+            if (rr != 1) { ok = 0; break; }
+            if (ctx->rd_len <= 0) break;                       /* end of the body */
+            got += ctx->rd_len > RD_CAP - got ? RD_CAP - got : (int)ctx->rd_len;
+        }
+        if (ok) {
+            memcpy(q->body, ctx->rdbuf, (size_t)got);
+            q->body[got] = 0;
+            q->body_len = got;
+        }
+    }
+    if (ok) *err = 0;
 out:
+    if (res != PROBE_CANCELLED) {
+        q->secflags = (unsigned long)ctx->secflags;
+        /* the certificate: after an answer, or after a certificate failure
+         * (the handshake reached the server's certificate) */
+        if (r && q->secure && q->roots &&
+            (ok || (*err == ERROR_WINHTTP_SECURE_FAILURE && (q->secflags & DIAG_CERT_ANY))))
+            chain_root(r, q->roots, &q->root, &q->av, &q->issuer_id);
+    }
     /* this thread's handles, closed by this thread only, children first;
      * closing r aborts anything still pending on it */
     if (r) WinHttpCloseHandle(r);
@@ -317,6 +608,16 @@ out:
     }
     ctx_release(ctx);
     return -1;
+}
+
+/* One HTTPS HEAD attempt (see req_run). */
+static int https_once(const wchar_t *host, LONGLONG deadline, unsigned long *err) {
+    req_t q;
+    int ms;
+    req_init(&q, host, (INTERNET_PORT)g_https_port, 1, L"HEAD", L"/");
+    ms = req_run(&q, deadline);
+    *err = q.err;
+    return ms;
 }
 
 int probe_retry_worth(unsigned long err, DWORD left_ms) {
@@ -452,8 +753,11 @@ static unsigned short new_dns_id(int have_other, unsigned short other) {
  * The socket is non-blocking with an event (WSAEventSelect, FD_READ); each
  * wait is on that event and the cancel signal together.
  */
-int probe_dns_ms(const char *server_v4, unsigned short port, const char *name, DWORD timeout_ms,
-                 unsigned long *addrs, int *naddrs) {
+/* nx (may be NULL): set to 1 when the answer to an attempt's own query was a
+ * real "no such name" (NXDOMAIN) or "no A record" (NODATA) - not a time-out,
+ * a lost packet or another error code. stop: the caller's own stop event. */
+static int dns_ms_core(const char *server_v4, unsigned short port, const char *name, DWORD timeout_ms,
+                       unsigned long *addrs, int *naddrs, int *nx, HANDLE stop) {
     SOCKET s;
     WSAEVENT ev;
     struct sockaddr_in sa;
@@ -464,8 +768,9 @@ int probe_dns_ms(const char *server_v4, unsigned short port, const char *name, D
     LARGE_INTEGER f;
 
     if (naddrs) *naddrs = 0;
+    if (nx) *nx = 0;
     if (dnsw_build_query(q, sizeof(q), name, 0) == 0) return -1;
-    if (probe_cancelled()) return PROBE_CANCELLED;
+    if (probe_cancelled() || stopped(stop)) return PROBE_CANCELLED;
 
     s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
     if (s == INVALID_SOCKET) return -1;
@@ -515,7 +820,7 @@ int probe_dns_ms(const char *server_v4, unsigned short port, const char *name, D
                 now = qpc_now();
                 if (now >= deadline) break;         /* time is up */
                 left = (DWORD)((deadline - now) * 1000 / f.QuadPart) + 1;
-                w = wait_or_cancel(ev, left);
+                w = wait_or_stop(ev, stop, left);
                 if (w == WAIT_OBJECT_0 + 1) { cancelled = 1; break; }
                 if (w != WAIT_OBJECT_0 && w != WAIT_TIMEOUT) break;
                 continue;
@@ -527,7 +832,11 @@ int probe_dns_ms(const char *server_v4, unsigned short port, const char *name, D
             {
                 uint32_t tmp[16];
                 int n = 0;
-                switch (dnsw_check_answer(a, alen, ids[k], name, tmp, 16, &n)) {
+                int v = dnsw_check_answer(a, alen, ids[k], name, tmp, 16, &n);
+                /* NXDOMAIN is rcode 3 (low four bits of byte 3); NODATA a
+                 * well-formed answer without an A record */
+                if (nx && k == attempt && (v == DNSW_NO_A || (v == DNSW_RCODE && (a[3] & 0x0F) == 3))) *nx = 1;
+                switch (v) {
                 case DNSW_OK:
                     ms = (int)((got - sent[k]) * 1000 / f.QuadPart);
                     if (ms < 1) ms = 1;
@@ -555,9 +864,21 @@ int probe_dns_ms(const char *server_v4, unsigned short port, const char *name, D
     WSACloseEvent(ev);
     if (cancelled && ms < 0) {
         if (naddrs) *naddrs = 0;
+        if (nx) *nx = 0;
         return PROBE_CANCELLED;
     }
+    if (ms >= 0 && nx) *nx = 0;
     return ms;
+}
+
+int probe_dns_ms(const char *server_v4, unsigned short port, const char *name, DWORD timeout_ms,
+                 unsigned long *addrs, int *naddrs) {
+    return dns_ms_core(server_v4, port, name, timeout_ms, addrs, naddrs, NULL, NULL);
+}
+
+int probe_dns_ms_nx(const char *server_v4, unsigned short port, const char *name, DWORD timeout_ms,
+                    unsigned long *addrs, int *naddrs, int *nx) {
+    return dns_ms_core(server_v4, port, name, timeout_ms, addrs, naddrs, nx, NULL);
 }
 
 int probe_dns(const char *server_v4, unsigned short port, const char *name, DWORD timeout_ms) {
@@ -862,6 +1183,51 @@ int probe_tcp_connect_ms(unsigned long ip, unsigned short port, DWORD timeout_ms
     return tcp_connect(ip, port, timeout_ms, 0);
 }
 
+/*
+ * 1 if the DNS servers of every connected adapter are beyond the local
+ * network (netkind_resolver_local). DnsQuery does not say which server
+ * answered, so an answer only proves that the line carries traffic when no
+ * configured resolver could have answered from its cache (a home router
+ * while the WAN is down). 0 when any is local, none is configured, or the
+ * list cannot be read. iphlpapi.dll is the one sysdll_init loaded from
+ * System32 (never linked).
+ */
+static int dns_servers_beyond_lan(void) {
+    typedef ULONG (WINAPI *gaa_fn)(ULONG, ULONG, PVOID, PIP_ADAPTER_ADDRESSES, PULONG);
+    HMODULE h = GetModuleHandleW(L"iphlpapi.dll");
+    gaa_fn gaa = h ? (gaa_fn)(void *)GetProcAddress(h, "GetAdaptersAddresses") : NULL;
+    ULONG len = 16 * 1024, rc = ERROR_BUFFER_OVERFLOW;
+    IP_ADAPTER_ADDRESSES *aa = NULL;
+    int seen = 0, local = 0;
+    if (!gaa) return 0;
+    for (int tries = 0; tries < 3 && rc == ERROR_BUFFER_OVERFLOW; tries++) {
+        if (aa) HeapFree(GetProcessHeap(), 0, aa);
+        aa = (IP_ADAPTER_ADDRESSES *)HeapAlloc(GetProcessHeap(), 0, len);
+        if (!aa) return 0;
+        rc = gaa(AF_UNSPEC, GAA_FLAG_SKIP_UNICAST | GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST |
+                 GAA_FLAG_SKIP_FRIENDLY_NAME, NULL, aa, &len);
+    }
+    if (rc == NO_ERROR) {
+        for (IP_ADAPTER_ADDRESSES *a = aa; a && !local; a = a->Next) {
+            if (a->OperStatus != IfOperStatusUp) continue;
+            for (IP_ADAPTER_DNS_SERVER_ADDRESS *d = a->FirstDnsServerAddress; d && !local; d = d->Next) {
+                const SOCKADDR *sa = d->Address.lpSockaddr;
+                if (!sa) continue;
+                if (sa->sa_family == AF_INET && d->Address.iSockaddrLength >= (INT)sizeof(SOCKADDR_IN)) {
+                    local = netkind_resolver_local(4, (const unsigned char *)&((const SOCKADDR_IN *)sa)->sin_addr);
+                } else if (sa->sa_family == AF_INET6 && d->Address.iSockaddrLength >= (INT)sizeof(SOCKADDR_IN6)) {
+                    local = netkind_resolver_local(6, (const unsigned char *)&((const SOCKADDR_IN6 *)sa)->sin6_addr);
+                } else {
+                    local = 1;                       /* unknown family: proves nothing */
+                }
+                seen = 1;
+            }
+        }
+    }
+    HeapFree(GetProcessHeap(), 0, aa);
+    return rc == NO_ERROR && seen && !local;
+}
+
 static int in_list(unsigned long ip, const char (*list)[16], int n) {
     for (int i = 0; i < n; i++) {
         struct in_addr a;
@@ -895,27 +1261,46 @@ static DWORD WINAPI sysdns_worker(LPVOID p) {
     return 0;
 }
 
-/* system_dns_a, or PROBE_CANCELLED (max <= 16) */
-static int system_dns_a_c(const char *name, DWORD flags, unsigned long *ips, int max) {
+/* The query started on its own thread (*th; NULL when it already ran here,
+ * or for the job NULL: no memory - the caller then asks directly).
+ * inline_ok 0: no thread means no job (NULL) - the query is never run on the
+ * caller's thread, where nothing could interrupt it. */
+static sysdns_job_t *sysdns_begin_x(const char *name, DWORD flags, HANDLE *th, int inline_ok) {
     sysdns_job_t *j;
-    HANDLE th;
-    int n;
-    if (probe_cancelled()) return PROBE_CANCELLED;
-    if (strlen(name) >= sizeof(j->name)) return -1;
+    *th = NULL;
+    if (strlen(name) >= sizeof(((sysdns_job_t *)0)->name)) return NULL;
     j = (sysdns_job_t *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(sysdns_job_t));
-    if (!j) return system_dns_a(name, flags, ips, max);
+    if (!j) return NULL;
     strcpy(j->name, name);
     j->flags = flags;
     j->refs = 2;
-    th = CreateThread(NULL, 64 * 1024, sysdns_worker, j, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
-    if (!th) {
-        sysdns_worker(j);                    /* no thread: ask here */
-    } else {
-        DWORD w = wait_or_cancel(th, INFINITE);
+    *th = CreateThread(NULL, 64 * 1024, sysdns_worker, j, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
+    if (!*th) {
+        if (!inline_ok) {                    /* both references: the job is gone */
+            HeapFree(GetProcessHeap(), 0, j);
+            return NULL;
+        }
+        sysdns_worker(j);                    /* no thread: ask here (it drops the worker's reference) */
+    }
+    return j;
+}
+
+static sysdns_job_t *sysdns_begin(const char *name, DWORD flags, HANDLE *th) {
+    return sysdns_begin_x(name, flags, th, 1);
+}
+
+#define SYSDNS_TIMED_OUT (-3)
+
+/* Its result after at most ms: the count, -1 (the query failed),
+ * SYSDNS_TIMED_OUT (still running: abandoned) or PROBE_CANCELLED. */
+static int sysdns_end_x(sysdns_job_t *j, HANDLE th, DWORD ms, unsigned long *ips, int max, HANDLE stop) {
+    int n;
+    if (th) {
+        DWORD w = wait_or_stop(th, stop, ms);
         CloseHandle(th);
-        if (w != WAIT_OBJECT_0) {            /* cancelled, or the wait failed: abandon it */
+        if (w != WAIT_OBJECT_0) {            /* cancelled, timed out, or the wait failed: abandon it */
             sysdns_release(j);
-            return w == WAIT_OBJECT_0 + 1 ? PROBE_CANCELLED : -1;
+            return w == WAIT_OBJECT_0 + 1 ? PROBE_CANCELLED : w == WAIT_TIMEOUT ? SYSDNS_TIMED_OUT : -1;
         }
     }
     n = j->n;
@@ -925,13 +1310,55 @@ static int system_dns_a_c(const char *name, DWORD flags, unsigned long *ips, int
     return n;
 }
 
-typedef struct { const wchar_t *host; DWORD timeout_ms; int ok; } https_bg_t;
+static int sysdns_end(sysdns_job_t *j, HANDLE th, DWORD ms, unsigned long *ips, int max) {
+    return sysdns_end_x(j, th, ms, ips, max, NULL);
+}
 
+/* system_dns_a, or PROBE_CANCELLED (max <= 16) */
+static int system_dns_a_c(const char *name, DWORD flags, unsigned long *ips, int max) {
+    sysdns_job_t *j;
+    HANDLE th;
+    if (probe_cancelled()) return PROBE_CANCELLED;
+    if (strlen(name) >= sizeof(j->name)) return -1;
+    j = sysdns_begin(name, flags, &th);
+    if (!j) return system_dns_a(name, flags, ips, max);
+    return sysdns_end(j, th, INFINITE, ips, max);
+}
+
+typedef struct {
+    const wchar_t *host;
+    DWORD timeout_ms;
+    int ok;                              /* 1, 0 or PROBE_CANCELLED */
+    unsigned long err, secflags;         /* how the last attempt failed */
+} https_bg_t;
+
+/* probe_https of one host (same retry rule), keeping how it failed */
 static DWORD WINAPI https_bg(LPVOID p) {
     https_bg_t *j = (https_bg_t *)p;
-    const wchar_t *hs[1] = { j->host };
-    j->ok = probe_https_many(hs, 1, j->timeout_ms, NULL, NULL);   /* 1, 0 or PROBE_CANCELLED */
+    LONGLONG deadline = qpc_now() + (LONGLONG)j->timeout_ms * qpc_freq() / 1000;
+    req_t q;
+    int ms;
+    req_init(&q, j->host, (INTERNET_PORT)g_https_port, 1, L"HEAD", L"/");
+    ms = req_run(&q, deadline);
+    if (ms == -1 && probe_retry_worth(q.err, ms_until(deadline))) {
+        req_init(&q, j->host, (INTERNET_PORT)g_https_port, 1, L"HEAD", L"/");
+        ms = req_run(&q, deadline);
+    }
+    j->err = ms >= 0 ? 0 : q.err;
+    j->secflags = ms >= 0 ? 0 : q.secflags;
+    j->ok = ms == PROBE_CANCELLED || probe_cancelled() ? PROBE_CANCELLED : ms >= 0;
     return 0;
+}
+
+int probe_https_class(const wchar_t *host, DWORD timeout_ms, int *fail) {
+    https_bg_t job = { host, timeout_ms, 0, 0, 0 };
+    unsigned cert = 0;
+    *fail = DIAG_HTTPS_OK;
+    if (probe_cancelled()) return PROBE_CANCELLED;
+    https_bg(&job);
+    if (job.ok == PROBE_CANCELLED) return PROBE_CANCELLED;
+    if (job.ok != 1) *fail = (int)diag_https_class(job.err, job.secflags, &cert);
+    return job.ok == 1;
 }
 
 int probe_collect_facts(const wchar_t *host, const char *clean_v4, unsigned short clean_port,
@@ -940,7 +1367,7 @@ int probe_collect_facts(const wchar_t *host, const char *clean_v4, unsigned shor
     char name[256];
     unsigned long sys_ip[16], clean_ip[16], try_ip[2];
     int ntry = 0, n, cancelled = 0;
-    https_bg_t job = { host, timeout_ms, 0 };
+    https_bg_t job = { host, timeout_ms, 0, 0, 0 };
     HANDLE th;
     wchar_t ascii_host[DNSW_MAX_NAME + 2];
 
@@ -999,5 +1426,471 @@ int probe_collect_facts(const wchar_t *host, const char *clean_v4, unsigned shor
     }
     if (job.ok == PROBE_CANCELLED) cancelled = 1;
     out->https_ok = job.ok == 1;
+    if (!cancelled && !out->https_ok)
+        out->https_fail = (int)diag_https_class(job.err, job.secflags, &out->cert_flags);
     return cancelled ? PROBE_CANCELLED : 0;
+}
+
+/* ---------- is a built-in target reachable at all? (reach.h classifies) ---------- */
+
+#define REACH_ADDRS     16      /* addresses tried per name (both resolvers together) */
+#define REACH_SYSDNS_MS 3000u   /* the network's resolver, waited for while the clean one is asked */
+#define REACH_CLEAN_MS  1500u   /* per attempt (probe_dns_ms tries twice) */
+#define REACH_TCP_MS    2500u   /* every connection of one name together */
+
+/*
+ * TCP connections to `port` of every address at once under one deadline.
+ * Returns 1 when one was accepted (the rest are dropped at once), 0 when none
+ * was (refused, unreachable, timed out), PROBE_CANCELLED. *tried: addresses
+ * a connection really went out to (a socket that could not be created is not
+ * "tried": the caller cannot call the address dead).
+ */
+static int tcp_connect_any(const unsigned long *ip, int n, unsigned short port, DWORD timeout_ms, int *tried,
+                           HANDLE stop) {
+    SOCKET s[REACH_ADDRS];
+    WSAEVENT ev[REACH_ADDRS];
+    int live[REACH_ADDRS], ok = 0, cancelled = 0;
+    HANDLE cancel = probe_cancel_event();
+    LONGLONG deadline;
+    *tried = 0;
+    if (n > REACH_ADDRS) n = REACH_ADDRS;
+    if (n < 0) n = 0;
+    if (probe_cancelled() || stopped(stop)) return PROBE_CANCELLED;
+    for (int i = 0; i < n; i++) {
+        struct sockaddr_in sa;
+        s[i] = INVALID_SOCKET;
+        ev[i] = WSA_INVALID_EVENT;
+        live[i] = 0;
+        if (ok) continue;
+        s[i] = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        if (s[i] == INVALID_SOCKET) continue;
+        ev[i] = WSACreateEvent();
+        if (ev[i] == WSA_INVALID_EVENT || WSAEventSelect(s[i], ev[i], FD_CONNECT) != 0) continue;
+        memset(&sa, 0, sizeof(sa));
+        sa.sin_family = AF_INET;
+        sa.sin_port = htons(port);
+        sa.sin_addr.s_addr = ip[i];
+        (*tried)++;
+        if (connect(s[i], (struct sockaddr *)&sa, sizeof(sa)) == 0) ok = 1;
+        else if (WSAGetLastError() == WSAEWOULDBLOCK) live[i] = 1;
+        /* else: refused at once - a failed address */
+    }
+    deadline = qpc_now() + (LONGLONG)timeout_ms * qpc_freq() / 1000;
+    while (!ok && !cancelled) {
+        HANDLE w[REACH_ADDRS + 2];
+        int map[REACH_ADDRS], k = 0, extra = 0;
+        DWORD left, r;
+        for (int i = 0; i < n; i++)
+            if (live[i]) {
+                w[k] = ev[i];
+                map[k] = i;
+                k++;
+            }
+        left = ms_until(deadline);
+        if (k == 0 || left == 0) break;
+        if (cancel) w[k + extra++] = cancel;
+        if (stop) w[k + extra++] = stop;
+        r = WaitForMultipleObjects((DWORD)(k + extra), w, FALSE, left);
+        if (extra && r >= WAIT_OBJECT_0 + (DWORD)k && r < WAIT_OBJECT_0 + (DWORD)(k + extra)) {
+            cancelled = 1;
+        } else if (r < WAIT_OBJECT_0 + (DWORD)k) {
+            int i = map[r - WAIT_OBJECT_0];
+            WSANETWORKEVENTS ne;
+            live[i] = 0;
+            if (WSAEnumNetworkEvents(s[i], ev[i], &ne) == 0 && (ne.lNetworkEvents & FD_CONNECT) &&
+                ne.iErrorCode[FD_CONNECT_BIT] == 0)
+                ok = 1;
+        } else {
+            break;                                   /* time is up, or the wait failed */
+        }
+    }
+    for (int i = 0; i < n; i++) {
+        if (s[i] != INVALID_SOCKET) closesocket(s[i]);
+        if (ev[i] != WSA_INVALID_EVENT) WSACloseEvent(ev[i]);
+    }
+    return cancelled ? PROBE_CANCELLED : ok;
+}
+
+typedef struct {
+    char name[DNSW_MAX_NAME + 2];       /* "" = not a usable name            */
+    char clean_v4[16];
+    unsigned short clean_port;
+    const char (*block_ips)[16];        /* the caller's copy, alive until it returns */
+    int nblock;
+    int control;                        /* 1: the control name's job          */
+    HANDLE stop;                        /* the caller's stop event (NULL none) */
+    int cancelled;                      /* cut short (cancel, stop, no thread): unfinished */
+    reach_facts_t f;                    /* a target's facts                   */
+    int ctl_clean, ctl_tcp, ctl_done;   /* the control name's                 */
+} reach_job_t;
+
+static int ip_in(const unsigned long *a, int n, unsigned long ip) {
+    for (int i = 0; i < n; i++)
+        if (a[i] == ip) return 1;
+    return 0;
+}
+
+static DWORD WINAPI reach_worker(LPVOID p) {
+    reach_job_t *j = (reach_job_t *)p;
+    unsigned long sys_ip[16], clean_ip[16], try_ip[REACH_ADDRS];
+    int nclean = 0, nsys = 0, nt = 0, tried = 0, r, sys_done = 1, clean_nx = 0;
+    sysdns_job_t *sj = NULL;
+    HANDLE th = NULL;
+    LONGLONG sys_deadline;
+
+    memset(&j->f, 0, sizeof(j->f));
+    if (!j->name[0]) return 0;
+    if (j->control) {
+        /* the clean resolver and the link, in the same round as the targets */
+        r = dns_ms_core(j->clean_v4, j->clean_port, j->name, REACH_CLEAN_MS, clean_ip, &nclean, NULL, j->stop);
+        if (r == PROBE_CANCELLED) { j->cancelled = 1; return 0; }
+        j->ctl_clean = nclean > 0;
+        if (nclean > 0) {
+            r = tcp_connect_any(clean_ip, nclean < 4 ? nclean : 4, 443, REACH_TCP_MS, &tried, j->stop);
+            if (r == PROBE_CANCELLED) { j->cancelled = 1; return 0; }
+            j->ctl_tcp = r == 1;
+        }
+        j->ctl_done = 1;
+        return 0;
+    }
+    /* both resolvers at once: the network's on its own thread (the engine is
+     * stopped, so its real answers are seen), the clean one here */
+    sys_deadline = qpc_now() + (LONGLONG)REACH_SYSDNS_MS * qpc_freq() / 1000;
+    sj = sysdns_begin_x(j->name, 0, &th, 0);
+    if (!sj) {                                   /* no memory or no thread: never asked inline */
+        j->cancelled = 1;                        /* (that would ignore the stop event): unfinished */
+        return 0;
+    }
+    r = dns_ms_core(j->clean_v4, j->clean_port, j->name, REACH_CLEAN_MS, clean_ip, &nclean, &clean_nx, j->stop);
+    if (r == PROBE_CANCELLED) j->cancelled = 1;
+    nsys = sysdns_end_x(sj, th, j->cancelled ? 0 : ms_until(sys_deadline), sys_ip, 16, j->stop);
+    if (nsys == PROBE_CANCELLED) j->cancelled = 1;
+    if (nsys == SYSDNS_TIMED_OUT) sys_done = 0;
+    if (j->cancelled) return 0;
+    if (nsys < 0) nsys = 0;
+    if (nclean < 0) nclean = 0;
+    j->f.sys_n = nsys;
+    j->f.clean_n = nclean;
+    j->f.clean_nx = clean_nx;
+    /* every real address of either resolver, once: the clean one's first;
+     * both filtered alike (bogus addresses and learned block pages) */
+    for (int i = 0; i < nclean && nt < REACH_ADDRS; i++) {
+        if (dnsw_bogus_ipv4((const unsigned char *)&clean_ip[i]) || in_list(clean_ip[i], j->block_ips, j->nblock))
+            continue;
+        if (!ip_in(try_ip, nt, clean_ip[i])) try_ip[nt++] = clean_ip[i];
+    }
+    for (int i = 0; i < nsys; i++) {
+        /* nblock < 0: this network's block pages are not known - no answer of
+         * the system resolver can be told from one, so none is used */
+        if (j->nblock < 0 || dnsw_bogus_ipv4((const unsigned char *)&sys_ip[i]) ||
+            in_list(sys_ip[i], j->block_ips, j->nblock))
+            continue;
+        j->f.sys_real++;
+        if (nt < REACH_ADDRS && !ip_in(try_ip, nt, sys_ip[i])) try_ip[nt++] = sys_ip[i];
+    }
+    if (nt > 0) {
+        r = tcp_connect_any(try_ip, nt, 443, REACH_TCP_MS, &tried, j->stop);
+        if (r == PROBE_CANCELLED) { j->cancelled = 1; return 0; }
+        j->f.naddr = tried;
+        j->f.tcp_ok = r == 1;
+    }
+    /* complete: both resolvers answered or failed in time and every address
+     * was really tried (or one connection was accepted) */
+    j->f.complete = sys_done && (j->f.tcp_ok || tried == nt);
+    j->f.finished = 1;
+    return 0;
+}
+
+int probe_reach_many(const wchar_t *const *hosts, int n, const char *clean_v4, unsigned short clean_port,
+                     const char (*block_ips)[16], int nblock, const wchar_t *control, HANDLE stop,
+                     DWORD budget_ms, reach_facts_t *out) {
+    reach_job_t job[PROBE_MAX_HOSTS + 1];
+    HANDLE th[PROBE_MAX_HOSTS + 1], live[PROBE_MAX_HOSTS + 1];
+    int ctl_clean = 0, ctl_tcp = 0, nlive = 0;
+
+    if (n < 0) n = 0;
+    if (n > PROBE_MAX_HOSTS) n = PROBE_MAX_HOSTS;
+    for (int i = 0; i < n; i++) memset(&out[i], 0, sizeof(out[i]));
+    if (!clean_v4 || strlen(clean_v4) >= sizeof(job[0].clean_v4) || !control) return PROBE_REACH_NOT_RUN;
+    if (probe_cancelled() || stopped(stop)) return PROBE_CANCELLED;
+    /* jobs 0..n-1: the targets, job n: the control name */
+    for (int i = 0; i <= n; i++) {
+        const wchar_t *h = i < n ? hosts[i] : control;
+        memset(&job[i], 0, sizeof(job[i]));
+        strcpy(job[i].clean_v4, clean_v4);
+        job[i].clean_port = clean_port;
+        job[i].block_ips = block_ips;
+        job[i].nblock = nblock;
+        job[i].control = i == n;
+        job[i].stop = stop;
+        /* normalised names are ASCII: anything else is not asked */
+        if (!h || WideCharToMultiByte(CP_ACP, 0, h, -1, job[i].name, sizeof(job[i].name), NULL, NULL) <= 0)
+            job[i].name[0] = 0;
+        for (size_t k = 0; k < sizeof(job[i].name) && job[i].name[k]; k++)
+            if ((unsigned char)job[i].name[k] >= 0x80 || job[i].name[k] == '?') { job[i].name[0] = 0; break; }
+        th[i] = CreateThread(NULL, 64 * 1024, reach_worker, &job[i], STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
+        if (th[i]) live[nlive++] = th[i];
+        else job[i].cancelled = 1;               /* no thread: never run here (unbounded): unfinished */
+    }
+    /* the budget, from this test's own start: then the stop event ends every
+     * job still running (each wait in a job watches it), and the jobs - they
+     * live in this frame - are joined; a cancel signal ends them too */
+    if (nlive > 0) {
+        DWORD w = WaitForMultipleObjects((DWORD)nlive, live, TRUE, stop ? budget_ms : INFINITE);
+        if (w != WAIT_OBJECT_0 && stop) SetEvent(stop);   /* past the budget (or the wait failed) */
+        for (int i = 0; i < nlive; i++) WaitForSingleObject(live[i], INFINITE);
+        for (int i = 0; i < nlive; i++) CloseHandle(live[i]);
+    }
+    /* a command or exit: nothing at all; the budget: what finished counts */
+    if (probe_cancelled()) {
+        for (int i = 0; i < n; i++) memset(&out[i], 0, sizeof(out[i]));
+        return PROBE_CANCELLED;
+    }
+    if (job[n].ctl_done && !job[n].cancelled) {
+        ctl_clean = job[n].ctl_clean;
+        ctl_tcp = job[n].ctl_tcp;
+    }
+    for (int i = 0; i < n; i++) {
+        if (job[i].cancelled || !job[i].f.finished) {
+            memset(&out[i], 0, sizeof(out[i]));  /* unfinished: finished = 0, never classified */
+            continue;
+        }
+        out[i] = job[i].f;
+        out[i].ctl_clean = ctl_clean;
+        out[i].ctl_tcp = ctl_tcp;
+    }
+    return 0;
+}
+
+/* ---------- facts about the network as a whole (classified in netkind.c) ---------- */
+
+#define CAPTIVE_BODY     "Microsoft Connect Test"
+static const wchar_t *g_cap_host = L"www.msftconnecttest.com";
+static unsigned short g_cap_port = INTERNET_DEFAULT_HTTP_PORT;
+static const wchar_t *g_cap_path = L"/connecttest.txt";
+
+void probe_test_captive_target(const wchar_t *host, unsigned short port, const wchar_t *path) {
+    g_cap_host = host ? host : L"www.msftconnecttest.com";
+    g_cap_port = port ? port : INTERNET_DEFAULT_HTTP_PORT;
+    g_cap_path = path ? path : L"/connecttest.txt";
+}
+
+static void captive_fill(const req_t *q, int ms, probe_captive_t *out) {
+    long long t;
+    ZeroMemory(out, sizeof(*out));
+    if (ms < 0) return;                                    /* no answer: NK_CAPTIVE_UNKNOWN */
+    out->status = (int)q->status;
+    /* exactly the file's text: a portal's redirect, login page or block page differs */
+    out->verdict = q->status == 200 && !q->body_more && q->body_len == (int)(sizeof(CAPTIVE_BODY) - 1) &&
+                   memcmp(q->body, CAPTIVE_BODY, sizeof(CAPTIVE_BODY) - 1) == 0
+                   ? NK_CAPTIVE_OPEN : NK_CAPTIVE_PORTAL;
+    if (q->has_date && netkind_http_date(q->date, &t)) {
+        out->has_date = 1;
+        out->server_unix = t;
+        out->local_unix = q->local_unix;
+    }
+}
+
+int probe_captive(const wchar_t *host, unsigned short port, const wchar_t *path, DWORD timeout_ms,
+                  probe_captive_t *out) {
+    req_t q;
+    int ms;
+    LONGLONG deadline = qpc_now() + (LONGLONG)timeout_ms * qpc_freq() / 1000;
+    ZeroMemory(out, sizeof(*out));
+    if (!host || !path) return 0;
+    req_init(&q, host, (INTERNET_PORT)(port ? port : INTERNET_DEFAULT_HTTP_PORT), 0, L"GET", path);
+    q.want_body = 1;
+    q.want_date = 1;
+    ms = req_run(&q, deadline);
+    if (ms == PROBE_CANCELLED) return PROBE_CANCELLED;
+    captive_fill(&q, ms, out);
+    SecureZeroMemory(&q, sizeof(q));
+    return 0;
+}
+
+/* w -> ASCII into a (cap bytes); 0 if it does not fit (a is then empty) */
+static int narrow_ascii(const wchar_t *w, char *a, size_t cap) {
+    size_t i;
+    for (i = 0; w[i]; i++) {
+        if (i + 1 >= cap) { a[0] = 0; return 0; }
+        a[i] = w[i] > 0 && w[i] < 0x80 ? (char)w[i] : '?';
+    }
+    a[i] = 0;
+    return 1;
+}
+
+/*
+ * The user's proxy settings, READ ONLY, reduced to flags. Nothing is
+ * detected, downloaded or run: no WinHttpGetProxyForUrl, no WPAD, no PAC
+ * script. The strings are only parsed for "on this computer or not", then
+ * wiped and freed; neither the proxy's address nor the PAC URL leaves this
+ * function.
+ */
+static void read_proxy(netkind_facts_t *f) {
+    WINHTTP_CURRENT_USER_IE_PROXY_CONFIG c;
+    char a[1024];
+    if (!sd_WinHttpGetIEProxyConfigForCurrentUser) return;
+    ZeroMemory(&c, sizeof(c));
+    if (!sd_WinHttpGetIEProxyConfigForCurrentUser(&c)) return;
+    f->proxy_autodetect = c.fAutoDetect != 0;
+    /* 1 local, 0 elsewhere, -1 unparseable (or too long): "not local, kind
+     * unknown" - neither a remote nor a local claim comes from it */
+    if (c.lpszAutoConfigUrl && c.lpszAutoConfigUrl[0]) {
+        int r = narrow_ascii(c.lpszAutoConfigUrl, a, sizeof(a)) ? netkind_pac_url_local(a) : -1;
+        if (r == 1) f->proxy_local = 1;
+        else if (r == 0) f->proxy_pac = 1;
+        else f->proxy_unknown = 1;
+    }
+    if (c.lpszProxy && c.lpszProxy[0]) {
+        int r = narrow_ascii(c.lpszProxy, a, sizeof(a)) ? netkind_proxy_list_local(a) : -1;
+        if (r == 1) f->proxy_local = 1;
+        else if (r == 0) f->proxy_manual = 1;
+        else f->proxy_unknown = 1;
+    }
+    SecureZeroMemory(a, sizeof(a));
+    /* wiped before they go back to the heap */
+    if (c.lpszAutoConfigUrl) {
+        SecureZeroMemory(c.lpszAutoConfigUrl, wcslen(c.lpszAutoConfigUrl) * sizeof(wchar_t));
+        GlobalFree(c.lpszAutoConfigUrl);
+    }
+    if (c.lpszProxy) {
+        SecureZeroMemory(c.lpszProxy, wcslen(c.lpszProxy) * sizeof(wchar_t));
+        GlobalFree(c.lpszProxy);
+    }
+    if (c.lpszProxyBypass) {
+        SecureZeroMemory(c.lpszProxyBypass, wcslen(c.lpszProxyBypass) * sizeof(wchar_t));
+        GlobalFree(c.lpszProxyBypass);
+    }
+}
+
+typedef struct {
+    req_t q;
+    LONGLONG deadline;
+    int ms;
+} nk_job_t;
+
+static DWORD WINAPI nk_job(LPVOID p) {
+    nk_job_t *j = (nk_job_t *)p;
+    j->ms = req_run(&j->q, j->deadline);
+    return 0;
+}
+
+int probe_collect_netkind(const wchar_t *const *ctl, int nctl, const char (*block_ips)[16], int nblock,
+                          DWORD timeout_ms, netkind_facts_t *out) {
+    nk_job_t job[1 + NETKIND_MAX_CTL];
+    HANDLE th[1 + NETKIND_MAX_CTL];
+    nk_roots_t roots;
+    LONGLONG deadline;
+    int njob, cancelled = 0;
+    long long server_t = 0, local_t = 0;
+    int have_t = 0;
+
+    ZeroMemory(out, sizeof(*out));
+    if (!ctl || nctl < 0) nctl = 0;
+    if (nctl > NETKIND_MAX_CTL) nctl = NETKIND_MAX_CTL;
+    if (probe_cancelled()) return PROBE_CANCELLED;
+    read_proxy(out);                                       /* settings only, no traffic */
+    roots_load(&roots);
+    deadline = qpc_now() + (LONGLONG)timeout_ms * qpc_freq() / 1000;
+
+    /* connection 1: the captive-portal check (plain HTTP) */
+    req_init(&job[0].q, g_cap_host, (INTERNET_PORT)g_cap_port, 0, L"GET", g_cap_path);
+    job[0].q.want_body = 1;
+    job[0].q.want_date = 1;
+    /* connections 2..5: one HTTPS HEAD per control site, no second attempt */
+    for (int i = 0; i < nctl; i++) {
+        req_init(&job[1 + i].q, ctl[i], (INTERNET_PORT)g_https_port, 1, L"HEAD", L"/");
+        job[1 + i].q.want_date = 1;
+        job[1 + i].q.roots = &roots;
+    }
+    njob = 1 + nctl;
+    for (int i = 0; i < njob; i++) {
+        job[i].deadline = deadline;
+        job[i].ms = -1;
+        /* chain building runs on these threads: a roomier stack than the plain probes' */
+        th[i] = CreateThread(NULL, 256 * 1024, nk_job, &job[i], STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
+    }
+
+    /* meanwhile: does the network's resolver lie about the control sites?
+     * (poisoned sites are never evidence of interception). Over TCP first,
+     * like probe_collect_facts: with hybrid DNS running the engine drops
+     * forged UDP answers before the system sees them. An answer is also
+     * evidence that the network carries traffic (net_up), but only when no
+     * configured resolver sits on the local network: a router's cache answers
+     * with the WAN down. And which control sites belong to one operator
+     * (same last two labels). */
+    int dns_proves_up = dns_servers_beyond_lan();
+    for (int i = 0; i < nctl && !cancelled; i++) {
+        char name[256];
+        unsigned long ip[16];
+        int n, bogus = 0;
+        out->ctl[i].op = i;
+        if (WideCharToMultiByte(CP_ACP, 0, ctl[i], -1, name, sizeof(name), NULL, NULL) <= 0) continue;
+        for (int k = 0; k < i; k++) {
+            char other[256];
+            if (WideCharToMultiByte(CP_ACP, 0, ctl[k], -1, other, sizeof(other), NULL, NULL) > 0 &&
+                netkind_same_operator(name, other)) {
+                out->ctl[i].op = out->ctl[k].op;
+                break;
+            }
+        }
+        n = system_dns_a_c(name, SYSDNS_TCP_ONLY, ip, 16);
+        if (n != PROBE_CANCELLED && n < 0) n = system_dns_a_c(name, 0, ip, 16);
+        if (n == PROBE_CANCELLED) { cancelled = 1; break; }
+        if (n > 0 && dns_proves_up) out->net_up = 1;
+        for (int k = 0; k < n; k++)
+            if (dnsw_bogus_ipv4((const unsigned char *)&ip[k]) || in_list(ip[k], block_ips, nblock)) bogus++;
+        out->ctl[i].dns_poison = n > 0 && bogus == n;
+    }
+
+    /* every job ends by itself at the deadline or on the cancel signal */
+    for (int i = 0; i < njob; i++) {
+        if (th[i]) {
+            WaitForSingleObject(th[i], INFINITE);
+            CloseHandle(th[i]);
+        } else {
+            nk_job(&job[i]);                               /* no thread: run it here */
+        }
+        if (job[i].ms == PROBE_CANCELLED) cancelled = 1;
+    }
+    roots_free(&roots);
+    if (cancelled || probe_cancelled()) {
+        ZeroMemory(out, sizeof(*out));
+        SecureZeroMemory(job, sizeof(job));
+        return PROBE_CANCELLED;
+    }
+
+    {
+        probe_captive_t cap;
+        captive_fill(&job[0].q, job[0].ms, &cap);
+        out->captive = cap.verdict;
+        if (cap.status != 0) out->net_up = 1;          /* any HTTP answer */
+        if (cap.has_date) {
+            server_t = cap.server_unix;
+            local_t = cap.local_unix;
+            have_t = 1;
+        }
+    }
+    out->nctl = nctl;
+    for (int i = 0; i < nctl; i++) {
+        nk_job_t *j = &job[1 + i];
+        nk_site_t *s = &out->ctl[i];
+        unsigned cf = 0;
+        long long t;
+        s->https = j->ms >= 0 ? DIAG_HTTPS_OK : (int)diag_https_class(j->q.err, j->q.secflags, &cf);
+        s->cert_flags = cf;
+        s->root = j->q.root;
+        s->av = j->q.root == NK_ROOT_AV ? j->q.av : -1;
+        s->issuer_id = j->q.issuer_id;
+        /* a TLS set-up that reached a certificate went through the network */
+        if (s->https == DIAG_HTTPS_OK || s->https == DIAG_HTTPS_CERT) out->net_up = 1;
+        if (!have_t && j->ms >= 0 && j->q.has_date && netkind_http_date(j->q.date, &t)) {
+            server_t = t;
+            local_t = j->q.local_unix;
+            have_t = 1;
+        }
+    }
+    out->clock = have_t ? (int)netkind_clock(server_t, local_t) : NK_CLOCK_UNKNOWN;
+    SecureZeroMemory(job, sizeof(job));
+    return 0;
 }

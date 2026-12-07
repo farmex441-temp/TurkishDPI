@@ -10,6 +10,8 @@
  *   failed tag    a release that was rolled back is not tried again
  *                 automatically; a newer release clears it
  *   swap plan     which WinDivert files an update replaces, adds or keeps
+ *   journal       the install journal's format, and what the repair at start
+ *                 may do with it (only for the exe it belongs to)
  *
  * Copyright 2026 TurkishDPI contributors. Apache License 2.0.
  */
@@ -142,16 +144,152 @@ int updplan_fails_after(int fails, int result);
  * it. The next normal start repairs whatever is left. 1 = repair now. */
 int updplan_repair_at_start(int started_by_update, int selftest);
 
-/* ---------- a journal that names another folder ----------
- * A journal left by a copy in another folder (or under another exe name) is
- * that copy's repair information: left in place for that copy's next start,
- * unless it is older than UPDPLAN_FOREIGN_JOURNAL_S (or its time lies in the
- * future: a clock that went back): then it is dropped, so a forgotten copy's
- * journal does not stay for ever. age_known 0 = the time could not be read
- * (dropped). 1 = keep it. Unreadable or malformed journals are dropped by the
- * caller without asking. */
-#define UPDPLAN_FOREIGN_JOURNAL_S (14u * 24u * 3600u)
-int updplan_keep_foreign_journal(int age_known, int64_t age_s);
+/* ---------- the install journal ----------
+ * While an install transaction is open, system.c keeps "journal.txt" in the
+ * admin-only stage folder, rewritten as a whole (atomically) BEFORE each
+ * step. Format 2 (2.2.0 on), every line ending in "\n", in exactly this
+ * order:
+ *   TurkishDPI update journal 2
+ *   tag <the release being installed, vX.Y.Z>
+ *   from <the version that started the transaction, vX.Y.Z>
+ *   dir <the exe's folder, real path, UTF-8>
+ *   exe <the exe's file name, UTF-8>
+ *   self <vol> <id> <sha>      the running exe at the start of the transaction
+ *   new <vol> <id> <sha>       the new exe the transaction writes (and renames
+ *                              into place: the rename keeps its file ID)
+ *   wd <name> - <vol> <id> <sha>                        a WinDivert file added
+ *   wd <name> <aside> <vol> <id> <sha> <vol> <id> <sha> one replaced: the new
+ *                              file, then the old one, moved to <aside>
+ *   exeaside <the name the running exe is moved aside to>
+ * <vol> = 8 lowercase hex digits (volume serial number), <id> = 16 (file
+ * index), <sha> = 64 (SHA-256 of the content). "wd" lines: 0-3, each
+ * WinDivert name at most once, <aside> = "<name>.<1-10 digits>.old";
+ * "exeaside" at most once, last. Anything else - an unknown or repeated
+ * line, a line out of order, bad hex, a field or line that is too long, a
+ * missing final newline, a NUL byte - makes the journal unusable.
+ * Format 1 (2.1.0) had only tag/dir/exe/wd/exeaside: parsed for tag, dir and
+ * exe only (it is never acted on, see updplan_journal_action). A header
+ * "TurkishDPI update journal N" with N > 2 is a later version's journal. */
+#define UPDPLAN_JOURNAL_MAX  4096       /* the whole file                         */
+#define UPDPLAN_JOURNAL_STR  800        /* dir, exe and exeaside (UTF-8 bytes + NUL) */
+enum { UPDPLAN_JF_BAD = 0, UPDPLAN_JF_V1 = 1, UPDPLAN_JF_V2 = 2, UPDPLAN_JF_LATER = 3 };
+typedef struct {
+    uint32_t vol;               /* volume serial number                      */
+    uint64_t id;                /* file index (nFileIndexHigh:Low)           */
+    unsigned char sha[32];      /* SHA-256 of the content                    */
+} updplan_fid_t;
+typedef struct {
+    int idx;                    /* UPDPLAN_ITEMS index, a WinDivert file      */
+    int added;                  /* "-": the folder did not have it            */
+    char aside[48];             /* replaced: "<name>.<digits>.old"            */
+    updplan_fid_t newf;         /* the file the transaction wrote             */
+    updplan_fid_t oldf;         /* replaced: the file it moved to aside       */
+} updplan_jwd_t;
+typedef struct {
+    int format;                 /* UPDPLAN_JF_*                               */
+    char tag[32], from[32];     /* from: format 2 only                        */
+    char dir[UPDPLAN_JOURNAL_STR], exe[UPDPLAN_JOURNAL_STR];
+    updplan_fid_t self, newexe; /* format 2 only                              */
+    int nwd;
+    updplan_jwd_t wd[3];        /* format 2 only                              */
+    char exeaside[UPDPLAN_JOURNAL_STR];   /* "" none                           */
+} updplan_journal_t;
+/* Fills j; returns j->format (UPDPLAN_JF_BAD: j is zeroed and unusable). */
+int updplan_journal_parse(const char *txt, size_t n, updplan_journal_t *j);
+/* Lines of format 2: each writes one line (with "\n") to out[cap] and
+ * returns its length, 0 when it does not fit or a value is not valid. */
+size_t updplan_journal_head(char *out, size_t cap, const char *tag, const char *from, const char *dir,
+                            const char *exe, const updplan_fid_t *self, const updplan_fid_t *newexe);
+size_t updplan_journal_wd(char *out, size_t cap, int idx, const char *aside, const updplan_fid_t *newf,
+                          const updplan_fid_t *oldf);       /* aside NULL: added (oldf unused) */
+size_t updplan_journal_exeaside(char *out, size_t cap, const char *aside);
+
+/* ---------- what the repair at start does with a journal ----------
+ * The repair acts only for the very exe the transaction belongs to: same
+ * folder and exe name as journaled AND the running exe is the journaled
+ * "self" file (same volume, file ID and SHA-256: the transaction was
+ * interrupted before the exe step or undone up to it) or the journaled "new"
+ * file (same volume, file ID and SHA-256: the transaction put it in place).
+ * A copy extracted later - even byte-identical - is a new file with a new
+ * file ID; a file overwritten in place keeps its ID but not, unless it is
+ * byte-identical, its hash. */
+enum { UPDPLAN_JX_UNKNOWN = 0, UPDPLAN_JX_SELF, UPDPLAN_JX_NEW, UPDPLAN_JX_OTHER };
+/* The running exe (known 0: it could not be read) against j's self/new. A
+ * running file that matches both, or matches an ID but not its hash, is
+ * OTHER. */
+int updplan_journal_exe_is(const updplan_journal_t *j, int known, const updplan_fid_t *running);
+typedef struct {
+    int format;          /* UPDPLAN_JF_*                                                  */
+    int same_place;      /* the journal's dir + exe are this exe's folder + name (0 also:
+                          * could not be determined)                                     */
+    int exe_is;          /* UPDPLAN_JX_* (format 2)                                       */
+    int ver_from;        /* this build's version is the journal's "from" (format 2)       */
+    int ver_tag;         /* this build's version is the journal's "tag"                   */
+    int age_known;       /* the journal's time could be read                              */
+    int64_t age_s;       /* now - the journal's last write (negative: in the future)      */
+} updplan_jfacts_t;
+enum {
+    UPDPLAN_JA_DROP = 0,   /* delete the journal, touch no other file                     */
+    UPDPLAN_JA_KEEP,       /* leave the journal for the copy it belongs to, touch nothing */
+    UPDPLAN_JA_ROLLBACK,   /* the old exe runs: put its WinDivert files back (checked)    */
+    UPDPLAN_JA_COMPLETE    /* the new exe runs: check its WinDivert set, add missing ones */
+};
+/*
+ *   unusable journal                                  -> DROP
+ *   format 2, same place, exe SELF, version == from   -> ROLLBACK
+ *   format 2, same place, exe NEW,  version == tag    -> COMPLETE
+ *   format 1 (2.1.0), same place                      -> DROP: never acted on
+ *     (our version runs where 2.1.0 wrote it: either the new exe that 2.1.0
+ *     installed - its WinDivert files went in before the exe, nothing to do
+ *     - or a copy that replaced 2.1.0's; the journal has no file identities
+ *     to tell them apart, and keeping it would let a 2.1.0 copy extracted
+ *     there later act on it by its old rules)
+ *   everything else (another folder or exe name, another exe in this
+ *   folder, an exe that could not be read, versions that do not fit, a
+ *   later format): KEEP while younger than UPDPLAN_JOURNAL_KEEP_S, else DROP
+ */
+#define UPDPLAN_JOURNAL_KEEP_S (2u * 24u * 3600u)
+int updplan_journal_action(const updplan_jfacts_t *f);
+/* 1 while a journal kept for retry or for another copy is young enough:
+ * age known, not in the future (a clock that went back), < UPDPLAN_JOURNAL_KEEP_S. */
+int updplan_journal_young(int age_known, int64_t age_s);
+
+/* ---------- one WinDivert file of a journal ----------
+ * What sits under the file's name (at_name) and under its aside name
+ * (aside), compared with the journal (volume + file ID + SHA-256):  */
+enum { UPDPLAN_JS_ABSENT = 0, UPDPLAN_JS_NEW, UPDPLAN_JS_OLD, UPDPLAN_JS_OTHER, UPDPLAN_JS_BUSY };
+enum {
+    UPDPLAN_JW_NOTHING = 0,  /* already right                                            */
+    UPDPLAN_JW_RESTORE,      /* the new file at the name moved aside, the old one back   */
+    UPDPLAN_JW_PUT_BACK,     /* the name is free: the old one back                       */
+    UPDPLAN_JW_CREATE,       /* the name is free: the new file from the verified stage   */
+    UPDPLAN_JW_LEAVE,        /* something else sits there: left alone (logged)           */
+    UPDPLAN_JW_RETRY,        /* in use: tried again at the next start                    */
+    UPDPLAN_JW_ASIDE         /* the added file moved aside (never deleted directly)      */
+};
+/*
+ * action UPDPLAN_JA_ROLLBACK:
+ *   added, at_name NEW     -> ASIDE: exactly the file the update wrote (volume,
+ *                             file ID and SHA-256; a fresh extraction has other
+ *                             IDs, an overwrite in place other bytes) is renamed
+ *                             to "<name>.<n>.old" through its checked handle, as
+ *                             the in-process undo does - a new version's driver
+ *                             left next to the old exe could fail its pins
+ *                             (sys_install_copy) and cost the logon task
+ *   added, at_name BUSY    -> RETRY
+ *   added, at_name ABSENT  -> NOTHING
+ *   added, anything else   -> LEAVE
+ *   replaced, at_name OLD                  -> NOTHING (never moved, or back)
+ *   replaced, at_name or aside BUSY        -> RETRY
+ *   replaced, at_name NEW,    aside OLD    -> RESTORE
+ *   replaced, at_name ABSENT, aside OLD    -> PUT_BACK
+ *   replaced, anything else                -> LEAVE
+ * action UPDPLAN_JA_COMPLETE (aside ignored: "<name>.<n>.old" is removed by
+ * sys_update_cleanup):
+ *   at_name NEW -> NOTHING, BUSY -> RETRY, ABSENT -> CREATE, else LEAVE
+ * any other action -> NOTHING.
+ */
+int updplan_journal_wd_step(int action, int added, int at_name, int aside);
 
 /* ---------- a release that did not start ----------
  * After a hand-over that failed, the tag is remembered (UpdateFailedTag) with

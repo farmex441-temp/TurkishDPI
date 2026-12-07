@@ -46,6 +46,8 @@ TESTS="
 exclude_test|tests/exclude_test.c src/engine/exclude.c|-Isrc/engine
 dns_test|tests/dns_test.c src/engine/dns.c|-Isrc/engine
 diag_test|tests/diag_test.c src/app/diag.c|-Isrc/app
+netkind_test|tests/netkind_test.c src/app/netkind.c|-Isrc/app|-
+report_test|tests/report_test.c src/app/report.c src/app/netkind.c src/app/diag.c|-Isrc/app|-
 updpkg_test|tests/updpkg_test.c src/app/updpkg.c|-Isrc/app -Itests
 test_proto|tests/core/test_proto.c $CORE|-Isrc/engine/core
 test_tcpdpi|tests/core/test_tcpdpi.c $CORE|-Isrc/engine/core
@@ -57,8 +59,9 @@ pieces_test|tests/pieces_test.c src/engine/core/tcpdpi.c src/engine/core/proto.c
 policy_test|tests/policy_test.c src/engine/policy.c src/engine/core/udpdpi.c|-Isrc/engine -Isrc/engine/core|-
 desync_test|tests/desync_test.c src/engine/desync.c src/engine/core/tcpdpi.c src/engine/core/proto.c|-Isrc/engine -Isrc/engine/core|-
 startplan_test|tests/startplan_test.c src/app/startplan.c|-Isrc/app|-
+ctlrules_test|tests/ctlrules_test.c src/app/ctlrules.c|-Isrc/app|-
 dnswire_test|tests/dnswire_test.c src/app/dnswire.c|-Isrc/app|-
-probe_loop_test|tests/probe_loop_test.c src/app/probe.c src/app/dnswire.c src/app/sysdll.c src/app/diag.c|-Isrc/app -Isrc/engine
+probe_loop_test|tests/probe_loop_test.c src/app/probe.c src/app/dnswire.c src/app/sysdll.c src/app/diag.c src/app/netkind.c|-Isrc/app -Isrc/engine|-lws2_32 -ladvapi32
 learn_test|tests/learn_test.c src/app/learn.c|-Isrc/app|-
 decide_test|tests/decide_test.c src/engine/decide.c src/engine/desync.c src/engine/policy.c $CORE|-Isrc/engine -Isrc/engine/core|-
 presets_test|tests/presets_test.c src/engine/engine_args.c src/engine/policy.c src/engine/filtercase.c src/engine/decide.c src/engine/desync.c $CORE|-Isrc/engine -Isrc/engine/core -Isrc/app -Itests
@@ -69,6 +72,14 @@ updplan_test|tests/updplan_test.c src/app/updplan.c src/app/updpkg.c|-Isrc/app|-
 upd_stage_test|tests/upd_stage_test.c src/app/updpkg.c src/app/updplan.c|-DUPD_TEST -Isrc/app -Isrc/engine -Itests|-ladvapi32 -lshell32 -lole32 -luuid -lws2_32
 handover_test|tests/handover_test.c src/app/handover.c|-Isrc/app|-
 uictl_test|tests/uictl_test.c|-Isrc/app|-
+netgate_test|tests/netgate_test.c src/app/netgate.c src/app/netkind.c|-Isrc/app|-
+evline_test|tests/evline_test.c src/app/evline.c|-Isrc/app|-
+motion_test|tests/motion_test.c src/app/motion.c|-Isrc/app|-
+uihome_test|tests/uihome_test.c src/app/uihome.c|-Isrc/app|-
+uidetails_test|tests/uidetails_test.c src/app/uidetails.c src/app/uihome.c|-Isrc/app|-
+uisite_test|tests/uisite_test.c src/app/uisite.c src/app/uihome.c src/app/dnswire.c|-Isrc/app|-
+uisettings_test|tests/uisettings_test.c src/app/uisettings.c src/app/uidetails.c src/app/uihome.c|-Isrc/app|-
+reach_test|tests/reach_test.c src/app/reach.c|-Isrc/app|-
 "
 
 mkdir -p "$OUT"

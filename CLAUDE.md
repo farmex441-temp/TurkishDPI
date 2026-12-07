@@ -25,6 +25,25 @@ line remains - do not reintroduce it.
    hidden, reads its stdout through a pipe, stops it by closing its stdin
    (`--stop-on-stdin-eof`) and kills it via a job object if the app dies.
 
+The command line is decided by `startplan_args` (startplan.c; the valid forms
+and their callers are listed there and in tests/startplan_test.c; 3.0.0 work in
+progress, H5). Words (arguments that do not start with `-` or `/`) are ignored,
+as always: the logon task's `<Command>` is an unquoted path, and a split one or
+a file dropped on the exe still starts the app. `--engine` and `--ui-preview`
+count only as argv[1]; `--help`/`-h`/`/?` and `--selftest` only as the first
+option, and `--selftest` takes no other option. Anything else - an unknown
+option (the preview's flags without `--ui-preview` first), an option whose value
+does not parse, a known option where it is not valid - is refused silently:
+exit 2, one line on stderr, no message box, before the data folder, window or
+engine. Residual case: an unquoted, split exe path whose folder name contains
+` -` (`D:\Apps -x\...\TurkishDPI.exe --tray`) looks like an option and is
+refused; the logon task always runs the `%ProgramFiles%\TurkishDPI` copy and the
+updater quotes its path, so this needs a relocated Program Files with such a
+name. `--selftest` is a lazy (quiet) start: its PASS no longer shows that
+GDI+, the fonts and the controls can be built (the smoke job's `--ui-preview`
+runs cover that). `--ui-preview --lazy [--realize-delay MS] [--realize-report]
+[--tree out.txt]` builds the preview the way a `--tray` start does.
+
 Other modes: `--selftest` (scan, verify payment pass-through, write `SELFTEST …`
 lines to the log, exit; exits 3 if another instance runs), `--help`,
 `--engine --check-args ARGS` (parse the options, build the filter, compile it
@@ -32,16 +51,80 @@ and run every synthetic packet class of `filtercase.c` through
 `WinDivertHelperEvalFilter`; needs WinDivert.dll, never the driver, no admin;
 exit 0 valid, 1 filter too long, 2 bad option, 3 filter rejected, 4 DLL not
 usable, 5 a packet class diverted wrongly; CI's smoke job runs it for every
-preset), `--ui-preview <scenario> [--scale F] [--page status|details|settings]
-[--focus N] [--shot out.bmp]` (developer tool, not in `--help`: the window with
-mock `g_ui` data, no data folder/engine/network/tray, every action gated in
-`do_click`/`command`; own window class so the real app never finds it; runs
-without admin via `__COMPAT_LAYER=RunAsInvoker`; scenarios in `preview_fill`;
-more developer options - `--workarea`, `--hc`, `--churn`, `--pv-*`, `--sim-*` -
+preset), `--ui-preview <scenario> [--scale F]
+[--page home|details|settings|site|mysites|uninstall] [--focus N] [--shot out.bmp]
+[--report]` (developer tool, not in `--help`: the
+window with mock `g_ui` data, no data folder/engine/network/tray, every action
+gated in `do_click`/`command`; own window class so the real app never finds it;
+runs without admin via `__COMPAT_LAYER=RunAsInvoker`; scenarios in
+`preview_fill` - 2.2.0 added `managed`, `captive`, `clock`; `--report` opens the
+"Tanı raporu" window with a sample `report_build` text, with `--shot` only that
+window is captured; 3.0.0 work in progress (branch `wp/u3a-ui-infra`, not
+released) added `--theme dark|light|system` (default dark), `--reduced-motion`,
+`--full-motion`, `--no-cache` (paint without the static layer; a shot must be
+byte-identical either way), `--from S[,PAGE[,THEME[,SCALE]]]` and `--race S2`
+(stale-layer checks with `--shot`), `--layout-report` (clipped texts and
+overlapping controls on stdout, exit 2 if any) and `--sim-motion out.txt`; U3b
+(branch `wp/u3b-home`) made home the root page (`--page home`, `status` still
+accepted; `site` = Site kontrolü), `--focus`/`--press N` count from `ID_BACK`,
+added the scenarios `active-new-method`, `active-learned`, `starting`,
+`scanning-indeterminate`, `scanning-long`, `first-run-done`, `error-engine`
+(now the retry row; the old one is `error-engine-fatal`), `notices-several`,
+`conflict-named` (+ the spec's names `clock-wrong`, `managed-network`,
+`error-antivirus`, `error-no-method` as aliases), `--sim-keys` keys `BACK`
+(Alt+Left), `CTRLK`, `CTRLCOMMA`, `F5`, `P0`-`P3`, and `--sim-motion` lines for
+every home transition and the page crossfade; its review round 1 added
+`restarting` and `site-search` (busy phases with a stale 3 / 10 that must not
+show), `first-run-later` (the latch after the first recorded trial),
+`first-run-offered`, `paused-1h` (a timed pause ending 14:30 local),
+`error-engine-loop`, `error-retrying`, `error-driver-<code>` (any code, the
+controller's own `windivert_error_text`), `notices-all` (six notices),
+`conflict-nobox` (the question box is gone: no button), and `--sim-motion`
+lines 19b/19c (note hold while hidden / minimised) and 22b/22c (a size or scale
+change ends the crossfade); the preview scenarios set the controller's codes
+(`phase`, `first_run`, `new_method`, `why`, ...), not texts the window would
+parse; U3c (branch `wp/u3c-details`) added `--scroll N|end` (Ayrıntılar
+scrolled; with `--shot`, `--layout-report`, `--from`, `--race`, `--sim-keys`),
+the scenarios `details-many` (8 test sites, blocked / unknown / a long name),
+`details-notices-many` (six notices + 8 sites), `details-long-net` (a 61-character
+network name), `details-unknown` (nothing known: every value "—") and the
+`--sim-keys` keys `PGUP`, `PGDN`, `HOME`, `END`, `WHEELUP`, `WHEELDN`, `WHEELHR`
+(a quarter notch), `DEACT` / `ACT` (activation lost / regained), `CLICK<id>`
+(BM_CLICK, as UI Automation's Invoke: reveals, then runs), `FOCUS<id>` (SetFocus
+without the mouse, as UIA SetFocus: reveals), `MOUSE<id>` (a mouse click on the
+visible part with a view refresh while pressed: keeps the focus, no scroll,
+runs), `MOUSEWHEEL<id>` (three wheel notches while pressed: hand-on after the
+button-up); the preview wheel is 3 lines per notch unless `--wheel-lines N|page`;
+on Ayrıntılar each focus line ends with
+`scroll=a/b` and in-view / PARTLY / OUT-OF-VIEW, and a key that reached
+`do_click` adds "click: ran id=N" or "click: BLOCKED id=N (<why>)" (why: out of
+view / not on this page, hidden or disabled / not armed yet); U3d (Ayarlar,
+Sitelerim, uninstall page) added `--page mysites|uninstall`, the `--sim-keys`
+keys `BKSP` (Backspace), `RBKSP` (a held Backspace: repeats only) and page jumps
+`P0`-`P5` (home, Ayrıntılar, Ayarlar, Site kontrolü, Sitelerim, uninstall; the
+option list above the preview code still says P0-P3), and the scenarios
+`autostart-on`, `autostart-off`, `settings-all-off`, `settings-upd-current`,
+`-checking`, `-downloading`, `-offer`, `-staged`, `-failed`, `-checkfail`,
+`mysites-0|1|5|removing|untried|max`, `uninstall`, `uninstall-armed` ("Kaldır"
+in its armed look at once); U3e (Site kontrolü, tray) added the scenarios
+`site-<s>` (use with `--page site`; s = empty, checking, step1, step9, ok, fixed,
+full, blocked, noaddr, notfound, cert, held, longname, longname-busy, invalid,
+empty-error, paused: the `SR_*` code, verdict, step and typed text of
+`pv_site_scenario`), the `--sim-keys` keys `T=<text>` (the site field's text),
+`WAIT` (one second of the mock controller), `WAIT<ms>`, `ENDB` / `ENDC` (the
+mock's running test ends blocked / certificate refused) and `--sim-tray out.txt`
+(the scenario's tray menu items and tooltip); `--focus` / `--press` offsets of
+the U3d controls are 200 and up (their ids start at 400). Known caveat:
+`--sim-keys` results depend on the preview window keeping the foreground, and
+several preview windows at once make runs flaky - run sims one at a time on an
+idle desktop; more
+developer options - `--workarea`, `--hc`, `--churn`, `--pv-*`, `--sim-*` -
 are documented above the preview code in ui.c; they open windows, so do not run
 them while the owner is using the machine).
 
-App arguments (`handover_parse`): `--tray` (quiet start), `--start-paused`, and the
+App arguments (`handover_parse`): `--tray` (quiet start), `--start-paused`
+(3.0.0: plus `--start-paused-for N` during a timed pause; a malformed N is a
+plain pause; not in `--help`, like `--start-paused`), and the
 three the updater passes to the new exe (never typed by hand):
 `--updated-from X.Y.Z --ready-event 0x<h> --instance-mutex 0x<h>` (inherited
 handles only; see Updates). Unknown or malformed ones are ignored.
@@ -57,31 +140,81 @@ only the first five fields; new fields are only ever appended** (readers must
 ignore what they do not know). `packets` counts every packet the filter handed
 to the engine (`in` the inbound ones) - the filter is much narrower than in
 2.0.2 (see Narrow filter), so the number is not comparable with older versions.
+STATS counters are unsigned 32-bit (`%lu`, modulo 2^32; 2.2.0).
 Plain notes: `Large first segment: …`, `Length field differs: captured N, IP
 field M, port P (IPv4|IPv6)` (first 5 per run), `Translation table full: new
-connections are not record-split` (once), `DNS block list full: …`, `Engine
-note: --stop-on-stdin-eof …` (ignored/unavailable), `Engine stopping: stdin
-closed`, `Engine stopped`, `Engine stopped: receive error N`.
+connections are not record-split` (once), `Reset distance: blocker_hops=<n|?>
+server_hops=<m|?>` (2.2.0: a dropped forged reset; hops to its sender estimated
+from its TTL/hop limit by `decide_hops_guess`, the server's from the hop table -
+only known with `--autottl` and decoys; at most `DECIDE_RST_NOTES` = 4 per run,
+only when the pair changes; no address; `engine_proc.c` keeps the last pair for
+the diagnostic report, cleared at each engine start), `DNS block list full: …`,
+`Engine note: --stop-on-stdin-eof …` (ignored/unavailable), `Engine note: N note
+lines dropped (output stalled)`, `Engine stopping: stdin closed`, `Engine
+stopped`, `Engine stopped: receive error N`. **The packet loop never writes to
+stdout** (2.2.0): its notes (Large first segment, Length field differs,
+Translation table full, Reset distance) go into a 16-line queue that a writer
+thread prints, so a stalled pipe reader cannot stop packet handling; a full
+queue drops lines and says so.
 
 ## Layout
 
 ```
 src/app/            the app (controller, UI, probes, learning)
   app.c             entry point (main, modes), controller thread (auto_scan,
-                    fast_start, manual_start, site_test, watchdog, network
-                    events, command queue with tickets, deferred work), state
-                    updates to the UI, exit/uninstall, conflict question,
-                    block-page address handling (bt=, b0..b7)
+                    fast_start with H1, manual_start, site_test, watchdog,
+                    network events, command queue with tickets, deferred
+                    work), state updates to the UI, exit/uninstall, conflict
+                    question, block-page address handling (bt=, b0..b7), the
+                    managed-network gate's wiring (netkind_run, gate_apply,
+                    mo=), EV lines, report_fill (CMD_REPORT -> WM_REPORT)
   app.h             shared ui_state_t g_ui (guarded by g_lock), commands,
-                    post_cmd tickets, prototypes of app.c/ui.c/smart.c
+                    post_cmd tickets, prototypes of app.c/ui.c/smart.c; the
+                    EV line format block; ST_MANAGED, NOTE_CAPTIVE/CLOCK
   app_int.h         declarations shared by the app's own modules (not the UI
                     contract): engine start results/error codes, spawn lock
   log.c             TurkishDPI.log: log_line/log_write, rotation at 1 MB
-  config.c          ini [TurkishDPI] keys, Targets/Control lists (normalised
-                    through probe_normalize_host on load)
+  config.c          ini [TurkishDPI] keys, Targets/Sites/Control lists
+                    (normalised through probe_normalize_host on load):
+                    g_targets = the built-in required targets Targets= names
+                    (they alone decide), g_sites = the user's sites (Sites= +
+                    every other Targets= name; probed and shown, never
+                    deciding), split by ctl_split_targets; at most 6 required
+                    (PROBE_MAX_HOSTS - 2: room for 2 control sites in the fast
+                    round), 8 in all; a site test adds to Sites=
+                    (targets_add), targets_remove serves CMD_SITE_REMOVE
+                    (3.0.0, post_site_remove from Sitelerim); config_save
+                    writes only changed keys, load rewrites nothing (a 2.1.0
+                    ini stays as it was)
+  ctlrules.c/.h     pure controller rules (tests/ctlrules_test.c): health
+                    verdict and partial mode (ctl_health, ctl_watch_step/
+                    _running/_net/_reset), confirmed-failure recording, zero-
+                    open trials (ctl_zero_trial), scan early stop
+                    (ctl_scan_stop_known), crash restart (ctl_crash_action),
+                    fast-round slots (ctl_fast_slots), target split, window
+                    rows, changed-key mask
+  netkind.c/.h      pure: network-kind verdict from facts (netkind_classify:
+                    OPEN / UNKNOWN / CAPTIVE / CLOCK / INTERCEPT_LOCAL_AV /
+                    MANAGED_INTERCEPT / MANAGED_PROXY), what each allows
+                    (netkind_allowed), report hints, HTTP-date / proxy / PAC /
+                    resolver-locality / local-filter-vendor helpers
+                    (tests/netkind_test.c); the rule text in netkind.h is the
+                    reference
+  netgate.c/.h      pure: the managed-network gate's state machine (two
+                    agreeing runs, re-check intervals, leaving, captive/clock
+                    note, per-network override, proxy scrub, report issuer
+                    groups; tests/netgate_test.c)
+  evline.c/.h       pure: formatter of the log's `EV ` lines (printable ASCII,
+                    <= 200 chars, sanitised keys/values; tests/evline_test.c);
+                    the format is documented in app.h
+  report.c/.h       pure: the diagnostic report from report_in_t (numbers,
+                    enums, fixed-table indexes, NO text field) + the
+                    report_selfcheck anonymity filter (tests/report_test.c)
   engine_proc.c     the engine child: command line from a preset, start
                     (inside the job, only its own pipe handles, verified
-                    image), graceful stop, stdout reader, windivert_error_text
+                    image), graceful stop, stdout reader (keeps the last
+                    `Reset distance` pair: engine_reset_distance),
+                    windivert_error_text
   autostart.c       logon task (Task Scheduler XML), its cached state
                     (autostart_enabled: 1/0/-1 unknown), migration to the
                     Program Files copy
@@ -89,37 +222,243 @@ src/app/            the app (controller, UI, probes, learning)
                     on the controller, install at start, journal repair, restart
                     or exit on the UI thread (see Updates)
   updplan.c/.h      pure: update schedule, install moment, strikes, staged-update
-                    manifest, WinDivert swap plan (tests/updplan_test.c)
+                    manifest, WinDivert swap plan, install journal format 2
+                    (parse/write) and what the repair at start may do with it
+                    (updplan_journal_action / _wd_step; tests/updplan_test.c)
   handover.c/.h     hand-over to the new exe: inherited ready event + instance
                     mutex, image check, wait/kill, argument parsing
-  uictl.h           the window's controls as one list (ids, rects, dispatch)
+  uictl.h           the window's controls as one list (ids, pages PG_HOME /
+                    DETAILS / SETTINGS / SITE / MYSITES / UNINSTALL, kinds,
+                    rects, dispatch); two contiguous id blocks (200.. and the
+                    U3d block 400..412), retired ids kept (see Conventions)
   selftest.c        --selftest verdict
   startplan.c/.h    pure: fast-start decision, verification verdict, deferred
                     DNS restart rule, control-site reuse, ticket arithmetic
-  learn.c/.h        pure: record format, ageing, reliability + speed order with
-                    incumbent, network id rules, pruning, ini section merge
+  learn.c/.h        pure: record format (7th field fs), ageing with a clock-
+                    jump cap, Wilson reliability score, classes WORKED / NONE /
+                    FAILED, speed order with incumbent, fast-start once a day,
+                    network id rules, pruning, ini section merge
   smart.c/.h        Win32 shell of learning: finds the network (gateway MAC...),
-                    reads/writes [net_<id>] (only changed keys), smart_set_winner
+                    reads/writes [net_<id>] (only changed keys), smart_set_winner,
+                    smart_record_fast, smart_score, smart_rec (the report)
   probe.c/.h        async WinHTTP HTTPS probes (TCP+TLS set-up time, one
                     deadline per round, cancellable), DNS RTT probes, forged-
                     answer check, parallel block-page learning, site facts
+                    (with how the HTTPS request failed: diag_https_class,
+                    certificate flags), the network-kind collector
+                    (probe_collect_netkind, probe_captive; see netkind)
   dnswire.c/.h      pure: DNS wire parsing for the probes, block-page decision,
                     host-name extraction/validation (IDN via probe.c)
   diag.c/.h         site diagnosis verdict (ok / no_dns / dns_poison /
-                    tls_block / ip_block); pure C, no Win32, unit tested
-  traypolicy.h      pure: what a WM_TRAY callback may do (header only)
-  ui.c              400x520 dark window, pages Durum / Ayrıntılar / Ayarlar
-                    (docs/design/), GDI+ flat API + GDI text; clickable items
+                    tls_block / ip_block / cert) and diag_https_class; pure C,
+                    no Win32, unit tested
+  traypolicy.h      pure, header only: what a WM_TRAY callback may do
+                    (tray_decide), and (3.0.0 U3e) the tray menu's items
+                    (tray_menu_items, from home's footer and a timed pause's
+                    end) and the icon's tooltip (tray_tooltip); tray_test
+  ui.c              400x520 window (docs/design/V3-SPEC.md), 3.0.0 WIP (U3b):
+                    home is the root page (app bar with the brand mark and the
+                    gear, status glyph, headline, balanced sub-line, action
+                    slot, notice + "n bildirim daha", footer pause /
+                    Ayrıntılar), everything it shows from uihome.c;
+                    Ayrıntılar, Ayarlar and Site kontrolü are pushed pages,
+                    Sitelerim and the uninstall confirmation are pushed from
+                    Ayarlar (navigation stack `nav_push` / `nav_back`; app
+                    bar with back; Esc / Alt+Left / Backspace back (not in
+                    the site field; a held key goes back once), Ctrl+K Site
+                    kontrolü, Ctrl+, Ayarlar, F5 on Ayrıntılar "Yeniden
+                    tara"; Esc on home does nothing; focus returns to the
+                    opener; 200 ms crossfade of the
+                    two page pictures in an overlay child, own DIB blend);
+                    Ayarlar, Sitelerim and the uninstall page (U3d) from
+                    uisettings.c, Site kontrolü (U3e) from uisite.c (see Key
+                    behaviours); Ayrıntılar (U3c, V3-SPEC
+                    section 3, decision 16.23) is one scrolling content area
+                    between 52 and 421 (every notice as a row - text, own
+                    action `ID_DN_ACT0..5`, mirrors `A_DN0..5` - the rows Ağ,
+                    Yöntem with the method menu control `ID_CHANGE` (K_MENU),
+                    Hız, DNS, Öğrenilen, "Test siteleri" + `ID_RESCAN`, every
+                    site row) with fixed "Site kontrolü" (`ID_SITE_ROW`) and
+                    "Günlüğü aç" (`ID_DT_LOG`) below; geometry and scroll
+                    arithmetic from uidetails.c. Scrolling: content controls
+                    sit at window y 52 + cy - `g_scroll` and carry a
+                    `SetWindowRgn` of their visible part (empty = no clicks;
+                    draw_item clips the same for PrintWindow), the static
+                    layer paints the content clipped to the viewport and the
+                    offset is part of the cache key; wheel, PgUp/PgDn/Home/End;
+                    focus by anything but the mouse (Tab, UIA SetFocus,
+                    BM_CLICK) reveals the control (`details_reveal` in
+                    btn_proc_inner WM_SETFOCUS; BM_CLICK reveals then runs, so
+                    screen readers reach every control); mouse focus and the
+                    app's own SetFocus never scroll (`g_focus_by_mouse` /
+                    `g_focus_noscroll`: counters around one synchronous call,
+                    never stale); every offset or geometry change ends in
+                    `details_place` -> `details_focus_fix` (a focused content
+                    control not fully in view hands the focus on, the offset
+                    untouched; also after activation; never while it holds
+                    the capture or is pushed, never on a refresh that moved
+                    nothing), and `do_click` refuses a content control with an
+                    empty visible part as the last line where no reveal is
+                    possible (other page, crossfade, not laid out; F5 is
+                    exempt); wheel and page keys wait for the crossfade; a
+                    4 px position indicator only on overflow; offset reset on
+                    entering, clamped when the content shrinks; two tooltips
+                    (method reason, DNS address/mode); the live
+                    layer (glyph, texts, notice, outside focus rings) is drawn
+                    over the cached static layer on every paint; home's
+                    animations (signature ring -> check, status, settle,
+                    progress, text swap, notice in/out/swap, one-time note,
+                    still-trying) on the one motion timer;
+                    GDI+ flat API + GDI text; clickable items
                     are native BUTTONs (owner-drawn push buttons, switches as
-                    BS_3STATE check boxes, tabs as BS_RADIOBUTTON, painted by
-                    the app in every theme state); painted text is mirrored
+                    BS_3STATE check boxes, painted by the app in every theme
+                    state; 3.0.0 has no tabs, so no radio buttons); the site
+                    field is a borderless EDIT whose frame and cue text the
+                    window paints; painted text is mirrored
                     into invisible STATIC controls (`g_a11y`) so Narrator/NVDA
                     read status, details, site results and the banner; tray
-                    icon (NOTIFYICON_VERSION_4); --ui-preview; never blocks on
-                    the controller
+                    icon (NOTIFYICON_VERSION_4); the modal "Tanı raporu"
+                    window (WM_REPORT, "Panoya kopyala"); --ui-preview; never
+                    blocks on the controller. 3.0.0 WIP (H5): a quiet start
+                    (`--tray`, `--selftest`) builds only the window handle and
+                    the tray; GDI+, fonts, controls, mirrors and tooltips are
+                    built by `ui_realize` on the first show. When gdiplus.dll
+                    cannot be loaded, every explicit request to show the
+                    window says "TurkishDPI penceresi açılamadı: …" in a box,
+                    one box at a time, and the app keeps running in the tray;
+                    a start that shows its window at once says "TurkishDPI
+                    açılamadı: …" and exits. `WM_SHOWWINDOW` builds the
+                    content first, or hides the window again. Preview
+                    measurement (x64 median, `--ui-preview --lazy`, not the
+                    real app): tray-only 25 modules / about 2.7 MB private /
+                    9.8 MB working set, ready in 2.6 ms, against 32 modules /
+                    3.1 MB / 13.2 MB / about 55 ms with the window built.
+                    3.0.0 WIP (U3f): keyboard focus is a "wanted focus"
+                    (`focus_want` / `focus_apply`): a page switch, dialog or
+                    rebuild names the control that should get the focus; it
+                    is applied only while the window is the active window
+                    (GetActiveWindow) and the mouse is not busy; a want held
+                    while the window has the capture, a move/size loop or a
+                    menu loop runs on WM_CAPTURECHANGED / WM_EXITSIZEMOVE /
+                    WM_EXITMENULOOP; a want is dropped when the user moves
+                    the focus and expires when its page is left; before the
+                    lazy window is realized no want is made. Focus cues are
+                    drawn only after keyboard use (a double-click counts as
+                    mouse). Borders are drawn crisp on whole device pixels
+                    (`stroke_px`, `crisp_round_path`; 1 px is 2 device px at
+                    200 %). Notice texts take one line, otherwise two lines
+                    (`uh_notice_fit`, width from `uh_notice_maxw`), otherwise
+                    words with an ellipsis; a two-line Ayrıntılar notice row
+                    is 48 px high. `--sim-keys` runs the app's own focus code
+                    (`focus_activate`) with the tokens DEACT/ACT, DRAG/DROP,
+                    MENU/UNMENU; the `notice-*` scenarios show the notice
+                    texts; smoke.ps1 compares the capture sims with and
+                    without `--lazy`.
+                    3.0.0 WIP (U3g, decision 16.27): while hidden or minimized
+                    nothing runs (`do_click` / `nav_key` / focus / a late
+                    report window gated on `view_visible`); after a tray menu
+                    closed without a choice the hidden or minimized window
+                    hands the foreground back to the taskbar; a tray double
+                    click only shows (traypolicy.h `tray_toggle_action`);
+                    hiding on the uninstall page returns to Ayarlar and
+                    "Kaldır" (named "Kaldır, bekleyin" until armed) re-arms on
+                    every show or restore; an action slot runs only the action
+                    it showed at the press, the trash removes the host
+                    recorded at the press; pages opened by a control are
+                    pushed fresh (`nav_open`), shortcuts go back down
+                    (`nav_push`), at most 4 below; the update note's hold
+                    pauses off home; IAccPropServices comes from System32
+                    oleacc's own DllGetClassObject (never CoCreateInstance);
+                    the crossfade overlay is annotated off-screen for screen
+                    readers; sims HIDE/HIDEF/MIN/SHOW/RESTORE/MOUSEX, and
+                    DRAG/MENU/MOUSEX hold the mouse only in the simulation
+                    (`g_pv_hold`, never a real capture).
+                    3.0.0 WIP (U3h, decision 16.28): the tray icon's frame is
+                    the small-icon size of the taskbar's DPI (`tray_icon_px`:
+                    GetDpiForWindow / GetSystemMetricsForDpi through
+                    GetProcAddress, SM_CXSMICON without them), checked on
+                    every tray update and on WM_DPICHANGED /
+                    WM_DISPLAYCHANGE, and replaced after NIM_MODIFY (old
+                    handles destroyed, a partly failed reload keeps the old
+                    set; the class small icon is its own shared handle);
+                    "Tanı raporu" keeps its own scale (`g_rpt_scale`, `RS()`)
+                    and remakes fonts, controls and size on its own
+                    WM_DPICHANGED; while its modal loop runs, every show
+                    request (tray click, the tray menu's "Aç" / "Bir siteyi
+                    kontrol et…", a second start) only brings the report
+                    forward (`rpt_front`, which also shows a report hidden by
+                    a rolled-back update hand-over), the report gets the
+                    foreground back after the tray menu, and an exit closes
+                    it first; `--sim-keys DPI<percent>` and `--sim-report`
+                    cover both. A real DPI change (second monitor, Settings)
+                    was not tried.
+                    3.0.0 WIP (U3a): dark and light
+                    palettes from ui_tokens.h (Windows app mode, re-checked on
+                    WM_SETTINGCHANGE "ImmersiveColorSet", show and activation;
+                    high contrast wins), one 16 ms motion timer only while
+                    something moves (switch knob, spinner), the page's static
+                    layer cached in a bitmap. Window timers (ids): TIMER_TRAY
+                    2 (NIM_ADD retry), TIMER_PEND 3 (pending feedback),
+                    TIMER_PV 4 (preview's mock controller), TIMER_MOTION 5,
+                    TIMER_STILL 6 ("Hâlâ deneniyor…"), TIMER_NOTE 7 (one-time
+                    note's hold), TIMER_UNARM 8 (the uninstall page's
+                    "Kaldır" arming repaint)
+  ui_tokens.h       GENERATED from docs/design/tokens.json by
+                    tools/gen_ui_tokens.py (`--check` exits 1 when stale); never
+                    edit by hand
+  uihome.c/.h       pure: controller state -> home (glyph, tone, headline,
+                    sub-line, action slot, footer, notices in priority order
+                    - update, proxy, rival, first-run, updated, payment-off
+                    last - "n bildirim daha"), V3-SPEC 2.2 one row per state,
+                    driver-error row by code (`uh_driver_row`), from codes only
+                    (uh_in_t); balanced line break (uh_wrap), word-boundary
+                    "…" (uh_fit_words), surrogate-safe middle ellipsis; unit
+                    tested
+  uidetails.c/.h    pure: the Ayrıntılar page - content geometry (notice rows,
+                    info rows 40/56, divider, heading, 32 px site rows),
+                    scroll arithmetic (clamp, reveal, indicator thumb, wheel
+                    with high-resolution remainder, page keys), row texts
+                    (Hız words, DNS, Öğrenilen, site values and mirrors,
+                    method control name) and fitting (two lines, then middle
+                    or word-end ellipsis); no printf; unit tested
+  uisettings.c/.h   pure (3.0.0 U3d, V3-SPEC 4, 4.1, 4.2, decision 16.24):
+                    Ayarlar's row model (`us_map`: "{n} site", switch states
+                    on / off / checking with accessible names, the version
+                    row's label, button, action, busy flag, name and mirror),
+                    the geometry of Ayarlar / Sitelerim / the uninstall page,
+                    Sitelerim's row texts ("kaldırılıyor…", "Kaldır: {site}")
+                    and the moved-row click rule (`us_click_armed`), the
+                    uninstall page's texts; no printf; uisettings_test
+  reach.c/.h        pure (3.0.0 L2): built-in test sites that cannot be reached
+                    on this network - verdict from one engine-off test
+                    (`reach_classify`: IP = no TCP to any real address from
+                    either resolver while the control connects; NAME = a real
+                    NXDOMAIN/NODATA from the clean resolver), two agreeing
+                    verdicts at least 10 min apart take a target out
+                    (`reach_seen`), re-check delays 1 h / 6 h / 24 h / 72 h
+                    (`reach_delay`/`reach_due`), `reach_required`,
+                    `reach_score`, ini `ur=` in `[net_<id>]` (7 numbers,
+                    built-in names only: `reach_format_list`/`parse_list`);
+                    reach_test
+  uisite.c/.h       pure (3.0.0 U3e, V3-SPEC 5, decision 16.25): the
+                    controller's site-test outcome codes `SR_*` (app.h
+                    includes uisite.h; appended only), `usite_map` (code +
+                    verdict + step -> one result card: kind, glyph, tone,
+                    title, sentence, progress, "İptal", busy, next hint,
+                    accessible description), `us_check_input` /
+                    `us_check_normalized` / `us_input_error` (the field is
+                    checked the way probe_normalize_host checks, never
+                    wider); no printf; uisite_test (one case per code)
+  motion.c/.h       pure: easing (cubic bezier), motion_t progress/value,
+                    colour lerp, spinner cycle and frame cap; unit tested
   sysdll.c/.h       winhttp.dll + iphlpapi.dll resolved at run time from
                     System32 (not linked), SetDefaultDllDirectories;
-                    `sysdll_winhttp_tls` turns on TLS 1.2 on Windows 7/8.0
+                    `sysdll_winhttp_tls` turns on TLS 1.2 on Windows 7/8.0;
+                    optional WinHttpGetIEProxyConfigForCurrentUser (NULL if
+                    missing); `sysdll_crypt32` loads crypt32.dll's certificate
+                    chain/CTL functions on first use (sd_Cert*, never
+                    redirected: callers check for NULL; a failure never stops
+                    the app)
   system.c/.h       rival tools, broken system proxy repair, GitHub update check,
                     admin-only data folder (sys_secure_dir), protected
                     Program Files copy for autostart (sys_install_copy,
@@ -137,15 +476,18 @@ src/engine/         the packet engine
   engine.c/.h       engine_main, the receive loop (carries out decide.c's
                     verdicts), DNS hand-over to dns.c + the hold releaser
                     thread, payment learning, STATS reporter, --check-args,
-                    stdin watch (graceful stop); the protocol is in engine.h
+                    stdin watch (graceful stop), the 16-line note queue and
+                    its writer thread; the protocol is in engine.h
   engine_args.c/.h  pure: command line parsing; the filter options and the
                     decision context for a command line
   policy.c/.h       pure: the WinDivert filter text (policy_build_filter, with
                     a fit check) and the payment-exclusion precedence
                     (policy_excluded, ECH public names)
   decide.c/.h       pure: the per-packet decision (one parsed view for IPv4 and
-                    IPv6): decoy/cut/tlsrec, reset drop, hop table, decoy-hurt
-                    watch, QUIC, Discord voice, DNS hand-over, payment exclusion
+                    IPv6): decoy/cut/tlsrec, reset drop (+ the reset-distance
+                    note), hop table, decoy-hurt watch (also with tlsrec),
+                    QUIC, Discord voice, DNS hand-over (never for IPv4
+                    fragments), payment exclusion
   desync.c/.h       pure: composes the finished packets for one first request
                     (decoy, cut, fakedsplit/fakeddisorder, seqovl, tlsrec,
                     IPv4 and IPv6 without extension headers); a captured
@@ -166,7 +508,10 @@ src/engine/         the packet engine
   dns.c/.h          own DNS question table + hybrid race verdicts (incl. the
                     NXDOMAIN hold) + forged-answer check (block IPs, bogons,
                     error rcodes, malformed = forged; LAN addresses allowed
-                    from a local resolver)
+                    from a local resolver); a repeated question (retransmit,
+                    reused id) keeps its live entry (2.2.0: before, an expired
+                    slot ahead of it gave it a second entry and a held answer
+                    was delivered after the real one)
   exclude.c/.h      payment/bank "never touch" list (names + IPs learned from
                     DNS, expiring table, list-file loader)
   windivert_dyn.c   loads WinDivert.dll at runtime from the exe's folder only;
@@ -174,9 +519,12 @@ src/engine/         the packet engine
   syslib.h          load_system_dll / load_dll_path: System32-only loading
                     that also works on Windows 7 without KB2533623
 tests/              unit tests (no admin), listed in .github/scripts/build-tests.sh
-                    (26): core/test_{proto,tcpdpi,udpdpi,rawscope}.c (Shroudly's,
+                    (37, reach_test is the newest): core/test_{proto,tcpdpi,udpdpi,rawscope}.c (Shroudly's,
                     strategy parts removed), exclude, dns, dnswire, diag, learn,
-                    startplan, probe_loop (fake DNS server / loopback HTTPS,
+                    startplan, ctlrules (named controller scenarios), netkind
+                    (verdict tables, parsers), netgate (gate state machine),
+                    evline, report (golden text, hostile structs, selfcheck),
+                    probe_loop (fake DNS server / loopback HTTPS,
                     cancellation), updpkg (+ updpkg_vectors.h from Python's
                     zlib; `updpkg_test pkg.zip name file` checks a real zip;
                     `--pe-version exe X.Y.Z` is what CI runs on the release
@@ -186,11 +534,17 @@ tests/              unit tests (no admin), listed in .github/scripts/build-tests
                     real processes), pfcopy (logon-task copy/plan rules),
                     upd_swap (the updater's install half), upd_stage (staging, manifest, journal),
                     updplan, handover (against stand-in processes), uictl,
-                    tray (traypolicy.h)
+                    tray (traypolicy.h), motion (easing, progress, frame cap),
+                    uihome (one case per row of the home table), uidetails
+                    (Ayrıntılar layout, scroll arithmetic, row texts, fitting),
+                    uisite (one case per SR_* code, the field check),
+                    uisettings (Ayarlar rows and version states, Sitelerim,
+                    uninstall page; 8 rows fit without scrolling)
                     _test.c. Not in the list: windivert_hash_test.c (DLL +
                     driver pinning, stand-in DLL, never the driver; run by its own
                     CI step); manual tools: probe_test.c (network/latency/
-                    diagnosis), hosts_test.c (DNS answer + TCP+TLS per host, e.g.
+                    diagnosis; network kind of the three control sites and of
+                    badssl.com hosts with broken TLS), hosts_test.c (DNS answer + TCP+TLS per host, e.g.
                     Discord endpoints), uia_probe.c (native UI Automation
                     dump/invoke/tray rect - what a screen reader sees)
 tests/fuzz/         libFuzzer harnesses for the byte parsers (10 targets, list
@@ -203,18 +557,32 @@ tools/              see tools/README.md (written for the elevated scripts'
                     all sources and tests, no admin), e2e_common.ps1 +
                     e2e_helpers_test.ps1 (shared helpers and their test),
                     ui_shots.ps1 (--ui-preview screenshots -> docs/design/
-                    screenshots/; bmp_to_png.py converts), make_icons.py
+                    screenshots/, plus `-ReportScenarios` shots of the "Tanı
+                    raporu" window; `-Pages` home,details,settings,site,
+                    mysites,uninstall, `-SiteScenarios` (the site-* ones),
+                    `-Scroll`; bmp_to_png.py converts; smoke.ps1 reads its
+                    -Scenarios default), tokens_check.py (WCAG contrast of
+                    docs/design/tokens.json), gen_ui_tokens.py (tokens.json ->
+                    src/app/ui_tokens.h, `--check`), make_icons.py
                     (src/app/res/*.ico + assets/logo.png, Pillow: flat shield,
                     tray shields coloured by state, uncompressed BMP frames)
-docs/design/        UI audit, design system, screens, preview plan
+docs/design/        UI audit, design system, screens, preview plan; V3-SPEC.md
+                    (the v3.0.0 UI spec: built on `dev/v30`, not released;
+                    2.2.0 on `dev/v3` keeps the 2.x window; section 16 holds
+                    the decisions taken while building) + tokens.json
+                    (checked by tools/tokens_check.py); D1-SIFRELI-DNS.md
+                    (encrypted DNS design for 3.1.0; section 0: measurement
+                    only)
 docs/IYILESTIRME-PLANI.md   the improvement plan (phases 1-3) with a status table
+docs/GELISTIRME-PLANI-V3.md the plan for 2.2.0 / 3.0.0 / 3.1.0 (Turkish), its
+                    research in docs/arastirma/
 docs/RELEASE-NOTES-*.md     release notes (Turkish), one per release
 .github/workflows/  build.yml (below), fuzz.yml (Linux clang libFuzzer + MSVC
                     libFuzzer), codeql.yml (MSVC build, security-extended),
                     static-analysis.yml (cppcheck, errors fail)
 .github/scripts/    build-tests.sh (the one list of unit tests, used by every
                     job), smoke.ps1 (zip checks, --check-args per preset,
-                    --ui-preview scenarios)
+                    --ui-preview scenarios, the --report window)
 ```
 
 build.yml jobs: `test` (native Windows gcc, all tests + WinDivert pinning),
@@ -229,9 +597,11 @@ required by the release), `release` (v* tags: draft, verify, publish) and
 Runtime data: `%ProgramData%\TurkishDPI\` (admin-owned, protected DACL):
 `TurkishDPI.ini` (settings + learned data), `TurkishDPI.log` (rotated at 1 MB).
 `[TurkishDPI]` keys read by the app: `Auto`, `Preset`, `Dns`, `PaymentProtection`,
-`DnsHybrid`, `WatchdogMinutes`, `CheckUpdates`, `AutoUpdate`, `Targets`, `Control`;
+`DnsHybrid`, `WatchdogMinutes`, `CheckUpdates`, `AutoUpdate`, `Targets`, `Sites`
+(2.2.0), `Control`;
 written by the updater: `UpdateLastCheck`, `UpdateFailedTag`, `UpdateFailedCount`, `UpdateFailedKind`.
-`[net_<id>]`: `e<N>` records, `Dns`, `Name`, `u`, `w`, `bt`, `b0..b7`.
+`[net_<id>]`: `e<N>` records, `Dns`, `Name`, `u`, `w`, `bt`, `b0..b7`, `mo` (2.2.0,
+app.c: 1 = the user chose "Yine de çalıştır" on this network).
 
 ## Key behaviours (what was built and why)
 
@@ -248,7 +618,14 @@ written by the updater: `UpdateLastCheck`, `UpdateFailedTag`, `UpdateFailedCount
   counts) and keep the fastest (a later preset replaces the winner only if it
   is more than 20% faster); the walk stops at a preset already known on this
   network, and on a network with more than one learned preset a known preset
-  that works ends it at once. A driver error from the engine (any code except
+  that works ends it at once - unless its Wilson score (after this success) is
+  below 0.5 (`ctl_scan_stop_known`, 2.2.0: a weak method that keeps working
+  must not keep the untried ones from ever being tried; the two-extra limit
+  still holds). "Opens every target" means every BUILT-IN target
+  (`g_ntargets`); the user's sites (`g_sites`) are probed and shown but never
+  decide. A trial that opens no built-in target is recorded as a failure only
+  when the link works (`ctl_zero_trial`: control sites with the engine, else
+  again without it; both down = offline, nothing recorded). A driver error from the engine (any code except
   87, a filter syntax error) or an app-defined start error (JOB/IMAGE/SPAWN,
   `app_int.h`) is fatal after one attempt: `engine_fatal` shows the window text
   from `windivert_error_text` (unknown codes get a generic text that contains
@@ -257,13 +634,21 @@ written by the updater: `UpdateLastCheck`, `UpdateFailedTag`, `UpdateFailedCount
   arguments are identical, so a re-check that ends on the same preset drops no
   connection. Watchdog every `WatchdogMinutes` (1-240) with a second strike: a
   failed check is repeated after 20 s, only a repeated failure rescans. Network
-  changes are debounced (4 s quiet, 20 s max). Partial mode only rescans if
-  it gets worse. Only every 6th successful check counts in the learning
+  changes are debounced (4 s quiet, 20 s max). Partial mode: see its own
+  bullet. Only every 6th successful check counts in the learning
   stats (`health_record`; one counter shared by the watchdog and the
   post-network-change check `health_ok(1)` in the controller loop), i.e.
   hourly only at the default 10 minutes with no network changes. A confirmed
-  watchdog failure always counts (outside partial mode); the post-network-
-  change check has no second strike, so a single failure there counts at once.
+  watchdog failure counts (outside partial mode) only when the link works and
+  no network change waits to be identified (`ctl_record_confirmed_fail`; every
+  watchdog result path returns early while a change is pending, so nothing
+  lands in the previous network's data); the post-network-change check has no
+  second strike, so a single failure there counts at once. Engine crash
+  (`ctl_crash_action`): automatic mode restarts the preset that ran up to 3
+  crashes close together and keeps it only if every built-in target opens,
+  then the full scan; manual mode restarts the user's preset, more than 3 =
+  error state. The winner is announced only with its engine running (see
+  Conventions: `announce`).
   Manual mode (`Auto=0`) holds the user's preset: a scan only re-checks it, a
   site test does no preset search. A site check while paused runs without the
   engine and starts nothing.
@@ -283,7 +668,48 @@ written by the updater: `UpdateLastCheck`, `UpdateFailedTag`, `UpdateFailedCount
   engine restarts only when the choice changed, reason `dns_switch`), the logon
   task query/migration. Selftest, manual mode and a network without settled
   learning always take the full scan. Log lines `fast start: …` and
-  `start: <phase> t=<ms>` (since process creation) measure a real start.
+  `start: <phase> t=<ms>` (since process creation) measure a real start (2.2.0
+  keeps their format; H1 fields come after `t=`).
+  **H1** (2.2.0, `fast_start`): with a fast plan, no block-page relearning due,
+  no engine running, no fresh control result (`startplan_ctl_reuse`) and not
+  the network of the last failed concurrent check (`g_h1_fail_net`), the
+  control check runs on a worker thread (`h1_ctl_thread`) WHILE the engine
+  starts. Pre-gate without traffic: `route_up` (GetBestRoute2 to a public
+  address; no route = offline at once, no probe). A failed concurrent check
+  never makes "offline" by itself: the engine is stopped and the link checked
+  again WITHOUT it (`prelude_link`); only if that fails too is it offline (+
+  the network-kind diagnosis); if it works, the planned preset is started and
+  verified the old way, and when the engine had run, `g_h1_fail_net` = this
+  network (its next start checks the link first; cleared by a verified fast
+  start and by a new network id). Nothing is recorded on a cancel. The fast
+  round has at least min(nctl, 2) control slots (`ctl_fast_slots`). A verified
+  fast start records its success through `smart_record_fast` (at most once a
+  day per preset, see Learning). The speed gain (~one control round) was NOT
+  measured on a real start.
+- **Partial mode** (2.2.0 rules in `ctlrules.c`, state `ctl_watch_t` in app.c;
+  "Kısmen aktif" / "Çalışan yöntem bulunamadı" with a preset kept): entered
+  with `last_score` of the built-in targets open. Each watchdog check
+  (`ctl_watch_step`): every target open -> a re-check 20 s later, and only a
+  second full round leaves partial (RECOVER, reason `partial_recovered`; one
+  full round after a failed re-check is not enough); fewer open than
+  `last_score` -> FAIL (second strike, rescan); more (not all) -> OK, streak
+  restarts; the same -> "not better", streak + 1, and a STALE rescan (reason
+  `partial_recheck`; no longer WHY_WATCHDOG, so an identical engine is kept)
+  once the streak reaches 3 << min(rescans, 4) checks (3, 6, 12, 24, 48: a
+  network where nothing works is not rescanned - ten trials, ten records -
+  every half hour for ever) or after `CTL_PARTIAL_MAX_S` = 6 h whatever the
+  streak. After a recovery, for `CTL_RECOVER_GRACE` = 6 scheduled checks a drop
+  to a score no worse than the old partial score re-enters partial QUIETLY
+  (REPARTIAL, reason `partial_again`: no failure recorded, no rescan, no
+  balloon), and partial is then held for `CTL_RECOVER_HOLD` = 6 checks before
+  it may be left again (no flapping on a flaky target). The state carries its
+  network id (`ctl_watch_net`): another network's state is reset and partial
+  mode decided there is not judged (a start follows, nothing recorded);
+  `ctl_watch_reset` on scan, pause, manual start, standby, error, offline,
+  starting; without a running preset REPARTIAL/RECOVER become FAIL/OK
+  (`ctl_watch_running`). Accepted gap: the grace compares counts only, so a
+  DIFFERENT target failing during it (same number open) also re-enters partial
+  quietly for a few checks.
 - **Responsiveness**: every probe is cancellable (`probe_cancel`; async WinHTTP,
   the request handle closed by its owner; one deadline per round, a retry only
   after a fast failure and only when a full attempt still fits). A command or
@@ -298,16 +724,35 @@ written by the updater: `UpdateLastCheck`, `UpdateFailedTag`, `UpdateFailedCount
   select). Pause/exit stop the engine through its stdin (1 s grace, then
   `TerminateProcess`). A quiet (`--tray`) start with a conflicting service holds
   the start (`CMD_CONFLICT_DONE`) without blocking the controller or window.
-- **Learning** (`learn.c`, ini `[net_<id>]`): record `e<N>=trials,ok,ms,day,
-  t100,o100`; `trials`/`ok` are the v2.0.x fields (kept >= 1 as "ever tried" /
-  "ever worked": ageing never makes a preset unknown), `t100`/`o100` the same
-  counts with an age weight (half-life 14 days), `ms` the smoothed TCP+TLS time,
-  `day` the last result. A v2.0.x record `trials,ok,ms` is read as today's and
-  rewritten with all fields. Order (`learn_order`): reliability tiers
-  ((ok+1)/(trials+2), tier width 0.10), inside a tier speed groups (<= 25%
-  apart), hand-tuned index order inside a group; the INCUMBENT (the preset the
-  controller runs, `w=`) stays first unless another is >20% faster or clearly
-  more reliable. **Only the controller names the incumbent**
+- **Learning** (`learn.c`, ini `[net_<id>]`; learn.h's header is the
+  reference): record `e<N>=trials,ok,ms,day,t100,o100[,fs]`; `trials`/`ok` are
+  the v2.0.x fields (kept >= 1 as "ever tried" / "ever worked": ageing never
+  makes a preset unknown), `t100`/`o100` the same counts with weights in 1/100,
+  `ms` the smoothed TCP+TLS time, `day` the last result (never moved backwards),
+  `fs` (2.2.0, optional, written only when set) the day a fast start last
+  counted. A v2.0.x record `trials,ok,ms` is read as today's and rewritten with
+  all fields; a 7th field that is not a day, or more fields, belong to a later
+  version and are not rewritten. Forgetting (2.2.0): each new result first
+  multiplies the old weighted counts by 0.95 (so ~20 results carry a record),
+  and the calendar halves them every 14 days without results; one step applies
+  at most `LEARN_MAX_STEP_AGE` = 61 days of calendar ageing (a clock that jumps
+  ahead cannot wipe a history). Successes are rounded DOWN in every step
+  (failures to nearest): with rounding to nearest 0.95 * x == x for x <= 10 and
+  a dead preset kept "worked" for good. Reliability (`learn_score_q`): the
+  Wilson lower bound with z = 1 (1/1 = 0.50, 4/4 = 0.80, 20/20 = 0.95), integer
+  arithmetic. Class (`learn_class`): WORKED = a success that still weighs and a
+  score >= `LEARN_SCORE_FLOOR` (0.01), or - when successes were at least half of
+  the results - less than one result's weight of failures; FAILED = at least one
+  result of failures and nothing above; NONE = the rest (an idle dead preset
+  fades to NONE, never back to WORKED). Order (`learn_order`): reliability
+  tiers (score, tier width 0.10; a FAILED record ranks with score 0), inside a
+  tier WORKED presets with a speed in speed groups (<= 25% apart, index order
+  inside), then WORKED without speed, NONE, FAILED in index order; the
+  INCUMBENT (the preset the controller runs, `w=`) stays first when it is
+  WORKED, in the first tier and nothing there is >20% faster. `learn_best`
+  returns only a WORKED preset. A verified fast start counts at most once a day
+  per preset (`learn_update_fast` / `smart_record_fast`), so daily restarts do
+  not push the running preset towards 100%. **Only the controller names the incumbent**
   (`smart_set_winner` from `announce`, automatic mode only); `smart_record`
   never does. Network id: default gateway's MAC (IPv4 ARP or IPv6 neighbour);
   one failed look-up on the same connection reuses the last id (memo); else
@@ -336,7 +781,10 @@ written by the updater: `UpdateLastCheck`, `UpdateFailedTag`, `UpdateFailedCount
   - *Check* (update thread, never the controller): first decision of the run +
     2 min, then every 6 h +- 1/12 jitter; consecutive failures back off 1 h / 6 h /
     24 h silently (`updplan_wait_s`; `UpdateLastCheck` = last attempt, Unix s).
-    The tray item "Güncellemeleri denetle" and the Ayarlar line "Son denetim" use it.
+    The tray item "Güncellemeleri denetle" and the Ayarlar line "Son denetim" use it
+    (2.x window; 3.0.0: the tray item is gone, the version row's "Denetle" on
+    Ayarlar asks for a check, and "Son denetim" is only in that row's screen-
+    reader mirror).
   - *Download/stage* (automatic: at once after a check that finds a newer tag):
     `SHA256SUMS.txt` (30 s total) and `TurkishDPI-<tag>-<x64|x86>.zip` (3 min total)
     from github.com through `http_get`, which follows redirects itself (each target
@@ -366,13 +814,46 @@ written by the updater: `UpdateLastCheck`, `UpdateFailedTag`, `UpdateFailedCount
     changed them, WinDivert files swapped all-or-nothing with rollback; a journal
     `update\journal.txt` is open during the transaction and `sys_update_repair`
     finishes or undoes it at the next start, before the engine, whatever
-    `AutoUpdate` says. Window and tray icon go away first. Old exe is moved to
+    `AutoUpdate` says (see *Journal and repair*). Window and tray icon go away
+    first. Old exe is moved to
     `<name>.<tick>.old` (deleted by the next start after 20 s together with
-    `<known file>.upd-new`, nothing else: `sys_update_cleanup`); new files are
+    `<known file>.upd-new`, nothing else: `sys_update_cleanup_in`, which keeps
+    the `.old` names a present journal may still need); new files are
     created CREATE_NEW without following links, checked inside the folder and
     renamed relative to the folder handle with `NtSetInformationFile`; the new
     exe is re-opened read-only without delete sharing and compared byte by byte;
     the licence/read-me texts are replaced only after the exe is in place.
+  - *Journal and repair* (2.2.0, `updplan.h` "the install journal" is the
+    reference; `sys_update_repair` in system.c): journal FORMAT 2, rewritten
+    atomically before each step: `tag`, `from` (the version that started the
+    transaction), `dir`, `exe`, `self` and `new` (volume serial + file ID +
+    SHA-256 of the running exe and of the new exe), one `wd` line per WinDivert
+    file added or replaced (identities of the new and, if replaced, the old
+    file and its aside name), `exeaside`; anything malformed = unusable. The
+    repair acts ONLY for the exe the journal belongs to: same folder and exe
+    name AND the running exe is provably the journaled `self` file with this
+    build's version == `from` (ROLLBACK: put its WinDivert files back) or the
+    journaled `new` file with version == `tag` (COMPLETE: add missing WinDivert
+    files from the verified stage). Per WinDivert file
+    (`updplan_journal_wd_step`) only files whose identity is the journaled one
+    are touched: an old file goes back only if it is still the one moved aside
+    and the name holds the file the update wrote (or nothing); a file the
+    update ADDED is moved aside (`<name>.<n>.old`, never deleted directly) on
+    rollback, so a newer driver left next to an old exe cannot fail its pins
+    and cost the logon task; nothing is renamed over a taken name; anything
+    else is left alone and logged; a held file = retry at the next start. One
+    shared 5 s wait budget for held files per repair (`REPAIR_BUSY_BUDGET_MS`:
+    same-user code holding them cannot delay a start longer). A 2.1.0 journal
+    (format 1) is never acted on (dropped when it is this folder's). A journal
+    that is not this exe's (another folder/name/file, versions that do not
+    fit, a later format) is kept, untouched, for `UPDPLAN_JOURNAL_KEEP_S` = 2
+    days (was 14), then dropped. A byte-identical copy extracted later is a
+    new file ID, so it never acts on an old journal. Accepted limits: on
+    FAT/exFAT a file ID can change on a rename, the identities then do not
+    match and the repair fails safe (touches nothing); a 2.1.0 copy that runs
+    while a journal is kept acts on it by 2.1.0's own rules (its code cannot be
+    changed from here). Repair, cleanup and journal parser were exercised by
+    unit tests and fuzzing only, never by a real interrupted update.
   - *Hand-over* (`handover.c`): the new exe is started suspended with ONLY
     inherited handles (explicit handle list): `--updated-from X.Y.Z --ready-event
     0x<h> --instance-mutex 0x<h>` (plus `--tray`/`--start-paused` as the old
@@ -399,6 +880,17 @@ written by the updater: `UpdateLastCheck`, `UpdateFailedTag`, `UpdateFailedCount
     "Yeniden dene →" > staged "<sürüm> hazır: uygun anda kurulacak" + "Şimdi kur →"
     > offered "Yeni sürüm hazır" + "Güncelle →"). 2.0.1/2.0.2 users press
     "Güncelle" once to reach 2.1.0; after that updates are automatic.
+    3.0.0 (dev/v30): the update is home's first notice (uihome.c priority:
+    update, proxy, rival, first-run, updated, payment-off) and Ayarlar' version
+    row (`us_map`: idle "Sürüm x.y.z" + " · güncel" only when
+    `g_ui.update_current` says the last COMPLETED check found nothing newer -
+    update.c sets it from that check's answer and clears it when a check starts
+    or a newer release / a failure is published, so the row never claims
+    "güncel" from a stale or failed check; checking / busy rows show "Denetle"
+    drawn disabled but focusable and inert (`US_VA_NONE`); offer "Güncelle",
+    staged "Şimdi kur", failed "Yeniden dene" with the reason as label when it
+    fits 28 characters). A press re-maps the row from a fresh snapshot and runs
+    nothing when the action changed since it was laid out (`g_ver_laid_act`).
   - *Honesty (also in README/BENIOKU)*: the exe is not code-signed; the chain
     (HTTPS to github.com, SHA256SUMS.txt, PE checks) protects against broken or
     altered downloads, NOT against a compromised GitHub account; with automatic
@@ -410,13 +902,429 @@ written by the updater: `UpdateLastCheck`, `UpdateFailedTag`, `UpdateFailedCount
     system before the 2.1.0 release (unit tests and stand-in processes only).
 - **Explained decisions**: every scan/start has a reason (`set_reason`,
   `WHY_*`): logged as `scan: reason=…` / `decision: preset N … reason=…` and
-  shown after the profile name in the window.
+  shown after the method name in the window. 2.2.0 reasons: `partial_recovered`,
+  `partial_again`, `partial_recheck`, `netgate_left`, `netgate_user`,
+  `self_check` (a start that `g_start_due` asked for). User-visible strings say
+  "yöntem", never "profil" (2.2.0), and no text tells the user to read the log.
+  3.0.0: `pause_timeout` (a timed pause ran out).
+- **Timed pause** (3.0.0 on dev/v30, not released; the UI's only way in is
+  the tray item "1 saat duraklat" = `CMD_PAUSE_FOR` 60, home's footer pauses
+  untimed; `CMD_PAUSE_FOR`, arg minutes 1..1440, else refused; rules `ctl_pause_*` in
+  ctlrules.c, glue `pause_command` / `pause_timer_check` in app.c): the normal
+  pause plus a deadline on `GetTickCount64` (counts sleep, ignores wall-clock
+  changes: never early, a sleep past the deadline resumes at wake, setting the
+  clock neither shortens nor extends it). Timed again while paused replaces
+  the deadline; a plain `CMD_PAUSE` makes it untimed; `CMD_RESUME` (or a
+  rescan / auto / profile / "Yine de çalıştır") ends it. At the deadline the
+  loop does exactly what "Devam et" does in that state (the start's prelude
+  finds offline / managed / driver errors; with the conflict question open
+  only the pause ends). Commands queued at the deadline go first; the loop
+  waits at most 60 s at a time while the timer runs. `g_ui.pause_until`:
+  FILETIME UTC of the end for display (0 = untimed), recomputed as now + time
+  left on every pass (0 while the shown state is not `ST_PAUSED`).
+  Not persisted: a restart is unpaused. An update hand-over during a timed
+  pause passes the minutes left (`--start-paused --start-paused-for N`, N
+  rounded up, 1..1440, `ctl_pause_left_minutes`); the new controller starts
+  the same timer (`ctl_pause_cmd`) and comes up in `ST_PAUSED` (a start after
+  an update never asks the conflicting-service question). A rollback leaves
+  the old process with its own timer; the "broken" recovery start passes only
+  `--tray` (not paused, as before). An automatic install still waits while a
+  timed pause runs (`app_controller_idle`/`app_update_blocked`).
+  `EV type=pause act=start|timeout`.
+- **Ayrıntılar page** (3.0.0 U3c, branch `wp/u3c-details`, not released;
+  V3-SPEC section 3, decision 16.23): one scrolling page (see ui.c above). Ağ is
+  `g_ui.network` (Windows' interface alias, e.g. "Wi-Fi"; "—" for "" and smart.c's
+  placeholder "Ağ"; no new state field), Yöntem wraps to two lines beside the
+  "Otomatik"/"Elle" menu control (the Mod row is gone), Hız "{ms} ms · iyi|orta|
+  yavaş" (< 250, 250-600, > 600), DNS "{name} · {ms} ms" (`dns_server_t.name`
+  in presets.h; address and mode only in tooltip and mirror), no counters line
+  (decision 16.11). U3b carry-overs done here: `notice_action` runs only when a fresh
+  `home_map` of a live `snapshot()` still has the laid-out notice with the
+  laid-out action (`g_laid_notice`/`g_laid_action`; otherwise it refreshes), the token `size.window.height-compact` is gone.
+  Verified only through `--ui-preview` (layout report 0 findings for 61 scenarios
+  x dark/light x 1/1.25/1.5/2 x home/details/details scrolled to the end; cached
+  = uncached shots incl. scrolled, `--from`/`--race`; `--sim-keys` for the Tab
+  order, reveal, page keys and wheel steps): a real wheel, tooltip hover,
+  Narrator/NVDA while scrolled and moving between monitors of different DPI were
+  not tried on the running app.
+- **Home codes** (3.0.0 U3b): the window decides from codes in `g_ui`, never
+  from `status` / `detail` / `reason` text (those stay for the log, the tray
+  and verbatim display). Appended to `ui_state_t`, set by the controller under
+  `g_lock`: `why` (why_t of the decision in force: published together with
+  `reason` by `announce` / `partial_again_quietly` - `set_reason` only sets the
+  pending reason; why_t moved to app.h),
+  `new_method` (`ctl_new_method`: a scan sequence - a full scan plus what
+  finishes it after an interruption, `g_scan_cont`/`g_abort_seq` - started
+  because the running method stopped working (`why_broke`: `WHY_WATCHDOG`,
+  `WHY_PARTIAL_STALE`) ended, in its own announce (`g_scan_announce`: scan_walk
+  or `restart_redo` of its winner), on another preset than the one running
+  when it began, on the same network; cleared by every other
+  decision, `set_state` to anything but active/partial, `partial_again_quietly`),
+  `phase` (`PH_CHECK/SCAN/RESTART/SITE/START` with `ST_SCANNING/ST_STARTING`,
+  else `PH_NONE`; given through `set_state_x(kind, phase, flags, status,
+  detail)`, plain `set_state` = `PH_CHECK` when busy; `scan_pos/scan_total`
+  are cleared unless busy in `PH_SCAN`), `no_method` (`SF_NO_METHOD`),
+  `conflict` + `conflict_name` (`SF_CONFLICT`; the name the open question asks
+  about, set around the `MessageBoxW` by `conflict_ask_begin/_end`),
+  `retry_due` (ST_ERROR without `SF_NO_RETRY`: 0 only for "Motor sürekli
+  kapanıyor" and "Başlatılamadı" after three refused announces - the pause
+  toggle is hidden then; note the watchdog still rescans in those states),
+  `first_run` (`ctl_first_run`: decided once per scan sequence in `scan_walk`
+  - `smart_learned_count() == 0` - and kept by the scan that finishes an
+  interrupted one on the same network; shown until `set_state` leaves the
+  scan), a state put back after a site test is restored with all of these
+  (`ui_snap_take`/`ui_snap_put`: phase, flags, new_method, first_run, net
+  note, pause end, why - the only place that saves and re-applies a state),
+  `autostart_offered` (ini `AutostartOffered`, see below). The conflict box is
+  recorded by a thread-local `WH_CBT` hook (`HCBT_CREATEWND`, top-level
+  `#32770`) installed only while that `MessageBoxW` runs; `app_conflict_box()`
+  returns it only while it is a window of this process created by the asking
+  thread (`GetWindowThreadProcessId`, else NULL); notice buttons act on the
+  notice id they were laid out for (`g_laid_notice`), not on a list index; the UI's "Soruyu göster" calls
+  `SetForegroundWindow` on it - never a window found by title. The first-run
+  offer ("Windows ile başlasın mı?") is made once per installation:
+  answered or closed -> `CMD_AUTOSTART_OFFERED` -> `config_autostart_offered`
+  writes `AutostartOffered=1`; an ini without the key counts as offered when it
+  has any `[net_*]` section (an existing installation), and `config_save`
+  writes the computed value the first time (SAVE_KEYS).
+- **Removing a user site** (3.0.0 on dev/v30, not released; Sitelerim's trash
+  buttons; `post_site_remove(host)` -> `CMD_SITE_REMOVE` (the name goes in one
+  of `CMD_QUEUE` slots `g_rm_req`, the command carries the slot; no free slot =
+  dropped and logged), `targets_remove` in config.c,
+  rule `ctl_site_remove_kind`): only user sites (Sites= and the other names an
+  old Targets= carries; Targets= is rewritten too when it lists the name),
+  never a required built-in target; an exact, case-insensitive match on the
+  normalised name only (rows hold whole names: `g_ui.target` is
+  `UI_HOST_CAP` = `CTL_HOST_CAP` = 128 wide, every list entry is normalised
+  into 128 by `load_hosts`). Not there: a no-op, the ticket answered anyway. Only Sites= /
+  Targets= are written; the rows are refreshed (`targets_reload` ->
+  `targets_ui_keep`); no rescan (user sites never decide: `targets_score`,
+  `fast_round` and the watchdog count `g_ntargets` only). A test of that very
+  site waiting to be repeated is dropped (a repeat would add it back). Which
+  rows are user rows: `i >= g_ui.nreq`.
+  UI side (ui.c "Sitelerim" block, V3-SPEC 4.1): one click removes, no
+  confirmation. A trash button removes the site its row was LAID OUT for
+  (`g_ms_laid`), not what the row shows when the click arrives. The row does
+  not vanish while the controller works: it stays with its trash disabled, its
+  value "kaldırılıyor…" and its name and status icon in `text.tertiary`
+  (mirror "{site}: kaldırılıyor") until the site is gone from `g_ui` or the
+  pending timeout ends it (`ms_removing`). Armed presses: when a row starts
+  to show another site while the page is shown (one above it went), its
+  button ignores clicks for one double-click time (`us_click_armed` with
+  `g_ms_laid_at`; `g_ms_laid_at` is reset when the page is entered), so the
+  second click of a double click never removes the site that moved under the
+  pointer; a trash button that receives the focus from the removed one is
+  stamped the same way (a second Enter / Space removes nothing). The focus
+  follows its site. A refused / failed removal leaves the row as it was (the
+  log says why: `site remove: …`).
+- **Ayarlar and the uninstall page** (3.0.0 U3d on dev/v30, not released;
+  V3-SPEC 4 / 4.2, decision 16.24): rows top to bottom Sitelerim ("{n}
+  site"), "Banka sitelerine dokunma", "Windows açılışında başlat", "Otomatik
+  güncelle" (switches with a caption; autostart not known yet = "checking",
+  disabled), Tanı raporu ("Göster"), Antivirüs yardımı (the 2.x help box, then
+  `windowsdefender://threat`), the version row (above, Updates *UI*),
+  "Kaldır…"; "Çıkış" in the footer. Gone from the 2.x page: the "Otomatik
+  yöntem seçimi" switch (the method control on Ayrıntılar), "Günlüğü aç" (now
+  Ayrıntılar' footer), "Gelişmiş ayarlar" (ini in Notepad) and "GitHub
+  sayfası": `IDM_INI` / `IDM_GITHUB` are still handled by `command()` but no
+  control or menu reaches them, so the window no longer opens the ini at all.
+  "Kaldır…" pushes the confirmation page (what is deleted: settings / learned
+  data / log, the logon task, the Program Files copy, the WinDivert service;
+  what stays: the downloaded folder). It is the ONLY confirmation (the 2.x
+  message box is gone): "Vazgeç" has the focus on entry; "Kaldır"
+  (`ID_UN_OK`, danger) runs `IDM_UNINSTALL` at once but is ARMED only once
+  the page has been fully shown (crossfade over) for one double-click time
+  (`un_ok_armed`; `do_click` refuses it before: "not armed yet"); until then it
+  is painted in the disabled look while staying an enabled, focusable control,
+  and a one-shot `TIMER_UNARM` repaints it at the arming moment (killed when the
+  page is left). So the double click that opened "Kaldır…" or an Enter meant
+  for Ayarlar cannot confirm.
+- **Unreachable built-in targets, method change, the unverified state** (3.0.0
+  L2 on dev/v30, not released; rules in reach.c and ctlrules.c, glue in app.c,
+  nothing of it run on a real line):
+  - *Method change:* after a failed trial in a scan that was started because
+    the running method broke, a diagnosis (`method_diag`, 4.5 s in total,
+    cancelled by a command, quit or a network change) may cut the previous
+    method's record on this network to about 4 effective results
+    (`learn_reduce`). It does so only when every failed target is name-based:
+    a forged DNS answer, a TLS reset, or two handshake timeouts whose starts
+    are at least 2 s apart (100 ms slack, measured with the performance
+    counter) while the control site completed TLS (`ctl_diag_one`).
+  - *Unreachable targets:* a built-in target stops counting after two
+    agreeing engine-off verdicts at least 10 min apart. The test
+    (`probe_reach_many`) runs only beside the block-page learning (engine
+    stopped), only when a target is due, with a 3.5 s budget from its own
+    start (TCP 2.5 s); targets whose test did not finish are left as they
+    were. So it runs at most about once a day per network and the re-check
+    times are lower bounds; it can add up to about 3.5 s to that scan's start.
+    Any round in which the target opens brings it back at once. Scores and
+    the self-test count opened/counting targets (`targets_last_raw`; the
+    self-test PASSes only with at least one counting target, all opened).
+  - *Nothing to verify:* when every built-in target is out, the method keeps
+    running and the app says "Doğrulanamıyor" instead of "Koruma açık": home
+    (`uh_in_t.unverified`, warn tone), the tray (warn icon through
+    `tray_icon_pick`, the same headline in the tooltip), the report line
+    "doğrulanamıyor: evet". No balloon is shown for this state, an "active"
+    told before it began is forgotten so the next verified active state is
+    announced again, and the first-run autostart offer waits for a check
+    that verified something (`uh_firstrun_offer`). The control check still
+    catches a dead line. Preview scenario `active-unverified`.
+- **Controller rules from the whole-branch bug hunt** (3.0.0 K4 on dev/v30, not
+  released; pure rules in ctlrules.c / startplan.c / netgate.c / learn.c with
+  scenario tests, glue in app.c and smart.c; none of it run on a real line):
+  - *Network change during a start:* a yield point peeks at the id the network
+    would get now (`smart_network_peek`: the identify look-up, nothing stored)
+    and gives way only for another network or one it cannot determine
+    (`ctl_net_class` OTHER); the same id goes on and may record, the change
+    stays pending. After two such yields in one start sequence
+    (`CTL_NET_YIELD_MAX`, `g_net_yields`) the walk no longer yields, records
+    nothing (`g_walk_norec`, log code `net_bound`) and announces; the change is
+    handled after it, so a flapping adapter cannot leave the user unprotected.
+    The yields survive while an interrupted start waits to be finished and
+    reset when the loop idles (`ctl_net_yields_reset`). Nothing is recorded
+    into the previous network while a change to another one is pending
+    (`ctl_may_record`, `ctl_scan_go`): trials, failed starts, the incumbent,
+    block-page addresses, the reachability test, the DNS choice and the health
+    check's record. The peek is cached (`learn_peek_cache_t`) so the blocking
+    neighbour resolution (ResolveIpNetEntry2, seconds when the gateway does not
+    answer) does not run at every yield point: the key is the route tuple
+    (interface, next hop, source address and its CreationTimeStamp) plus the
+    gateway's MAC from the non-blocking neighbour-table read (Reachable or
+    Permanent only); only MAC-based answers are stored, for 30 s at most
+    (`LEARN_PEEK_TTL_MS`); the cache is dropped when the address event is
+    consumed, on resume and whenever the network is identified. Accepted
+    limits: A->B->A within one probe round records a score partly measured on
+    B into A; the bounded walk on B uses A's block-page list and DNS choice
+    until `network_change` identifies B.
+  - *Idle check and click-only errors:* `ctl_idle_check` (START / HEALTH /
+    HOLD from `shown_class()`): only a decision in force (active, partial,
+    standby) gets the health check; offline, a retried error, a leftover busy
+    state or an interrupted start starts once; an error with no automatic
+    retry is held by both the watchdog and a network change. Click-only errors
+    ("Başlatılamadı" after three refused announces, "Motor sürekli kapanıyor")
+    are told by one balloon per entry (`notify_hold`), even when the last
+    state told was already an error; the next `announce` clears that.
+  - *Settling a checked preset:* `startplan_settle` (ANNOUNCE / CHECK_LINK /
+    OFFLINE / FALLBACK, through `settle_check`) is the one rule for
+    restart_running, restart_checked, the restore after a site test and the
+    scan's best partial preset. A zero score asks about the link first
+    (`trial_link_ok`): link down means offline and nothing is recorded; link
+    up means it is never announced in automatic mode. Manual mode keeps the
+    user's preset at its score (shown as "Kısmen çalışıyor" even at 0). A
+    partial score is kept in manual mode, by the scan's own best-partial
+    decision, or when it is not worse than the partial score shown before on
+    this network (`partial_before`); an interrupted restart keeps that score
+    in `g_abort_pb`, so finishing it does not fall back to a full scan.
+  - *Unreachable targets:* a "no such name" (NAME) verdict never takes a
+    built-in target out (the clean resolver's NXDOMAIN can be forged on-path);
+    only IP verdicts start or complete a pair, a NAME verdict is logged and
+    drops a pending pair, stored NAME entries are rejected on load (`sane`).
+  - *Managed-network confirmation gap:* a first managed verdict stops the
+    engine for the 20 s confirmation. Only a conclusive non-managed result
+    (NET_OPEN, NET_INTERCEPT_LOCAL_AV) opens a 10-min gap per network
+    (`netgate_confirmed`, `NETGATE_CONFIRM_GAP_MS`) during which a new first
+    verdict is only noted (`NG_ACT_DEFERRED`) while the engine keeps running;
+    ENTER clears the gap, any other result leaves it as it was.
+  - *Site tests:* a newer site test replaces a still-queued older one; a site
+    test on a managed network finishes the start it interrupted through
+    `finish_interrupted_scan`, which re-checks the managed state
+    (`ctl_managed_mismatch`); a restored state keeps its driver or start
+    error (`ui_snap_t`).
+  - *Report:* `rescans_1h` counts only watchdog, network-change and user
+    rescans (`report_rescan_counts`).
+  - *Watchdog deadline:* the watchdog keeps an absolute deadline (`g_wd_due`;
+    `wd_arm` / `wd_restart` / `wd_drop` / `wd_ran`, pure `ctl_wd_arm`,
+    `ctl_wd_left`), so events arriving more often than the interval cannot
+    starve it and a same-id network event does not move it. Every announced
+    decision (`announce`) and every command restarts it; a watchdog run
+    restarts it or keeps it in phase through `g_wd_next` / `ctl_wd_next` (the
+    seam for 3.1.0's attention check; no caller yet); it is dropped while
+    paused, in the conflict wait, offline or in the managed state. A watchdog
+    round, its confirmed-fail record and its 20 s re-check are thrown away
+    only for a change to another network; after a same-id wake the re-check
+    waits out the remaining time (`ctl_wait_left`) without watching the net
+    event, so a later change to another network in that window is noticed up
+    to 20 s late (it is re-peeked before anything is recorded).
+- **Site kontrolü** (3.0.0 U3e on dev/v30, not released; V3-SPEC 5, decision
+  16.25): a pushed page (home's action slot / Ayrıntılar' "Site kontrolü" row,
+  Sitelerim's "Site ekle…", Ctrl+K, tray "Bir siteyi kontrol et…"). The field
+  is checked before anything is posted (`us_check_input`, then the
+  controller's own `probe_normalize_host` + `us_check_normalized`; empty / not
+  a name / too long show on the field's error line, nothing is sent). The
+  controller reports every outcome as a code: `site_begin` (new test:
+  `site_seq` + 1, `SR_CHECKING`, verdict and step cleared), `site_facts`
+  (verdict = diag_t + 1, search step pos / total), `site_result(code, …)` (the
+  `SR_*` code with the log's text line, which the window never parses),
+  `site_skipped` (cancelled before it began: `SR_CANCELLED` WITHOUT moving
+  `site_seq`, so a newer "Kontrol et" keeps its checking card); `usite_map`
+  turns code + verdict + step into the one card. Cancel: "İptal" on a busy
+  card, Esc and back post `CMD_SITE_CANCEL` and the card goes at once (a
+  second Esc then goes back). A test still queued with a cancel after it and
+  no newer test in between is skipped (`site_cancel_queued`; an `EV type=site
+  … out=cancelled` line, `g_last_site` - the report's last site test - not
+  updated). A running test is interrupted like any command interrupts it:
+  `site_test` puts back what ran before (`ENGINE_RESTORE` of the previous
+  preset or engine stopped, then `ui_snap_put` of the state with its codes),
+  or leaves an interrupted scan to be finished; the held test is then dropped
+  because `CMD_SITE_CANCEL` is in `site_retry_dropped_by` (`SR_CANCELLED`);
+  nothing is learned or recorded. After a "blocked" or certificate card the
+  field gets the focus with its text selected (once per result, only while
+  the window is in the foreground and the text was not edited since).
+- **Tray menu and tooltip** (3.0.0 U3e on dev/v30, not released; V3-SPEC 10,
+  decision 16.25): items from `tray_menu_items` (traypolicy.h, tray_test):
+  "Aç" (default, bold); in a timed pause a grayed "Saat ss:dd olunca devam
+  eder"; "Duraklat" + "1 saat duraklat" or "Devam et" exactly when home's
+  footer offers the toggle (nothing while nothing runs); "Bir siteyi kontrol
+  et…" (shows the window on Site kontrolü); "Çıkış". The 2.x header line,
+  "Yeniden tara" and "Güncellemeleri denetle" are gone (Ayrıntılar / Ayarlar
+  have them). Tooltip (`tray_tooltip`): "TurkishDPI · {home headline} ·
+  {network}", without a known network (or offline) "TurkishDPI · {headline}",
+  in a timed pause the deadline instead of the network; cut to the shell's 128
+  characters with "…", never half a surrogate pair. The safety rules of the
+  2.x menu are unchanged (letters inert, nothing preselected, no re-entry,
+  WM_TRAY only on our icon).
 - **Balloons** (`notify_state`): only when the kind of state last told to the
-  user changes (error/partial/active); restarts and re-checks are silent.
+  user changes (error/partial/active/managed); restarts and re-checks are
+  silent; the quiet partial re-entry leaves the last told kind unchanged (on a
+  flaky line only the first recovery shows a balloon); the managed balloon
+  once per network.
 - **Site test diagnosis**: before trying presets for a site that does not
   open, `probe_collect_facts` + `diag_classify` tell DNS poisoning and TLS/SNI
   blocks (worth a preset search) from IP blocks / dead servers and unknown
-  names (reported at once; no preset can fix them).
+  names (reported at once; no preset can fix them). 2.2.0: the facts say how
+  the HTTPS request ended (`diag_https_class`: OK / CERT / RESET / TIMEOUT /
+  CONNECT / NAME / OTHER; only real certificate reasons make CERT - a secure
+  failure with nothing but SECURITY_CHANNEL_ERROR is RESET, as an injected
+  reset mid-handshake looks like that) and a refused certificate's
+  `DIAG_CERT_*` flags (WinHTTP's own bit values). Verdict order: ok, no_dns,
+  ip_block, dns_poison (BEFORE anything certificate-related: a Turkish
+  block-page address answers HTTPS with another name's certificate - a DNS
+  block, not interception), cert, tls_block. `DIAG_CERT` is bypassable
+  (searched like TLS_BLOCK) but its own verdict for the log, the report and
+  the window text; a CERT verdict also triggers the network-kind run. While
+  managed or paused, a site test only checks without the engine (no
+  diagnosis, no search).
+- **Network kind and the managed-network gate** (2.2.0; netkind.h, netgate.h,
+  probe.h `probe_collect_netkind`, app.c `netkind_run`/`gate_apply`). WHY: on a
+  school/company network that inspects TLS itself (its own CA installed, or a
+  forced proxy) no packet trick can work, and running the engine there would
+  only bypass the institution's filter and put the user at odds with its rules.
+  So the app diagnoses, explains and stops - it never tunnels, never installs
+  or trusts a certificate, never changes a proxy, never tries to evade. And
+  because a wrong "managed" verdict at home would switch the program off, the
+  evidence is strict and every doubtful case fails open (today's behaviour).
+  *When*: only after a failure - a confirmed control-site failure (start
+  prelude, network change, H1, a scan trial with the link down) or a site test
+  whose control check failed or whose site got a certificate error - and while
+  managed, for its re-checks. Never on the healthy path, never periodically
+  while everything works. Not without a route out (`route_up`). *Cost*: at
+  most 5 connections under one 5 s deadline: a plain HTTP GET of
+  `www.msftconnecttest.com/connecttest.txt` (captive portal + the server's Date
+  for the clock) and one HTTPS HEAD per control site, plus one DNS query per
+  control site to the network's resolver (TCP first, then UDP) and local reads
+  (the user's proxy settings, Microsoft's root list in HKLM, the adapters' DNS
+  servers). Control sites: exactly `www.google.com`, `www.microsoft.com`,
+  `www.apple.com` (`NETKIND_CTL` in app.c; never the user's sites, never the
+  ini's `Control=`). Every request is direct (no proxy, no WPAD, no PAC download
+  or execution), follows no redirect, sends no cookies or credentials, and never
+  ignores a certificate error (a refused certificate is read from the failed
+  handshake; no request is sent; it is never a success). Names are reduced in
+  the probe to a root class / vendor index; the leaf issuer only as a 64-bit
+  hash (`issuer_id`) that stays in memory. *Verdicts* (netkind.h rules, first
+  match wins): CAPTIVE (portal answer and no control site answered), CLOCK
+  (date errors on >= 2 sites, or >= 1 with the clock known off by > 24 h),
+  MANAGED_INTERCEPT, INTERCEPT_LOCAL_AV, MANAGED_PROXY, OPEN (any control site
+  answered), else UNKNOWN. MANAGED_INTERCEPT needs >= 3 control sites, none
+  DNS-poisoned, no local-filter root on any, and an AGREEING PAIR: two control
+  sites of different operators with the same non-zero leaf-issuer hash, each
+  of which either failed with a TRUST error (`DIAG_CERT_UNKNOWN_CA` or
+  `DIAG_CERT_INVALID`; a name, date, usage or revocation error alone never
+  counts - one valid public certificate for another name served for every site,
+  e.g. an ISP redirect, says nothing about the signer) or answered over a chain
+  ending in a FOREIGN root (needs Microsoft's root list); a PUBLIC-root site
+  never takes part, UNKNOWN/NONE roots never count, one site never decides.
+  Why it holds: different operators' sites carry leaf certificates from
+  different issuing CAs, an intercepting box signs every site with its own.
+  Local security/filter software (antivirus HTTPS scanning, parental/ad
+  filters; `netkind_av_match`, whole words) is INTERCEPT_LOCAL_AV = carry on as
+  normal. MANAGED_PROXY needs a manual proxy or PAC that is NOT on this
+  computer (never "detect automatically", never a local or unparseable one),
+  evidence that the line carries traffic (`net_up`: the system resolver
+  answered while every configured resolver is beyond the LAN
+  (`netkind_resolver_local`), the captive check got an HTTP answer, or a TLS
+  set-up reached a certificate), >= 2 control sites and every one failed at
+  connection level (CONNECT/TIMEOUT/RESET; a NAME failure does not count).
+  Proxy facts are the elevated process's HKCU: they are used only when the
+  process user is provably the shell user (`shell_user_same` == 1, token user
+  of the shell window's process; otherwise `netgate_scrub_proxy` drops them and
+  MANAGED_PROXY cannot fire - over-the-shoulder UAC). *Gate* (`netgate_result`):
+  UNKNOWN never changes a visible state; a first managed verdict changes
+  nothing visible: the engine is stopped, 20 s pass (`NETGATE_CONFIRM_WAIT_MS`;
+  a command, exit, network change or resume cancels it and drops the pending
+  verdict) and a confirmation runs; only the SAME managed kind twice enters
+  ST_MANAGED "Bu ağda kapalı" (engine stopped, no search, no learning records,
+  no block-page learning, no proxy repair, no watchdog - all through
+  `netkind_allowed()` bits mirrored in `g_gate_allowed`). Re-checks every 30
+  min (interception) / 2 min (proxy, the weaker evidence) and on every network
+  event; interception is left only on OPEN with >= 2 control sites answering
+  (`NETGATE_LEAVE_MIN_OK`), proxy on the first run that is not MANAGED_PROXY
+  (UNKNOWN -> the normal offline path). A different network id resets
+  everything. CAPTIVE / CLOCK: shown as offline with a note ("Ağa giriş
+  gerekiyor" / "Bilgisayarın saati yanlış olabilir"; engine stopped, no search,
+  no records), cleared by the next working control check. *Override* "Yine de
+  çalıştır" (CMD_NETGATE_RUN, yes/no question): every managed verdict on this
+  network is then OVERRIDDEN (logged only); stored as `[net_<id>] mo=1` only
+  for an id of the network's own (MAC / interface source: `gate_id_own`) -
+  a shared id (`gw…`, `unknown`) would carry it to other networks, so then it
+  is kept in memory only; a method chosen by hand while managed is an
+  in-memory override. Invariant (`managed_mismatch`): the controller loop
+  checks the shown state against the gate (at most once a minute) and starts
+  when they disagree. Accepted gaps: an appliance that passes some control
+  sites through, or signs each with a different CA, is missed (fails open); a
+  proxy-only network whose resolver refuses outside names is missed; an
+  undetected captive portal that answers every site with one self-signed
+  certificate reads as managed until the login (the re-checks then leave);
+  local filter vendors' CORPORATE gateways (Kaspersky, ESET, McAfee, Trend
+  Micro, Bitdefender name them too; "comodo" was a public CA) read as local
+  software, i.e. not managed. None of this was run on a real managed, captive
+  or proxy network.
+- **EV log lines** (2.2.0; format block in app.h, formatter evline.c): one
+  structured `EV type=<trial|fast|watch|site|netkind> key=value …` line per scan
+  trial, fast start, watchdog round, site test and network-kind run, so the
+  rules can later be tuned from real traces instead of guesses. Always
+  printable ASCII, <= `EV_MAX` = 200 characters, keys `[a-z0-9_]`, values
+  `[A-Za-z0-9_.,:/+-]` (anything else becomes `_`), ` cut=1` when pairs had to
+  be dropped. PRIVACY RULE: codes, numbers and indexes only - built-in targets
+  by index in order, never a user site's name, a host name, an address, a
+  network id, certificate or proxy data. Extending a type: append keys, update
+  the app.h block.
+- **Diagnostic report** (2.2.0; report.h is the contract, report_fill in app.c
+  the one mapping): Ayarlar -> "Tanı raporu" -> "Göster" posts CMD_REPORT; the
+  controller fills `report_in_t` (snapshot under `g_lock`, `report_build`
+  outside it), hands the UTF-16 text over through `app_report_take` and posts
+  WM_REPORT (no pointer in the message: any other sender finds nothing to
+  take); the UI opens a modal window with the privacy line, the whole text
+  read-only and "Panoya kopyala" (CF_UNICODETEXT) / "Kapat". Nothing is written
+  to disk or sent. Builder contract: the caller zeroes the whole struct first
+  (memset), every enum-like field is defined so that 0 = unknown / none (a fact
+  is claimed only when set), fields marked "value + 1" in report.h store the
+  value plus one (0 = none); integers are clamped, out-of-table values print
+  `?`, counts and times print as buckets, ages are relative (seconds + 1),
+  never an absolute time. NEVER add a char array, a pointer or any other
+  free-text field to `report_in_t`: the anonymity guarantee comes from the
+  struct having no text; `report_selfcheck` (rejects address-, path-, mail-,
+  host-, MAC/IPv6- and identifier-like text, long digit/hex runs, overlong
+  lines) is defence in depth, run on every output (a failure returns a fixed
+  fallback report). Still left 0 (unknown) by report_fill: provider, ipv6,
+  dns_forged, lat_with_ms / lat_without_ms (only the self-test measures
+  latency).
+  3.0.0 (dev/v30, not released): a "Sayaçlar" section with paket / https /
+  http / dns as `traffic_bucket` buckets (no payment counter). They are
+  "bilinmiyor" until the running engine's first STATS line arrived
+  (`counters_known = alive && ui.st_known`; `st_known` is set in
+  engine_proc.c's reader under `g_lock` together with the counters, only for
+  the current engine generation, and cleared at every engine start), so a
+  report never shows the zeros of an engine that has not reported yet.
 - **STANDBY** only happens when no preset opens any target but the targets
   open without the engine (the engine itself is the problem). If the test
   sites are simply unblocked, every preset scores full and one stays active.
@@ -445,6 +1353,15 @@ written by the updater: `UpdateLastCheck`, `UpdateFailedTag`, `UpdateFailedCount
   as it is not forged. `dns_add_block_ip` returns 1 added/present, 0 does not
   parse, -1 list full (32 per family, built-in included); the built-in block
   page is added first (hybrid on) so it is never the one a full list drops.
+  **Fragments** (2.2.0, `decide_udp`): an IPv4 UDP fragment never takes the DNS
+  path (dns.c would judge and rewrite part of a message; a large answer's
+  first fragment used to be dropped as malformed or broke its reassembly) and
+  gets no voice decoys. Later fragments always pass. Dropped are only first
+  fragments of a QUIC Initial (as before) and, while the hybrid race is on,
+  inbound first fragments from port 53 or the clean resolver's port: a
+  fragmented answer cannot be judged, and passing it would let a forged one
+  through unchecked; the name is still served by the race's other answer or
+  the program's retry over TCP. Without the race nothing is dropped.
 - **Narrow filter** (`policy_build_filter`: divert only what a feature that is
   on consumes; `filtercase.c` + `--check-args` prove it, `presets_test`
   checks the cases): outbound a TLS ClientHello (record 22, handshake type 1)
@@ -467,10 +1384,13 @@ written by the updater: `UpdateLastCheck`, `UpdateFailedTag`, `UpdateFailedCount
   Ethernet padding (the view ends at the field); smaller (or 0 when sending) on
   a larger capture = a large-send segment, the whole capture is the segment;
   larger than the capture or below the headers = `badlen`, TCP passed unchanged.
-  IPv4 fragments are passed unchanged; IPv6 with extension headers is not
+  IPv4 TCP fragments are passed unchanged (UDP fragments: see Hybrid DNS,
+  Fragments); IPv6 with extension headers is not
   parsed; the TLS record split only applies to port 443; the decoy-hurt watch
   takes a server's TLS alert only when its hop count is within 1 of the
-  SYN-ACK's, in both families (IPv6 took any alert before 2.1.0).
+  SYN-ACK's, in both families (IPv6 took any alert before 2.1.0), and since
+  2.2.0 also runs with tlsrec (it sees the client's segment as the client sent
+  it, before the record split).
 - **tlsrec** (presets 4 and 9; adds 5 bytes to the stream): `tcpdpi.c` keeps a
   4096-entry table with a hash index; outbound sequence numbers shift, inbound
   ACK and SACK edges map back (never beyond what the client sent), the TCP
@@ -551,6 +1471,17 @@ written by the updater: `UpdateLastCheck`, `UpdateFailedTag`, `UpdateFailedCount
   and no item is preselected, a window shown by the tray/second start focuses a
   tab button, never the control that had focus (`traypolicy.h` has the threat
   model: a forged `WM_TRAY` can show the window or menu, never act).
+  3.0.0 (dev/v30, not released) changes the window side: there are no tabs
+  (so no radio buttons and no arrow keys between them); pages are pushed and
+  popped (`nav_push` / `nav_back`); Esc goes back on a pushed page (on Site
+  kontrolü it first cancels a running test) and does nothing on home (the
+  window closes to the tray only with its close button); a window shown from
+  the tray / a second start focuses `page_safe(page)` - home's "Ayrıntılar",
+  a pushed page's back button, the site field, or the uninstall page's
+  "Vazgeç" - never the control that had focus. The theme follows Windows:
+  HKCU `...\Themes\Personalize\AppsUseLightTheme`, re-read on
+  `WM_SETTINGCHANGE` "ImmersiveColorSet"; high contrast wins; a missing value
+  (or Windows before 10) means dark.
 - **No bundled/embedded driver in the exe**: releases are zips with
   `TurkishDPI.exe` + WinDivert's signed `WinDivert.dll`/`WinDivert64.sys`
   (+ `WinDivert32.sys` on x86). The v1.0 single-file build that embedded and
@@ -577,8 +1508,10 @@ follow; releases never use it, and the CI tag guard reads the unchanged
 `-fdata-sections` (GNU ld then stored ~0.9 MB of zeros in `.data`).
 
 Unit tests: the one list of tests lives in `.github/scripts/build-tests.sh`
-(26 tests; `<exe>|<sources>|<flags>|<libs>` per line, `-Wall -Wextra -Werror`,
-the same script for the native, cross (-static, x64/x86) and sanitizer builds):
+(31 tests in 2.2.0, 36 on the 3.0.0 work: motion_test, uihome_test, uidetails_test, uisite_test and uisettings_test added; `<exe>|<sources>|<flags>|<libs>` per line, `-Wall -Wextra
+-Werror`, the same script for the native, cross (-static, x64/x86) and
+sanitizer builds; the Linux sanitizer job's `TEST_ONLY` in build.yml lists the
+tests without Windows headers - add a new pure test there too):
 
 ```bash
 bash .github/scripts/build-tests.sh gcc build/tests          # native
@@ -632,7 +1565,12 @@ built by hand (`tests/uia_probe.c`; the scripts never compile).
 Bump `src/app/version.h` (string macros AND the three numeric
 `TURKISHDPI_VER_*` macros: the updater compares the numbers, the exe's file
 version comes from them), commit, push `main`, push a tag `vX.Y.Z` (tags with a
-`-`, e.g. `v1.1.0-rc2`, become pre-releases). CI refuses a tag that differs from
+`-`, e.g. `v1.1.0-rc2`, become pre-releases). Since the one-click updater
+exists, a pre-release carries a number BELOW the final version (3.0.0's
+pre-releases are `v2.99.0-rcN` with version.h 2.99.0, tagged on dev/v30
+without merging into `main`): a copy labelled 3.0.0 would never see the final
+3.0.0 as newer and the Program Files copy would not be replaced by it. A
+pre-release is never "latest", so released copies do not update to it. CI refuses a tag that differs from
 version.h (a `-suffix` of the tag is ignored for the comparison), builds with
 `SOURCE_DATE_EPOCH` = the commit time, runs the tests and the shipped exes
 ("smoke"), and the release job creates the GitHub Release as a DRAFT with
@@ -674,7 +1612,56 @@ likewise first ran in CI only.
 - Pure engine logic (desync.c, policy.c, decide.c, engine_args.c, filtercase.c,
   parts of dns.c/exclude.c) stays free of WinDivert/Win32 so it can be unit
   tested; keep new decisions there, not in engine.c's loop. The same holds for
-  the app's pure modules (startplan, learn, dnswire, diag, updpkg, traypolicy.h).
+  the app's pure modules (startplan, learn, dnswire, diag, updpkg, updplan,
+  ctlrules, netkind, netgate, evline, report, traypolicy.h): **a new controller
+  decision goes into a pure module with NAMED SCENARIO TESTS** (a sequence of
+  steps that tells the story, e.g. "flaky target after a recovery"), app.c
+  only gathers inputs and acts. Every review round of 2.2.0 found its bugs in
+  sequences (flapping, a result landing on another network, a dead preset
+  reviving), not in single steps.
+- UI colours (3.0.0 WIP) come only from the tokens (`ui_tokens.h` via
+  `palette_t`): no literal `RGB(` in ui.c outside `sys_color` (the simulated
+  high-contrast tables) and `mix`; change tokens.json, then run
+  `python -I tools/gen_ui_tokens.py` and `python -I tools/tokens_check.py`.
+  Every change of what the page paints must reach `cache_drop()` /
+  `page_invalidate()` (the static layer also repaints itself when the
+  `g_ui` state it was painted from differs); prove it with `--shot` against
+  `--no-cache` (`--from`, `--race`).
+- **Never call `announce` without the preset's engine running.** An engine
+  state ("active"/"partial") must never be shown without that engine:
+  `announce` refuses (`g_running_preset != p || !engine_alive()`), logs
+  `announce_no_engine`, stops the engine, sets `g_start_due` and gives up with
+  an error after 3 refusals in a row (no loop of starts). A path that stopped
+  the engine for a check (`trial_link_ok`, the netkind confirmation) must start
+  and re-check it before announcing.
+- **Every start clears `g_start_due`** (`start_due_clear` in `scan_begin`,
+  `manual_start`, `fast_start`): whatever start ran first answers the due one,
+  no second scan follows; a start that is not the self-check's own resets the
+  refusal count.
+- **Log lines and EV lines carry codes only**: never a network id (the
+  watchdog's new-network line has none), a host name of a user site, an
+  address, certificate data (names, issuers, hashes) or proxy data (address,
+  PAC URL). The log is admin-only but users paste it into issues.
+- **report.h has no free-text field** and never gets one (no char array, no
+  pointer); see Diagnostic report.
+- **WM_REPORT must never be allowed through UIPI** (like WM_COMMAND): it is
+  `WM_APP + 4` and carries no pointer; only the controller's own
+  `app_report_take` text is shown. The UIPI allow-list stays `TaskbarCreated`
+  + `WM_TRAY` (`TURKISHDPI_SHOW_MSG` is not on it either).
+- **Proxy facts only when the shell user equals the process user**
+  (`shell_user_same` == 1, `netgate_scrub_proxy`): under over-the-shoulder UAC
+  the elevated HKCU is the admin's, not the logged-in user's, and a remote
+  proxy there would read as a managed network.
+- **The netkind control sites must be three operators with different issuing
+  CAs** (now Google Trust Services, Microsoft, Apple; checked 2026-12-06): the
+  agreeing-pair rule assumes two control sites never share a public issuing CA
+  (no two Let's Encrypt or same-CDN sites). Re-check the issuers before
+  changing `NETKIND_CTL` / `PROBE_NETKIND_EXTRA_CTL`.
+- MSVC needs `/utf-8` for sources with Turkish string literals (app.c, ui.c,
+  report.c, tests that compare them) when you build tests by hand;
+  `tools/msvc_check.ps1` passes it already. Without it the files (UTF-8
+  without BOM) are decoded in the system's ANSI code page: wide literals come
+  out wrong and text comparisons can fail for reasons that are not bugs.
 - Engine buffers are packed bytes: use `memcpy`, not misaligned pointer casts.
 - `g_lock` guards `g_ui` and the command queue; file logging uses `g_log_lock`.
   Never hold `g_lock` across process waits, file I/O or message boxes.
@@ -691,7 +1678,10 @@ likewise first ran in CI only.
   `ENGINE_START_CANCELLED` (a cancelled `engine_start` is `-1`, which is
   non-zero: compare with `== ENGINE_START_OK`).
 - The controller is the only source of the learning incumbent
-  (`smart_set_winner`); learning code never decides what runs.
+  (`smart_set_winner`); learning code never decides what runs. Every record
+  (`smart_record`, `smart_record_fast`, `smart_set_winner`, block-page
+  learning) is guarded by `NK_ALLOW_LEARN` in `g_gate_allowed`: nothing is
+  learned on a managed, captive or wrong-clock network.
 - Update paths: the stage folder `%ProgramData%\TurkishDPI\update\` is admin-only
   and only the update code writes into it (manifest `staged.txt`, journal
   `journal.txt`; everything is re-verified before install, never trusted because
@@ -701,10 +1691,29 @@ likewise first ran in CI only.
   opens a browser or calls `ShellExecute` (the last-resort box shows a URL as
   text); an automatic install never runs during a full-screen app, a busy
   controller or while the window is in use (`updplan_moment`: add a case and a
-  test when changing it); a hand-over that is not confirmed always rolls back.
+  test when changing it); a hand-over that is not confirmed always rolls back;
+  the journal repair touches files only for the exe the journal names, by
+  file identity (volume + file ID + SHA-256), never by name or version alone.
 - UI controls live in ONE list (`uictl.h`: ids, pages, rectangles, dispatch);
   add a control there, not by extending an id range (`tests/uictl_test.c`
   checks that every control is dispatched, ids are unique and nothing overlaps).
+  Ids are never renumbered or reused: a control that goes away leaves a
+  retired id (`ID_RETIRED_211` was the automatic-method switch, 215 / 216 / 218
+  the 2.x "Günlüğü aç" / "Gelişmiş ayarlar" / "GitHub" links; `uictl_retired`,
+  `uictl_known` is 0 for them) and new controls are appended (the U3d block
+  starts at 400). `do_click` is the one gate for every control action, however
+  it arrived (mouse, Enter / Space, BM_CLICK, UI Automation Invoke, a queued
+  `WM_UI_CLICK`): an unknown id, a control of another page, a hidden or a
+  disabled one runs nothing ("not on this page, hidden or disabled"), a
+  scrolled Ayrıntılar control out of view neither ("out of view"), nor "Kaldır"
+  before it is armed ("not armed yet"); a hidden button that got the focus
+  hands it to `page_safe`. Only shortcuts (`g_click_shortcut`, F5) pass. A new
+  "dangerous" control gets its own arming rule there, not only a disabled look.
+- `--ui-preview` evidence is the mock window, not the app: no controller, no
+  engine, no tray, `g_ui` filled by `preview_fill`. Its `--sim-keys` results
+  depend on the preview window keeping the foreground; several preview windows
+  at once make runs flaky - run sims one at a time on an idle desktop, and
+  never quote a preview run as a check of the real app.
 - Elevated test scripts keep their backups in a protected folder (admin-only
   DACL, created by the script, a link or foreign owner is refused), select the
   processes they stop by their exe PATH (Program Files copy or the run folder,
@@ -771,7 +1780,8 @@ likewise first ran in CI only.
     file is deleted right after;
   - DNS learning for payment exclusion trusts only answers that match a
     tracked query (txid, port, the server it went to) or come from the clean
-    resolver (`dns_trusted`); malformed answers count as forged.
+    resolver (the `trusted` decision in engine.c's DNS hand-over: race verdict
+    `DNS_IN_PASS` or `dns_answer_matches`); malformed answers count as forged.
 - Autostart is a Task Scheduler logon task registered from XML
   (`autostart_set`): no "AC power only", no 72 h limit. Its state is queried on
   the controller thread; the UI only reads the cache and posts `CMD_AUTOSTART`.
@@ -785,7 +1795,9 @@ likewise first ran in CI only.
   `ip.SrcAddr == X and udp.SrcPort == P` clause (in `policy_build_filter`); a
   plain port rule would catch mDNS (5353) or QUIC (443).
 - Known limits (be honest in docs/UI): IP-level blocks cannot be bypassed by
-  DPI tricks; no Windows service mode (logon task instead - a service would
+  DPI tricks; a network that inspects TLS itself (own CA, forced proxy) cannot
+  be passed by any packet method and the app deliberately does not try (see
+  Network kind); no Windows service mode (logon task instead - a service would
   need an IPC channel between session 0 and the UI, new attack surface);
   Windows only (WinDivert), no ARM64 (no WinDivert ARM64 driver). Discord was
   measured on 2026-11-08: web, gateway, CDN and updater (updates.discord.com)
@@ -981,7 +1993,8 @@ likewise first ran in CI only.
   package was found (the loop variable `$arch` was the script's `-Arch`
   parameter, a string[]; fixed after the release). Not run: x86 self-test, the
   other e2e steps, e2e_update.ps1, measure.ps1.
-  Open after the last review (not a blocker, for the next version): a
+  Open after the last review (not a blocker, for the next version; addressed
+  on `dev/v3` by S3, journal format 2, see v2.2.0): a
   journal kept for another folder can be acted on up to 14 days later, after
   that folder was changed by something else (the logon-task copy refreshed, a
   different zip extracted); the repair decides "old or new" only by comparing
@@ -1024,6 +2037,179 @@ likewise first ran in CI only.
   confirmation, rollback (tools/e2e_update.ps1 with builds labelled 1.9.9 and
   9.9.9 can do it now that a release >= 2.1.0 exists); x86 on a real system;
   VirusTotal and a Defender scan of the 2.1.0 files.
+- v2.2.0 (in progress on `dev/v3`, NOT released; `version.h` still says 2.1.0
+  until the owner approves a release). Plan: docs/GELISTIRME-PLANI-V3.md (wave
+  1: K1, K2, K3, N1, S3, UF; wave 2: P1, F1). Merged, each package written by
+  one agent and reviewed independently by another, with fix rounds:
+  - K3 engine (dns.c, decide.c/.h, engine.c/.h, engine_args.c): a repeated DNS
+    question keeps its live entry; IPv4 UDP fragments skip the DNS path (hybrid:
+    inbound first fragments from 53 / the clean port dropped); decoy-hurt watch
+    with tlsrec; unsigned STATS counters; note queue + writer thread;
+    `Reset distance:` line.
+  - S3 update journal (updplan.c/.h, system.c, update.c): format 2 with file
+    identities, repair only for the journal's own old/new exe, per-file
+    rollback/complete rules, 2-day keep window, 2.1.0 journals never acted on,
+    cleanup keeps journaled aside files, one 5 s wait budget. Closes the open
+    point of the v2.1.0 review below.
+  - K2 learning (learn.c/.h, smart.c): clock-jump cap, Wilson score, classes
+    with the floor, one 0.95 forgetting factor, successes rounded down, no
+    revival of an idle dead preset, fast start once a day (`fs`).
+  - K1 controller (ctlrules.c/.h, app.c, config.c, engine_proc.c): pure rules,
+    partial mode with ways out, no result on another network's data, `Sites=`
+    vs `Targets=`, `config_save` writes only changed keys.
+  - N1 network kind (netkind.c/.h, probe.c/.h, diag.c/.h, sysdll.c/.h) and P1
+    wiring (app.c, netgate.c/.h, evline.c/.h, ui.c, uictl.h): H1, the
+    managed-network gate, EV lines, announce guard, "profil" -> "yöntem",
+    diagnostic report window; F1 report builder (report.c/.h).
+  - Also on the branch: docs/arastirma/*, docs/design/tokens.json,
+    tools/tokens_check.py, docs/design/V3-SPEC.md (v3.0.0 UI spec only).
+  Verification: unit tests (31) pass on x64 and x86 with a local llvm-mingw
+  (clang) build; both exes build without warnings; the pure parts were fuzzed
+  by the reviewers (update-journal parser 1.9 M cases, netkind parsers 2-3 M,
+  report builder 2 M structs under ASan/UBSan, EV formatter 2 M, netgate state
+  machine 5 M random steps); `--ui-preview` screenshots of the new states and
+  the report window were looked at; the manual tool `tests/probe_test.c` run
+  unelevated on the developer's line gave verdict `open` for the three control
+  sites; the three control sites' issuers were checked to differ on 2026-12-06.
+  NOT verified: nothing of this was run elevated or with the real app on a real
+  line (no real start with H1, no real managed / captive / proxy / school
+  network, no antivirus HTTPS scanning, no real interrupted update, no real
+  over-the-shoulder UAC case); the 20 s confirmation and the 2/30 min re-checks
+  only in unit scenarios; Windows 7/8.1; other ISPs; IPv6.
+  Open: elevated end-to-end tests (tools/e2e.ps1, measure.ps1 for the H1
+  start time); the release decision (version bump, release notes); the v3.0.0 UI is not
+  started (spec in docs/design/V3-SPEC.md and the Figma file
+  `egLE8rp74Z64lN1VhLkXXg` exist); report fields still unknown (provider,
+  ipv6, dns_forged, latencies). Known gaps the reviewers accepted: the update
+  repair on FAT/exFAT fails safe (no repair); a 2.1.0 copy running while a
+  journal is kept acts on it by 2.1.0's rules; during the grace after a
+  partial recovery a different target failing is masked for a few checks; an
+  undetected captive portal with one self-signed certificate reads as managed
+  until the login; local filter vendors' corporate gateways are missed (read
+  as local software).
+  CI (draft PR 7 from `dev/v3`, 2026-12-06): the first run found a GCC
+  built-in name clash (a static `yn` in report.c), advapi32 missing from the
+  MSVC link of probe_loop_test (probe.c reads the registry now) and a cppcheck
+  doubleFree report on `rpt_copy` (SetClipboardData ownership; restructured,
+  one inline suppression). The run after those fixes passed every job (tests
+  with GCC, MSVC ASan, Linux ASan/UBSan, cppcheck, fuzz, build x64/x86, smoke,
+  reproducible) except CodeQL, which flagged two "offset used before range
+  check" loops in `ev_str`; the bound is tested first since then. A local
+  `tools/msvc_check.ps1` run (every source, all 31 tests under ASan) was clean.
+  (Since then the v3.0.0 UI has been started on `dev/v30`, see below.)
+- v3.0.0 (in progress on `dev/v30`, draft PR 8, NOT released; `version.h`
+  still says 2.1.0, no version bump). The new window of docs/design/V3-SPEC.md
+  in work packages, each written by one agent, reviewed by another and fixed
+  in review rounds before merging: U3a (design tokens, motion_test), A3
+  (controller hooks: timed pause `CMD_PAUSE_FOR`, user-site removal
+  `CMD_SITE_REMOVE`), U3b (home screen from codes, page navigation, home
+  motion; uihome.c), U3c (Ayrıntılar as one scrolling page; uidetails.c), U3d
+  (Ayarlar, Sitelerim with removal, the uninstall confirmation page, the
+  version row; uisettings.c, the `do_click` gate for every control, Sayaçlar in
+  the report) and U3e (Site kontrolü page with codes and cancel, tray menu with
+  "1 saat duraklat" and the new tooltip; uisite.c, traypolicy.h). Also merged:
+  docs/design/D1-SIFRELI-DNS.md (design only, nothing built). What each part
+  does is in Key behaviours above (Home codes, Ayrıntılar page, Removing a
+  user site, Ayarlar and the uninstall page, Site kontrolü, Tray menu and
+  tooltip, Timed pause, the 3.0.0 notes of Updates, Diagnostic report and
+  Accessibility and tray).
+  Verification: the unit tests (37 with L2's reach_test) build and pass with a local llvm-mingw
+  build on x64 and x86, and the MSVC + ASan check (`tools/msvc_check.ps1`)
+  ran on the packages; the pure UI parts (uihome, uidetails, uisettings,
+  uisite, traypolicy, uictl) are pinned by those tests; `--ui-preview` layout
+  reports, `--sim-keys` runs and screenshots of the scenarios were looked at
+  by the authors and reviewers; CI ran on earlier heads of the branch (the
+  result for the latest head is in PR 8, not repeated here).
+  NOT verified: nothing of 3.0.0 was run as the real app or elevated - no real
+  controller behind the pages, no real site check, removal or uninstall from
+  the new pages, no real tray menu / tooltip / timed pause, no real theme
+  switch, mouse wheel or DPI change on a real monitor, no screen reader
+  (Narrator / NVDA) on the new pages (only the preview's mirror texts and the
+  unit tests), Windows 7/8.1 not at all.
+  The controller-side bookkeeping in app.c (site codes, cancel paths,
+  `site_remove_command`) has no unit test; it was checked by review only.
+  Merged after that: L2 (unreachable built-in targets, method-change
+  diagnosis, the "Doğrulanamıyor" state, a block-page list per network) and H5
+  (lazy window on a quiet start, the argument check `startplan_args`); H5's
+  real `--tray` start, the logon task and the update hand-over with the new
+  argument check were NOT run (preview and unit tests only).
+  U3f (wanted focus, focus cues, crisp borders, two-line notices) and the
+  engine option names `--resolver`, `--resolver-port`, `--resolver6`,
+  `--resolver6-port` are merged too (preview and unit tests only).
+  A whole-branch bug hunt by three independent reviewers (controller, window,
+  engine + security) found no memory-safety, TOCTOU or option-injection defect
+  in the changed code; its logic findings are fixed in K4 (controller, four
+  rounds, see "Controller rules from the whole-branch bug hunt") and U3g
+  (window, decision 16.27), each re-reviewed. The elevated end-to-end kit for
+  3.0.0 (`tools/e2e_v30.ps1`, `tools/e2e_common.ps1`, `tests/uia_probe.c`,
+  docs/E2E-V30.md; restores the installed copy on every exit path, a test
+  build must be labelled lower than the installed version: `make
+  VERSION=2.0.99`) is merged after two safety reviews (its two real runs are below). probe_loop_test no
+  longer depends on thread scheduling under heavy CPU load (it failed there,
+  not a product bug). All of this: unit tests, preview, local builds,
+  MSVC/ASan and CI only - nothing run elevated or on a real line.
+  U3h (reviewed, "safe to include") makes the tray icon and the report window
+  follow a DPI change and keeps the app reachable while the report is open.
+  First elevated run of 3.0.0 on the real line (2026-12-07 17:29, developer's
+  machine, Windows 11, Türk Telekom, Ethernet; local llvm-mingw builds of
+  c4d5568 labelled 2.0.99; kit result PASS=11 FAIL=2 WARN=1, installed 2.1.0
+  restored: every file, the logon task and the ini SAME, protecting again):
+  - `--selftest` x64 PASS: blocked targets 3/3, average 168 ms, payment
+    pass-through excluded=3, latency with/without engine 0 ms. x86 PASS: 3/3,
+    113 ms, excluded=3, -2 ms.
+  - Quiet `--tray` start (H5): tray icon 73 ms after the process start,
+    engine up 348 ms, verified and active 899 ms; before the first show 38
+    modules, no gdiplus.dll, no child window, 4.3 MB private / 15 MB working
+    set (5.7 / 18 MB after the decision); first show from a tray click with
+    its content after about 1.2 s (includes the probe's own start).
+  - Passed in the real app: the window walk by Invoke and by keyboard (every
+    page, focus rules), two site checks (out=untouched) and a check cancelled
+    by "İptal" and by Esc, the payment switch with its question box (No, Yes,
+    back on; ini and log follow), the autostart switch twice (task removed and
+    re-created with the expected principal, trigger, no battery or time
+    limit, Program Files copy), the uninstall page left by Esc and "Vazgeç",
+    the report window (no site/user/computer/network name in the text), exit.
+  - The two FAILs are kit faults, not product findings (analysed from the
+    code and reproduced): in Windows PowerShell 5.1 a single object returned
+    from a function or script block has no `.Count`, so every "engine
+    running" check and every toggle-name read failed and every "engine
+    stopped" check passed vacuously; the probe read the tray menu's highlight
+    through the UIA focused element, which is the owner's menu bar in menu
+    mode, so every tray menu choice was refused (nothing was chosen); the
+    Sitelerim row check ran against a hidden window. A code reading of
+    pause/resume found no path that shows ST_ACTIVE without a live engine.
+  - So that run did not verify the tray menu commands, the engine stopping
+    and returning on pause/resume, the paused texts or removing a site.
+  Second elevated run, same day 18:19, same builds, kit repaired
+  (wp/e2e-v30-fixes, two safety reviews; counts through `@()` helpers, menu
+  highlight read from the menu itself with MN_GETHMENU + MF_HILITE, per-step
+  masked `[app]` log lines, IP addresses and user paths masked): PASS=14,
+  FAIL=0, no WARN, no NOT TESTED line, 2 min 20 s; installed 2.1.0 restored
+  (all SAME) and protecting again.
+  - `--selftest` x64 PASS (3/3, 166 ms, excluded=3, -6 ms), x86 PASS (3/3,
+    116 ms, excluded=3, +2 ms). Quiet start: icon 81 ms, engine up 342 ms,
+    active 862 ms; 4.1 MB private before the first show.
+  - Now verified in the real app as well: every tray menu command chosen by
+    keyboard (Bir siteyi kontrol et… opens the window on Site kontrolü,
+    Duraklat, Devam et, 1 saat duraklat, Çıkış); pause by window and by tray:
+    an engine child was seen before each pause, gone after it ("engine
+    stopped: exit code 0"), and back after each resume through the fast path
+    ("fast start: trigger=resume", new engine pid, active again in 812-859
+    ms); the toggle reads "Devam et" / "Duraklat", the tooltip "Duraklatıldı"
+    and, for the timed pause, "Saat 19:21 olunca devam eder" with the grayed
+    menu line and the resume time 60 minutes ahead (log "paused for 60
+    minute(s)", `EV type=pause act=start min=60`); a user site removed in
+    Sitelerim (row gone, ini and log follow); exit through the tray menu.
+  - Still NOT verified on a real system: the timed resume itself (nobody
+    waited an hour; `ctl_pause_due` is unit tested), a site check that needs
+    a method search (out=settled) or ends in a verdict other than "opens",
+    K4's network-change rules (the network was not changed), U3h's DPI
+    change, mouse wheel / live theme switch, the update hand-over, uninstall
+    (only the way back out of its page), IPv6, other ISPs, Windows 7/8.1, a
+    screen reader. The elevated run of 2.2.0 alone (dev/v3) was not made;
+    dev/v30 contains it.
+  Open: M1 and A4 (on dev/v31 for 3.1.0; not run on the real line), H2, C1;
+  the release decisions (owner).
 - Size and memory of the released v2.0.1 (measured 2026-11-14, idle): exe
   2.16 MB, x64 zip about 0.57 MB; app process 16 MB working set / 7 MB private,
   engine process 3 MB / 2 MB (README quotes these; do not quote older figures).

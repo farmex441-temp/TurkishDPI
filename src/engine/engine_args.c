@@ -93,18 +93,18 @@ int engine_args_parse(engine_args *a, int argc, char *argv[], const char **slots
         else if (!strcmp(o, "--decoy-name")) { NEED(); if (proto_decoy_name_add(v) != 0) a->bad = o; }
         else if (!strcmp(o, "--udp-fake")) { NEED(); a->cfg.udp_fake = atoi(v) ? 1 : 0; }
         else if (!strcmp(o, "--no-quic-block")) a->cfg.quic_block = 0;
-        else if (!strcmp(o, "--dns-addr")) {
+        else if (!strcmp(o, "--resolver")) {
             NEED();
             if (inet_pton(AF_INET, v, &a->dns4_addr) != 1) a->bad = o;
             else { a->dns4 = 1; addr4_text(a->dns4_text, sizeof(a->dns4_text), &a->dns4_addr); }
         }
-        else if (!strcmp(o, "--dns-port")) { NEED(); if (!parse_port(v, &a->dns4_port)) a->bad = o; }
-        else if (!strcmp(o, "--dnsv6-addr")) {
+        else if (!strcmp(o, "--resolver-port")) { NEED(); if (!parse_port(v, &a->dns4_port)) a->bad = o; }
+        else if (!strcmp(o, "--resolver6")) {
             NEED();
             if (inet_pton(AF_INET6, v, a->dns6_addr) != 1) a->bad = o;
             else { a->dns6 = 1; addr6_text(a->dns6_text, sizeof(a->dns6_text), a->dns6_addr); }
         }
-        else if (!strcmp(o, "--dnsv6-port")) { NEED(); if (!parse_port(v, &a->dns6_port)) a->bad = o; }
+        else if (!strcmp(o, "--resolver6-port")) { NEED(); if (!parse_port(v, &a->dns6_port)) a->bad = o; }
         else if (!strcmp(o, "--dns-hybrid")) a->dns_hybrid = 1;
         else if (!strcmp(o, "--dns-block-ip")) { NEED(); if (block_ip_ok(v)) a->block_ips[a->nblock++] = v; else a->bad = o; }
         else if (!strcmp(o, "--exclude")) { NEED(); a->xfiles[a->nxfiles++] = v; }
@@ -150,6 +150,7 @@ void engine_args_decide(const engine_args *a, int exclude_on, decide_ctx *d) {
     d->dns6 = a->dns6;
     d->dns4_port = from_be16(a->dns4_port);
     d->dns6_port = from_be16(a->dns6_port);
+    d->dns_hybrid = engine_args_hybrid(a);
     d->dcfg.split = a->cfg.split;
     d->dcfg.desync_mode = a->cfg.desync_mode;
     d->dcfg.split_pos = a->split_pos;

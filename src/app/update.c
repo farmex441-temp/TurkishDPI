@@ -79,6 +79,7 @@ static void ui_update(const wchar_t *tag, int state, const wchar_t *why) {
     EnterCriticalSection(&g_lock);
     if (tag) { wcsncpy(g_ui.update_tag, tag, 31); g_ui.update_tag[31] = 0; }
     g_ui.update_state = state;
+    g_ui.update_current = 0;          /* a release is known, or the check / install failed */
     if (why) { wcsncpy(g_ui.update_why, why, 63); g_ui.update_why[63] = 0; }
     LeaveCriticalSection(&g_lock);
     ui_refresh();
@@ -152,9 +153,13 @@ static int failed_strike(const wchar_t *tag, int outcome, int package) {
     return n;
 }
 
-/* The banner line for a blocked tag. */
+/* The banner line for a blocked tag: "{tag} kurulamadı" (a rolled-back
+ * start) or "{tag} dosyası eksik" (the package lacked a file). The notice is
+ * one line beside "Yeniden dene" and must fit with a tag as long as
+ * "v12.10.11" (V3-SPEC 10, notice.upd.rolledback / notice.upd.package); the
+ * log keeps the full story. */
 static void ui_blocked(const wchar_t *tag, int package) {
-    ui_failed(tag, package ? L"%ls kurulamadı (paket eksik)" : L"%ls açılmadı; eski sürüme dönüldü");
+    ui_failed(tag, package ? L"%ls dosyası eksik" : L"%ls kurulamadı");
 }
 
 /* ---------- the moment (update thread) ---------- */
@@ -240,8 +245,13 @@ static void check_and_stage(int user, int install_after) {
     char tag_a[32], staged_a[32];
     failed_t fl;
     const char *why = "";
-    int r = sys_check_update(tag, 32), have_stage;
-    unsigned long long now = unix_now();
+    int r, have_stage;
+    unsigned long long now;
+    EnterCriticalSection(&g_lock);
+    g_ui.update_current = 0;          /* "· güncel" only for the answer of this check */
+    LeaveCriticalSection(&g_lock);
+    r = sys_check_update(tag, 32);
+    now = unix_now();
     {
         wchar_t b[24];
         _snwprintf(b, 23, L"%I64u", now);
@@ -262,6 +272,7 @@ static void check_and_stage(int user, int install_after) {
     }
     EnterCriticalSection(&g_lock);
     g_ui.update_checked = (long long)now;
+    g_ui.update_current = r == 0;     /* r > 0: a newer release is known */
     LeaveCriticalSection(&g_lock);
     /* g_fails is reset only when nothing is left to do or the release is
      * staged: a download/verify failure after a successful check keeps
@@ -351,7 +362,7 @@ DWORD WINAPI update_thread(LPVOID u) {
      * and nothing here looks like a long "sleep to outwait a sandbox". */
     if (WaitForSingleObject(g_quit_event, 20000) == WAIT_OBJECT_0) return 0;
     /* the previous files of an update (gone from memory by now) */
-    sys_update_cleanup(g_exe);
+    sys_update_cleanup_in(g_stage_dir, g_exe);
     /* an update staged by an earlier run (not installed at start: switched
      * off, or a file was in use) */
     if (sys_update_staged(g_stage_dir, tag, 32)) {
@@ -480,19 +491,30 @@ static BOOL CALLBACK child_tray_proc(HWND w, LPARAM lp) {
  * locked again; *outcome UPDPLAN_HO_*), -1 the old files could not be put
  * back. The single-instance mutex is never released: the child inherits it
  * (--instance-mutex) and this process keeps its own handle until it exits,
- * so no other instance can start in between. */
+ * so no other instance can start in between.
+ * paused: the new process comes up paused; during a timed pause (controller
+ * thread: app_pause_minutes_left) with the minutes left ("--start-paused
+ * --start-paused-for N", 3.0.0), so it resumes when this one would have. A
+ * rollback leaves this process running with its own timer untouched. */
 static int hand_over(upd_txn_t *txn, const wchar_t *tag, int quiet, int paused, int *outcome) {
     handover_t h;
-    wchar_t args[40];
+    wchar_t args[64], timed[32];
     const char *why = "";
     int started, r = -1;
+    long left = paused ? app_pause_minutes_left() : 0;
     void *self = INVALID_HANDLE_VALUE;
     char tag_a[32];
     *outcome = UPDPLAN_HO_HARD;
     to_utf8(tag, tag_a, sizeof(tag_a));
-    _snwprintf(args, 39, L"%ls%ls%ls", quiet ? L"--tray" : L"", quiet && paused ? L" " : L"",
-               paused ? L"--start-paused" : L"");
-    args[39] = 0;
+    timed[0] = 0;
+    if (left >= 1 && left <= HANDOVER_PAUSE_MAX_MIN) {
+        _snwprintf(timed, 31, L" --start-paused-for %ld", left);
+        timed[31] = 0;
+    }
+    _snwprintf(args, 63, L"%ls%ls%ls%ls", quiet ? L"--tray" : L"", quiet && paused ? L" " : L"",
+               paused ? L"--start-paused" : L"", paused ? timed : L"");
+    args[63] = 0;
+    if (timed[0] && paused) log_line("update: the timed pause is handed over (%ld minute(s) left)", left);
     engine_spawn_lock();               /* no other inheritable handle meanwhile */
     started = handover_start(g_exe, args, TURKISHDPI_VERSION_A, (HANDLE)sys_update_txn_lock(txn), g_mutex, &h);
     engine_spawn_unlock();

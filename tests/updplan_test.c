@@ -9,7 +9,13 @@
  *     updplan.h, independently of the code;
  *   - failed-tag memory and failure display; the failure count across a
  *     successful check followed by a failed download (back-off, banner);
- *     repair at start; how long another folder's journal is kept;
+ *     repair at start;
+ *   - install journal (S3): format 2 round trip, every one-byte change,
+ *     deletion and truncation (what parses is canonical), a list of malformed
+ *     journals, 2.1.0's format and later ones; which exe runs (self / new /
+ *     another file); the repair's action for EVERY combination of the facts
+ *     and the step for every WinDivert file state, against tables written
+ *     here from updplan.h;
  *   - manifest: round trip, a list of malformed files, every one-byte change,
  *     deletion and truncation of a valid manifest (no crash; whatever parses
  *     writes back to exactly the same text - one canonical form);
@@ -204,13 +210,344 @@ static void test_fails(void) {
     CHECK(updplan_repair_at_start(0, 0), "normal start repairs");
     CHECK(!updplan_repair_at_start(1, 0), "never in the process an update started (the parent holds the journal)");
     CHECK(!updplan_repair_at_start(0, 1) && !updplan_repair_at_start(1, 1), "never in --selftest");
-    /* another folder's journal: kept for a while, then dropped */
-    CHECK(updplan_keep_foreign_journal(1, 0), "fresh: kept");
-    CHECK(updplan_keep_foreign_journal(1, (int64_t)UPDPLAN_FOREIGN_JOURNAL_S - 1), "just under the bound: kept");
-    CHECK(!updplan_keep_foreign_journal(1, (int64_t)UPDPLAN_FOREIGN_JOURNAL_S), "at the bound: dropped");
-    CHECK(!updplan_keep_foreign_journal(1, (int64_t)1 << 40), "ancient: dropped");
-    CHECK(!updplan_keep_foreign_journal(1, -1), "from the future (clock went back): dropped");
-    CHECK(!updplan_keep_foreign_journal(0, 10), "time unknown: dropped");
+}
+
+/* ---------- the install journal (S3) ---------- */
+static void fid(updplan_fid_t *f, uint32_t vol, uint64_t id, unsigned char fill) {
+    f->vol = vol;
+    f->id = id;
+    memset(f->sha, fill, 32);
+}
+
+/* a journal of format 2 as the updater writes it: head, a replaced DLL, an
+ * added driver, the exe aside */
+static size_t sample_journal(char *out, size_t cap, int with_tail) {
+    updplan_fid_t s, w, dn, dold, sn;
+    size_t n, k;
+    fid(&s, 0x1234abcdu, 0x0001000000000a01ull, 0x11);
+    fid(&w, 0x1234abcdu, 0x0001000000000b02ull, 0x22);
+    fid(&dn, 0x1234abcdu, 0x00020000000000c3ull, 0x33);
+    fid(&dold, 0x1234abcdu, 0x00020000000000d4ull, 0x44);
+    fid(&sn, 0x1234abcdu, 0x00020000000000e5ull, 0x55);
+    n = updplan_journal_head(out, cap, "v2.2.1", "v2.2.0", "C:\\Users\\u\\Downloads\\TurkishDPI x64",
+                             "TurkishDPI (1).exe", &s, &w);
+    if (!n || !with_tail) return n;
+    if (!(k = updplan_journal_wd(out + n, cap - n, UPDPLAN_IDX_DLL, "WinDivert.dll.123456.old", &dn, &dold))) return 0;
+    n += k;
+    if (!(k = updplan_journal_wd(out + n, cap - n, UPDPLAN_IDX_SYS64, NULL, &sn, NULL))) return 0;
+    n += k;
+    if (!(k = updplan_journal_exeaside(out + n, cap - n, "TurkishDPI (1).exe.99.old"))) return 0;
+    return n + k;
+}
+
+/* writes j (format 2) back in the updater's order */
+static size_t rewrite(const updplan_journal_t *j, char *out, size_t cap) {
+    size_t n = updplan_journal_head(out, cap, j->tag, j->from, j->dir, j->exe, &j->self, &j->newexe), k;
+    if (!n) return 0;
+    for (int i = 0; i < j->nwd; i++) {
+        const updplan_jwd_t *w = &j->wd[i];
+        if (!(k = updplan_journal_wd(out + n, cap - n, w->idx, w->added ? NULL : w->aside, &w->newf, &w->oldf))) return 0;
+        n += k;
+    }
+    if (j->exeaside[0]) {
+        if (!(k = updplan_journal_exeaside(out + n, cap - n, j->exeaside))) return 0;
+        n += k;
+    }
+    return n;
+}
+
+static int jparse_str(const char *s, updplan_journal_t *j) { return updplan_journal_parse(s, strlen(s), j); }
+
+static void test_journal_format(void) {
+    static char txt[UPDPLAN_JOURNAL_MAX], b[UPDPLAN_JOURNAL_MAX + 64], back[UPDPLAN_JOURNAL_MAX];
+    updplan_journal_t j;
+    size_t n = sample_journal(txt, sizeof(txt), 1), m;
+    CHECK(n > 0, "sample written");
+    CHECK(updplan_journal_parse(txt, n, &j) == UPDPLAN_JF_V2, "sample parses");
+    CHECK(!strcmp(j.tag, "v2.2.1") && !strcmp(j.from, "v2.2.0") && !strcmp(j.exe, "TurkishDPI (1).exe") &&
+          !strcmp(j.dir, "C:\\Users\\u\\Downloads\\TurkishDPI x64"), "head fields");
+    CHECK(j.self.vol == 0x1234abcdu && j.self.id == 0x0001000000000a01ull && j.self.sha[31] == 0x11 &&
+          j.newexe.id == 0x0001000000000b02ull && j.newexe.sha[0] == 0x22, "exe identities");
+    CHECK(j.nwd == 2 && j.wd[0].idx == UPDPLAN_IDX_DLL && !j.wd[0].added &&
+          !strcmp(j.wd[0].aside, "WinDivert.dll.123456.old") && j.wd[0].newf.id == 0x00020000000000c3ull &&
+          j.wd[0].oldf.id == 0x00020000000000d4ull && j.wd[0].oldf.sha[5] == 0x44, "replaced DLL");
+    CHECK(j.wd[1].idx == UPDPLAN_IDX_SYS64 && j.wd[1].added && j.wd[1].newf.sha[9] == 0x55, "added driver");
+    CHECK(!strcmp(j.exeaside, "TurkishDPI (1).exe.99.old"), "exe aside");
+    m = rewrite(&j, back, sizeof(back));
+    CHECK(m == n && !memcmp(back, txt, n), "round trip");
+    /* the head alone (nothing changed yet) is a valid journal too */
+    m = sample_journal(b, sizeof(b), 0);
+    CHECK(m && updplan_journal_parse(b, m, &j) == UPDPLAN_JF_V2 && j.nwd == 0 && !j.exeaside[0], "head only");
+
+    /* every one-byte change, deletion and truncation: no crash, and what
+     * still parses is canonical (writes back to exactly the same text) */
+    {
+        static const char repl[] = { 0, '\n', ' ', '0', 'f', 'F', 'g', '-', '.', 'x', '\r', '\t', (char)0xC3 };
+        int parsed = 0;
+        for (size_t i = 0; i < n; i++) {
+            for (size_t r = 0; r < sizeof(repl); r++) {
+                if (repl[r] == txt[i]) continue;
+                memcpy(b, txt, n);
+                b[i] = repl[r];
+                if (updplan_journal_parse(b, n, &j) == UPDPLAN_JF_V2) {
+                    parsed++;
+                    m = rewrite(&j, back, sizeof(back));
+                    CHECK(m == n && !memcmp(back, b, n), "changed byte %u -> 0x%02x parses but is not canonical",
+                          (unsigned)i, (unsigned char)repl[r]);
+                }
+            }
+            memcpy(b, txt, i);
+            memcpy(b + i, txt + i + 1, n - i - 1);
+            if (updplan_journal_parse(b, n - 1, &j) == UPDPLAN_JF_V2) {
+                m = rewrite(&j, back, sizeof(back));
+                CHECK(m == n - 1 && !memcmp(back, b, n - 1), "deleted byte %u parses but is not canonical", (unsigned)i);
+            }
+            /* a prefix parses only when it ends at a line end after the head */
+            if (updplan_journal_parse(txt, i, &j) != UPDPLAN_JF_BAD)
+                CHECK(i > 0 && txt[i - 1] == '\n', "prefix %u parses", (unsigned)i);
+        }
+        CHECK(parsed > 0, "some hex changes still parse (and stay canonical)");
+    }
+
+    /* malformed journals: each is unusable */
+    {
+        static const struct { const char *from, *to; const char *what; } bad[] = {
+            { "journal 2\n", "journal 2\r\n", "CRLF" },
+            { "journal 2\n", "journal 02\n", "leading zero in the format" },
+            { "journal 2\n", "journal 0\n", "format 0" },
+            { "journal 2\n", "journal  2\n", "two spaces" },
+            { "tag v2.2.1\n", "tag V2.2.1\n", "bad tag" },
+            { "tag v2.2.1\n", "tag v2.2.1-rc1\n", "pre-release tag" },
+            { "from v2.2.0\n", "from 2.2.0\n", "bad from" },
+            { "from v2.2.0\n", "", "no from (2.1.0 lines under a format 2 header)" },
+            { "from v2.2.0\ndir", "dir", "from missing" },
+            { "tag v2.2.1\nfrom v2.2.0\n", "from v2.2.0\ntag v2.2.1\n", "order" },
+            { "exe TurkishDPI (1).exe\n", "exe a\\TurkishDPI.exe\n", "exe with a backslash" },
+            { "exe TurkishDPI (1).exe\n", "exe C:x.exe\n", "exe with a colon" },
+            { "exe TurkishDPI (1).exe\n", "exe \n", "empty exe" },
+            { "dir C:", "dir \tC:", "control character" },
+            { "self 1234abcd", "self 1234ABCD", "uppercase hex" },
+            { "self 1234abcd", "self 1234abc", "short volume" },
+            { "self 1234abcd 0001", "self 1234abcd  0001", "two spaces in an identity" },
+            { "new 1234abcd 0001000000000b02", "new 1234abcd 0001000000000b0", "short file id" },
+            { "\nwd WinDivert64.sys - ", "\nwd WinDivert64.sys -- ", "bad added marker" },
+            { "wd WinDivert.dll WinDivert.dll.123456.old", "wd WinDivert.dll WinDivert64.sys.123456.old", "aside of another file" },
+            { "wd WinDivert.dll WinDivert.dll.123456.old", "wd WinDivert.dll WinDivert.dll..old", "aside without digits" },
+            { "wd WinDivert.dll WinDivert.dll.123456.old", "wd WinDivert.dll WinDivert.dll.12345678901.old", "aside with 11 digits" },
+            { "wd WinDivert.dll ", "wd winDivert.dll ", "name not in its exact case" },
+            { "wd WinDivert.dll ", "wd TurkishDPI.exe ", "not a WinDivert file" },
+            { "wd WinDivert64.sys - ", "wd WinDivert.dll - ", "the same file twice" },
+            { "exeaside TurkishDPI (1).exe.99.old\n", "exeaside TurkishDPI.exe.99.old\n", "exe aside of another name" },
+            { "exeaside TurkishDPI (1).exe.99.old\n", "exeaside TurkishDPI (1).exe.99.old\nexeaside TurkishDPI (1).exe.98.old\n", "exeaside twice" },
+            { "exeaside TurkishDPI (1).exe.99.old\n", "exeaside TurkishDPI (1).exe.99.old\nend\n", "an unknown line" },
+            { "exeaside TurkishDPI (1).exe.99.old\n", "exeaside TurkishDPI (1).exe.99.old", "no final newline" },
+            { "exeaside TurkishDPI (1).exe.99.old\n", "exeaside TurkishDPI (1).exe.99.old\n\n", "an empty line" },
+        };
+        for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+            const char *at = strstr(txt, bad[i].from);
+            size_t pre, fl = strlen(bad[i].from), tl = strlen(bad[i].to);
+            CHECK(at != NULL, "sample has \"%s\"", bad[i].from);
+            if (!at) continue;
+            pre = (size_t)(at - txt);
+            memcpy(b, txt, pre);
+            memcpy(b + pre, bad[i].to, tl);
+            memcpy(b + pre + tl, at + fl, n - pre - fl);
+            CHECK(updplan_journal_parse(b, n - fl + tl, &j) == UPDPLAN_JF_BAD && j.format == 0 && !j.tag[0],
+                  "malformed (%s) is refused", bad[i].what);
+        }
+        /* a fourth WinDivert line, an exe aside before a wd line */
+        memcpy(b, txt, n);
+        b[n] = 0;
+        strcat(b, "wd WinDivert32.sys - 1234abcd 0000000000000001 ");
+        for (int i = 0; i < 64; i++) strcat(b, "a");
+        strcat(b, "\n");
+        CHECK(jparse_str(b, &j) == UPDPLAN_JF_BAD, "a line after exeaside");
+        /* a NUL inside */
+        memcpy(b, txt, n);
+        b[n / 2] = 0;
+        CHECK(updplan_journal_parse(b, n, &j) == UPDPLAN_JF_BAD, "NUL byte");
+        /* too large */
+        memset(b, 'a', sizeof(b));
+        memcpy(b, txt, n);
+        CHECK(updplan_journal_parse(b, UPDPLAN_JOURNAL_MAX + 1, &j) == UPDPLAN_JF_BAD, "over the size limit");
+        CHECK(updplan_journal_parse(NULL, 0, &j) == UPDPLAN_JF_BAD && updplan_journal_parse("", 0, &j) == UPDPLAN_JF_BAD,
+              "empty");
+        /* a dir as long as the field allows, and one byte more */
+        {
+            updplan_fid_t f;
+            static char dir[UPDPLAN_JOURNAL_STR + 1];
+            fid(&f, 1, 2, 3);
+            memset(dir, 'd', UPDPLAN_JOURNAL_STR - 1);
+            dir[UPDPLAN_JOURNAL_STR - 1] = 0;
+            m = updplan_journal_head(b, sizeof(b), "v1.0.0", "v0.9.0", dir, "a.exe", &f, &f);
+            CHECK(m && updplan_journal_parse(b, m, &j) == UPDPLAN_JF_V2 && strlen(j.dir) == UPDPLAN_JOURNAL_STR - 1,
+                  "the longest dir");
+            dir[UPDPLAN_JOURNAL_STR - 1] = 'd';
+            dir[UPDPLAN_JOURNAL_STR] = 0;
+            CHECK(!updplan_journal_head(b, sizeof(b), "v1.0.0", "v0.9.0", dir, "a.exe", &f, &f), "too long: not written");
+            m = updplan_journal_head(b, sizeof(b), "v1.0.0", "v0.9.0", "x", "a.exe", &f, &f);
+            {   /* the same, typed into a journal by hand */
+                static char k[UPDPLAN_JOURNAL_MAX];
+                const char *d = strstr(b, "\ndir x\n");
+                size_t pre = (size_t)(d - b) + 5;
+                memcpy(k, b, pre);
+                memcpy(k + pre, dir, UPDPLAN_JOURNAL_STR);
+                memcpy(k + pre + UPDPLAN_JOURNAL_STR, d + 6, m - pre - 1);
+                CHECK(updplan_journal_parse(k, m - 1 + UPDPLAN_JOURNAL_STR, &j) == UPDPLAN_JF_BAD, "too long: refused");
+            }
+            CHECK(!updplan_journal_head(b, 100, "v1.0.0", "v0.9.0", "x", "a.exe", &f, &f), "buffer too small");
+            CHECK(!updplan_journal_head(b, sizeof(b), "1.0.0", "v0.9.0", "x", "a.exe", &f, &f), "bad tag not written");
+            CHECK(!updplan_journal_head(b, sizeof(b), "v1.0.0", "v0.9.0", "x", "a\\b.exe", &f, &f), "bad exe not written");
+            CHECK(!updplan_journal_wd(b, sizeof(b), 0, NULL, &f, NULL), "the exe is not a WinDivert line");
+            CHECK(!updplan_journal_wd(b, sizeof(b), UPDPLAN_IDX_DLL, "WinDivert.dll.x.old", &f, &f), "bad aside not written");
+        }
+    }
+
+    /* 2.1.0's format: tag, dir and exe */
+    {
+        const char *v1 = "TurkishDPI update journal 1\ntag v2.2.0\ndir C:\\Program Files\\TurkishDPI\nexe TurkishDPI.exe\n"
+                         "wd WinDivert.dll WinDivert.dll.5.old\nwd WinDivert64.sys -\nexeaside TurkishDPI.exe.7.old\n";
+        CHECK(jparse_str(v1, &j) == UPDPLAN_JF_V1 && !strcmp(j.tag, "v2.2.0") &&
+              !strcmp(j.dir, "C:\\Program Files\\TurkishDPI") && !strcmp(j.exe, "TurkishDPI.exe") && j.nwd == 0,
+              "2.1.0 journal");
+        CHECK(jparse_str("TurkishDPI update journal 1\ntag v2.2.0\ndir C:\\x\nexe a.exe\n", &j) == UPDPLAN_JF_V1, "2.1.0 head");
+        CHECK(jparse_str("TurkishDPI update journal 1\ntag -\ndir C:\\x\nexe a.exe\n", &j) == UPDPLAN_JF_BAD,
+              "2.1.0 without a tag");
+        CHECK(jparse_str("TurkishDPI update journal 1\ntag v2.2.0\nexe a.exe\ndir C:\\x\n", &j) == UPDPLAN_JF_BAD, "2.1.0 order");
+        CHECK(jparse_str("TurkishDPI update journal 1\ntag v2.2.0\ndir C:\\x\nexe a.exe\nfoo bar\n", &j) == UPDPLAN_JF_BAD,
+              "2.1.0 unknown line");
+    }
+    /* a later format: not read */
+    CHECK(jparse_str("TurkishDPI update journal 3\nanything at all\n", &j) == UPDPLAN_JF_LATER, "format 3");
+    CHECK(jparse_str("TurkishDPI update journal 1000\n", &j) == UPDPLAN_JF_LATER, "format 1000");
+    CHECK(jparse_str("TurkishDPI update journal 10000\n", &j) == UPDPLAN_JF_BAD, "format with 5 digits");
+    CHECK(jparse_str("TurkishDPI update journal 3x\n", &j) == UPDPLAN_JF_BAD, "format 3x");
+    CHECK(jparse_str("TurkishDPI update journal 03\n", &j) == UPDPLAN_JF_BAD, "format 03");
+    CHECK(jparse_str("TurkishDPI update journal 3", &j) == UPDPLAN_JF_BAD, "format 3 without newline");
+    CHECK(jparse_str("TurkishDPI staged update 1\n", &j) == UPDPLAN_JF_BAD, "a manifest");
+}
+
+static void test_journal_identity(void) {
+    updplan_journal_t j;
+    updplan_fid_t r;
+    memset(&j, 0, sizeof(j));
+    j.format = UPDPLAN_JF_V2;
+    fid(&j.self, 7, 100, 0xAA);
+    fid(&j.newexe, 7, 200, 0xBB);
+    fid(&r, 7, 100, 0xAA);
+    CHECK(updplan_journal_exe_is(&j, 1, &r) == UPDPLAN_JX_SELF, "the old exe itself");
+    CHECK(updplan_journal_exe_is(&j, 0, &r) == UPDPLAN_JX_UNKNOWN, "not readable");
+    r.sha[3] ^= 1;
+    CHECK(updplan_journal_exe_is(&j, 1, &r) == UPDPLAN_JX_OTHER, "same ID, other content (overwritten in place)");
+    fid(&r, 8, 100, 0xAA);
+    CHECK(updplan_journal_exe_is(&j, 1, &r) == UPDPLAN_JX_OTHER, "same ID on another volume");
+    fid(&r, 7, 101, 0xAA);
+    CHECK(updplan_journal_exe_is(&j, 1, &r) == UPDPLAN_JX_OTHER,
+          "same content, another file (a fresh extraction of the same version)");
+    fid(&r, 7, 200, 0xBB);
+    CHECK(updplan_journal_exe_is(&j, 1, &r) == UPDPLAN_JX_NEW, "the new exe the transaction put in place");
+    fid(&r, 7, 300, 0xBB);
+    CHECK(updplan_journal_exe_is(&j, 1, &r) == UPDPLAN_JX_OTHER, "the new version's bytes in another file");
+    fid(&j.newexe, 7, 100, 0xAA);
+    fid(&r, 7, 100, 0xAA);
+    CHECK(updplan_journal_exe_is(&j, 1, &r) == UPDPLAN_JX_OTHER, "matches both (a broken journal): neither");
+    j.format = UPDPLAN_JF_V1;
+    CHECK(updplan_journal_exe_is(&j, 1, &r) == UPDPLAN_JX_OTHER, "2.1.0 journals name no file");
+}
+
+static void test_journal_action(void) {
+    static const int64_t ages[] = { -1, 0, 3600, (int64_t)UPDPLAN_JOURNAL_KEEP_S - 1, (int64_t)UPDPLAN_JOURNAL_KEEP_S,
+                                    3 * 24 * 3600, 14 * 24 * 3600, (int64_t)1 << 40 };
+    int combos = 0;
+    /* the window: 2 days (it was 14) */
+    CHECK(UPDPLAN_JOURNAL_KEEP_S == 2u * 24u * 3600u, "keep window 2 days");
+    CHECK(updplan_journal_young(1, 0) && updplan_journal_young(1, 2 * 24 * 3600 - 1), "young");
+    CHECK(!updplan_journal_young(1, 2 * 24 * 3600) && !updplan_journal_young(1, 3 * 24 * 3600), "3 days: old");
+    CHECK(!updplan_journal_young(1, -1) && !updplan_journal_young(0, 10), "future or unknown: old");
+    for (int fmt = 0; fmt <= 4; fmt++)
+        for (int same = 0; same <= 1; same++)
+            for (int ex = 0; ex <= 4; ex++)
+                for (int vf = 0; vf <= 1; vf++)
+                    for (int vt = 0; vt <= 1; vt++)
+                        for (int known = 0; known <= 1; known++)
+                            for (size_t a = 0; a < sizeof(ages) / sizeof(ages[0]); a++) {
+                                updplan_jfacts_t f;
+                                int young = known && ages[a] >= 0 && ages[a] < 2 * 24 * 3600, want, got;
+                                f.format = fmt; f.same_place = same; f.exe_is = ex; f.ver_from = vf; f.ver_tag = vt;
+                                f.age_known = known; f.age_s = ages[a];
+                                /* the rules, written out independently */
+                                if (fmt == UPDPLAN_JF_BAD || fmt > UPDPLAN_JF_LATER) want = UPDPLAN_JA_DROP;
+                                else if (fmt == UPDPLAN_JF_V2 && same && ex == UPDPLAN_JX_SELF && vf && !vt)
+                                    want = UPDPLAN_JA_ROLLBACK;
+                                else if (fmt == UPDPLAN_JF_V2 && same && ex == UPDPLAN_JX_NEW && vt && !vf)
+                                    want = UPDPLAN_JA_COMPLETE;
+                                else if (fmt == UPDPLAN_JF_V1 && same) want = UPDPLAN_JA_DROP;
+                                else want = young ? UPDPLAN_JA_KEEP : UPDPLAN_JA_DROP;
+                                got = updplan_journal_action(&f);
+                                CHECK(got == want, "fmt %d same %d exe %d from %d tag %d age %d/#%u: %d want %d", fmt,
+                                      same, ex, vf, vt, known, (unsigned)a, got, want);
+                                combos++;
+                            }
+    CHECK(combos == 5 * 2 * 5 * 2 * 2 * 2 * 8, "action coverage");
+    /* the S3 cases by name */
+    {
+        updplan_jfacts_t f = { UPDPLAN_JF_V2, 1, UPDPLAN_JX_OTHER, 1, 0, 1, 60 };
+        CHECK(updplan_journal_action(&f) == UPDPLAN_JA_KEEP, "fresh copy of the old version, same folder: nothing touched");
+        f.age_s = 3 * 24 * 3600;
+        CHECK(updplan_journal_action(&f) == UPDPLAN_JA_DROP, "... and dropped after 2 days (not 14)");
+        f.age_s = 60;
+        f.exe_is = UPDPLAN_JX_UNKNOWN;
+        CHECK(updplan_journal_action(&f) == UPDPLAN_JA_KEEP, "own exe unreadable: kept, nothing touched");
+        f.exe_is = UPDPLAN_JX_SELF;
+        f.same_place = 0;
+        CHECK(updplan_journal_action(&f) == UPDPLAN_JA_KEEP, "the same file under another path: nothing touched");
+        f.same_place = 1;
+        f.ver_from = 0;
+        CHECK(updplan_journal_action(&f) == UPDPLAN_JA_KEEP, "self but another version (impossible): nothing touched");
+        f.format = UPDPLAN_JF_V1;
+        f.exe_is = UPDPLAN_JX_OTHER;
+        f.ver_tag = 1;
+        CHECK(updplan_journal_action(&f) == UPDPLAN_JA_DROP, "2.1.0 journal for this folder: dropped, never acted on");
+        f.same_place = 0;
+        CHECK(updplan_journal_action(&f) == UPDPLAN_JA_KEEP, "2.1.0 journal for another folder: kept 2 days");
+    }
+}
+
+static void test_journal_steps(void) {
+    int combos = 0;
+    for (int act = 0; act <= 4; act++)
+        for (int added = 0; added <= 1; added++)
+            for (int at = 0; at <= 4; at++)
+                for (int as = 0; as <= 4; as++) {
+                    int want, got = updplan_journal_wd_step(act, added, at, as);
+                    if (act == UPDPLAN_JA_ROLLBACK) {
+                        if (added) want = at == UPDPLAN_JS_NEW ? UPDPLAN_JW_ASIDE : at == UPDPLAN_JS_BUSY ? UPDPLAN_JW_RETRY
+                                        : at == UPDPLAN_JS_ABSENT ? UPDPLAN_JW_NOTHING : UPDPLAN_JW_LEAVE;
+                        else if (at == UPDPLAN_JS_OLD) want = UPDPLAN_JW_NOTHING;
+                        else if (at == UPDPLAN_JS_BUSY || as == UPDPLAN_JS_BUSY) want = UPDPLAN_JW_RETRY;
+                        else if (as == UPDPLAN_JS_OLD && at == UPDPLAN_JS_NEW) want = UPDPLAN_JW_RESTORE;
+                        else if (as == UPDPLAN_JS_OLD && at == UPDPLAN_JS_ABSENT) want = UPDPLAN_JW_PUT_BACK;
+                        else want = UPDPLAN_JW_LEAVE;
+                    } else if (act == UPDPLAN_JA_COMPLETE) {
+                        want = at == UPDPLAN_JS_NEW ? UPDPLAN_JW_NOTHING : at == UPDPLAN_JS_BUSY ? UPDPLAN_JW_RETRY
+                             : at == UPDPLAN_JS_ABSENT ? UPDPLAN_JW_CREATE : UPDPLAN_JW_LEAVE;
+                    } else {
+                        want = UPDPLAN_JW_NOTHING;
+                    }
+                    CHECK(got == want, "act %d added %d at %d aside %d: %d want %d", act, added, at, as, got, want);
+                    /* nothing moved that is not exactly the file the update wrote */
+                    if (got == UPDPLAN_JW_RESTORE) CHECK(at == UPDPLAN_JS_NEW && as == UPDPLAN_JS_OLD && !added, "restore guard");
+                    if (got == UPDPLAN_JW_ASIDE)
+                        CHECK(act == UPDPLAN_JA_ROLLBACK && added && at == UPDPLAN_JS_NEW, "aside guard");
+                    combos++;
+                }
+    CHECK(combos == 5 * 2 * 5 * 5, "step coverage");
+    CHECK(updplan_journal_wd_step(UPDPLAN_JA_ROLLBACK, 1, UPDPLAN_JS_NEW, UPDPLAN_JS_ABSENT) == UPDPLAN_JW_ASIDE,
+          "F2: the added file the update wrote is moved aside");
+    CHECK(updplan_journal_wd_step(UPDPLAN_JA_ROLLBACK, 1, UPDPLAN_JS_OTHER, UPDPLAN_JS_ABSENT) == UPDPLAN_JW_LEAVE,
+          "S3: any other file at an added name stays (a fresh copy's driver)");
+    CHECK(updplan_journal_wd_step(UPDPLAN_JA_ROLLBACK, 0, UPDPLAN_JS_OTHER, UPDPLAN_JS_OLD) == UPDPLAN_JW_LEAVE,
+          "S3: a stale put-aside file never replaces a file someone else put there");
 }
 
 /* ---------- manifest ---------- */
@@ -395,6 +732,10 @@ int main(void) {
     test_fails();
     test_manifest();
     test_swap();
+    test_journal_format();
+    test_journal_identity();
+    test_journal_action();
+    test_journal_steps();
     printf("updplan_test: %d checks, %d failures\n", checks, fails);
     return fails != 0;
 }

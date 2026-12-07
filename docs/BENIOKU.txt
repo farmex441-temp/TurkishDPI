@@ -10,16 +10,21 @@ KULLANIM
 3) Açılmayan bir site olursa "Ayrıntılar" sayfasındaki "Site kontrolü"
    kutusuna adresini yazıp "Kontrol et" düğmesine basın. Uygulama engelin
    türünü söyler ve DPI ile aşılabiliyorsa o siteyi açan yöntemi kendisi
-   arar.
+   arar. Açılan site sizin sitelerinize eklenir (ini: Sites=); sizin
+   siteleriniz denenir ve gösterilir, ama bir yöntemin çalışıp
+   çalışmadığına yalnızca yerleşik test siteleri karar verir.
+   (3.0.0'da Site kontrolü ayrı bir sayfadır; aşağıda "3.0.0'DA NE YENİ".)
 4) Banka ve ödeme sitelerinin (3D Secure dahil) trafiğine dokunulmaz
    ("Ödeme koruması", varsayılan olarak açık).
-5) Pencerenin sayfaları:
+5) Pencerenin sayfaları (yayımlanmış 2.1.0; 3.0.0 için aşağıya bakın):
    - Durum      : Koruma durumu, ağ ve hız; Duraklat / Devam et
    - Ayrıntılar : Kullanılan yöntem ve DNS, test siteleri, site kontrolü,
-                  "Değiştir" (yöntemi elle seçmek) ve "Yeniden tara"
+                  "Otomatik" / "Elle" düğmesi (yöntemi elle seçmek) ve
+                  "Yeniden tara"
    - Ayarlar    : Otomatik yöntem seçimi, Windows açılışında başlat,
-                  Ödeme koruması, Günlüğü aç, Gelişmiş ayarlar,
-                  Antivirüs yardımı, Kaldır ve temizle…
+                  Ödeme koruması, Otomatik güncelle, Günlüğü aç,
+                  Gelişmiş ayarlar, Antivirüs yardımı, Tanı raporu,
+                  Kaldır ve temizle…
    Klavye (Tab, Boşluk, Enter, sekmeler arasında ok tuşları, Esc ile
    tepsiye kapatma) ve ekran okuyucularla (Ekran Okuyucusu, NVDA)
    kullanılabilir. Anahtarlar gerçek onay kutusu, sekmeler gerçek seçenek
@@ -48,6 +53,82 @@ KULLANIM
 7) TurkishDPI zaten çalışırken TurkishDPI.exe'yi yeniden başlatırsanız
    çalışan pencere öne gelir.
 
+3.0.0'DA NE YENİ (henüz yayımlanmadı)
+  3.0.0 geliştirme dalındadır; yayımlanmadı, sürüm numarası hâlâ 2.1.0'dır.
+  Hiçbir parçası gerçek uygulama olarak, yönetici izniyle denenmedi
+  (yalnızca birim testleri ve sahte verili deneme penceresi).
+- Yeni pencere: sekme yoktur. Ana ekranda durum, o anda yapılabilecek bir
+  ya da iki düğme, varsa bir bildirim; altta "Duraklat"/"Devam et" ve
+  "Ayrıntılar", sağ üstte "Ayarlar". Diğer sayfalar üstüne açılır, "Geri"
+  ile kapanır.
+- Ayrıntılar: kaydırılan tek sayfa; bildirimler, Yöntem satırındaki
+  düğmeyle yöntemi elle seçme ("Otomatik (önerilen)" ya da bir yöntem),
+  DNS, "Yeniden tara", siteler, "Site kontrolü" ve altta "Günlüğü aç".
+- Site kontrolü: kendi sayfası (Ctrl+K ya da tepsi menüsü de açar). Sonuç
+  tek kartta görünür. Süren arama "İptal", Esc ya da geri ile durur; o
+  zaman önceki durum geri konur ve aramadan hiçbir şey kaydedilmez.
+- Ayarlar: Sitelerim, "Banka sitelerine dokunma", "Windows açılışında
+  başlat", "Otomatik güncelle", Tanı raporu, Antivirüs yardımı, sürüm
+  satırı ("Denetle" / "Güncelle" / "Şimdi kur" / "Yeniden dene"),
+  "Kaldır…" ve "Çıkış". Kalkanlar: "Otomatik yöntem seçimi" (Ayrıntılar'a
+  taşındı), "Günlüğü aç" (Ayrıntılar'a taşındı), "Gelişmiş ayarlar" ve
+  "GitHub sayfası". Pencerede ini dosyasını açan düğme yoktur; dosyayı
+  yönetici olarak açtığınız bir düzenleyiciyle elle açın.
+- Sitelerim: eklediğiniz siteler ve "Site ekle…". Satırdaki çöp kutusu
+  düğmesi siteyi tek tıkla, onay sormadan kaldırır; bitene kadar satır
+  soluk kalır ve "kaldırılıyor…" der. Yeri yeni değişen bir satırın düğmesi
+  bir çift tıklama süresi boyunca tıklamayı yok sayar. Yerleşik test
+  siteleri burada görünmez.
+- "Kaldır…": önce neyin silineceğini ve indirdiğiniz klasörün kalacağını
+  gösteren bir onay sayfası açılır; odak "Vazgeç"tedir. "Kaldır" düğmesi
+  sayfa tam açıldıktan kısa süre sonra çalışır (o zamana kadar soluktur).
+  Başka onay kutusu çıkmaz.
+- Tepsi menüsü: "Aç", "Duraklat" ve "1 saat duraklat" (ya da "Devam et"),
+  "Bir siteyi kontrol et…", "Çıkış"; süreli duraklatmada devam saati soluk
+  bir satırda yazar. "Yeniden tara" ve "Güncellemeleri denetle" menüden
+  kalktı. Simge ipucu: "TurkishDPI · durum · ağ".
+- Doğrulanamıyor: Test siteleri bu ağda hiç açılamıyorsa (adreslerine
+  bağlanılamıyor ya da adları yok) koruma çalışmaya devam eder, ama pencere
+  ve tepsi "Koruma açık" yerine "Doğrulanamıyor" der: yöntemin çalıştığı
+  bu ağda denetlenemiyor. Bir siteyi "Site kontrolü" ile kendiniz
+  deneyebilirsiniz. (Gerçek bir hatta denenmedi.)
+- Açık tema: Windows açık moddaysa pencere de açık renklidir; yüksek
+  karşıtlık her zaman önceliklidir.
+- Klavye: Tab, Boşluk, Enter; Esc, Alt+Sol ok ve (açılan sayfalarda,
+  site alanı dışında) Geri tuşu bir önceki sayfaya döner; ana ekranda Esc
+  bir şey yapmaz (pencere kapatma düğmesiyle tepsiye kapanır); Ctrl+K Site
+  kontrolü, Ctrl+, Ayarlar; Ayrıntılar'da F5 yeniden tarar.
+- Tanı raporunda "Sayaçlar" bölümü: paket, https, http, dns kaba aralık
+  olarak; motorun ilk sayaç satırı gelene kadar "bilinmiyor".
+- Ekran okuyucu metinleri yalnızca deneme penceresi ve birim testleriyle
+  denetlendi; Ekran Okuyucusu/NVDA ile denenmedi.
+
+2.2.0'DA NE YENİ
+- Okul ve iş yeri ağları: bazı ağlar her güvenli bağlantıyı kendisi
+  inceler (kendi sertifikasını kurar ya da kendi proxy'sini zorunlu
+  kılar). Orada hiçbir yöntem işe yaramaz ve TurkishDPI denemez: pencerede
+  "Bu ağda kapalı" yazar, koruma durur, bilgisayarda hiçbir şey
+  değiştirilmez (sertifika kurulmaz, proxy ayarına dokunulmaz). Başka bir
+  ağda kendiliğinden yeniden çalışır. Karar yanlışsa (ör. evde) "Yine de
+  çalıştır" düğmesine basın; seçim o ağ için hatırlanır (ağ kesin
+  tanınamıyorsa yalnızca program kapanana kadar). O ağda bir site
+  gerekiyorsa ağın yöneticisine sorun ya da başka bir bağlantı (ör. mobil
+  veri) kullanın; ağın kurallarına uyun.
+- "Ağa giriş gerekiyor" (otel/kafe ağının giriş sayfası) ve "Saat yanlış
+  olabilir" ayrıca söylenir; giriş yapınca ya da saati düzeltince
+  kendiliğinden başlar.
+- Tanı raporu: Ayarlar > "Tanı raporu" > "Göster" > "Panoya kopyala".
+  Metinde adres, site adı ya da kişisel bilgi yoktur; program onu
+  göndermez, yalnızca siz kopyalarsanız panoya gider.
+- Sizin siteleriniz (ini: Sites=) yerleşik test sitelerinden ayrı tutulur;
+  açılmamaları yöntem seçimini değiştirmez.
+- Bilinen bir ağda internet denetimi motor başlarken aynı anda yapılır
+  (kazanılan süre henüz ölçülmedi). Öğrenme daha temkinli: az denenmiş bir
+  yöntem çok denenmişin önüne geçmez, sürekli başarısız olan yöntem geri
+  gelmez.
+- Bu yenilikler yönetici izniyle gerçek bir bilgisayarda ve gerçek bir
+  okul, iş yeri ya da otel ağında henüz denenmedi.
+
 2.1.0'DA NE YENİ
 - Hızlı başlangıç: öğrenilmiş bir ağda tarama yapılmaz, öğrenilmiş yöntem
   hemen başlar ve tek turla doğrulanır. Doğrulama olmazsa her zamanki tam
@@ -63,9 +144,9 @@ KULLANIM
 - Öğrenme eskiyen sonuçları unutur ve yöntemi belirgin bir fark olmadıkça
   değiştirmez. İlk açılışta, bir yöntem açıkça daha hızlıysa, öğrenilmiş sıra
   değişebilir.
-- Süzgeç daraldı: motor yalnızca işine yarayan paketleri yakalar. Pencerede
-  ve günlükte görünen "paket" sayısı bu yüzden eski sürümlerden çok daha
-  küçüktür; karşılaştırılamaz.
+- Süzgeç daraldı: motor yalnızca işine yarayan paketleri yakalar.
+  "--selftest" seçeneğinin günlüğe yazdığı "paket" sayısı bu yüzden eski
+  sürümlerden çok daha küçüktür; karşılaştırılamaz.
 - Motor başlatılırken yeni güvenlik denetimleri var (hata adları: JOB, IMAGE,
   SPAWN; aşağıda "SÜRÜCÜ HATALARI").
 - İndirme boyutu için sürüm sayfasına bakın.
@@ -122,7 +203,7 @@ SÜRÜCÜ HATALARI (kod günlükteki "err=" değeridir)
   program başka yöntem denemez.
   JOB    Windows iş nesnesi kurulamadı ya da (Windows 7'de) motor kapanış
          onayı vermedi: bilgisayarı yeniden başlatıp tekrar deneyin,
-         sürerse günlüğe bakın.
+         sürerse TurkishDPI'ı kaldırıp yeniden indirin.
   IMAGE  Başlatılan dosya çalışan TurkishDPI.exe değildi: programı kapatıp
          yeniden açın; sürerse exe'yi resmi zip'ten yeniden çıkarın.
   SPAWN  Motor işlemi başlatılamadı (pencerede Windows hata numarası
@@ -152,7 +233,8 @@ GÜNCELLEME OLMAZSA
   AutoUpdate=0).
 
 ELLE KALDIRMA
-  En kolay yol Ayarlar > "Kaldır ve temizle…" düğmesidir. Program
+  En kolay yol Ayarlar > "Kaldır ve temizle…" düğmesidir (3.0.0'da:
+  Ayarlar > "Kaldır…", sonra onay sayfasında "Kaldır"). Program
   açılmıyorsa, yönetici olarak açtığınız KOMUT İSTEMİ'nde (cmd; PowerShell
   değil - Windows 11'de Terminal PowerShell açarsa önce "cmd" yazın):
     taskkill /F /T /IM TurkishDPI.exe
@@ -179,7 +261,8 @@ KENDİ KENDİNE TEST VE GÜNLÜK
   kapanır. Son "SELFTEST" satırı PASS ya da CHECK olur (ödeme koruması
   kapalıysa hep CHECK).
   Günlük: C:\ProgramData\TurkishDPI\TurkishDPI.log
-  (Ayarlar > "Günlüğü aç"; 1 MB'ı geçince eskisi TurkishDPI.log.old olur.)
+  (Ayarlar > "Günlüğü aç", 3.0.0'da Ayrıntılar > "Günlüğü aç"; 1 MB'ı
+  geçince eskisi TurkishDPI.log.old olur.)
 
 UYUMLULUK
 - Windows 7 SP1, 8.1, 10 ve 11 (64 ve 32 bit). Windows 7'de sürücü imzası
@@ -192,14 +275,24 @@ AYARLAR DOSYASI
   kapatıp düzenleyin, sonra yeniden açın). Okunan anahtarlar:
   Auto (1 otomatik, 0 elle seçilen yöntem), Preset (0-9), Dns (0-5),
   PaymentProtection (1/0), DnsHybrid (1/0), WatchdogMinutes (1-240),
-  CheckUpdates (1/0), AutoUpdate (1/0), Targets ve Control (virgülle ayrılmış site adları,
-  en çok 8; yorumu satır sonuna değil ayrı satıra, ; ile yazın).
-  [net_...] bölümleri programın öğrendikleridir; elle düzenlemeyin.
+  CheckUpdates (1/0), AutoUpdate (1/0), Targets (yerleşik test siteleri;
+  başka adlar sizin siteniz sayılır), Sites (sizin siteleriniz), Control
+  (virgülle ayrılmış site adları; Targets ile Sites birlikte en çok 8;
+  yorumu satır sonuna değil ayrı satıra, ; ile yazın). Bir siteyi
+  listenizden çıkarmak için programı kapatıp adı Sites'tan (varsa
+  Targets'tan da) silin; 3.0.0'da Ayarlar > Sitelerim'deki çöp kutusu
+  düğmesi de kaldırır.
+  [net_...] bölümleri programın öğrendikleridir; elle düzenlemeyin
+  (mo=1: bu ağda "Yine de çalıştır" seçildi).
   Ayrıntı: README.md.
 
 SINIRLAR
 - IP adresinden engellenen siteler VPN olmadan açılamaz; site kontrolü
   bunu söyler.
+- Bağlantıları kendisi denetleyen okul/iş yeri ağlarında TurkishDPI
+  çalışmaz ("Bu ağda kapalı"). Tanı sıkı kanıt ister: bazı kurum ağlarını
+  tanımayabilir; giriş sayfası olan bir ağı nadiren giriş yapılana kadar
+  kurum ağı sanabilir.
 - IPv6 bu sürümde yalnızca yapay paketlerle denendi, gerçek bir IPv6
   hattında denenmedi. TLS kaydı bölme yalnızca IPv4'te çalışır.
 - Windows 7/8.1 ve Türk Telekom dışındaki operatörler gerçek hatta

@@ -38,6 +38,7 @@
 #define WIN32_LEAN_AND_MEAN
 #include <winsock2.h>
 #include <windows.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -76,21 +77,29 @@ static HANDLE wd = INVALID_HANDLE_VALUE;
  *   heldsent of those, delivered later (the others lost to that resolver's
  *            own answer). dns counts a held answer when it is delivered;
  *   xfull    ClientHellos not record-split because the tlsrec translation
- *            table was full of live connections. */
+ *            table was full of live connections.
+ * The counters are unsigned 32-bit: they count modulo 2^32 (the Interlocked
+ * functions take LONG, whose increment wraps), are read as ULONG and printed
+ * with %lu - before 2.2.0 they were printed with %ld and went negative after
+ * 2^31 packets (days at a tlsrec preset's packet rate). The app reads them
+ * with %lu into unsigned long (src/app/engine_proc.c). */
 static struct { volatile LONG packets, https, http, excluded, dns, maxpay, in, dropped, lenmis, held, heldsent, xfull; } stats;
 #define NSTATS 12
 static CRITICAL_SECTION stats_cs;   /* one STATS line at a time; none after the final one */
 static int stats_final;
 
 static void stats_print(int final) {
-    LONG now[NSTATS] = { stats.packets, stats.https, stats.http, stats.excluded, stats.dns, stats.maxpay,
-                         stats.in, stats.dropped, stats.lenmis, stats.held, stats.heldsent, stats.xfull };
-    static LONG last[NSTATS] = { -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1 };
+    ULONG now[NSTATS] = { (ULONG)stats.packets, (ULONG)stats.https, (ULONG)stats.http, (ULONG)stats.excluded,
+                          (ULONG)stats.dns, (ULONG)stats.maxpay, (ULONG)stats.in, (ULONG)stats.dropped,
+                          (ULONG)stats.lenmis, (ULONG)stats.held, (ULONG)stats.heldsent, (ULONG)stats.xfull };
+    static ULONG last[NSTATS];
+    static int printed;
     EnterCriticalSection(&stats_cs);
-    if (!stats_final && (final || memcmp(now, last, sizeof(now)))) {
+    if (!stats_final && (final || !printed || memcmp(now, last, sizeof(now)))) {
         memcpy(last, now, sizeof(now));
-        printf("STATS packets=%ld https=%ld http=%ld excluded=%ld dns=%ld maxpay=%ld in=%ld dropped=%ld lenmis=%ld "
-               "held=%ld heldsent=%ld xfull=%ld\n",
+        printed = 1;
+        printf("STATS packets=%lu https=%lu http=%lu excluded=%lu dns=%lu maxpay=%lu in=%lu dropped=%lu lenmis=%lu "
+               "held=%lu heldsent=%lu xfull=%lu\n",
                now[0], now[1], now[2], now[3], now[4], now[5], now[6], now[7], now[8], now[9], now[10], now[11]);
         fflush(stdout);
     }
@@ -105,6 +114,100 @@ static DWORD WINAPI stats_reporter(LPVOID unused) {
         Sleep(2000);
     }
     return 0;
+}
+
+/* ---------- note lines from the packet loop ---------- */
+/* The loop never writes to stdout itself: stdout is a pipe the app reads,
+ * and a write blocks while the pipe is full - e.g. while the app's reader is
+ * stuck. The loop would then stop on its next note line (with the STATS
+ * thread blocked inside printf, holding the CRT's stdout lock, on any line)
+ * and every diverted packet with it. Its lines go into a small queue that
+ * note_writer prints; when the queue is full a line is dropped and counted
+ * (one "Engine note: N note lines dropped" line once the writer has caught
+ * up). Without the writer (it could not be started) lines are still only
+ * queued - never printed from the loop - and come out at the end of the
+ * run (note_flush from the main thread); what does not fit is dropped and
+ * counted the same way.
+ * Lines are short ASCII and never start with one of the app's protocol
+ * prefixes ("TurkishDPI engine", "Filter activated", "Error opening
+ * filter:", "STATS "). */
+#define NOTE_LINES 16
+#define NOTE_LEN   160
+static CRITICAL_SECTION note_cs;    /* the queue */
+static CRITICAL_SECTION note_out;   /* taking and printing, so lines keep their order */
+static char note_q[NOTE_LINES][NOTE_LEN];
+static int note_head, note_count;
+static unsigned long note_lost, note_lost_told;
+static HANDLE note_wake;
+
+static void note(const char *fmt, ...) {
+    char line[NOTE_LEN];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(line, sizeof(line), fmt, ap);
+    va_end(ap);
+    line[sizeof(line) - 1] = 0;
+    EnterCriticalSection(&note_cs);
+    if (note_count < NOTE_LINES) {
+        memcpy(note_q[(note_head + note_count) % NOTE_LINES], line, sizeof(line));
+        note_count++;
+    } else {
+        note_lost++;
+    }
+    LeaveCriticalSection(&note_cs);
+    if (note_wake) SetEvent(note_wake);   /* NULL: no writer, the queue waits for the end of the run */
+}
+
+/* Prints every queued line (the writer thread, and once more at the end of
+ * the run from the main thread). */
+static void note_flush(void) {
+    char line[NOTE_LEN];
+    EnterCriticalSection(&note_out);
+    for (;;) {
+        unsigned long lost;
+        int have;
+        EnterCriticalSection(&note_cs);
+        have = note_count > 0;
+        if (have) {
+            memcpy(line, note_q[note_head], sizeof(line));
+            note_head = (note_head + 1) % NOTE_LINES;
+            note_count--;
+        }
+        lost = note_lost;
+        LeaveCriticalSection(&note_cs);
+        if (have) {
+            fputs(line, stdout);
+            continue;
+        }
+        if (lost != note_lost_told) {   /* the queue caught up: say what it missed */
+            printf("Engine note: %lu note lines dropped (output stalled)\n", lost - note_lost_told);
+            note_lost_told = lost;
+        }
+        break;
+    }
+    LeaveCriticalSection(&note_out);
+}
+
+static DWORD WINAPI note_writer(LPVOID unused) {
+    (void)unused;
+    for (;;) {
+        WaitForSingleObject(note_wake, INFINITE);
+        note_flush();
+    }
+    return 0;
+}
+
+static void start_note_writer(void) {
+    HANDLE t;
+    note_wake = CreateEventW(NULL, FALSE, FALSE, NULL);
+    if (!note_wake) return;
+    t = CreateThread(NULL, 64 * 1024, note_writer, NULL, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
+    if (!t) {
+        CloseHandle(note_wake);
+        note_wake = NULL;
+        return;
+    }
+    CloseHandle(t);
 }
 
 /* ---------- sending ---------- */
@@ -136,13 +239,13 @@ static void note_large(int plen, int v6, const desync_out *o, int excluded) {
     last = plen;
     notes++;
     if (excluded)
-        printf("Large first segment: %d bytes (IPv%d), left untouched (payment protection)\n", plen, v6 ? 6 : 4);
+        note("Large first segment: %d bytes (IPv%d), left untouched (payment protection)\n", plen, v6 ? 6 : 4);
     else if (o->n > 0 && o->replaced)
-        printf("Large first segment: %d bytes (IPv%d), sent as %d pieces%s\n", plen, v6 ? 6 : 4,
-               desync_real_count(o), o->n > desync_real_count(o) ? " after a decoy" : "");
+        note("Large first segment: %d bytes (IPv%d), sent as %d pieces%s\n", plen, v6 ? 6 : 4,
+             desync_real_count(o), o->n > desync_real_count(o) ? " after a decoy" : "");
     else
-        printf("Large first segment: %d bytes (IPv%d), passed unchanged%s\n", plen, v6 ? 6 : 4,
-               o->n > 0 ? " after a decoy" : "");
+        note("Large first segment: %d bytes (IPv%d), passed unchanged%s\n", plen, v6 ? 6 : 4,
+             o->n > 0 ? " after a decoy" : "");
 }
 
 /* An outbound TCP packet whose IP length field is not its captured length:
@@ -154,7 +257,21 @@ static void note_lenmis(int captured, int field, int port, int v6) {
     static int notes;
     if (notes >= LENMIS_NOTES) return;
     notes++;
-    printf("Length field differs: captured %d, IP field %d, port %d (IPv%d)\n", captured, field, port, v6 ? 6 : 4);
+    note("Length field differs: captured %d, IP field %d, port %d (IPv%d)\n", captured, field, port, v6 ? 6 : 4);
+}
+
+/* A forged reset was dropped and decide.c says its distances are new (at
+ * most DECIDE_RST_NOTES per run, only when they change): how many hops away
+ * its sender is, estimated from its TTL / hop limit, and how far the server
+ * is when the hop table knows it ("?" otherwise: the server's SYN-ACK is
+ * diverted only with --autottl and decoys). A blocker much nearer than the
+ * server is on the way (the ISP or the local network); one about as far as
+ * the server is near it. No address, no name. */
+static void note_rst(int blocker, int server) {
+    char b[16], s[16];
+    if (blocker >= 0) snprintf(b, sizeof(b), "%d", blocker); else strcpy(b, "?");
+    if (server >= 0) snprintf(s, sizeof(s), "%d", server); else strcpy(s, "?");
+    note("Reset distance: blocker_hops=%s server_hops=%s\n", b, s);
 }
 
 /* ================= DNS ================= */
@@ -331,7 +448,7 @@ static int run_loop(void) {
             if (e == ERROR_NO_DATA) return 0;               /* shut down */
             if (e == ERROR_INSUFFICIENT_BUFFER) continue;   /* a packet too big for us: dropped by WinDivert */
             if (++errors >= 100) {                          /* the handle is gone: let the app restart us */
-                printf("Engine stopped: receive error %lu\n", (unsigned long)e);
+                note("Engine stopped: receive error %lu\n", (unsigned long)e);
                 return 1;
             }
             Sleep(10);
@@ -375,7 +492,8 @@ static int run_loop(void) {
             note_lenmis((int)len, r.ipfield, r.dport, addr.IPv6);
         }
         if (r.xfull && InterlockedIncrement(&stats.xfull) == 1)
-            printf("Translation table full: new connections are not record-split\n");
+            note("Translation table full: new connections are not record-split\n");
+        if (r.rst_note) note_rst(r.rst_blocker_hops, r.rst_server_hops);
     }
 }
 
@@ -504,8 +622,8 @@ static void usage(void) {
            "  --decoy-name HOST       a name the network allows, carried by decoys\n"
            "  --udp-fake 0|1          decoys ahead of Discord voice datagrams (default 0)\n"
            "  --no-quic-block         keep QUIC (by default its Initial is dropped)\n"
-           "  --dns-addr IP --dns-port N        clean IPv4 resolver for the system's DNS\n"
-           "  --dnsv6-addr IP --dnsv6-port N    clean IPv6 resolver\n"
+           "  --resolver IP --resolver-port N      clean IPv4 resolver for the system's DNS\n"
+           "  --resolver6 IP --resolver6-port N    clean IPv6 resolver\n"
            "  --dns-hybrid            ask both; the first trustworthy answer wins\n"
            "  --dns-block-ip IP       a block-page address answers are checked against\n"
            "  --exclude FILE          never touch these domains (one per line)\n"
@@ -527,6 +645,8 @@ int engine_main(int argc, char *argv[]) {
     setvbuf(stdout, NULL, _IONBF, 0);
     InitializeCriticalSection(&stats_cs);
     InitializeCriticalSection(&dns_cs);
+    InitializeCriticalSection(&note_cs);
+    InitializeCriticalSection(&note_out);
     if (!slots) {
         printf("Unknown or invalid option: out of memory\n");
         return 2;
@@ -606,9 +726,11 @@ int engine_main(int argc, char *argv[]) {
         if (t) CloseHandle(t);
     }
     if (dns_hybrid_enabled()) start_hold_releaser();
+    start_note_writer();
     {
         int rc = run_loop();
         hold_release_all();
+        note_flush();                  /* the loop's last lines before the final ones */
         if (stopping && rc == 0) {
             if (engine_report_stats) stats_print(1);
             printf("Engine stopped\n");
