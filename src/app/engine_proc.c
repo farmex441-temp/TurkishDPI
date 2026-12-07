@@ -58,7 +58,7 @@ static void build_args(int preset, int dns, char *out, size_t cap) {
     size_t n;
 
     snprintf(dnsargs, sizeof(dnsargs),
-             "--dns-addr %s --dns-port %u --dnsv6-addr %s --dnsv6-port %u%s",
+             "--resolver %s --resolver-port %u --resolver6 %s --resolver6-port %u%s",
              d->v4, d->port, d->v6, d->port, g_dns_hybrid ? " --dns-hybrid" : "");
     for (int i = 0; i < nblk; i++) {
         size_t l = strlen(dnsargs);

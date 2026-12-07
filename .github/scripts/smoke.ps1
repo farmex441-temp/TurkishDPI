@@ -90,12 +90,12 @@ foreach ($p in $presetArgs) {
     $servers = if ($p -eq $presetArgs[0]) { $dnsServers } else { @($dnsServers[0]) }
     foreach ($d in $servers) {
         foreach ($hybrid in '', ' --dns-hybrid --dns-block-ip 195.175.254.2') {
-            $dns = "--dns-addr $($d.V4) --dns-port $($d.Port) --dnsv6-addr $($d.V6) --dnsv6-port $($d.Port)$hybrid"
+            $dns = "--resolver $($d.V4) --resolver-port $($d.Port) --resolver6 $($d.V6) --resolver6-port $($d.Port)$hybrid"
             $engineLines.Add($p.Replace('{DNS}', $dns))
         }
     }
-    $engineLines.Add($p.Replace('{DNS}', "--dns-addr $($dnsServers[0].V4) --dns-port $($dnsServers[0].Port) " +
-                                         "--dnsv6-addr $($dnsServers[0].V6) --dnsv6-port $($dnsServers[0].Port)") + ' --no-payment-exclude')
+    $engineLines.Add($p.Replace('{DNS}', "--resolver $($dnsServers[0].V4) --resolver-port $($dnsServers[0].Port) " +
+                                         "--resolver6 $($dnsServers[0].V6) --resolver6-port $($dnsServers[0].Port)") + ' --no-payment-exclude')
 }
 $engineLines = @($engineLines | Select-Object -Unique)
 Write-Host "engine argument lines: $($engineLines.Count) ($($presetArgs.Count) presets, $($dnsServers.Count) DNS servers)"
