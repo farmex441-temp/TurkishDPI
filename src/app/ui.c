@@ -7290,7 +7290,10 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_DESTROY:
         /* the children still exist here: their annotations are removed and
          * the annotation service released (the app itself ends without
-         * destroying the window; the preview destroys it) */
+         * destroying the window; the preview destroys it). A crossfade still
+         * running ends first, so its overlay's annotation is cleared while
+         * the service is still there (U3g review) */
+        xf_free();
         acc_props_release();
         break;
     case WM_CLOSE:
