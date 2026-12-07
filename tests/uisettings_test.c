@@ -286,7 +286,8 @@ static void test_uninstall(void) {
     wchar_t b[600];
     MAXLEN(US_UN_TITLE, LIM_LABEL);
     MAXLEN(US_UN_LEAD, 60);
-    MAXLEN(US_UN_NOTE, 180);
+    MAXLEN(US_UN_NOTE, 240);
+    CHECK(wcsstr(US_UN_NOTE, L"başka programlar da") != NULL, "the note says the driver service is shared");
     MAXLEN(US_UN_CANCEL, LIM_BUTTON);
     MAXLEN(US_UN_OK, LIM_BUTTON);
     SAME(us_un_ok_name(1), US_UN_OK);
