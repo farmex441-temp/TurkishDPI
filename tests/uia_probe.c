@@ -49,13 +49,25 @@
  *                                   exactly one must be left and Shell_NotifyIconGetRect of
  *                                   the --pid window's icon must contain its centre - looked up
  *                                   again right before the click. Otherwise nothing is clicked
- *                                   (rc 13). The pointer is put back after a left click.
+ *                                   (rc 13). The pointer is put back after a left click. Every
+ *                                   candidate is printed (where: taskbar / flyout, whether the
+ *                                   flyout is open, the shell's rectangle); when none is left
+ *                                   after the pointer passed over them the search runs once
+ *                                   more. A hidden-icons flyout the probe opened is closed
+ *                                   after a left / double click (after a right click it stays
+ *                                   open with the menu: "trayflyout close" afterwards).
  *   uia_probe traytip               the name (= tooltip) of that same verified icon
+ *   uia_probe trayflyout close|state  closes the hidden-icons flyout if it is open (a click on
+ *                                   the chevron only; refused while a popup menu is open)
  *   uia_probe menu dump             the open popup menu (class #32768) of --pid
+ *   uia_probe menu state            read only: its items with the highlight read from the
+ *                                   menu itself (MN_GETHMENU + GetMenuState MF_HILITE)
  *   uia_probe menu invoke <prefix>  UI Automation Invoke on its item
- *   uia_probe menu key <prefix>     Down arrow up to the item, then Enter (SendInput; the
- *                                   menu's process must hold the foreground before every key,
- *                                   and Enter only while that item is highlighted, rc 11)
+ *   uia_probe menu key <prefix>     Down arrow until the MENU reports the item as highlighted
+ *                                   (MF_HILITE, read after every press), then Enter (SendInput;
+ *                                   the menu's process must hold the foreground before every
+ *                                   key). If the menu never reports it, or the highlight moves
+ *                                   right before Enter: Esc only, nothing chosen (rc 11)
  *   uia_probe menu close            Esc into the menu (same foreground rule)
  *   uia_probe windows               top-level windows of --pid (class, visible, title)
  *
@@ -87,7 +99,7 @@
  * 12 the foreground changed right after a key, 13 the tray icon could not be verified
  * (nothing clicked).
  *
- * Build: x86_64-w64-mingw32-gcc -O1 -municode tests/uia_probe.c -lole32 -loleaut32 -luuid -o build/uia_probe.exe
+ * Build: x86_64-w64-mingw32-gcc -O1 -Wall -Wextra -Werror -municode tests/uia_probe.c -lole32 -loleaut32 -luuid -o build/uia_probe.exe
  */
 #define COBJMACROS
 #define INITGUID
@@ -95,6 +107,7 @@
 #include <ole2.h>
 #include <shellapi.h>
 #include <uiautomationclient.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <wchar.h>
@@ -112,6 +125,18 @@ static void out(const wchar_t *s) {
     char b[2048];
     int n = WideCharToMultiByte(CP_UTF8, 0, s, -1, b, sizeof(b) - 1, NULL, NULL);
     if (n > 0) fputs(b, stdout);
+}
+
+/* formatted output through out(): printf("%ls") stops at the first character the
+ * C locale cannot convert, so names with Turkish letters are printed this way */
+static void outf(const wchar_t *fmt, ...) {
+    wchar_t b[1024];
+    va_list ap;
+    va_start(ap, fmt);
+    _vsnwprintf(b, 1023, fmt, ap);
+    va_end(ap);
+    b[1023] = 0;
+    out(b);
 }
 
 /* any length (report text) */
@@ -762,7 +787,7 @@ static void mouse_at(int x, int y, DWORD flags) {
 static const wchar_t *const k_overflow_cls[] = { L"TopLevelWindowForOverflowXamlIsland", L"NotifyIconOverflowWindow" };
 
 #define MAX_ICONS 8
-typedef struct { RECT r; wchar_t name[256]; } icon_t;
+typedef struct { RECT r; wchar_t name[256]; int flyout; } icon_t;   /* flyout: found in the hidden-icons flyout */
 
 /* every visible descendant of host with automation id aid (and class cls); stores
  * up to max of them in out, returns how many there are */
@@ -839,8 +864,24 @@ static int collect_icons(icon_t *ic, int max) {
     int n1 = 0, n2 = 0, kept;
     if (tray) n1 = shell_buttons(tray, L"NotifyItemIcon", NULL, L"TurkishDPI", ic, max);
     kept = n1 < max ? n1 : max;
+    for (int i = 0; i < kept; i++) ic[i].flyout = 0;
     if (ov) n2 = shell_buttons(ov, L"NotifyItemIcon", NULL, L"TurkishDPI", ic + kept, max - kept);
+    for (int i = kept; i < max && i < kept + n2; i++) ic[i].flyout = 1;
     return n1 + n2;
+}
+
+/* opens the hidden-icons flyout with the chevron; 1 when it is open afterwards */
+static int open_overflow(void) {
+    HWND tray = find_top(L"Shell_TrayWnd", 0, 0);
+    RECT ch;
+    POINT old;
+    if (overflow_window()) return 1;
+    if (!tray || !shell_button(tray, L"SystemTrayIcon", L"SystemTray.NormalButton", NULL, &ch, NULL, 0)) return 0;
+    GetCursorPos(&old);
+    click_at((ch.left + ch.right) / 2, (ch.top + ch.bottom) / 2, 0);
+    SetCursorPos(old.x, old.y);
+    for (int i = 0; i < 20 && !overflow_window(); i++) Sleep(50);
+    return overflow_window() != NULL;
 }
 
 static int rect_has(const RECT *r, int x, int y) {
@@ -864,42 +905,47 @@ static void close_overflow(void) {
  * after the pointer passed over every candidate (icons of killed processes vanish
  * when hovered), and the shell's rectangle of our icon contains that button's
  * centre. A hidden icon is looked for in the flyout (opened by the chevron;
- * *opened). 0 verified, 7 no icon, 13 not verifiable (nothing is clicked). */
+ * *opened). When no candidate is left after the pointer passed over them (the
+ * flyout may close while it moves), the search runs once more. Every candidate
+ * is printed with out() (Turkish letters in the tooltip): where it was found,
+ * whether the flyout was open, and the shell's rectangle of our icon.
+ * 0 verified, 7 no icon, 13 not verifiable (nothing is clicked). */
 static int find_our_icon(RECT *r, wchar_t *name, int name_n, int *opened) {
     icon_t ic[MAX_ICONS];
     RECT sr;
     POINT old;
-    int n, cx, cy;
+    int n = 0, cx, cy, have_sr;
     *opened = 0;
-    n = collect_icons(ic, MAX_ICONS);
-    if (n == 0) {
-        HWND tray = find_top(L"Shell_TrayWnd", 0, 0);
-        RECT ch;
-        if (tray && shell_button(tray, L"SystemTrayIcon", L"SystemTray.NormalButton", NULL, &ch, NULL, 0)) {
-            GetCursorPos(&old);
-            click_at((ch.left + ch.right) / 2, (ch.top + ch.bottom) / 2, 0);
-            SetCursorPos(old.x, old.y);
-            *opened = 1;
+    for (int attempt = 0; attempt < 2; attempt++) {
+        if (attempt) puts("no candidate was left after the pointer passed over them: searching once more");
+        n = collect_icons(ic, MAX_ICONS);
+        if (n == 0 && !overflow_window()) {
+            if (open_overflow()) *opened = 1;
             for (int i = 0; i < 20 && n == 0; i++) { Sleep(100); n = collect_icons(ic, MAX_ICONS); }
         }
+        if (n == 0) continue;
+        GetCursorPos(&old);
+        for (int i = 0; i < n && i < MAX_ICONS; i++) {
+            mouse_at((ic[i].r.left + ic[i].r.right) / 2, (ic[i].r.top + ic[i].r.bottom) / 2, 0);
+            Sleep(250);
+        }
+        SetCursorPos(old.x, old.y);
+        Sleep(400);
+        n = collect_icons(ic, MAX_ICONS);
+        if (n > 0) break;
     }
-    if (n == 0) { puts("no notification icon named TurkishDPI..."); return 7; }
-    GetCursorPos(&old);
-    for (int i = 0; i < n && i < MAX_ICONS; i++) {
-        mouse_at((ic[i].r.left + ic[i].r.right) / 2, (ic[i].r.top + ic[i].r.bottom) / 2, 0);
-        Sleep(250);
-    }
-    SetCursorPos(old.x, old.y);
-    Sleep(400);
-    n = collect_icons(ic, MAX_ICONS);
+    have_sr = tray_rect(&sr) == 0;
+    if (have_sr) outf(L"shell rectangle of our icon (Shell_NotifyIconGetRect): %ld,%ld-%ld,%ld\n", sr.left, sr.top, sr.right, sr.bottom);
+    else out(L"shell rectangle of our icon (Shell_NotifyIconGetRect): none\n");
     for (int i = 0; i < n && i < MAX_ICONS; i++)
-        printf("candidate %d: '%ls' at %ld,%ld-%ld,%ld\n", i, ic[i].name, ic[i].r.left, ic[i].r.top, ic[i].r.right,
-               ic[i].r.bottom);
-    if (n != 1) { printf("%d notification icons are named TurkishDPI...: not verified, nothing clicked\n", n); return n ? 13 : 7; }
-    if (tray_rect(&sr) != 0) { puts("Shell_NotifyIconGetRect gives no rectangle for our window's icon: not verified"); return 13; }
+        outf(L"candidate %d: '%ls' at %ld,%ld-%ld,%ld source=%ls flyout_open=%d\n", i, ic[i].name, ic[i].r.left,
+             ic[i].r.top, ic[i].r.right, ic[i].r.bottom, ic[i].flyout ? L"flyout" : L"taskbar",
+             overflow_window() ? 1 : 0);
+    if (n == 0) { puts("no notification icon named TurkishDPI..."); return 7; }
+    if (n != 1) { printf("%d notification icons are named TurkishDPI...: not verified, nothing clicked\n", n); return 13; }
+    if (!have_sr) { puts("Shell_NotifyIconGetRect gives no rectangle for our window's icon: not verified"); return 13; }
     cx = (ic[0].r.left + ic[0].r.right) / 2;
     cy = (ic[0].r.top + ic[0].r.bottom) / 2;
-    printf("Shell_NotifyIconGetRect %ld,%ld-%ld,%ld\n", sr.left, sr.top, sr.right, sr.bottom);
     if (!rect_has(&sr, cx, cy)) { puts("our icon's shell rectangle does NOT contain the button: not verified, nothing clicked"); return 13; }
     *r = ic[0].r;
     _snwprintf(name, (size_t)name_n - 1, L"%ls", ic[0].name);
@@ -944,11 +990,37 @@ static int tray_click(const wchar_t *how) {
         mouse_at(x, y, right ? MOUSEEVENTF_RIGHTUP : MOUSEEVENTF_LEFTUP);
         if (dbl && !i) Sleep(60);
     }
-    printf("clicked %ls at %d,%d (icon %ld,%ld-%ld,%ld)\n", how, x, y, r.left, r.top, r.right, r.bottom);
+    outf(L"clicked %ls at %d,%d (icon %ld,%ld-%ld,%ld)\n", how, x, y, r.left, r.top, r.right, r.bottom);
     /* a right click opens a menu at the pointer: the pointer stays there until
-     * the menu is gone (put back by the caller's "menu close" / after) */
-    if (!right) { Sleep(100); SetCursorPos(old.x, old.y); }
+     * the menu is gone (put back by the caller's "menu close" / after). The
+     * flyout the probe opened is closed after a left / double click (a click on
+     * the chevron would close the menu of a right click: "trayflyout close"
+     * after the menu is gone does it then) */
+    if (!right) {
+        Sleep(100);
+        SetCursorPos(old.x, old.y);
+        if (opened) {
+            for (int i = 0; i < 10 && overflow_window(); i++) Sleep(50);   /* it often closes by itself */
+            if (overflow_window()) { close_overflow(); puts("the hidden-icons flyout the probe opened was closed"); }
+        }
+    } else if (opened && overflow_window()) {
+        puts("the hidden-icons flyout stays open while the menu is open (trayflyout close afterwards)");
+    }
     return 0;
+}
+
+/* trayflyout close: closes the hidden-icons flyout if it is open (only the
+ * chevron is clicked, never an icon); trayflyout state: prints whether it is */
+static int tray_flyout(const wchar_t *what) {
+    int open = overflow_window() != NULL;
+    if (!wcscmp(what, L"state")) { printf("flyout_open=%d\n", open); return 0; }
+    if (wcscmp(what, L"close")) { puts("trayflyout close|state"); return 2; }
+    if (!open) { puts("flyout_open=0: nothing to close"); return 0; }
+    if (find_top(L"#32768", 0, 1)) { puts("a popup menu is open: the flyout is not touched"); return 10; }
+    close_overflow();
+    for (int i = 0; i < 20 && overflow_window(); i++) Sleep(50);
+    printf("flyout_open=%d after the chevron click\n", overflow_window() ? 1 : 0);
+    return overflow_window() ? 8 : 0;
 }
 
 /* the tooltip (= the shell button's name) of OUR verified icon */
@@ -964,6 +1036,54 @@ static int tray_tip(void) {
 }
 
 /* ---------- popup menu (#32768) of --pid ---------- */
+#ifndef MN_GETHMENU
+#define MN_GETHMENU 0x01E1
+#endif
+
+/* the text of item pos of hm without '&' marks and without a "\t..." accelerator */
+static void menu_text(HMENU hm, int pos, wchar_t *t, int n) {
+    wchar_t raw[256];
+    int k = 0;
+    t[0] = 0;
+    if (GetMenuStringW(hm, (UINT)pos, raw, 255, MF_BYPOSITION) <= 0) return;
+    raw[255] = 0;
+    for (int i = 0; raw[i] && raw[i] != L'\t' && k < n - 1; i++) {
+        if (raw[i] == L'&') { if (raw[i + 1] == L'&') { t[k++] = L'&'; i++; } continue; }
+        t[k++] = raw[i];
+    }
+    t[k] = 0;
+}
+
+/* The highlighted item of the open popup menu, read from the menu itself
+ * (MN_GETHMENU + GetMenuState MF_HILITE; UIA's focused element is the owner's
+ * menu bar while a popup menu runs, not the item). Returns its position (text in
+ * t), -1 when no item is highlighted, -2 when the menu cannot be read. With
+ * print, every item is listed. */
+static int menu_hilite(HWND m, wchar_t *t, int n, int print) {
+    HMENU hm = (HMENU)SendMessageW(m, MN_GETHMENU, 0, 0);
+    int cnt, hit = -1;
+    t[0] = 0;
+    if (!hm || !IsMenu(hm)) { if (print) puts("menu handle not readable (MN_GETHMENU)"); return -2; }
+    cnt = GetMenuItemCount(hm);
+    if (cnt <= 0) { if (print) puts("menu has no items"); return -2; }
+    for (int i = 0; i < cnt; i++) {
+        UINT st = GetMenuState(hm, (UINT)i, MF_BYPOSITION);
+        wchar_t it[256];
+        if (st == (UINT)-1) continue;
+        menu_text(hm, i, it, 256);
+        if (print)
+            outf(L"menu item %d: '%ls'%ls%ls%ls\n", i, (st & MF_SEPARATOR) ? L"(separator)" : it,
+                 (st & MF_HILITE) ? L" HIGHLIGHTED" : L"", (st & (MF_GRAYED | MF_DISABLED)) ? L" grayed" : L"",
+                 (st & MF_CHECKED) ? L" checked" : L"");
+        if ((st & MF_HILITE) && !(st & MF_SEPARATOR) && hit < 0) {
+            hit = i;
+            _snwprintf(t, (size_t)n - 1, L"%ls", it);
+            t[n - 1] = 0;
+        }
+    }
+    return hit;
+}
+
 static int menu_cmd(IUIAutomationTreeWalker *w, int argc, wchar_t **argv) {
     HWND m;
     IUIAutomationElement *me;
@@ -1005,31 +1125,52 @@ static int menu_cmd(IUIAutomationTreeWalker *w, int argc, wchar_t **argv) {
         if (idx < 0) { out(L"not found: "); out(argv[3]); out(L"\n"); rc = 4; }
         else if (fg_pid() != g_pid) { puts("the menu's process is not in the foreground: no key sent"); rc = 9; }
         else {
-            /* the menu's process is checked before every key; Enter only while
-             * the highlighted (focused) item is the one asked for */
-            for (int k = 0; k <= idx && !rc; k++) {
+            /* Down until the menu itself reports the item asked for as highlighted
+             * (MF_HILITE, read after every press; at most one round through the
+             * items). The menu's process is checked before every key. Enter only
+             * while the highlighted item is the one asked for; otherwise the menu
+             * is closed with Esc and nothing is chosen (rc 11). */
+            wchar_t hl[256];
+            int presses = 0, hp = -1, limit = n + 2, ok = 0;
+            size_t plen = wcslen(argv[3]);
+            for (; presses < limit && !rc; presses++) {
                 if (fg_pid() != g_pid) { puts("the foreground changed: no further key sent"); rc = 9; break; }
                 key_press(0, VK_DOWN);
                 Sleep(80);
+                hp = menu_hilite(m, hl, 256, 0);
+                if (hp == -2) break;
+                if (hp >= 0 && !wcsncmp(hl, argv[3], plen)) { ok = 1; presses++; break; }
             }
             if (!rc) {
-                IUIAutomationElement *f = NULL;
-                int on_item = 0;
-                IUIAutomation_GetFocusedElement(g_uia, &f);
-                if (f) { on_item = elem_match(f, argv[3], 0); IUIAutomationElement_Release(f); }
-                if (!on_item) {
-                    print_focus(L"refused: the highlighted item is not the one asked for: ");
-                    if (fg_pid() == g_pid) key_press(0, VK_ESCAPE);
+                if (!ok) {
+                    outf(L"refused: the menu does not report '%ls' as highlighted after %d Down presses (highlighted: %ls%ls%ls)\n",
+                         argv[3], presses, hp >= 0 ? L"'" : L"", hp >= 0 ? hl : (hp == -2 ? L"menu unreadable" : L"none"),
+                         hp >= 0 ? L"'" : L"");
+                    (void)menu_hilite(m, hl, 256, 1);
+                    if (fg_pid() == g_pid) { key_press(0, VK_ESCAPE); puts("Esc sent, nothing chosen"); }
                     rc = 11;
                 } else if (fg_pid() != g_pid) {
                     puts("the foreground changed: Enter not sent");
                     rc = 9;
+                } else if (menu_hilite(m, hl, 256, 0) != hp || wcsncmp(hl, argv[3], plen)) {
+                    /* read once more right before the key */
+                    puts("refused: the highlight moved right before Enter");
+                    if (fg_pid() == g_pid) { key_press(0, VK_ESCAPE); puts("Esc sent, nothing chosen"); }
+                    rc = 11;
                 } else {
                     key_press(0, VK_RETURN);
-                    printf("item %d chosen with Down x%d + Enter\n", idx, idx + 1);
+                    outf(L"item '%ls' (menu position %d) chosen with Down x%d + Enter; the menu reported it highlighted\n", hl,
+                         hp, presses);
                 }
             }
         }
+    } else if (argc >= 3 && !wcscmp(argv[2], L"state")) {
+        /* read only: every item with its highlight / grayed / checked state */
+        wchar_t hl[256];
+        int hp = menu_hilite(m, hl, 256, 1);
+        if (hp >= 0) outf(L"highlighted: %d '%ls'\n", hp, hl);
+        else puts(hp == -2 ? "highlighted: menu unreadable" : "highlighted: none");
+        rc = hp == -2 ? 5 : 0;
     } else if (argc >= 3 && !wcscmp(argv[2], L"close")) {
         if (fg_pid() != g_pid) { puts("the menu's process is not in the foreground: no key sent"); rc = 9; }
         else { key_press(0, VK_ESCAPE); puts("Esc sent"); }
@@ -1121,6 +1262,7 @@ int wmain(int argc, wchar_t **argv) {
     }
     if (argc >= 3 && !wcscmp(argv[1], L"trayclick")) return tray_click(argv[2]);
     if (argc >= 2 && !wcscmp(argv[1], L"traytip")) return tray_tip();
+    if (argc >= 3 && !wcscmp(argv[1], L"trayflyout")) return tray_flyout(argv[2]);
     if (argc >= 2 && !wcscmp(argv[1], L"windows")) {
         if (!g_pid) { puts("windows needs --pid"); return 2; }
         EnumWindows(enum_list, (LPARAM)g_pid);

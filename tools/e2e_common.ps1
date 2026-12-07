@@ -302,7 +302,7 @@ function Get-LogSince($Mark) {
 }
 function Select-LogSince($Mark, [string]$Pattern) { return @(Get-LogSince $Mark | Where-Object { $_ -match $Pattern }) }
 function Wait-Log($Mark, [string]$Pattern, [double]$Sec, [int]$PollMs = 200) {
-    return (Wait-Until { (Select-LogSince $Mark $Pattern).Count -gt 0 } $Sec $PollMs)
+    return (Wait-Until { @(Select-LogSince $Mark $Pattern).Count -gt 0 } $Sec $PollMs)
 }
 function Get-LogTime([string]$Line) {
     if ($Line -match '^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)') { return [datetime]::ParseExact($Matches[1], 'yyyy-MM-dd HH:mm:ss', $null) }
@@ -395,6 +395,40 @@ function Get-ForeignApps { return @(Get-AllTdpi | Where-Object { -not (Test-OurP
 
 # elevated engines of other checkouts would divert traffic during the run (neither ours nor the installed app's child)
 function Get-ForeignEngines { return @(Get-AllTdpi | Where-Object { -not (Test-OurProc $_) -and -not (Test-PreviewProc $_) -and $_.CommandLine -match '--engine' }) }
+
+# ---------- counting the output of a function / script block (PowerShell 5.1) ----------
+# A function or script block that returns ONE object hands back that object, not a one-element array,
+# and in PowerShell 5.1 a single PSCustomObject or CimInstance has NO .Count (it is $null): so
+# "(Get-AppProcs).Count -gt 0" is FALSE while exactly one process runs. Every count, "any?" and
+# "first item" taken on such output goes through these helpers (or @(...)); tools\e2e_helpers_test.ps1
+# feeds them one-element results of both kinds.
+function Get-CountOf([scriptblock]$List) { return @(& $List | Where-Object { $null -ne $_ }).Count }
+function Test-AnyIn([scriptblock]$List) { return (@(& $List | Where-Object { $null -ne $_ }).Count -gt 0) }
+# $true when the list's FIRST element has the property $Prop equal to $Want (no element: $false)
+function Test-FirstIs([scriptblock]$List, [string]$Prop, $Want) {
+    $a = @(& $List | Where-Object { $null -ne $_ })
+    return ($a.Count -gt 0 -and $a[0].$Prop -eq $Want)
+}
+# throws $Message when $List yields anything (a safety guard: "none of ours may run now")
+function Assert-NoneIn([scriptblock]$List, [string]$Message) {
+    $a = @(& $List | Where-Object { $null -ne $_ })
+    if ($a.Count -gt 0) { throw ($Message + ' (' + (@($a | ForEach-Object { [string]$_.ProcessId }) -join ', ') + ')') }
+}
+# the engines among $Procs (Win32_Process objects) whose parent is $AppPid
+function Select-EngineOf($Procs, [int]$AppPid) {
+    return @(@($Procs) | Where-Object { $_ -and [int]$_.ParentProcessId -eq $AppPid -and [string]$_.CommandLine -match '--engine' })
+}
+# every TurkishDPI.exe (no parent filter), one line each: pid, parent, ours or not, engine or not, start time
+function Get-TdpiListing {
+    $all = @(Get-AllTdpi)
+    if ($all.Count -eq 0) { return @('TurkishDPI processes: none') }
+    return @($all | ForEach-Object {
+        $kind = $(if ([string]$_.CommandLine -match '--engine') { 'engine' } elseif ([string]$_.CommandLine -match '--selftest') { 'selftest' } elseif (Test-PreviewProc $_) { 'preview' } else { 'app' })
+        $st = $(if ($_.CreationDate) { $_.CreationDate.ToString('HH:mm:ss') } else { '?' })
+        ('TurkishDPI process pid={0} parent={1} {2} {3} started={4}' -f $_.ProcessId, $_.ParentProcessId, $(if (Test-OurProc $_) { 'ours' } else { 'not-ours' }), $kind, $st)
+    })
+}
+
 # exit 2 when anything foreign would disturb the run
 function Assert-NoForeignProcs {
     $f = @(Get-ForeignApps) + @(Get-ForeignEngines)
@@ -409,13 +443,13 @@ function Assert-NoForeignProcs {
 # would make the app start a new one that is orphaned when the app is killed.
 # Returns $true when none of OUR processes is left.
 function Stop-AllApp {
-    foreach ($p in (Get-AppProcs | Where-Object { $_.CommandLine -notmatch '--engine' })) {
+    foreach ($p in @(Get-AppProcs | Where-Object { $_.CommandLine -notmatch '--engine' })) {
         Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue
     }
     Start-Sleep -Seconds 2
-    foreach ($p in (Get-AppProcs)) { Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue }
-    [void](Wait-Until { (Get-AppProcs).Count -eq 0 } 8 250)
-    return ((Get-AppProcs).Count -eq 0)
+    foreach ($p in @(Get-AppProcs)) { Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue }
+    [void](Wait-Until { -not (Test-AnyIn { Get-AppProcs }) } 8 250)
+    return (-not (Test-AnyIn { Get-AppProcs }))
 }
 function Get-FileSha([string]$Path) {
     try { return (Get-FileHash -Algorithm SHA256 -LiteralPath $Path -ErrorAction Stop).Hash } catch { return $null }
@@ -752,12 +786,13 @@ function Restore-State($s) {
     # optional hook of the caller: compare the restored state BEFORE the installed app starts and writes again
     if ($s.ContainsKey('PreRestart') -and $s.PreRestart) { try { & $s.PreRestart } catch { $problems += "pre-restart check threw: $($_.Exception.Message)" } }
     # the app that was running, started again the way it was, checked by path
-    if ($s.Procs.Count -gt 0 -and $s.Procs[0].Path) {
-        $want = $s.Procs[0].Path
+    $procs0 = @($s.Procs)
+    if ($procs0.Count -gt 0 -and $procs0[0].Path) {
+        $want = $procs0[0].Path
         $viaTask = ($s.TaskPresent -and ($want -ieq $script:PfExe) -and (Get-LogonTask))
         if ($viaTask) { & "$env:SystemRoot\System32\schtasks.exe" /Run /TN $script:TaskName 2>&1 | Out-Null }
         else {
-            $cmd = [string]$s.Procs[0].Cmd
+            $cmd = [string]$procs0[0].Cmd
             $argLine = ''
             if ($cmd -match '^\s*"[^"]*"\s*(.*)$') { $argLine = $Matches[1] } elseif ($cmd -match '^\s*\S+\s*(.*)$') { $argLine = $Matches[1] }
             $sp = @{ FilePath = $want; PassThru = $true; WorkingDirectory = (Split-Path $want) }
@@ -953,6 +988,9 @@ function Chk($Cond, [string]$What) {
     if ($Cond) { Ev "ok: $What" } else { Ev "FAIL: $What"; $script:Cur.Failed = $true }
 }
 function Skip-Step([string]$Reason) { throw "SKIP:$Reason" }
+# a check that could not be made because what it depends on did not happen (a tray choice that was refused,
+# no engine seen before a "stopped" check): neither ok nor FAIL; the summary counts these lines
+function NotTested([string]$What, [string]$Why) { Ev "NOT TESTED: $What ($Why)" }
 
 # -Always: a step that runs whatever -Only/-Skip say (preparation); its failure aborts the other steps
 function Invoke-Step([string]$Name, [scriptblock]$Body, [string[]]$Only, [string[]]$Skip, [bool]$DryRun, [bool]$Always = $false) {
@@ -987,9 +1025,10 @@ function Write-Summary([string]$Title, [string]$JsonFile, $Extra) {
     Out-Line ''
     Out-Line "== summary: $Title"
     foreach ($r in $script:Results) { Out-Line ('   {0,-5} {1}{2}' -f $r.Status, $r.Name, $(if ($r.Status -eq 'SKIP') { '  (' + $r.Error + ')' } else { '' })) }
-    Out-Line ("   PASS=$pass FAIL=$fail SKIP=$skip" + $(if ($warn) { " WARN=$warn" } else { '' }))
+    $nt = @($script:Results | ForEach-Object { @($_.Evidence) } | Where-Object { [string]$_ -like 'NOT TESTED:*' }).Count
+    Out-Line ("   PASS=$pass FAIL=$fail SKIP=$skip" + $(if ($warn) { " WARN=$warn" } else { '' }) + $(if ($nt) { " (checks NOT TESTED: $nt, listed in the steps)" } else { '' }))
     if ($JsonFile) {
-        $obj = @{ title = $Title; finished = (Get-Date -Format s); pass = $pass; fail = $fail; skip = $skip; warn = $warn
+        $obj = @{ title = $Title; finished = (Get-Date -Format s); pass = $pass; fail = $fail; skip = $skip; warn = $warn; not_tested = $nt
                   steps = @($script:Results | ForEach-Object { @{ name = $_.Name; status = $_.Status; seconds = $_.Seconds; reason = $_.Error; evidence = @($_.Evidence) } }) }
         if ($Extra) { foreach ($k in $Extra.Keys) { $obj[$k] = $Extra[$k] } }
         try { $obj | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $JsonFile -Encoding UTF8 } catch { Out-Line "   could not write $JsonFile" }
@@ -1113,8 +1152,8 @@ function Invoke-RestoreFromFolder([string]$Dir, [string]$Work, [bool]$DryRun) {
 function Close-AppByUi {
     [void](Press (Tr 'Ayarlar')); Start-Sleep -Milliseconds 600
     [void](Press ([string][char]0xC7 + [char]0x131 + 'k'))
-    [void](Wait-Until { (Get-AppProcs).Count -eq 0 } 25 500)
-    return ((Get-AppProcs).Count -eq 0)
+    [void](Wait-Until { -not (Test-AnyIn { Get-AppProcs }) } 25 500)
+    return (-not (Test-AnyIn { Get-AppProcs }))
 }
 
 # Starts the app from $Exe (no argument = normal start with window) and waits for its first decision.
@@ -1181,7 +1220,7 @@ function Start-EngineAlone([string]$Exe, [string]$OutFile) {
     if (-not $a) { $a = '--desync none --split disorder --split-pos 2 --drop-rst 1' }
     Remove-Item -LiteralPath $OutFile, "$OutFile.err" -ErrorAction SilentlyContinue
     $p = Start-Process -FilePath $Exe -ArgumentList "--engine $a" -PassThru -WindowStyle Hidden -WorkingDirectory (Split-Path $Exe) -RedirectStandardOutput $OutFile -RedirectStandardError "$OutFile.err"
-    $ready = Wait-Until { (Test-Path -LiteralPath $OutFile) -and ((Get-Content -LiteralPath $OutFile -ErrorAction SilentlyContinue | Where-Object { $_ -match 'Filter activated|Error opening filter' }).Count -gt 0) } 15 250
+    $ready = Wait-Until { (Test-Path -LiteralPath $OutFile) -and (@(Get-Content -LiteralPath $OutFile -ErrorAction SilentlyContinue | Where-Object { $_ -match 'Filter activated|Error opening filter' }).Count -gt 0) } 15 250
     return @{ Proc = $p; Ready = $ready; Args = $a }
 }
 
