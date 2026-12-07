@@ -29,9 +29,6 @@ static const char *const T_MODE[]   = { "bilinmiyor", "otomatik", "elle" };
 static const char *const T_CAPTIVE[] = { "unknown", "open", "portal" };
 static const char *const T_CLOCK[]  = { "unknown", "ok", "off" };
 static const char *const T_ROOT[]   = { "none", "public", "local_filter", "foreign", "unknown" };
-static const char *const T_PROV[REPORT_PROV_COUNT] = {
-    "bilinmiyor", "Turk Telekom", "Turkcell Superonline", "Vodafone", "TurkNet", "Kablonet", "diger"
-};
 static const char *const T_CLASS[]  = { "calisti", "yok", "basarisiz" };
 static const char *const T_RESULT[] = { "denenmedi", "ok", "basarisiz" };
 static const char *const T_OUTCOME[] = { "yok", "acildi", "asilamaz", "bulunamadi", "iptal" };
@@ -282,7 +279,6 @@ static void build_body(sb_t *b, const report_in_t *in) {
     } else {
         line(b, "güvenlik yazılımı", in->av_vendor == 0 ? "yok" : "?");
     }
-    line(b, "sağlayıcı", pick(T_PROV, NELEM(T_PROV), in->provider));
 
     heading(b, "Kontrol siteleri");
     n = (int)clampl(in->nsites, 0, REPORT_MAX_CTL);
@@ -393,8 +389,6 @@ static void build_body(sb_t *b, const report_in_t *in) {
     sb_put(b, "\r\n");
     line(b, "engelleyici uzaklığı", hops_bucket(in->reset_hops));
     line(b, "sunucu biliniyor", yes_no(in->server_known));
-    line(b, "gecikme (motorlu)", speed_bucket(in->lat_with_ms));
-    line(b, "gecikme (motorsuz)", speed_bucket(in->lat_without_ms));
 
     heading(b, "Sayaçlar");
     line(b, "paket", in->counters_known ? traffic_bucket(in->cnt_packets) : "bilinmiyor");

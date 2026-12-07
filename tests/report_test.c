@@ -44,7 +44,6 @@ static void fill_realistic(report_in_t *in) {
     in->site[2].https = DIAG_HTTPS_RESET;   in->site[2].root = NK_ROOT_NONE;
     in->site[2].dns_poison = 1;
     in->av_vendor = 1;                      /* index 0 + 1: "kaspersky" */
-    in->provider = REPORT_PROV_TURK_TELEKOM;
     in->dns_hybrid = 1;
     in->dns_resolver = 5;                  /* index 4 + 1 */
     in->dns_block_count = 3;
@@ -65,7 +64,6 @@ static void fill_realistic(report_in_t *in) {
     in->driver_error = 0;
     in->reset_hops = 5;
     in->server_known = 1;
-    in->lat_with_ms = 160; in->lat_without_ms = 95;
     in->payment_protection = 1; in->autostart = 1; in->auto_update = 1;
     in->watchdog_min = 10;
     in->age_last_scan_s = 7200 + 1;
@@ -116,7 +114,6 @@ static const char GOLDEN[] =
     "bozuk proxy onar\xC4\xB1ld\xC4\xB1: hayir\r\n"
     "ba\xC5\x9Fka DPI arac\xC4\xB1: 1\r\n"
     "g\xC3\xBCvenlik yaz\xC4\xB1l\xC4\xB1m\xC4\xB1: kaspersky\r\n"
-    "sa\xC4\x9Flay\xC4\xB1""c\xC4\xB1: Turk Telekom\r\n"
     "\r\n"
     "== Kontrol siteleri ==\r\n"
     "site say\xC4\xB1s\xC4\xB1: 3\r\n"
@@ -153,8 +150,6 @@ static const char GOLDEN[] =
     "s\xC3\xBCr\xC3\xBC""c\xC3\xBC hata kodu: 0\r\n"
     "engelleyici uzakl\xC4\xB1\xC4\x9F\xC4\xB1: orta\r\n"
     "sunucu biliniyor: evet\r\n"
-    "gecikme (motorlu): 100-300\r\n"
-    "gecikme (motorsuz): <100\r\n"
     "\r\n"
     "== Saya\xC3\xA7lar ==\r\n"
     "paket: 10 bin-100 bin\r\n"
@@ -365,7 +360,7 @@ static void test_basic(void) {
         in.site[i].seen = 1; in.site[i].https = DIAG_HTTPS_OTHER; in.site[i].cert_flags = 0xFFFFFFFFu;
         in.site[i].root = NK_ROOT_UNKNOWN; in.site[i].dns_poison = 1; in.site[i].issuer_group = REPORT_MAX_CTL;
     }
-    in.av_vendor = netkind_av_count(); in.provider = REPORT_PROV_OTHER;
+    in.av_vendor = netkind_av_count();
     in.dns_hybrid = 1; in.dns_resolver = 6; in.dns_block_count = 99; in.dns_forged = REPORT_TRI_YES;
     in.active_method = 10; in.fast_start = 1; in.nmethods = REPORT_MAX_METHODS;
     for (int i = 0; i < REPORT_MAX_METHODS; i++) {
@@ -377,7 +372,6 @@ static void test_basic(void) {
     in.user_sites = 8; in.user_sites_open = 8;
     in.has_last_test = 1; in.last_diag = DIAG_CERT; in.last_https = DIAG_HTTPS_OTHER; in.last_outcome = REPORT_OUT_CANCELLED;
     in.driver_error = 1920; in.reset_hops = 99; in.server_known = 1;
-    in.lat_with_ms = 99999; in.lat_without_ms = 99999;
     in.payment_protection = in.autostart = in.auto_update = 1; in.watchdog_min = 240;
     in.age_last_scan_s = 2000000000; in.age_last_netchange_s = 2000000000;
     in.engine_running = in.filter_open = in.ipv6 = in.proxy_repaired = in.managed_override = REPORT_TRI_YES;
