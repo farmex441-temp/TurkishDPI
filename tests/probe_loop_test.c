@@ -1527,6 +1527,113 @@ static void test_netkind_collect(void) {
     CHECK(live_requests_drain());
 }
 
+/* 3.1.0: the network kind's DNS queries end with its deadline. A stand-in
+ * resolver (probe_test_sysdns): mode 0 holds every query until g_nkdns_gate
+ * is set, 1 answers a block page at once, 2 refuses TCP and answers a block
+ * page over UDP, 3 answers a block page after 1200 ms. */
+static HANDLE g_nkdns_gate;
+static volatile LONG g_nkdns_mode, g_nkdns_calls, g_nkdns_done, g_nkdns_tcp;
+
+static int nkdns_fake(const char *name, unsigned long flags, unsigned long *ips, int max) {
+    int r = -1;
+    (void)name;
+    InterlockedIncrement(&g_nkdns_calls);
+    if (flags & 0x2u) InterlockedIncrement(&g_nkdns_tcp);           /* DNS_QUERY_USE_TCP_ONLY */
+    if (g_nkdns_mode == 0) {
+        WaitForSingleObject(g_nkdns_gate, 30000);
+    } else if (!(g_nkdns_mode == 2 && (flags & 0x2u))) {              /* mode 2: UDP answers */
+        if (g_nkdns_mode == 3) Sleep(1200);
+        if (max > 0) { inet_pton(AF_INET, "195.175.254.2", &ips[0]); r = 1; }
+    }
+    InterlockedIncrement(&g_nkdns_done);
+    return r;
+}
+
+static int nkdns_drained(void) {
+    for (int i = 0; i < 500 && g_nkdns_done != g_nkdns_calls; i++) Sleep(10);
+    return g_nkdns_done == g_nkdns_calls;
+}
+
+static void test_netkind_dns_deadline(void) {
+    const wchar_t *ctl[3] = { L"a.example", L"b.example", L"c.example" };
+    static const char blk[1][16] = { "195.175.254.2" };
+    httpsrv_t hv;
+    tcpsrv_t tv;
+    HANDLE hth, tth;
+    netkind_facts_t f;
+    LONGLONG t0;
+    double took;
+    int r;
+
+    g_nkdns_gate = CreateEventW(NULL, TRUE, FALSE, NULL);
+    hth = http_start(&hv, H_EXACT);
+    tth = tcp_start(&tv, TCP_RESET);
+    probe_test_captive_target(L"127.0.0.1", hv.port, L"/connecttest.txt");
+    probe_test_sysdns(nkdns_fake);
+
+    /* a resolver that never answers: the run ends at its deadline, no
+     * answer counts (fail open), every query was started at once */
+    g_nkdns_mode = 0; g_nkdns_calls = g_nkdns_done = g_nkdns_tcp = 0;
+    t0 = qpc();
+    r = probe_collect_netkind(ctl, 3, blk, 1, 1500, &f);
+    took = qms(t0, qpc());
+    printf("  netkind, silent resolver (1500 ms): r %d, %ld queries, %.0f ms\n", r, (long)g_nkdns_calls, took);
+    CHECK(r == 0 && f.nctl == 3 && took >= 1400 && took < 2500);
+    CHECK(g_nkdns_calls == 3 && g_nkdns_tcp == 3);                  /* TCP first, no UDP after a time-out */
+    for (int i = 0; i < 3; i++) CHECK(f.ctl[i].dns_poison == 0);
+    SetEvent(g_nkdns_gate);                                         /* the abandoned queries end on their own */
+    CHECK(nkdns_drained());
+    ResetEvent(g_nkdns_gate);
+
+    /* answers in time are used: a block page at once */
+    g_nkdns_mode = 1; g_nkdns_calls = g_nkdns_done = g_nkdns_tcp = 0;
+    r = probe_collect_netkind(ctl, 3, blk, 1, 1500, &f);
+    CHECK(r == 0 && g_nkdns_calls == 3);
+    for (int i = 0; i < 3; i++) CHECK(f.ctl[i].dns_poison == 1);
+    CHECK(nkdns_drained());
+
+    /* TCP refused: the UDP query of each name, still within the deadline */
+    g_nkdns_mode = 2; g_nkdns_calls = g_nkdns_done = g_nkdns_tcp = 0;
+    r = probe_collect_netkind(ctl, 3, blk, 1, 1500, &f);
+    CHECK(r == 0 && g_nkdns_calls == 6 && g_nkdns_tcp == 3);
+    for (int i = 0; i < 3; i++) CHECK(f.ctl[i].dns_poison == 1);
+    CHECK(nkdns_drained());
+
+    /* three slow answers (1200 ms each) in a 2500 ms run: in parallel, all
+     * in time (one after another would take 3600 ms) */
+    g_nkdns_mode = 3; g_nkdns_calls = g_nkdns_done = g_nkdns_tcp = 0;
+    t0 = qpc();
+    r = probe_collect_netkind(ctl, 3, blk, 1, 2500, &f);
+    took = qms(t0, qpc());
+    printf("  netkind, three 1200 ms answers (2500 ms): r %d, %.0f ms\n", r, took);
+    CHECK(r == 0 && took < 3400);
+    for (int i = 0; i < 3; i++) CHECK(f.ctl[i].dns_poison == 1);
+    CHECK(nkdns_drained());
+
+    /* cancelled while the resolver holds: ends at once */
+    g_nkdns_mode = 0; g_nkdns_calls = g_nkdns_done = g_nkdns_tcp = 0;
+    {
+        canceller_t cc;
+        HANDLE ct = cancel_after(&cc, 200000);
+        t0 = qpc();
+        r = probe_collect_netkind(ctl, 3, blk, 1, 4000, &f);
+        took = qms(t0, qpc());
+        cancel_join(ct);
+        printf("  netkind, cancelled at 200 ms with the resolver silent: r %d, %.0f ms\n", r, took);
+        CHECK(r == PROBE_CANCELLED && f.nctl == 0 && took < 1500);
+    }
+    probe_cancel_reset();
+    SetEvent(g_nkdns_gate);
+    CHECK(nkdns_drained());
+
+    probe_test_sysdns(NULL);
+    probe_test_captive_target(NULL, 0, NULL);
+    tcp_stop(&tv, tth);
+    http_stop(&hv, hth);
+    CloseHandle(g_nkdns_gate);
+    CHECK(live_requests_drain());
+}
+
 /* site facts now say how the HTTPS request failed */
 static void test_facts_reason(void) {
     srv_t v;
@@ -1567,6 +1674,7 @@ int main(void) {
     test_facts_reason();
     test_captive();
     test_netkind_collect();
+    test_netkind_dns_deadline();
     test_dns();
     test_ids();
     test_learn();
