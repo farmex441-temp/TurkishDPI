@@ -74,6 +74,8 @@ if (-not ('E2E.U' -as [type])) {
 [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
 [DllImport("user32.dll")] public static extern bool PostMessageW(IntPtr h, uint msg, IntPtr w, IntPtr l);
 [DllImport("user32.dll")] public static extern bool ShowWindowAsync(IntPtr h, int cmd);
+[DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int cmd);
+[DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
 [DllImport("kernel32.dll", CharSet=CharSet.Unicode)] public static extern bool WritePrivateProfileStringW(string s, string k, string v, string f);
 [DllImport("kernel32.dll", CharSet=CharSet.Unicode)] public static extern uint GetPrivateProfileIntW(string s, string k, int d, string f);
 [DllImport("kernel32.dll", CharSet=CharSet.Unicode)] public static extern uint GetLongPathNameW(string s, System.Text.StringBuilder b, uint n);
@@ -314,6 +316,20 @@ function Get-AppWindow {
     if ($h -eq [IntPtr]::Zero) { return $h }
     if ($script:ExpectPid -gt 0 -and (Get-WindowPid) -ne $script:ExpectPid) { return [IntPtr]::Zero }
     return $h
+}
+# A minimized or hidden window is not laid out by the app (2.x/3.0 apply_view returns while the window is not
+# visible: no update banner button exists until it is shown again). As a user would: restore / show the window
+# of OUR pid (Get-AppWindow keeps the pid rule), bring it forward, give it a moment. $true when it had to act.
+function Ensure-WindowReady([string]$Why = '') {
+    $h = Get-AppWindow
+    if ($h -eq [IntPtr]::Zero) { return $false }
+    $min = [E2E.U]::IsIconic($h); $vis = [E2E.U]::IsWindowVisible($h)
+    if ($vis -and -not $min) { return $false }
+    Out-Line ("   WARN: the app window was " + $(if ($min) { 'minimized' } else { 'hidden' }) + " before $Why : restoring it as a user would")
+    [void][E2E.U]::ShowWindow($h, $(if ($min) { 9 } else { 5 }))
+    [void][E2E.U]::SetForegroundWindow($h)
+    Start-Sleep -Milliseconds 1500
+    return $true
 }
 function Test-WindowVisible { $h = Get-AppWindow; return ($h -ne [IntPtr]::Zero -and [E2E.U]::IsWindowVisible($h)) }
 function Test-WindowMinimized { $h = Get-AppWindow; return ($h -ne [IntPtr]::Zero -and [E2E.U]::IsIconic($h)) }
