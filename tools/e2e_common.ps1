@@ -53,6 +53,7 @@ $script:SidBa    = 'S-1-5-32-544'
 $script:RunRoot  = $null
 $script:KnownExes = @()
 $script:ExpectPid = 0
+$script:DiagPid = 0
 $script:ProbeExe = $null   # NOT named like the -Probe parameter of the scripts (dot-sourcing would overwrite it)
 $script:OldConsoleEnc = $null
 $script:Abort    = $false
@@ -73,10 +74,59 @@ if (-not ('E2E.U' -as [type])) {
 [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
 [DllImport("user32.dll")] public static extern bool PostMessageW(IntPtr h, uint msg, IntPtr w, IntPtr l);
 [DllImport("user32.dll")] public static extern bool ShowWindowAsync(IntPtr h, int cmd);
+[DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int cmd);
+[DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
 [DllImport("kernel32.dll", CharSet=CharSet.Unicode)] public static extern bool WritePrivateProfileStringW(string s, string k, string v, string f);
 [DllImport("kernel32.dll", CharSet=CharSet.Unicode)] public static extern uint GetPrivateProfileIntW(string s, string k, int d, string f);
 [DllImport("kernel32.dll", CharSet=CharSet.Unicode)] public static extern uint GetLongPathNameW(string s, System.Text.StringBuilder b, uint n);
 '@
+}
+
+# Top-level windows of one process (diagnostics only, nothing is changed): class | visible | title | for a
+# dialog (#32770) the texts of its child controls. Titles and texts are masked by the caller (Hide-Sensitive).
+if (-not ('E2E.D' -as [type])) {
+    Add-Type -Namespace E2E -Name D -MemberDefinition @'
+public delegate bool EnumProc(IntPtr h, IntPtr l);
+[DllImport("user32.dll")] static extern bool EnumWindows(EnumProc f, IntPtr l);
+[DllImport("user32.dll")] static extern bool EnumChildWindows(IntPtr p, EnumProc f, IntPtr l);
+[DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern int GetClassNameW(IntPtr h, System.Text.StringBuilder s, int n);
+[DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern int GetWindowTextW(IntPtr h, System.Text.StringBuilder s, int n);
+[DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+[DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr h);
+static string Cls(IntPtr h) { var b = new System.Text.StringBuilder(256); GetClassNameW(h, b, 256); return b.ToString(); }
+static string Txt(IntPtr h) { var b = new System.Text.StringBuilder(1024); GetWindowTextW(h, b, 1024); return b.ToString(); }
+public static string[] OwnedBy(uint pid) {
+    var res = new System.Collections.Generic.List<string>();
+    EnumWindows(delegate(IntPtr h, IntPtr l) {
+        uint p; GetWindowThreadProcessId(h, out p);
+        if (p != pid) return true;
+        string c = Cls(h);
+        string line = c + " | visible=" + IsWindowVisible(h) + " | title=[" + Txt(h) + "]";
+        if (c == "#32770") {
+            var texts = new System.Collections.Generic.List<string>();
+            EnumChildWindows(h, delegate(IntPtr ch, IntPtr l2) {
+                string t = Txt(ch);
+                if (t.Length > 0) texts.Add(Cls(ch) + ":[" + t.Replace("\r", " ").Replace("\n", " ") + "]");
+                return true;
+            }, IntPtr.Zero);
+            line += " | texts: " + string.Join(" ", texts.ToArray());
+        }
+        res.Add(line);
+        return true;
+    }, IntPtr.Zero);
+    return res.ToArray();
+}
+'@
+}
+# writes (masked) which top-level windows a process owns: the first thing to know when "the window" is not found
+function Write-WindowDiag([int]$ProcId, [string]$Why) {
+    $lines = @()
+    try { $lines = @([E2E.D]::OwnedBy([uint32]$ProcId)) } catch { $lines = @("enumeration failed: $($_.Exception.Message)") }
+    $alive = [bool](Get-Process -Id $ProcId -ErrorAction SilentlyContinue)
+    Out-Line ("   window diagnostics ($Why): pid $ProcId alive=$alive, top-level windows owned: $($lines.Count)")
+    foreach ($l in $lines) { Out-Line ('      ' + (Hide-Sensitive $l)) }
+    $mainSeen = [E2E.U]::FindWindowW($script:WinClass, 'TurkishDPI') -ne [IntPtr]::Zero
+    Out-Line ("      FindWindow(class $($script:WinClass), title TurkishDPI) finds a window: $mainSeen")
 }
 
 # "\u0131" escapes in a string -> the characters (keeps this source ASCII)
@@ -231,7 +281,10 @@ function Invoke-Probe {
     $a0 = [string]$args[0]
     if ($script:ExpectPid -gt 0 -and $a0 -in @('invoke', 'dump', 'focus', 'tray')) {
         $wp = Get-WindowPid
-        if ($wp -ne $script:ExpectPid) { $script:ProbeOut = @("the window belongs to pid $wp, not to the process we started ($($script:ExpectPid))"); return 98 }
+        if ($wp -ne $script:ExpectPid) {
+            if ($script:DiagPid -ne $script:ExpectPid) { $script:DiagPid = $script:ExpectPid; Write-WindowDiag $script:ExpectPid 'probe refused' }
+            $script:ProbeOut = @("the window belongs to pid $wp, not to the process we started ($($script:ExpectPid))"); return 98
+        }
     }
     $old = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
     try { if (-not $script:OldConsoleEnc) { $script:OldConsoleEnc = [Console]::OutputEncoding }; [Console]::OutputEncoding = [Text.Encoding]::UTF8 } catch { }
@@ -246,8 +299,12 @@ function Press([string]$Name) { return (Invoke-Probe invoke $Name button) }
 function Get-UiDump { [void](Invoke-Probe dump); return ($script:ProbeOut -join "`n") }
 
 # ---------- window ----------
+# NOTE: PowerShell 5.1 turns $null into "" for a string parameter of a P/Invoke method, and FindWindowW then
+# only matches windows with an EMPTY title (the app's window is titled "TurkishDPI": never found). A real
+# NULL title (match any) needs [NullString]::Value.
+function Find-MainWindow { return [E2E.U]::FindWindowW($script:WinClass, [NullString]::Value) }
 function Get-WindowPid {
-    $h = [E2E.U]::FindWindowW($script:WinClass, $null)
+    $h = Find-MainWindow
     if ($h -eq [IntPtr]::Zero) { return 0 }
     [uint32]$p = 0
     [void][E2E.U]::GetWindowThreadProcessId($h, [ref]$p)
@@ -255,10 +312,24 @@ function Get-WindowPid {
 }
 # the main window, only if it belongs to the process we expect (else Zero)
 function Get-AppWindow {
-    $h = [E2E.U]::FindWindowW($script:WinClass, $null)
+    $h = Find-MainWindow
     if ($h -eq [IntPtr]::Zero) { return $h }
     if ($script:ExpectPid -gt 0 -and (Get-WindowPid) -ne $script:ExpectPid) { return [IntPtr]::Zero }
     return $h
+}
+# A minimized or hidden window is not laid out by the app (2.x/3.0 apply_view returns while the window is not
+# visible: no update banner button exists until it is shown again). As a user would: restore / show the window
+# of OUR pid (Get-AppWindow keeps the pid rule), bring it forward, give it a moment. $true when it had to act.
+function Ensure-WindowReady([string]$Why = '') {
+    $h = Get-AppWindow
+    if ($h -eq [IntPtr]::Zero) { return $false }
+    $min = [E2E.U]::IsIconic($h); $vis = [E2E.U]::IsWindowVisible($h)
+    if ($vis -and -not $min) { return $false }
+    Out-Line ("   WARN: the app window was " + $(if ($min) { 'minimized' } else { 'hidden' }) + " before $Why : restoring it as a user would")
+    [void][E2E.U]::ShowWindow($h, $(if ($min) { 9 } else { 5 }))
+    [void][E2E.U]::SetForegroundWindow($h)
+    Start-Sleep -Milliseconds 1500
+    return $true
 }
 function Test-WindowVisible { $h = Get-AppWindow; return ($h -ne [IntPtr]::Zero -and [E2E.U]::IsWindowVisible($h)) }
 function Test-WindowMinimized { $h = Get-AppWindow; return ($h -ne [IntPtr]::Zero -and [E2E.U]::IsIconic($h)) }
@@ -1333,6 +1404,7 @@ function Start-AppAndWait([string]$Exe, [string[]]$AppArgs, [double]$WindowSec =
     $script:ExpectPid = $p.Id
     $w = $false
     if (-not ($AppArgs -contains '--tray')) { $w = Wait-Until { (Get-AppWindow) -ne [IntPtr]::Zero -or $p.HasExited } $WindowSec 250; if ($p.HasExited) { $w = $false } }
+    if (-not ($AppArgs -contains '--tray') -and -not $w) { Write-WindowDiag $p.Id 'no main window of the started process' }
     $d = $false
     if (-not $p.HasExited) { $d = Wait-Log $mark 'decision: preset|driver error' $DecisionSec }
     return @{ Proc = $p; Mark = $mark; Window = $w; Decision = $d; Exited = $p.HasExited }

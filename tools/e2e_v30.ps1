@@ -629,8 +629,24 @@ function Write-UiDiag([string]$What) {
     Ev "   dump: $($all.Count) element(s)$(if ($all.Count -gt 40) { ', the first 40' })"
     foreach ($e in @($all | Select-Object -First 40)) { Ev ("   dump: {0} {1} id={2} '{3}' {4}" -f $e.Depth, $e.Type, $e.Id, $e.Name, $e.Flags) }
 }
+# the pid of the foreground window (0 when none); the app window must be it before a press whose effect matters:
+# a tray menu / flyout interaction leaves the foreground with the taskbar (run 20261211-124617, site-check)
+function Get-ForegroundPid {
+    if ([E2EV30.Fg]::Describe() -match 'pid=(\d+)') { return [int]$Matches[1] }
+    return 0
+}
+function Ensure-Front([string]$Id) {
+    if ($script:IsPreview -or $Id -eq '412') { return }
+    if ((Get-ForegroundPid) -eq $script:AppPid) { return }
+    Ev "WARN: before the press of id ${Id} the foreground is not the app ($([E2EV30.Fg]::Describe()), app pid $($script:AppPid)): bringing it to the front (UIA SetFocus)"
+    $r = Uia @('setfocus-id', $Id)
+    if ($r.Rc -ne 0) { Ev "setfocus-id ${Id}: probe rc $($r.Rc) $($r.Out -join ' | ')" }
+    $ok = Wait-Until { (Get-ForegroundPid) -eq $script:AppPid } 3 150
+    Ev "foreground is the app now: $ok"
+}
 function Invoke-Id([string]$Id) {
     Assert-Shown "invoke of id $Id"
+    Ensure-Front $Id
     $r = Uia @('invoke-id', $Id)
     if ($r.Rc -ne 0) { Ev "invoke-id ${Id}: probe rc $($r.Rc) $($r.Out -join ' | ')" }
     return $r.Rc
@@ -1075,7 +1091,16 @@ function Step-SiteCheck {
         $m = Get-LogMark
         $rc = Invoke-Id $seedBtn[0].Id
         Chk ($rc -eq 0) "trash of $SeedSite (id $($seedBtn[0].Id)) pressed"
-        Chk (Wait-Until { @(Get-PageEls | Where-Object { $_.Name -eq ((Tr 'Kald\u0131r: ') + $SeedSite) }).Count -eq 0 } 15 500) "$SeedSite row gone within 15 s"
+        $gone = Wait-Until { @(Get-PageEls | Where-Object { $_.Name -eq ((Tr 'Kald\u0131r: ') + $SeedSite) }).Count -eq 0 } 15 500
+        Chk $gone "$SeedSite row gone within 15 s"
+        if (-not $gone -and -not $script:IsPreview) {
+            # evidence only (the FAIL above stays): the state at the failed press, then ONE more press of the
+            # same button, so the report tells a swallowed first press from a button that never works
+            Write-UiDiag 'trash press without effect'
+            $rc2 = Invoke-Id $seedBtn[0].Id
+            $gone2 = Wait-Until { @(Get-PageEls | Where-Object { $_.Name -eq ((Tr 'Kald\u0131r: ') + $SeedSite) }).Count -eq 0 } 8 500
+            Ev "diagnostic second press of id $($seedBtn[0].Id): rc $rc2, row gone: $gone2 (does not change the verdict)"
+        }
         if (-not $script:IsPreview) {
             Chk (Wait-Log $m 'site remove: removed' 10) 'log "site remove: removed"'
             Chk ((Get-IniStr 'Sites') -notmatch [regex]::Escape($SeedSite)) "ini Sites= no longer holds $SeedSite"
@@ -1498,16 +1523,16 @@ function Invoke-SiteCase([string]$Site, [int]$Sec) {
 }
 function Step-SiteCases {
     Ensure-App
-    # 1. a name that does not exist (.invalid never resolves, RFC 2606): "alan adi bulunamadi", no search
+    # 1. a name that does not exist (.invalid never resolves, RFC 2606): card "Adres bulunamadi" (V3-SPEC 5.1 no_dns), no search
     $r = Invoke-SiteCase $script:NxName 60
     Chk ($r.Diag -eq 'no_dns') "$($script:NxName): diagnosis no_dns (got diag=$($r.Diag))"
     Chk ($r.Tried -eq 0) "$($script:NxName): no method was tried (tried=$($r.Tried))"
-    Chk ($r.Card -match (Tr 'alan ad\u0131 bulunamad\u0131')) 'card says "alan adi bulunamadi"'
+    Chk ($r.Card -match (Tr 'Adres bulunamad\u0131.*B\u00f6yle bir site yok')) 'card says "Adres bulunamadi - Boyle bir site yok" (V3-SPEC no_dns)'
     # 2. an address that never answers (TEST-NET-1 through a public wildcard DNS name): a verdict at once
     $r = Invoke-SiteCase $UnreachSite 120
     Chk ($r.Diag -eq 'ip_block') "$UnreachSite`: diagnosis ip_block (got diag=$($r.Diag))"
     Chk ($r.Tried -eq 0) "$UnreachSite`: no method search (tried=$($r.Tried))"
-    Chk ($r.Card -match (Tr 'IP engeli ya da sunucu kapal\u0131')) 'card says "IP engeli ya da sunucu kapali - DPI ile asilamaz"'
+    Chk ($r.Card -match (Tr 'Bu engel a\u015f\u0131lam\u0131yor.*a\u015famaz')) 'card says "Bu engel asilamiyor ... asamaz" (V3-SPEC ip_block)'
     # 3. a blocked site that is not a built-in target: the method search runs only when the running method
     #    does not open it - otherwise this is NOT TESTED (said, never passed)
     if (-not $SearchSite) { NotTested 'method search for a blocked site' 'no -SearchSite given'; return }

@@ -7,31 +7,34 @@ KULLANIM
    kendisi bulur. Hiçbir şey yapmanıza gerek yoktur. Her ağı ayrı
    öğrenir; bir dahaki sefere doğru yöntemi ilk denemede seçer.
    Pencereyi kapatınca saatin yanındaki simgede çalışmaya devam eder.
-3) Açılmayan bir site olursa "Ayrıntılar" sayfasındaki "Site kontrolü"
-   kutusuna adresini yazıp "Kontrol et" düğmesine basın. Uygulama engelin
-   türünü söyler ve DPI ile aşılabiliyorsa o siteyi açan yöntemi kendisi
-   arar. Açılan site sizin sitelerinize eklenir (ini: Sites=); sizin
-   siteleriniz denenir ve gösterilir, ama bir yöntemin çalışıp
-   çalışmadığına yalnızca yerleşik test siteleri karar verir.
-   (3.0.0'da Site kontrolü ayrı bir sayfadır; aşağıda "3.0.0'DA NE YENİ".)
+3) Açılmayan bir site olursa "Site kontrolü" sayfasını açın (ana ekrandan,
+   "Ayrıntılar"dan ya da Ctrl+K ile), adresi yazıp "Kontrol et" düğmesine
+   basın. Uygulama engelin türünü söyler ve DPI ile aşılabiliyorsa o
+   siteyi açan yöntemi kendisi arar. Açılan site sizin sitelerinize
+   eklenir (ini: Sites=); sizin siteleriniz denenir ve gösterilir, ama bir
+   yöntemin çalışıp çalışmadığına yalnızca yerleşik test siteleri karar
+   verir. (2.1.0'da Site kontrolü "Ayrıntılar" sayfasındaki bir kutuydu.)
 4) Banka ve ödeme sitelerinin (3D Secure dahil) trafiğine dokunulmaz
    ("Ödeme koruması", varsayılan olarak açık).
-5) Pencerenin sayfaları (yayımlanmış 2.1.0; 3.0.0 için aşağıya bakın):
-   - Durum      : Koruma durumu, ağ ve hız; Duraklat / Devam et
-   - Ayrıntılar : Kullanılan yöntem ve DNS, test siteleri, site kontrolü,
-                  "Otomatik" / "Elle" düğmesi (yöntemi elle seçmek) ve
-                  "Yeniden tara"
-   - Ayarlar    : Otomatik yöntem seçimi, Windows açılışında başlat,
-                  Ödeme koruması, Otomatik güncelle, Günlüğü aç,
-                  Gelişmiş ayarlar, Antivirüs yardımı, Tanı raporu,
-                  Kaldır ve temizle…
-   Klavye (Tab, Boşluk, Enter, sekmeler arasında ok tuşları, Esc ile
-   tepsiye kapatma) ve ekran okuyucularla (Ekran Okuyucusu, NVDA)
-   kullanılabilir. Anahtarlar gerçek onay kutusu, sekmeler gerçek seçenek
-   düğmesi olarak okunur. Saat yanındaki simgeye de klavyeyle ulaşılır
-   (Windows+B, ok tuşları, Enter ya da Boşluk pencereyi açar).
-6) Yeni sürüm çıkınca pencerenin üstünde "Yeni sürüm hazır" yazar (2.1.0;
-   3.0.0'da Ayarlar'daki sürüm satırında).
+5) Pencere (3.0.0): sekme yoktur. Ana ekran koruma durumunu söyler ve
+   altında "Duraklat" / "Devam et" ile "Ayrıntılar" düğmeleri, sağ üstte
+   "Ayarlar" vardır. Diğer sayfalar ana ekranın üstüne açılır, "Geri" ile
+   kapanır:
+   - Ayrıntılar    : Kullanılan yöntem ve DNS, yöntemi elle seçme,
+                     "Yeniden tara", test siteleri, "Site kontrolü",
+                     "Günlüğü aç"
+   - Site kontrolü : Açılmayan bir siteyi denemek
+   - Ayarlar       : Sitelerim, Banka sitelerine dokunma (ödeme koruması),
+                     Windows açılışında başlat, Otomatik güncelle, Tanı
+                     raporu, Antivirüs yardımı, sürüm satırı, Kaldır…,
+                     Çıkış
+   Klavyeyle kullanılabilir (Tab, Boşluk, Enter; Esc bir önceki sayfaya
+   döner). Saat yanındaki simgeye de klavyeyle ulaşılır (Windows+B, ok
+   tuşları, Enter ya da Boşluk pencereyi açar). 3.0.0 penceresi ekran
+   okuyucuyla (Ekran Okuyucusu, NVDA) denenmedi; ayrıntı aşağıda.
+   (2.1.0'da pencerede Durum, Ayrıntılar ve Ayarlar sekmeleri vardı.)
+6) Yeni sürüm çıkınca Ayarlar'daki sürüm satırında "Yeni sürüm hazır: …"
+   yazar (2.1.0'da pencerenin üstünde).
    "Güncelle" düğmesine basın: TurkishDPI yeni sürümü GitHub'dan indirir,
    doğrular, kendini aynı klasörde değiştirir ve yeniden açılır. Ayarlarınız
    korunur. Güncelleme yapılamazsa pencere "Yeniden dene" der (aşağıda
@@ -51,7 +54,9 @@ KULLANIM
    geçirilmesine karşı koruma sağlamaz; otomatik güncelleme açıkken öyle bir
    sürüm onay istemeden kurulurdu. Otomatik (tıklamasız) kurulum gerçek bir
    sistemde henüz denenmedi; "Güncelle" düğmesiyle 2.0.2'den 2.1.0'a geçiş
-   denendi.
+   denendi. 2.1.0'dan 3.0.0'a geçiş kod okuması ve birim testleriyle
+   uyumlu görünüyor.
+   [[VERIFY-UPDATE: result of the update rehearsal]]
 7) TurkishDPI zaten çalışırken TurkishDPI.exe'yi yeniden başlatırsanız
    çalışan pencere öne gelir.
 
@@ -73,20 +78,23 @@ KULLANIM
   sırasında yapılmaz. Kapatmak için TurkishDPI.ini dosyasına DohMeasure=0
   yazın. (Gerçek bir hatta, uygulamanın içinden henüz denenmedi.)
 
-3.0.0'DA NE YENİ (henüz yayımlanmadı)
-  3.0.0 henüz yayımlanmadı. 7 Aralık 2026'da bir ön sürüm yayımlandı:
-  v2.99.0-rc1 (GitHub'da "Pre-release"; numarası 3.0.0'dan küçüktür ki asıl
-  3.0.0 ondan yeni sayılsın; kurulu 2.1.0 ona kendiliğinden güncellenmez).
-  Ayrı bir 2.2.0 sürümü çıkmayacak; aşağıdaki "2.2.0 İÇİN YAZILANLAR" da
-  3.0.0'ın içindedir.
+3.0.0'DA NE YENİ
+  3.0.0, [[DATE]] tarihinde yayımlandı. Ondan önce iki ön sürüm çıktı
+  (GitHub'da "Pre-release"): v2.99.0-rc1 (7 Aralık 2026) ve v2.99.0-rc2
+  (8 Aralık 2026). Ön sürümlerin numarası 3.0.0'dan küçüktür ki asıl
+  3.0.0 onlardan yeni sayılsın; kurulu 2.1.0 kopyaları onlara kendiliğinden
+  güncellenmedi. 3.0.0'ın kodu rc2'nin koduyla aynıdır: ondan sonra
+  yalnızca sürüm numarası, test araçları ve belgeler değişti. Ön sürümden
+  3.0.0'a güncelleme denenmedi. Ayrı bir 2.2.0 sürümü çıkmadı; aşağıdaki
+  "2.2.0 İÇİN YAZILANLAR" da 3.0.0'ın içindedir.
   7 Aralık 2026'da geliştiricinin bilgisayarında (Windows 11, Türk Telekom)
   yerel derlemelerle, yönetici izniyle, gerçek uygulama olarak iki uçtan uca
   deneme yapıldı; ikincisinde 14 adımın 14'ü geçti (kendi kendine test,
   sessiz açılış, pencere, site kontrolü, Sitelerim, tepsi menüsü, duraklat /
   devam et, anahtarlar, tanı raporu, çıkış). Denenmeyenler: ağ değişimi,
   2.1.0'dan güncelleme, kaldırma, ekran okuyucu, IPv6, başka sağlayıcılar,
-  Windows 7/8.1. Yayımlanan ön sürüm dosyaları yönetici izniyle
-  çalıştırılmadı. Ayrıntı: README.md.
+  Windows 7/8.1. Ayrıntı: README.md.
+  [[VERIFY-RC2: result of the published-file run]]
 - Yeni pencere: sekme yoktur. Ana ekranda durum, o anda yapılabilecek bir
   ya da iki düğme, varsa bir bildirim; altta "Duraklat"/"Devam et" ve
   "Ayrıntılar", sağ üstte "Ayarlar". Diğer sayfalar üstüne açılır, "Geri"
@@ -134,7 +142,7 @@ KULLANIM
 - Ekran okuyucu metinleri yalnızca deneme penceresi ve birim testleriyle
   denetlendi; Ekran Okuyucusu/NVDA ile denenmedi.
 
-2.2.0 İÇİN YAZILANLAR (3.0.0'ın içinde, henüz yayımlanmadı)
+2.2.0 İÇİN YAZILANLAR (3.0.0'ın içinde)
 - Okul ve iş yeri ağları: bazı ağlar her güvenli bağlantıyı kendisi
   inceler (kendi sertifikasını kurar ya da kendi proxy'sini zorunlu
   kılar). Orada hiçbir yöntem işe yaramaz ve TurkishDPI denemez: pencerede
@@ -274,8 +282,8 @@ GÜNCELLEME OLMAZSA
   AutoUpdate=0).
 
 ELLE KALDIRMA
-  En kolay yol Ayarlar > "Kaldır ve temizle…" düğmesidir (3.0.0'da:
-  Ayarlar > "Kaldır…", sonra onay sayfasında "Kaldır"). Program
+  En kolay yol Ayarlar > "Kaldır…" düğmesidir (sonra onay sayfasında
+  "Kaldır"; 2.1.0'da düğmenin adı "Kaldır ve temizle…" idi). Program
   açılmıyorsa, yönetici olarak açtığınız KOMUT İSTEMİ'nde (cmd; PowerShell
   değil - Windows 11'de Terminal PowerShell açarsa önce "cmd" yazın):
     taskkill /F /T /IM TurkishDPI.exe
@@ -305,7 +313,7 @@ KENDİ KENDİNE TEST VE GÜNLÜK
   kapanır. Son "SELFTEST" satırı PASS ya da CHECK olur (ödeme koruması
   kapalıysa hep CHECK).
   Günlük: C:\ProgramData\TurkishDPI\TurkishDPI.log
-  (Ayarlar > "Günlüğü aç", 3.0.0'da Ayrıntılar > "Günlüğü aç"; 1 MB'ı
+  (Ayrıntılar > "Günlüğü aç"; 2.1.0'da Ayarlar > "Günlüğü aç"; 1 MB'ı
   geçince eskisi TurkishDPI.log.old olur.)
 
 UYUMLULUK

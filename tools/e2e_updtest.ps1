@@ -500,6 +500,7 @@ function Invoke-S1 {
     Start-Sleep -Seconds 2
     $clicked = $false
     for ($i = 0; $i -lt 20 -and -not $clicked; $i++) {
+        [void](Ensure-WindowReady 'the banner press')
         [void](Press (Tr 'Durum'))
         if ((Press 'Yeni s') -eq 0) { $clicked = $true } else { Start-Sleep -Seconds 2 }
     }
@@ -618,6 +619,7 @@ function Invoke-S5 {
     [void]$p2.WaitForExit(15000)
     Chk (Wait-Until { Test-WindowVisible } 15 250) 'the window is shown again (second start)'
     Start-Sleep -Seconds 1
+    [void](Ensure-WindowReady 'the install press')
     $pressed = ((Press "$($plan.To) kurulmaya") -eq 0)
     if (-not $pressed) {
         Ev ('home: ' + (Get-UiDump))

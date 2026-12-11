@@ -10,8 +10,10 @@ removed entirely (trust), so no GoodbyeDPI code or GoodbyeDPI-style command
 line remains - do not reintroduce it.
 
 - Repo: https://github.com/farmex441-temp/TurkishDPI (public, account `farmex441-temp`)
-- Releases (2026-12-07): v2.1.0 is `releases/latest`; 3.0.0 is next (code on
-  `dev/v30`; pre-release `v2.99.0-rc1` published 2026-12-07). There is no 2.2.0
+- Releases: 3.0.0 ([[DATE]]) is the current release (built on `dev/v30`: the
+  code of pre-release `v2.99.0-rc2` plus the version bump; pre-releases
+  `v2.99.0-rc1` 2026-12-07 and `v2.99.0-rc2` 2026-12-08); v2.1.0 (2026-12-03)
+  was the release before it. There is no 2.2.0
   release: what this guide labels "2.2.0" was built on `dev/v3` and ships inside
   3.0.0 (owner decision 2026-12-07).
 - User-facing docs are Turkish (`README.md`, `docs/BENIOKU.txt`, UI strings).
@@ -30,8 +32,8 @@ line remains - do not reintroduce it.
    (`--stop-on-stdin-eof`) and kills it via a job object if the app dies.
 
 The command line is decided by `startplan_args` (startplan.c; the valid forms
-and their callers are listed there and in tests/startplan_test.c; 3.0.0 work in
-progress, H5). Words (arguments that do not start with `-` or `/`) are ignored,
+and their callers are listed there and in tests/startplan_test.c; 3.0.0,
+H5). Words (arguments that do not start with `-` or `/`) are ignored,
 as always: the logon task's `<Command>` is an unquoted path, and a split one or
 a file dropped on the exe still starts the app. `--engine` and `--ui-preview`
 count only as argv[1]; `--help`/`-h`/`/?` and `--selftest` only as the first
@@ -63,8 +65,7 @@ gated in `do_click`/`command`; own window class so the real app never finds it;
 runs without admin via `__COMPAT_LAYER=RunAsInvoker`; scenarios in
 `preview_fill` - 2.2.0 added `managed`, `captive`, `clock`; `--report` opens the
 "Tanı raporu" window with a sample `report_build` text, with `--shot` only that
-window is captured; 3.0.0 work in progress (branch `wp/u3a-ui-infra`, not
-released) added `--theme dark|light|system` (default dark), `--reduced-motion`,
+window is captured; 3.0.0 (branch `wp/u3a-ui-infra`) added `--theme dark|light|system` (default dark), `--reduced-motion`,
 `--full-motion`, `--no-cache` (paint without the static layer; a shot must be
 byte-identical either way), `--from S[,PAGE[,THEME[,SCALE]]]` and `--race S2`
 (stale-layer checks with `--shot`), `--layout-report` (clipped texts and
@@ -603,7 +604,7 @@ tools/              see tools/README.md (written for the elevated scripts'
                     (src/app/res/*.ico + assets/logo.png, Pillow: flat shield,
                     tray shields coloured by state, uncompressed BMP frames)
 docs/design/        UI audit, design system, screens, preview plan; V3-SPEC.md
-                    (the v3.0.0 UI spec: built on `dev/v30`, not released;
+                    (the v3.0.0 UI spec: built on `dev/v30`;
                     2.2.0 on `dev/v3` keeps the 2.x window; section 16 holds
                     the decisions taken while building) + tokens.json
                     (checked by tools/tokens_check.py); D1-SIFRELI-DNS.md
@@ -968,7 +969,7 @@ time-outs in a row 0/1; see M1 below).
   `self_check` (a start that `g_start_due` asked for). User-visible strings say
   "yöntem", never "profil" (2.2.0), and no text tells the user to read the log.
   3.0.0: `pause_timeout` (a timed pause ran out).
-- **Timed pause** (3.0.0 on dev/v30, not released; the UI's only way in is
+- **Timed pause** (3.0.0 on dev/v30; the UI's only way in is
   the tray item "1 saat duraklat" = `CMD_PAUSE_FOR` 60, home's footer pauses
   untimed; `CMD_PAUSE_FOR`, arg minutes 1..1440, else refused; rules `ctl_pause_*` in
   ctlrules.c, glue `pause_command` / `pause_timer_check` in app.c): the normal
@@ -992,7 +993,7 @@ time-outs in a row 0/1; see M1 below).
   `--tray` (not paused, as before). An automatic install still waits while a
   timed pause runs (`app_controller_idle`/`app_update_blocked`).
   `EV type=pause act=start|timeout`.
-- **Ayrıntılar page** (3.0.0 U3c, branch `wp/u3c-details`, not released;
+- **Ayrıntılar page** (3.0.0 U3c, branch `wp/u3c-details`;
   V3-SPEC section 3, decision 16.23): one scrolling page (see ui.c above). Ağ is
   `g_ui.network` (Windows' interface alias, e.g. "Wi-Fi"; "—" for "" and smart.c's
   placeholder "Ağ"; no new state field), Yöntem wraps to two lines beside the
@@ -1048,7 +1049,7 @@ time-outs in a row 0/1; see M1 below).
   writes `AutostartOffered=1`; an ini without the key counts as offered when it
   has any `[net_*]` section (an existing installation), and `config_save`
   writes the computed value the first time (SAVE_KEYS).
-- **Removing a user site** (3.0.0 on dev/v30, not released; Sitelerim's trash
+- **Removing a user site** (3.0.0 on dev/v30; Sitelerim's trash
   buttons; `post_site_remove(host)` -> `CMD_SITE_REMOVE` (the name goes in one
   of `CMD_QUEUE` slots `g_rm_req`, the command carries the slot; no free slot =
   dropped and logged), `targets_remove` in config.c,
@@ -1078,7 +1079,7 @@ time-outs in a row 0/1; see M1 below).
   stamped the same way (a second Enter / Space removes nothing). The focus
   follows its site. A refused / failed removal leaves the row as it was (the
   log says why: `site remove: …`).
-- **Ayarlar and the uninstall page** (3.0.0 U3d on dev/v30, not released;
+- **Ayarlar and the uninstall page** (3.0.0 U3d on dev/v30;
   V3-SPEC 4 / 4.2, decision 16.24): rows top to bottom Sitelerim ("{n}
   site"), "Banka sitelerine dokunma", "Windows açılışında başlat", "Otomatik
   güncelle" (switches with a caption; autostart not known yet = "checking",
@@ -1102,7 +1103,7 @@ time-outs in a row 0/1; see M1 below).
   page is left). So the double click that opened "Kaldır…" or an Enter meant
   for Ayarlar cannot confirm.
 - **Unreachable built-in targets, method change, the unverified state** (3.0.0
-  L2 on dev/v30, not released; rules in reach.c and ctlrules.c, glue in app.c,
+  L2 on dev/v30; rules in reach.c and ctlrules.c, glue in app.c,
   nothing of it run on a real line):
   - *Method change:* after a failed trial in a scan that was started because
     the running method broke, a diagnosis (`method_diag`, 4.5 s in total,
@@ -1131,8 +1132,7 @@ time-outs in a row 0/1; see M1 below).
     announced again, and the first-run autostart offer waits for a check
     that verified something (`uh_firstrun_offer`). The control check still
     catches a dead line. Preview scenario `active-unverified`.
-- **Controller rules from the whole-branch bug hunt** (3.0.0 K4 on dev/v30, not
-  released; pure rules in ctlrules.c / startplan.c / netgate.c / learn.c with
+- **Controller rules from the whole-branch bug hunt** (3.0.0 K4 on dev/v30; pure rules in ctlrules.c / startplan.c / netgate.c / learn.c with
   scenario tests, glue in app.c and smart.c; none of it run on a real line):
   - *Network change during a start:* a yield point peeks at the id the network
     would get now (`smart_network_peek`: the identify look-up, nothing stored)
@@ -1252,7 +1252,7 @@ time-outs in a row 0/1; see M1 below).
     good round), and every arm consumes the pulled round's start time
     (`ctl_wd_arm_step`), so a stale round length is never added later. Known
     limit: restoring from minimized or Alt-Tab does not signal.
-- **Site kontrolü** (3.0.0 U3e on dev/v30, not released; V3-SPEC 5, decision
+- **Site kontrolü** (3.0.0 U3e on dev/v30; V3-SPEC 5, decision
   16.25): a pushed page (home's action slot / Ayrıntılar' "Site kontrolü" row,
   Sitelerim's "Site ekle…", Ctrl+K, tray "Bir siteyi kontrol et…"). The field
   is checked before anything is posted (`us_check_input`, then the
@@ -1277,7 +1277,7 @@ time-outs in a row 0/1; see M1 below).
   nothing is learned or recorded. After a "blocked" or certificate card the
   field gets the focus with its text selected (once per result, only while
   the window is in the foreground and the text was not edited since).
-- **Tray menu and tooltip** (3.0.0 U3e on dev/v30, not released; V3-SPEC 10,
+- **Tray menu and tooltip** (3.0.0 U3e on dev/v30; V3-SPEC 10,
   decision 16.25): items from `tray_menu_items` (traypolicy.h, tray_test):
   "Aç" (default, bold); in a timed pause a grayed "Saat ss:dd olunca devam
   eder"; "Duraklat" + "1 saat duraklat" or "Devam et" exactly when home's
@@ -1488,7 +1488,7 @@ time-outs in a row 0/1; see M1 below).
   the provider and latency lines were removed (only the self-test measures
   latency); a forged reset from 0 hops prints "yakin" (`reset_known` flag).
   `udp_clean_ok`, `doh_ok`: M1 (3.1.0, see above).
-  3.0.0 (dev/v30, not released): a "Sayaçlar" section with paket / https /
+  3.0.0 (dev/v30): a "Sayaçlar" section with paket / https /
   http / dns as `traffic_bucket` buckets (no payment counter). They are
   "bilinmiyor" until the running engine's first STATS line arrived
   (`counters_known = alive && ui.st_known`; `st_known` is set in
@@ -1656,7 +1656,7 @@ time-outs in a row 0/1; see M1 below).
   and no item is preselected, a window shown by the tray/second start focuses a
   tab button, never the control that had focus (`traypolicy.h` has the threat
   model: a forged `WM_TRAY` can show the window or menu, never act).
-  3.0.0 (dev/v30, not released) changes the window side: there are no tabs
+  3.0.0 (dev/v30) changes the window side: there are no tabs
   (so no radio buttons and no arrow keys between them); pages are pushed and
   popped (`nav_push` / `nav_back`); Esc goes back on a pushed page (on Site
   kontrolü it first cancels a running test) and does nothing on home (the
@@ -2327,8 +2327,8 @@ likewise first ran in CI only.
   reproducible) except CodeQL, which flagged two "offset used before range
   check" loops in `ev_str`; the bound is tested first since then. A local
   `tools/msvc_check.ps1` run (every source, all 31 tests under ASan) was clean.
-- v3.0.0 (on `dev/v30`, draft PR 8, NOT released; `version.h` says 2.99.0
-  since b98ba10, the number of the pre-releases). The new window of docs/design/V3-SPEC.md
+- v3.0.0 (built on `dev/v30`, draft PR 8; `version.h` said 2.99.0 from b98ba10
+  until the release bump to 3.0.0, 2.99.0 being the number of the pre-releases). The new window of docs/design/V3-SPEC.md
   in work packages, each written by one agent, reviewed by another and fixed
   in review rounds before merging: U3a (design tokens, motion_test), A3
   (controller hooks: timed pause `CMD_PAUSE_FOR`, user-site removal
@@ -2492,11 +2492,30 @@ likewise first ran in CI only.
   the test repository farmex441-temp/TurkishDPI-updtest holds test releases
   v2.1.0 and v2.98.0-v2.98.2 built from history-free commits (never real
   releases). Not run elevated yet.
-  Open for 3.0.0: rc2, runs of the published files, VirusTotal, the update
-  rehearsal, version.h 3.0.0 and the release notes (draft:
-  docs/RELEASE-NOTES-3.0.0.md). For 3.1.0: M1 and A4 (on dev/v31, not run on
+  Open for 3.0.0 at that time: rc2, runs of the published files, VirusTotal,
+  the update rehearsal, version.h 3.0.0 and the release notes (draft:
+  docs/RELEASE-NOTES-3.0.0.md); see the v3.0.0 entry below. For 3.1.0: M1 and A4 (on dev/v31, not run on
   the real line), C1. H2 (scan timeouts) waits for data: H0 is read
   (docs/GELISTIRME-PLANI-V3.md section 10) but there are only 8 EV lines.
+- v3.0.0 ([[DATE]]). The release is the code of the second pre-release
+  `v2.99.0-rc2` (published 2026-12-08; CI-built exes x64 1,280,859 and x86
+  1,364,293 bytes, zips 579,834 and 650,480 bytes) plus the version bump
+  (`version.h` 3.0.0, string and numeric macros); after rc2 only test tools
+  and documents changed. The 3.0.0 exe differs from the rc2 exe by a few
+  bytes at most (file version, embedded strings); a document that states the
+  size of 3.0.0 must say "rc2 figure" or take the number from the release.
+  Release notes: docs/RELEASE-NOTES-3.0.0.md (also the GitHub release body).
+  Verified on a real system: exactly what the 2026-12-07 entries above say
+  (two elevated runs with local builds). Everything below is NOT recorded
+  here until someone writes the result in:
+  [[VERIFY-RC2: result of the published-file run]]
+  [[VERIFY-UPDATE: result of the update rehearsal]]
+  Uninstall through the new confirmation page has not been run on a real
+  system (only the way back from the page was tried) and was not before the
+  release. Unit tests at the release: 38 (x64 and x86); the bump itself was
+  checked by building both exes with llvm-mingw, running all unit tests,
+  `tokens_check.py`, `gen_ui_tokens.py --check` and the PE file version
+  (`updpkg_test --pe-version <exe> 3.0.0`).
 - 3.1.0 (branch `dev/v31` = dev/v30 + M1 + A4; not released, version.h still
   2.99.0 from dev/v30): M1, the encrypted-DNS measurement (D1 section 0; dohm.c,
   dohreq.c, m1.c; key `DohMeasure`, `[net_]` du/dd/dm/dt, report fields
