@@ -259,6 +259,13 @@ function Get-ScenarioOutcome([int]$Exit, [string]$JsonText) {
     return @{ Kind = 'fail'; Restore = $restore }
 }
 
+# -KeepGoing of the wrapper: may the sequence go on after a scenario? Only after a FAILED check (exit 1) whose
+# restore the scenario itself confirmed (restore step PASS in its .json). Exit 2 (aborted / prerequisites), any
+# other restore state, an unreadable result, or a switch that is off: no. Pure.
+function Test-KeepGoing([bool]$KeepGoing, [int]$Exit, [string]$Restore) {
+    return ($KeepGoing -and $Exit -eq 1 -and $Restore -eq 'PASS')
+}
+
 # A path under $Temp shown as %TEMP%\... (the masking would turn C:\Users\<name> into <user>, which cannot be
 # opened); other paths unchanged.
 function Format-TempPath([string]$Path, [string]$Temp = $env:TEMP) {

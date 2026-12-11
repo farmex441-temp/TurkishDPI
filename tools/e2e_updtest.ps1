@@ -459,6 +459,18 @@ function Test-Success($r, $old, [bool]$Quiet, [bool]$Paused, $NetBefore) {
     Chk (-not (Get-LogonTask)) 'no logon task was re-created by the test copies'
 }
 
+# The exe at the app's path against a recorded hash, with the reason when it fails: "could not be read (error)"
+# is told apart from "different hash (got/expected, first 16 hex)". Reads with FileShare ReadWrite+Delete: after an
+# update rollback the running old process holds that file with DELETE access (its lock), which a FileShare.Read
+# open (Get-FileHash) cannot coexist with. -Immediate: an unreadable file is NOT TESTED (a later check, with no
+# process running, covers it) instead of FAIL.
+function Test-ExeHash([string]$Expected, [string]$What, [switch]$Immediate) {
+    $x = Get-FileShaEx $script:AppExe
+    $c = Compare-ShaResult $x.Sha $Expected $x.Error
+    if ($c.Unreadable -and $Immediate) { NotTested $What "$($c.Text); checked again once no process runs" ; return }
+    Chk $c.Ok "$What ($($c.Text))"
+}
+
 # A rollback by the running copy after "update: installing" of the broken release since $r.Mark.
 # Returns the strike count found in the ini.
 function Test-Rollback($r, $proc, [string]$OrigHash) {
@@ -471,7 +483,7 @@ function Test-Rollback($r, $proc, [string]$OrigHash) {
     $early = @(Select-LogSince $r.Mark 'exited before confirming').Count -gt 0
     Start-Sleep -Seconds 3
     Chk (-not $proc.HasExited) 'the old process is still running'
-    Chk ((Get-FileSha $script:AppExe) -eq $OrigHash) "the exe is the $FromVer exe again (same SHA-256)"
+    Test-ExeHash $OrigHash "the exe is the $FromVer exe again (same SHA-256)" -Immediate
     Chk (@(Get-OurApps).Count -eq 1) 'exactly one app instance (the broken one was ended; the instance lock never disappeared)'
     Chk ((Get-IniString 'UpdateFailedTag') -eq $plan.To) "UpdateFailedTag=$($plan.To)"
     Chk ((Get-IniString 'UpdateFailedKind') -eq 'start') 'UpdateFailedKind=start'
@@ -590,6 +602,8 @@ function Invoke-Rollback {
     Chk (@(Select-LogSince $r4.Mark 'update: (installing |.* is staged: installed|downloading )').Count -eq 0) 'restart 2: no install at start, nothing downloaded'
     # restart 3: the check is due - the blocked tag is recognised and not fetched again
     Chk (Stop-AllApp) 'stopped'
+    # no process holds the exe now: the unlocked check of the rollback (before restart 3 could change anything)
+    Test-ExeHash $origHash "no app running: the exe is the $FromVer exe (same SHA-256)"
     Remove-IniKey 'UpdateLastCheck'
     $r5 = Start-Copy @('--tray')
     Chk (Wait-LogB $r5.Mark "update: $tagRe failed before: not installed automatically" 420) 'restart 3 (check due): "<tag> failed before: not installed automatically"'
@@ -597,7 +611,7 @@ function Invoke-Rollback {
     # final state
     Chk ((Get-IniString 'UpdateFailedTag') -eq $plan.To -and (Get-IniInt 'UpdateFailedCount' -1) -eq 2 -and (Get-IniString 'UpdateFailedKind') -eq 'start') "final ini: UpdateFailedTag=$($plan.To) UpdateFailedCount=2 UpdateFailedKind=start"
     Chk (@(Get-ChildItem -LiteralPath $StageDir -Force -ErrorAction SilentlyContinue | Where-Object { $_.Name -eq 'staged.txt' }).Count -eq 0) 'final: nothing staged'
-    Chk ((Get-FileSha $script:AppExe) -eq $origHash) "final: still the $FromVer exe"
+    Test-ExeHash $origHash "final: still the $FromVer exe"
     $att = @(Select-LogSince $script:RunMark 'update: installing ').Count
     Chk ($att -eq $(if ($early) { 1 } else { 2 })) "install attempts over the whole scenario: $att (rule: $(if ($early) { '1 for an exit before confirming' } else { '2 for a too-slow start' }))"
     Write-AppLog $r5.Mark 'blocked'

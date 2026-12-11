@@ -503,6 +503,28 @@ if (Test-Path -LiteralPath $lib) {
     Is ((Get-ScenarioOutcome 2 $jFail).Kind -eq 'fail' -and (Get-ScenarioOutcome 2 $jFail).Restore -eq 'FAIL') 'outcome: exit 2 with a .json = fail (restore status kept)'
     Is ((Get-ScenarioOutcome 1 '').Kind -eq 'fail' -and (Get-ScenarioOutcome 0 '').Kind -eq 'fail' -and (Get-ScenarioOutcome 0 '{x').Kind -eq 'fail' -and (Get-ScenarioOutcome 1 $jPass).Kind -eq 'fail') 'outcome: exit 1, exit 0 without/with a broken .json, exit 1 with restore PASS = fail'
     Is ((Get-ScenarioOutcome 0 '{"steps":[{"name":"S1","status":"PASS"}]}').Restore -eq 'no restore step') 'outcome: no restore step reported'
+    Is ((Test-KeepGoing $true 1 'PASS') -and -not (Test-KeepGoing $false 1 'PASS')) 'keep going: only with the switch, exit 1 and restore PASS'
+    Is (-not (Test-KeepGoing $true 2 'PASS') -and -not (Test-KeepGoing $true 1 'FAIL') -and -not (Test-KeepGoing $true 1 'no .json') -and -not (Test-KeepGoing $true 1 'unreadable .json') -and -not (Test-KeepGoing $true 1 'no restore step') -and -not (Test-KeepGoing $true 0 'PASS')) 'keep going: never after exit 2, an unconfirmed restore, or exit 0 (nothing to continue from)'
+    Is ((Get-ScenarioOutcome 1 $jPass).Restore -eq 'PASS' -and (Test-KeepGoing $true 1 (Get-ScenarioOutcome 1 $jPass).Restore)) 'keep going: fed by the outcome the wrapper reads (exit 1 + restore PASS)'
+    $cm1 = Compare-ShaResult 'ABCDEF0123456789AABBCCDD' 'abcdef0123456789aabbccdd'
+    $cm2 = Compare-ShaResult 'ABCDEF0123456789AABBCCDD' '0000000000000000AABBCCDD'
+    $cm3 = Compare-ShaResult $null 'ABCD' 'The process cannot access the file'
+    Is ($cm1.Ok -and -not $cm1.Unreadable) 'sha compare: same hash, case-insensitive'
+    Is (-not $cm2.Ok -and -not $cm2.Unreadable -and $cm2.Text -match 'different hash: got ABCDEF0123456789 expected 0000000000000000') ('sha compare: different hash shows the first 16 hex of both: ' + $cm2.Text)
+    Is (-not $cm3.Ok -and $cm3.Unreadable -and $cm3.Text -match 'could not be read: The process cannot access') ('sha compare: unreadable is not "different": ' + $cm3.Text)
+    # the S3 situation: a handle with DELETE access and share Read only (the app's lock after a rollback)
+    $lf = [IO.Path]::GetTempFileName()
+    [IO.File]::WriteAllBytes($lf, [byte[]](1..50))
+    $want = (Get-FileHash -Algorithm SHA256 -LiteralPath $lf).Hash
+    $holder = New-Object IO.FileStream($lf, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read, 4096, [IO.FileOptions]::DeleteOnClose)
+    $viaHash = Get-FileSha $lf
+    $viaEx = Get-FileShaEx $lf
+    $holder.Dispose()
+    Is ($viaHash -eq $null) 'documented trap: Get-FileSha cannot read a file held with DELETE access and share Read'
+    Is ($viaEx.Sha -eq $want -and -not $viaEx.Error) 'Get-FileShaEx reads it (FileShare ReadWrite+Delete) and gets the right hash'
+    $miss = Get-FileShaEx (Join-Path ([IO.Path]::GetTempPath()) ('no-such-' + [guid]::NewGuid().ToString('N')))
+    Is (-not $miss.Sha -and $miss.Error) ('Get-FileShaEx on a missing file returns an error text: ' + $miss.Error)
+    Remove-Item -LiteralPath $lf -Force -ErrorAction SilentlyContinue
     Is ((Format-TempPath 'C:\Users\x\AppData\Local\Temp\TurkishDPI-e2e-results\a.txt' 'C:\Users\x\AppData\Local\Temp\') -eq '%TEMP%\TurkishDPI-e2e-results\a.txt') 'temp path: shown as %TEMP%\...'
     Is ((Format-TempPath 'C:\ProgramData\TurkishDPI-e2e\out' 'C:\Users\x\AppData\Local\Temp') -eq 'C:\ProgramData\TurkishDPI-e2e\out' -and (Format-TempPath 'C:\Users\x\AppData\Local\Temp2\a' 'C:\Users\x\AppData\Local\Temp') -eq 'C:\Users\x\AppData\Local\Temp2\a') 'temp path: other paths (and a look-alike prefix) unchanged'
 } else { 'note: e2e_updtest_lib.ps1 not present (not the updtest branch)' }

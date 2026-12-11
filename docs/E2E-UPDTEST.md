@@ -97,6 +97,8 @@ elevation only `-DryRun` works):
 .\tools\e2e_updtest_all.ps1 -Releases <dir> -Probe <uia_probe.exe>             # S1 S2 | S3 S4 | S5 S6 S6b
 .\tools\e2e_updtest_all.ps1 -Releases <dir> -Probe <uia_probe.exe> -DryRun     # every scenario's own -DryRun
 .\tools\e2e_updtest_all.ps1 ... -StartAt S4        # resume;  -Scenarios S5,S6  picks a subset
+.\tools\e2e_updtest_all.ps1 ... -StartAt S4 -KeepGoing   # go on after a failed check whose restore is confirmed
+.\tools\e2e_updtest_all.ps1 ... -Only S4,S6b      # -Only is an alias of -Scenarios
 ```
 
 * Phases: A (latest must be `v2.98.0`) S1, S2; B (`v2.98.1`) S3, S4; C
@@ -118,6 +120,24 @@ elevation only `-DryRun` works):
   = PASS in its `.json`. Anything else stops the sequence: that scenario's
   result file is printed and the rest is listed as NOT RUN (resume with
   `-StartAt`).
+* `-KeepGoing` (off by default): after a scenario that ended with exit 1 (a
+  check failed) AND whose own result file says `restore` = PASS, the wrapper
+  goes on with the next scenario. It still stops after exit 2 (aborted or
+  prerequisites), after any restore that is not confirmed (FAIL, missing,
+  unreadable result), and it never skips a phase wait (the tag check and the
+  70 s settle before a new phase still happen). The summary lists every
+  scenario and the wrapper's exit code is 1 when any scenario failed.
+  Safety properties of the scenarios (what they stop, back up and restore,
+  the owner gate, the window-must-belong-to-our-pid rule, nothing changed on
+  GitHub) are unchanged.
+* Exe hash checks after a rollback (S3/S4) read the file with
+  `FileShare.ReadWrite|Delete` and say why they fail: "could not be read
+  (error text)" versus "different hash: got X expected Y" (first 16 hex). The
+  running old process keeps the exe open with DELETE access after a rollback
+  (that handle is its lock), so a plain `Get-FileHash` (`FileShare.Read`) gets
+  a sharing violation although the bytes are right. An unreadable file at that
+  moment is NOT TESTED, never PASS; a check with no app running (before
+  restart 3) and the final check cover it.
 * Ctrl+C reaches the running scenario directly (same console); its own
   `finally` restores, and the wrapper waits for it before it stops. Do NOT
   close the window while a scenario runs: then no restore runs - follow "If
