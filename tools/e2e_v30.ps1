@@ -123,6 +123,7 @@ $Repo = Split-Path -Parent $PSScriptRoot
 $WindowClassArg = $WindowClass
 . (Join-Path $PSScriptRoot 'e2e_common.ps1')
 . (Join-Path $PSScriptRoot 'e2e_v30_lib.ps1')
+$script:KitScript = $PSCommandPath   # recovery lines name this script
 $Only =Split-List $Only; $Skip = Split-List $Skip; $H0From = Split-List $H0From; $ExpectSha = Split-List $ExpectSha
 
 # Everything this script writes OUTSIDE the admin-only folder (console, e2e-log.txt, summaries, CSVs, UIA

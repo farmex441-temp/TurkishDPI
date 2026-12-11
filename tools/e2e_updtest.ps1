@@ -78,6 +78,7 @@ $ErrorActionPreference = 'Continue'
 $Repo = Split-Path -Parent $PSScriptRoot
 . (Join-Path $PSScriptRoot 'e2e_common.ps1')
 . (Join-Path $PSScriptRoot 'e2e_updtest_lib.ps1')
+$script:KitScript = $PSCommandPath   # recovery lines name this script
 
 $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
 if (-not $Work) { $Work = Join-Path $env:ProgramData 'TurkishDPI-e2e' }
