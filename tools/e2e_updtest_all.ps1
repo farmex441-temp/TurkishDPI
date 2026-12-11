@@ -33,25 +33,34 @@
   or -RestoreFrom "$env:ProgramData\TurkishDPI-e2e" which takes the only run folder), see
   docs\E2E-UPDTEST.md "If the run dies".
 
-  Exit codes: 0 every chosen scenario passed, 1 a scenario failed (stopped there), 2 prerequisites /
-  timeout waiting for the tag / interrupted.
+  -KeepGoing: when a scenario ends with exit 1 (a check failed) AND its own result file confirms the restore
+  (step "restore" = PASS), the sequence goes on with the next scenario instead of stopping. It still stops
+  after exit 2 (aborted / prerequisites), after any restore that is not confirmed, and the phase waits
+  (releases/latest) are never skipped. The summary lists every scenario; the exit code is 1 when any
+  scenario failed. Without the switch the first failure stops the sequence (unchanged).
+  -Only (alias of -Scenarios): run just the chosen scenarios, e.g. -Only S4,S5,S6,S6b.
+
+  Exit codes: 0 every chosen scenario passed, 1 a scenario failed (stopped there, or with -KeepGoing: at
+  least one failed and the rest ran), 2 prerequisites / timeout waiting for the tag / interrupted.
 
 .EXAMPLE
   .\tools\e2e_updtest_all.ps1 -Releases <dir> -Probe <uia_probe.exe> -DryRun
   .\tools\e2e_updtest_all.ps1 -Releases <dir> -Probe <uia_probe.exe>                  # elevated
   .\tools\e2e_updtest_all.ps1 -Releases <dir> -Probe <uia_probe.exe> -StartAt S4      # resume
   .\tools\e2e_updtest_all.ps1 -Releases <dir> -Probe <uia_probe.exe> -Scenarios S5,S6
+  .\tools\e2e_updtest_all.ps1 -Releases <dir> -Probe <uia_probe.exe> -StartAt S4 -KeepGoing
 #>
 param(
     [string]$Releases = '',
     [string]$Probe = '',
     [string]$Work = '',
-    [string[]]$Scenarios = @(),
+    [Alias('Only')][string[]]$Scenarios = @(),
     [string]$StartAt = '',
     [int]$PhaseWaitMin = 20,
     [int]$PollSec = 60,
     [int]$SettleSec = 70,
     [int]$QuotaReserve = 15,
+    [switch]$KeepGoing,
     [switch]$DryRun
 )
 $ErrorActionPreference = 'Continue'
@@ -207,6 +216,7 @@ if ($DryRun) {
 $results = New-Object Collections.ArrayList
 foreach ($r in $runs) { [void]$results.Add([pscustomobject]@{ Id = $r.Id; Label = $r.Label; Status = 'NOT RUN'; Minutes = ''; Exit = ''; Restore = ''; Result = ''; Folder = ''; Note = '' }) }
 $exitCode = 0
+$anyFail = $false
 $confirmedPhase = ''
 $p = $null
 try {
@@ -255,15 +265,23 @@ try {
         }
         $res.Status = 'FAIL'
         $res.Note = "exit $($res.Exit), restore $($res.Restore)"
-        Say "$($r.Id): FAIL (exit $($res.Exit), restore step: $($res.Restore)) - the sequence stops here." 'Red'
+        $keep = Test-KeepGoing $KeepGoing.IsPresent ([int]$res.Exit) $res.Restore
+        Say "$($r.Id): FAIL (exit $($res.Exit), restore step: $($res.Restore)) - $(if ($keep) { 'the sequence goes on (-KeepGoing)' } else { 'the sequence stops here' })." 'Red'
         Say "   result: $(Format-TempPath $out)$(if ($res.Folder) { " ; run output: $($res.Folder)" })"
         if ($res.Restore -ne 'PASS') { Say '   the restore was NOT verified: do NOT start TurkishDPI; follow the PROBLEM lines above (-RestoreFrom).' 'Red' }
+        if ($keep) {
+            $anyFail = $true
+            $res.Note += ' (-KeepGoing: restore confirmed, going on)'
+            Say "   -KeepGoing: the restore is confirmed (PASS), continuing with the next scenario; the phase waits still apply." 'Yellow'
+            continue
+        }
         $exitCode = $(if ($res.Exit -eq 2) { 2 } else { 1 }); break
     }
 } finally {
     if ($p -and -not $p.HasExited) { Write-Host 'waiting for the scenario to finish its restore (do NOT close this window) ...' -ForegroundColor Yellow; $p.WaitForExit() }
     foreach ($x in $results) { if ($x.Status -eq 'RUNNING') { $x.Status = 'INTERRUPTED'; $x.Note = 'Ctrl+C: see its result file for the restore'; if ($exitCode -eq 0) { $exitCode = 2 } } }
     if (@($results | Where-Object { $_.Status -eq 'NOT RUN' }).Count -gt 0 -and $exitCode -eq 0) { $exitCode = 2 }
+    if ($anyFail -and $exitCode -eq 0) { $exitCode = 1 }
     $sum = @('', "== summary $(Get-Date -Format s)")
     foreach ($x in $results) {
         $sum += ('   {0,-11} {1,-4} {2,-22} {3,6} min  {4}' -f $x.Status, $x.Id, $x.Label, $x.Minutes, $(if ($x.Note) { $x.Note } else { '' }))

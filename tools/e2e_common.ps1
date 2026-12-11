@@ -562,6 +562,32 @@ function Stop-AllApp {
 function Get-FileSha([string]$Path) {
     try { return (Get-FileHash -Algorithm SHA256 -LiteralPath $Path -ErrorAction Stop).Hash } catch { return $null }
 }
+# Like Get-FileSha, but reads with FileShare ReadWrite+Delete and says WHY it failed. The running app keeps its
+# exe open with DELETE access (and, after an update rollback, that same handle IS its lock), which makes a
+# FileShare.Read open (Get-FileHash) fail with a sharing violation although the bytes are fine. Read access
+# only: nothing is ever written. Returns @{ Sha = <upper hex or $null>; Error = <text or ''> }.
+function Get-FileShaEx([string]$Path) {
+    $fs = $null
+    try {
+        $fs = New-Object IO.FileStream($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, ([IO.FileShare]'ReadWrite, Delete'))
+        $h = [Security.Cryptography.SHA256]::Create()
+        try { $b = $h.ComputeHash($fs) } finally { $h.Dispose() }
+        return @{ Sha = ([BitConverter]::ToString($b)).Replace('-', ''); Error = '' }
+    } catch {
+        $m = [string]$_.Exception.Message
+        if ($_.Exception.InnerException) { $m = [string]$_.Exception.InnerException.Message }
+        return @{ Sha = $null; Error = ($m -replace '\s+', ' ') }
+    } finally { if ($fs) { $fs.Dispose() } }
+}
+# Pure: the verdict text of a hash comparison that tells "could not read" from "different bytes".
+# Returns @{ Ok; Unreadable; Text } - Text is for the check line (an error text, or the first 16 hex of both).
+function Compare-ShaResult([string]$Got, [string]$Expected, [string]$Err = '') {
+    if (-not $Got) { return @{ Ok = $false; Unreadable = $true; Text = "could not be read: $(if ($Err) { $Err } else { 'no error text' })" } }
+    if (-not $Expected) { return @{ Ok = $false; Unreadable = $false; Text = 'no expected hash recorded' } }
+    $g = $Got.ToUpperInvariant(); $e = $Expected.ToUpperInvariant()
+    if ($g -eq $e) { return @{ Ok = $true; Unreadable = $false; Text = "same hash $($g.Substring(0, [Math]::Min(16, $g.Length)))" } }
+    return @{ Ok = $false; Unreadable = $false; Text = "different hash: got $($g.Substring(0, [Math]::Min(16, $g.Length))) expected $($e.Substring(0, [Math]::Min(16, $e.Length)))" }
+}
 function Get-FileVer([string]$Path) {
     try { return (Get-Item -LiteralPath $Path -ErrorAction Stop).VersionInfo.FileVersion } catch { return $null }
 }
