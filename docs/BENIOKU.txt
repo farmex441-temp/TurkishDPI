@@ -73,24 +73,29 @@ KULLANIM
   bilgileri) görür; internet sağlayıcınız 1.1.1.1 ve 8.8.8.8'e iki şifreli
   bağlantı kurulduğunu görür. Sonuç ("şifreli DNS bu ağda çalışıyor mu")
   yalnızca bilgisayarınızda, tanı raporunda durur; siz kopyalayıp
-  göndermedikçe hiçbir yere gitmez. TurkishDPI'ın kapandığı ya da ağ
-  türünü henüz denetlediği ağlarda, giriş sayfası ya da saat uyarısı
-  varken, Qustodio, Net Nanny ya da AdGuard görüldüğünde (bunlar yalnızca
-  bu oturumda ağ türü denetimi yapıldıysa tanınır) ve "--selftest"
-  sırasında yapılmaz. Kapatmak için TurkishDPI.ini dosyasına DohMeasure=0
+  göndermedikçe hiçbir yere gitmez. TurkishDPI'ın kapandığı, ağ türünü
+  henüz denetlediği ya da sizin "Yine de çalıştır" dediğiniz ağlarda,
+  giriş sayfası ya da saat uyarısı varken, Qustodio, Net Nanny ya da
+  AdGuard görüldüğünde (bunlar yalnızca bu oturumda ağ türü denetimi
+  yapıldıysa tanınır), duraklatılmışken ya da koruma çalışmıyorken, ağ
+  kimliği bilinmiyorsa, internet yolu yoksa ve "--selftest" sırasında
+  yapılmaz. Kapatmak için TurkishDPI.ini dosyasına DohMeasure=0
   yazın. Yalnızca ölçülür: DNS çözümlemeniz değişmez. Geliştiriciye hiçbir
   şey gönderilmez; telemetri yoktur. (Gerçek bir hatta, uygulamanın
   içinden henüz denenmedi.)
-- Pencereyi açınca denetim: pencereyi gösterdiğinizde (tepsiden, ikinci
-  başlatmayla, bildirimden) sıradaki bekçi denetimi öne çekilir; bu ek bir
-  denetim değil, zamanlanmış denetimin kendisidir. Duraklatılmışken, bir
-  başlatma ya da ağ değişimi beklerken, son denetim 2 dakikadan yeniyse ya
-  da zamanlanmış denetime 30 saniyeden az kalmışsa çekilmez; simge
-  durumundan geri getirmek tetiklemez. "Beklemede" iken denetim en çok 3
+- Pencereyi açınca denetim: pencereyi gösterdiğinizde (tepsi simgesinden ya da
+  menüsünden, ikinci başlatmayla) sıradaki bekçi denetimi öne çekilir; bu
+  ek bir denetim değil, zamanlanmış denetimin kendisidir. Duraklatılmışken,
+  bir başlatma ya da ağ değişimi beklerken, başka bir programla çakışma
+  sorusu açıkken, "Bu ağda kapalı" durumundayken, durum "çalışıyor",
+  "kısmen" ya da "beklemede" değilken, son denetim 2 dakikadan yeniyse,
+  zamanlanmış denetime 30 saniyeden az kalmışsa ya da en son öne çekilen
+  denetimden beri bir denetim aralığı geçmediyse çekilmez; görev
+  çubuğundan ya da Alt-Tab ile öne getirmek tetiklemez. "Beklemede" iken denetim en çok 3
   dakikada bir yapılır. (Gerçek bir hatta henüz denenmedi.)
 - Bekçide düzeltmeler: her denetimde Windows'un bütün DNS önbelleği
-  değil, yalnızca denetlenen adlar boşaltılır. Denetim başarısız olur ve
-  kontrol siteleri de açılmazsa program hemen "İnternet yok" demez:
+  değil, yalnızca denetlenen adlar boşaltılır. Denetim art arda iki kez
+  başarısız olur ve kontrol siteleri de açılmazsa program hemen "İnternet yok" demez:
   pencere "Yeniden başlatılıyor…" der, motoru durdurur, kontrol sitelerini
   onsuz bir kez daha dener; açılıyorlarsa yeniden tarar, açılmıyorlarsa
   "İnternet yok" der. Ağ türü tanısındaki DNS soruları 5 saniyelik süre
@@ -370,8 +375,9 @@ SINIRLAR
   HTTPS filtreleme ya da ebeveyn denetimi programı, bir bağlantı
   kesintisinden sonra "Bu ağda kapalı" kararına yol açabilir; "Yine de
   çalıştır" bu ağ için bir kez sorulur ve hatırlanır.
-- Etkinleşir etkinleşmez ölen bir motoru "çökme" sayan bir sayaç yoktur;
-  bu iş 3.1.0'a alınmadı. Şifreli DNS yalnızca ölçülür: gerçek DNS
+- Çalışırken beklenmedik biçimde kapanan motor için bir çökme kuralı
+  vardır; ama etkinleştirilir etkinleştirilmez ölen bir motor bu kurala
+  girmez (bu iş 3.1.0'a alınmadı). Şifreli DNS yalnızca ölçülür: gerçek DNS
   çözümlemesinde DoH kullanımı 3.1.0'dan çıkarıldı.
 - Bozuk bir IPv6 yolu olan hatta, tarayıcılar çalışsa bile TurkishDPI'ın
   bağlantı denetimleri zaman aşımına uğrayıp "İnternet yok" diyebilir
