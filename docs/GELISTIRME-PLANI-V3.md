@@ -18,7 +18,7 @@ Dört araştırma raporu `docs/arastirma/` altında: `rust-gecisi.md`, `okul-agl
 - **On beş hata bulundu;** ikisi kullanıcıyı doğrudan etkiliyor (kısmi kip çıkmaz sokak; kalıcı açılmayan bir site bütün öğrenmeyi bozuyor). Bunlar v2.2.0 için düzeltildi; ayrı bir 2.2.0 çıkmayacağı için v3.0.0 ile çıkacak.
 - **Okul ağları için dürüst sonuç:** devlet okullarında filtre merkezî ve şifreli bağlantıyı kendi sertifikasıyla denetliyor; bunu hiçbir paket yöntemi aşamaz. Program bu ağı tanıyacak, açıkça söyleyecek ve orada **duracak** (bölüm 2.4). Engel ulusal engelse okulda da evdeki gibi çalışacak.
 - **Sürümler (ilk plan):** v2.2.0 (hatalar + ağ teşhisi + tanı raporu), v3.0.0 (yeni arayüz + Sitelerim + teşhisin karara girmesi), v3.1.0 (şifreli DNS, pasif sinyal, sağlayıcı ön bilgisi, yöntem listesi, Rust pilotu).
-- **Sürümler (7 Aralık 2026'dan beri geçerli):** ayrı bir v2.2.0 çıkmayacak; 2.1.0'dan doğrudan 3.0.0'a geçilir ve 2.2.0 için yazılanlar 3.0.0'ın içindedir. 3.0.0'ın ön sürümleri v2.99.0-rc1 (7 Aralık 2026) ve v2.99.0-rc2 (8 Aralık 2026) yayımlandı; 3.0.0 [[DATE]] tarihinde yayımlandı (kodu rc2 ile aynı). v3.1.0 daraltıldı (tasarım belgelerinin bölüm 0'ı): şifreli DNS yalnızca ölçüm (M1), öğrenmede yalnızca A4, bir de `ctl.c` + değişmez testleri (C1, 3.0.0'dan buraya alındı); pasif sinyal, sağlayıcı ön bilgisi, yöntem listesi ve DoH bacağı kanıt gelene kadar ertelendi; Rust pilotu iznine bağlı.
+- **Sürümler (7 Aralık 2026'dan beri geçerli):** ayrı bir v2.2.0 çıkmayacak; 2.1.0'dan doğrudan 3.0.0'a geçilir ve 2.2.0 için yazılanlar 3.0.0'ın içindedir. 3.0.0'ın ön sürümleri v2.99.0-rc1 (7 Aralık 2026) ve v2.99.0-rc2 (8 Aralık 2026) yayımlandı; 3.0.0 11 Aralık 2026 tarihinde yayımlandı (kodu rc2 ile aynı). v3.1.0 daraltıldı (tasarım belgelerinin bölüm 0'ı): şifreli DNS yalnızca ölçüm (M1), öğrenmede yalnızca A4, bir de `ctl.c` + değişmez testleri (C1, 3.0.0'dan buraya alındı); pasif sinyal, sağlayıcı ön bilgisi, yöntem listesi ve DoH bacağı kanıt gelene kadar ertelendi; Rust pilotu iznine bağlı.
 - **v3.1.0 ([[DATE-310]] tarihinde yayımlandı):** yukarıdaki satırın v3.1.0 cümlesi yayımdan önce yazılmıştır. Yapılanlar: M1 (şifreli DNS yalnızca ölçüm), A4 ve 3.0.0'ın hata avından ertelenen küçük bekçi işleri ("küçük paket"). Yapılmayanlar: `ctl.c` + değişmez testleri (C1) ve çökme sayacı işi; DoH bacağı; pasif sinyal, sağlayıcı ön bilgisi, yöntem listesi (ertelendi). Rust pilotu iznine bağlı.
 
 ## 2. Kararlar ve gerekçeleri
@@ -260,7 +260,7 @@ Senin onayını isteyen adımlar: yönetici izinli ölçüm ve testler (UAC), Vi
 | **C1** `ctl.c` | Karar döngüleri değiştirilmeden taşınır; yan etkiler işlem tablosundan; değişmez testleri. **v3.1.0 dalına taşındı** (7 Aralık 2026); **3.1.0'da yapılmadı** (sahibinin kararı: sürümden çıkarıldı; saf kurallar `ctlrules.c`'de kalmaya devam ediyor) |
 | **L2** Teşhis → karar | Bölüm 2.5 madde 4 ve 5 |
 | **H2, H5** | Tarama zaman aşımları (ölçümden sonra; açık); tembel pencere kurulumu (yapıldı) |
-| **V30** Sürüm | Yapıldı: ön sürümler v2.99.0-rc1 (7 Aralık 2026) ve v2.99.0-rc2 (8 Aralık 2026) yayımlandı; 3.0.0 [[DATE]] tarihinde yayımlandı (rc2'nin kodu + `version.h` 3.0.0); sürüm notları `docs/RELEASE-NOTES-3.0.0.md` |
+| **V30** Sürüm | Yapıldı: ön sürümler v2.99.0-rc1 (7 Aralık 2026) ve v2.99.0-rc2 (8 Aralık 2026) yayımlandı; 3.0.0 11 Aralık 2026 tarihinde yayımlandı (rc2'nin kodu + `version.h` 3.0.0); sürüm notları `docs/RELEASE-NOTES-3.0.0.md` |
 
 ### v3.1.0
 
@@ -338,7 +338,7 @@ Eleştirmenlerin bakmadıkları (kendi beyanları): hiçbir şey derlenmedi ve �
 
 ## 10. Durum (2026-12-07 gece)
 
-*Sonradan eklendi:* 3.0.0 [[DATE]] tarihinde yayımlandı; kodu ikinci ön sürüm v2.99.0-rc2 ile aynıdır, `version.h` 3.0.0'dır. Aşağıdaki bölüm 7 Aralık gecesinin durumunu olduğu gibi korur ("Yayımlanmış son sürüm hâlâ v2.1.0" o geceye aittir).
+*Sonradan eklendi:* 3.0.0 11 Aralık 2026 tarihinde yayımlandı; kodu ikinci ön sürüm v2.99.0-rc2 ile aynıdır, `version.h` 3.0.0'dır. Aşağıdaki bölüm 7 Aralık gecesinin durumunu olduğu gibi korur ("Yayımlanmış son sürüm hâlâ v2.1.0" o geceye aittir).
 
 Yayımlanmış son sürüm hâlâ v2.1.0 (`releases/latest`). `version.h` 2.99.0'dır (3.0.0'ın ön sürüm numarası); 7 Aralık 2026'da **v2.99.0-rc1** ön sürüm olarak yayımlandı (aşağıda).
 
