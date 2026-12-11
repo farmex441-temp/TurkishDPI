@@ -22,6 +22,7 @@
  */
 #include "system.c"   /* the code under test, with UPD_TEST hooks */
 #include <wincrypt.h>
+#include "testroot.h"
 
 /* ---------- stand-ins for what system.c links against ---------- */
 int probe_tcp_connect_ms(unsigned long ip, unsigned short port, DWORD timeout_ms) {
@@ -226,11 +227,7 @@ static HANDLE exe_folder(const char *name) {
 
 int main(void) {
     const uint64_t V999 = 0x0009000900090000ull;
-    DWORD n = GetCurrentDirectoryW(MAX_PATH, g_root);
-    if (!n || n >= MAX_PATH - 40) return 2;
-    wcscat(g_root, L"\\upd_stage_test");
-    rm_tree(g_root);
-    CreateDirectoryW(g_root, NULL);
+    if (!test_root_make(g_root, L"upd_stage_work", rm_tree)) { printf("cannot create the test folder\n"); return 2; }
     path_join(g_stage, MAX_PATH, g_root, L"update");
     stage_secure = stub_secure;
     installed_this_ver = (uint64_t)2 << 48;        /* "this build" is 2.0.0 */
@@ -987,6 +984,7 @@ int main(void) {
     }
 
     rm_tree(g_root);
+    test_root_free(rm_tree);
     g_case = "";
     printf("upd_stage_test: %d checks, %d failures\n", checks, fails);
     return fails != 0;
