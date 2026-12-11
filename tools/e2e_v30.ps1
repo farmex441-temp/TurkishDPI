@@ -629,8 +629,24 @@ function Write-UiDiag([string]$What) {
     Ev "   dump: $($all.Count) element(s)$(if ($all.Count -gt 40) { ', the first 40' })"
     foreach ($e in @($all | Select-Object -First 40)) { Ev ("   dump: {0} {1} id={2} '{3}' {4}" -f $e.Depth, $e.Type, $e.Id, $e.Name, $e.Flags) }
 }
+# the pid of the foreground window (0 when none); the app window must be it before a press whose effect matters:
+# a tray menu / flyout interaction leaves the foreground with the taskbar (run 20261211-124617, site-check)
+function Get-ForegroundPid {
+    if ([E2EV30.Fg]::Describe() -match 'pid=(\d+)') { return [int]$Matches[1] }
+    return 0
+}
+function Ensure-Front([string]$Id) {
+    if ($script:IsPreview -or $Id -eq '412') { return }
+    if ((Get-ForegroundPid) -eq $script:AppPid) { return }
+    Ev "WARN: before the press of id ${Id} the foreground is not the app ($([E2EV30.Fg]::Describe()), app pid $($script:AppPid)): bringing it to the front (UIA SetFocus)"
+    $r = Uia @('setfocus-id', $Id)
+    if ($r.Rc -ne 0) { Ev "setfocus-id ${Id}: probe rc $($r.Rc) $($r.Out -join ' | ')" }
+    $ok = Wait-Until { (Get-ForegroundPid) -eq $script:AppPid } 3 150
+    Ev "foreground is the app now: $ok"
+}
 function Invoke-Id([string]$Id) {
     Assert-Shown "invoke of id $Id"
+    Ensure-Front $Id
     $r = Uia @('invoke-id', $Id)
     if ($r.Rc -ne 0) { Ev "invoke-id ${Id}: probe rc $($r.Rc) $($r.Out -join ' | ')" }
     return $r.Rc
