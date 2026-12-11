@@ -15,9 +15,9 @@ line remains - do not reintroduce it.
   (2026-12-11), built on `dev/v31` + `dev/v30` (M1, A4 and the small watchdog
   package on top of 3.0.0; see the v3.1.0 Status entry). This status was set by
   the lead agent and is not confirmed by the owner.
-- Releases: 3.0.0 (2026-12-11) is the current release (built on `dev/v30`: the
+- 3.0.0 was built on `dev/v30`: the
   code of pre-release `v2.99.0-rc2` plus the version bump; pre-releases
-  `v2.99.0-rc1` 2026-12-07 and `v2.99.0-rc2` 2026-12-08); v2.1.0 (2026-12-03)
+  `v2.99.0-rc1` 2026-12-07 and `v2.99.0-rc2` 2026-12-08; v2.1.0 (2026-12-03)
   was the release before it. There is no 2.2.0
   release: what this guide labels "2.2.0" was built on `dev/v3` and ships inside
   3.0.0 (owner decision 2026-12-07).
