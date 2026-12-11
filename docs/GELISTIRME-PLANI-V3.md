@@ -19,6 +19,7 @@ Dört araştırma raporu `docs/arastirma/` altında: `rust-gecisi.md`, `okul-agl
 - **Okul ağları için dürüst sonuç:** devlet okullarında filtre merkezî ve şifreli bağlantıyı kendi sertifikasıyla denetliyor; bunu hiçbir paket yöntemi aşamaz. Program bu ağı tanıyacak, açıkça söyleyecek ve orada **duracak** (bölüm 2.4). Engel ulusal engelse okulda da evdeki gibi çalışacak.
 - **Sürümler (ilk plan):** v2.2.0 (hatalar + ağ teşhisi + tanı raporu), v3.0.0 (yeni arayüz + Sitelerim + teşhisin karara girmesi), v3.1.0 (şifreli DNS, pasif sinyal, sağlayıcı ön bilgisi, yöntem listesi, Rust pilotu).
 - **Sürümler (7 Aralık 2026'dan beri geçerli):** ayrı bir v2.2.0 çıkmayacak; 2.1.0'dan doğrudan 3.0.0'a geçilir ve 2.2.0 için yazılanlar 3.0.0'ın içindedir. 3.0.0'ın ön sürümleri v2.99.0-rc1 (7 Aralık 2026) ve v2.99.0-rc2 (8 Aralık 2026) yayımlandı; 3.0.0 11 Aralık 2026 tarihinde yayımlandı (kodu rc2 ile aynı). v3.1.0 daraltıldı (tasarım belgelerinin bölüm 0'ı): şifreli DNS yalnızca ölçüm (M1), öğrenmede yalnızca A4, bir de `ctl.c` + değişmez testleri (C1, 3.0.0'dan buraya alındı); pasif sinyal, sağlayıcı ön bilgisi, yöntem listesi ve DoH bacağı kanıt gelene kadar ertelendi; Rust pilotu iznine bağlı.
+- **v3.1.0 (ön sürümü v3.1.0-rc1 11 Aralık 2026'da yayımlandı; son sürüm değil):** yukarıdaki satırın v3.1.0 cümlesi yayımdan önce yazılmıştır. Hiçbir 3.1.0 yapısı gerçek bir sistemde çalıştırılmadığı için ön sürüm olarak çıktı; 3.0.0 güncel sürüm olarak kaldı. Yönetici izniyle bir gerçek çalıştırma geçerse aynı kod v3.1.0 olur. Yapılanlar: M1 (şifreli DNS yalnızca ölçüm), A4 ve 3.0.0'ın hata avından ertelenen küçük bekçi işleri ("küçük paket"). Yapılmayanlar: `ctl.c` + değişmez testleri (C1) ve çökme sayacı işi; DoH bacağı; pasif sinyal, sağlayıcı ön bilgisi, yöntem listesi (ertelendi). Rust pilotu iznine bağlı.
 
 ## 2. Kararlar ve gerekçeleri
 
@@ -158,7 +159,7 @@ Gizlilik: gezinti geçmişi diske yazılmaz, günlüğe girmez, hiçbir yere gö
 
 - **v2.2.0 (küçük ve hızlı; ayrı sürüm olarak çıkmayacak, v3.0.0'ın içinde):** doğrulanmış hatalar, sıralama düzeltmesi, ağ türü teşhisi ve kurum ağında durma, tanı raporu, `EV` günlük satırları, güncelleme günlüğü düzeltmesi, metin düzeltmeleri ("profil" → "yöntem", günlük dosyasına yönlendiren hata metni), H1.
 - **v3.0.0:** yeni arayüz, Sitelerim sayfası, teşhisin karara girmesi, H5 (ve v2.2.0'ın bütün işleri). `ctl.c` + değişmez testleri v3.1.0'a kaydı; H2 açık.
-- **v3.1.0 (daraltıldı):** M1 (şifreli DNS için yalnızca ölçüm), A4, C1. Pasif sinyal, sağlayıcı ön bilgisi, yöntem listesi ve DoH bacağı kanıt gelene kadar ertelendi; Rust pilotu iznine bağlı.
+- **v3.1.0 (daraltıldı; ön sürümü v3.1.0-rc1 11 Aralık 2026'da yayımlandı):** yapılanlar: M1 (şifreli DNS için yalnızca ölçüm), A4, küçük paket (bekçi yalnızca denetlenen adları DNS önbelleğinden siler; "İnternet yok" demeden önce motorsuz kontrol ve "Yeniden başlatılıyor…"; ağ türü tanısındaki DNS sorguları sürenin içinde). Yapılmayanlar: C1 (`ctl.c` + değişmez testleri) ve onunla bağlı "hemen ölen motor çökme kuralına girsin" işi (yedek liste 1. madde); DoH bacağı (şifreli DNS'in gerçek çözümlemede kullanılması). Pasif sinyal, sağlayıcı ön bilgisi, yöntem listesi ertelendi; Rust pilotu iznine bağlı.
 
 İlk taslak her şeyi 3.0.0'a koymuştu; iki eleştirmen yeni arayüzün en riskli yeniden düzenlemeye rehin kaldığını gösterdi.
 
@@ -256,7 +257,7 @@ Senin onayını isteyen adımlar: yönetici izinli ölçüm ve testler (UAC), Vi
 |---|---|
 | **U3a** Arayüz altyapısı | `tokens.json` → `ui_tokens.h` üreteci, açık tema, canlandırma saati, önbellekli katman, önizlemede taşma/çakışma raporu |
 | **U3b–U3e** | Ana ekran + gezinme; Ayrıntılar; Ayarlar + Sitelerim (silme) + "dokunulmayacak siteler"; Site kontrolü sayfası; tepsi menüsü ve "1 saat duraklat" |
-| **C1** `ctl.c` | Karar döngüleri değiştirilmeden taşınır; yan etkiler işlem tablosundan; değişmez testleri. **v3.1.0 dalına taşındı** (7 Aralık 2026) |
+| **C1** `ctl.c` | Karar döngüleri değiştirilmeden taşınır; yan etkiler işlem tablosundan; değişmez testleri. **v3.1.0 dalına taşındı** (7 Aralık 2026); **3.1.0'da yapılmadı** (sahibinin kararı: sürümden çıkarıldı; saf kurallar `ctlrules.c`'de kalmaya devam ediyor) |
 | **L2** Teşhis → karar | Bölüm 2.5 madde 4 ve 5 |
 | **H2, H5** | Tarama zaman aşımları (ölçümden sonra; açık); tembel pencere kurulumu (yapıldı) |
 | **V30** Sürüm | Yapıldı: ön sürümler v2.99.0-rc1 (7 Aralık 2026) ve v2.99.0-rc2 (8 Aralık 2026) yayımlandı; 3.0.0 11 Aralık 2026 tarihinde yayımlandı (rc2'nin kodu + `version.h` 3.0.0); sürüm notları `docs/RELEASE-NOTES-3.0.0.md` |
@@ -265,7 +266,9 @@ Senin onayını isteyen adımlar: yönetici izinli ölçüm ve testler (UAC), Vi
 
 İlk plan: D1 (şifreli DNS tasarımı) → D2; pasif sinyal (salt dinleme tutamacı); sağlayıcı ön bilgisi; yöntem listesi (G1 kimlik/geçerlilik aracıyla); R1 Rust pilotu (iznine bağlı).
 
-Geçerli kapsam (eleştiriden ve 7 Aralık kararlarından sonra): **M1** (şifreli DNS yalnızca ölçülür, DoH bacağı kanıt gelene kadar yok; `docs/design/D1-SIFRELI-DNS.md` bölüm 0), **A4** (D3 tasarımının bölüm 0'ı, `dev/v31` dalında), **C1**, 3.0.0'ın hata avından ertelenenler (bölüm 10). Pasif sinyal, sağlayıcı ön bilgisi ve yöntem listesi ertelendi; R1 iznine bağlı.
+**Sonuç:** 3.1.0'ın ön sürümü v3.1.0-rc1 11 Aralık 2026'da yayımlandı (gerçek sistemde çalıştırılmadığı için normal sürüm değil). Yapılanlar: **M1**, **A4**, küçük paket (bekçinin adlara özel DNS boşaltması, motorsuz kontrol, ağ türü DNS sorgularının süre sınırı). Yapılmayanlar: **C1** ve çökme sayacı işi (3.0.0 hata avından ertelenen "etkinleşir etkinleşmez ölen motor çökme kuralına girsin", C1 ile birlikte), DoH bacağı (yalnızca ölçüm yayımlandı), pasif sinyal, sağlayıcı ön bilgisi, yöntem listesi, IPv6 hızlı geri dönüş, "Bu seçim bu ağ için hatırlanır" cümlesi, kök başına "Yine de çalıştır" belleği.
+
+Geçerli kapsam (eleştiriden ve 7 Aralık kararlarından sonra, yayımdan önceki hâli): **M1** (şifreli DNS yalnızca ölçülür, DoH bacağı kanıt gelene kadar yok; `docs/design/D1-SIFRELI-DNS.md` bölüm 0), **A4** (D3 tasarımının bölüm 0'ı, `dev/v31` dalında), **C1**, 3.0.0'ın hata avından ertelenenler (bölüm 10). Pasif sinyal, sağlayıcı ön bilgisi ve yöntem listesi ertelendi; R1 iznine bağlı.
 
 ### Yapılmayacaklar
 
@@ -377,4 +380,4 @@ Sürmekte olanlar:
 Açık kalanlar:
 - **3.0.0 (7 Aralık gecesi; rc2 sonra yayımlandı, `version.h` 3.0.0 oldu):** rc2; yayımlanan dosyaların yönetici izinli koşusu; VirusTotal; güncelleme provası; `version.h` 3.0.0 ve sürüm notları (taslak `docs/RELEASE-NOTES-3.0.0.md`); exe boyutu hedefinin aşılması (bölüm 3).
 - **H2**: veri birikmesini bekliyor (H0 yapıldı, EV satırları az).
-- **C1**: 3.1.0 dalında (7 Aralık kararı). Planın "önce 2.2.0 gerçek hatta çalışsın" koşulu: 2.2.0'ın kodu 3.0.0'ın yönetici izinli koşularında çalıştı.
+- **C1**: 3.1.0 dalında (7 Aralık kararı); sonradan 3.1.0'dan çıkarıldı (yapılmadı). Planın "önce 2.2.0 gerçek hatta çalışsın" koşulu: 2.2.0'ın kodu 3.0.0'ın yönetici izinli koşularında çalıştı.
