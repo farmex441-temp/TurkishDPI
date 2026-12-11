@@ -2,6 +2,8 @@
 #define TURKISHDPI_PROBE_H
 #include <windows.h>
 #include "diag.h"
+#include "netkind.h"
+struct reach_facts;   /* reach.h (not included here: ui.c has a reach_t of its own) */
 
 #define PROBE_MAX_HOSTS 8
 
@@ -99,10 +101,102 @@ int  probe_normalize_host(const wchar_t *typed, wchar_t *out, size_t cap);
 int  probe_tcp_connect_ms(unsigned long ip, unsigned short port, DWORD timeout_ms);
 /* Facts for diag_classify about one host: the network's and the clean
  * resolver's answers (block_ips: learned block pages), TCP to port 443 of the
- * real addresses, and a full HTTPS request. Returns 0, or PROBE_CANCELLED
- * (the facts are then incomplete and must not be classified). */
+ * real addresses, and a full HTTPS request - with how it failed
+ * (https_fail, cert_flags: a refused certificate is told from a reset or a
+ * time-out). Returns 0, or PROBE_CANCELLED (the facts are then incomplete
+ * and must not be classified). */
 int  probe_collect_facts(const wchar_t *host, const char *clean_v4, unsigned short clean_port,
                          const char (*block_ips)[16], int nblock, DWORD timeout_ms,
                          diag_facts_t *out);
+/* 3.0.0: the reachability test of up to PROBE_MAX_HOSTS built-in targets
+ * (reach.h: the caller has STOPPED the engine and checked the 60 s rule).
+ * Per target, all targets and the control name in parallel: the network's
+ * resolver (system, cache bypassed, at most 3 s) and the clean one (2 x 1.5 s)
+ * at once, then a TCP connection to port 443 of EVERY distinct real address
+ * either gave (block_ips and bogus addresses left out, at most 16, all at
+ * once, 3 s; no TLS, no data); the control name: the clean resolver, then
+ * TCP to up to 4 of its addresses (ctl_clean / ctl_tcp of every target).
+ * Bounded by budget_ms from its own start: then it sets stop (the caller's
+ * manual-reset event, watched like the cancel signal by every wait of the
+ * test) and joins its jobs; stop NULL: no budget (every job runs to its own
+ * deadlines, about 5.5 s). Returns 0 - out[i].finished tells which targets'
+ * tests ran to their end (the others are zeroed and must not be used) -,
+ * PROBE_REACH_NOT_RUN (no usable clean DNS server or control name: nothing
+ * was sent, out zeroed) or PROBE_CANCELLED (a command or exit: out zeroed).
+ * Names that are not ASCII are not asked (complete = 0). nblock -1: the
+ * network's block pages are not known - the system resolver's addresses are
+ * then never tried nor counted as real (only the clean resolver's are).
+ */
+#define PROBE_REACH_NOT_RUN (-2)
+int  probe_reach_many(const wchar_t *const *hosts, int n, const char *clean_v4, unsigned short clean_port,
+                      const char (*block_ips)[16], int nblock, const wchar_t *control, HANDLE stop,
+                      DWORD budget_ms, struct reach_facts *out);
+/* probe_dns_ms, plus nx: 1 when the server's own answer said the name does not
+ * exist (NXDOMAIN) or has no A record (NODATA); 0 for an answer with
+ * addresses, a time-out, a lost packet or another error code (SERVFAIL,
+ * REFUSED, ...). */
+int  probe_dns_ms_nx(const char *server_v4, unsigned short port, const char *name, DWORD timeout_ms,
+                     unsigned long *addrs, int *naddrs, int *nx);
+/* One HTTPS request (probe_https's retry rule) that keeps how it failed:
+ * 1 opened, 0 failed (*fail: diag_https_t), PROBE_CANCELLED. */
+int  probe_https_class(const wchar_t *host, DWORD timeout_ms, int *fail);
+
+/*
+ * ---- What kind of network is this? (netkind.h classifies the facts) ----
+ *
+ * probe_collect_netkind: meant to run ONLY AFTER A FAILURE (control sites or
+ * a site test failed) - it is not a background check. Cost: at most 5
+ * connections in total (1 plain HTTP GET for the captive-portal check + one
+ * HTTPS HEAD per control site, at most NETKIND_MAX_CTL = 4, never a second
+ * attempt), one DNS query per control site to the network's resolver (over
+ * TCP first, then UDP if the resolver refuses TCP - like probe_collect_facts),
+ * and local reads (the user's proxy settings, Microsoft's root list in HKLM,
+ * the adapters' DNS server list: a DNS answer sets net_up only when no
+ * configured resolver is on the local network - DnsQuery does not say which
+ * one answered, and a router's cache answers with the WAN down).
+ * All of it in parallel under ONE deadline (timeout_ms); cancellable like
+ * every probe (PROBE_CANCELLED: facts zeroed, nothing to record).
+ *
+ * What it never does: change any setting; use or detect a proxy (every
+ * request is direct, WINHTTP_ACCESS_TYPE_NO_PROXY; no WPAD, no PAC download
+ * or execution); follow a redirect; send cookies or Windows credentials;
+ * ignore a certificate error (a refused certificate is read from the failed
+ * request itself - the handshake stops there, no request is sent - and the
+ * result is never a success); store, log or return a proxy address, a PAC
+ * URL or a certificate name (names are reduced to nk_root_t / a vendor index
+ * inside the probe; the leaf issuer only as a 64-bit hash, issuer_id, which
+ * stays in memory).
+ *
+ * Interception needs at least NETKIND_MIN_CTL_INTERCEPT (3) control sites of
+ * different operators with different public issuing CAs: the app's default
+ * control list has two, so the caller adds PROBE_NETKIND_EXTRA_CTL for this
+ * call (or passes its own list).
+ *
+ * The control sites' DNS answers count as poisoned when every address is a
+ * bogon or in block_ips (learned block pages, may be NULL with nblock 0).
+ */
+#define PROBE_NETKIND_EXTRA_CTL L"www.apple.com"   /* Apple's own issuing CA */
+int  probe_collect_netkind(const wchar_t *const *ctl, int nctl, const char (*block_ips)[16], int nblock,
+                           DWORD timeout_ms, netkind_facts_t *out);
+
+/* The captive-portal check alone: one plain HTTP GET of host:port/path, no
+ * proxy, redirects not followed, at most 64 body bytes read. verdict is an
+ * nk_captive_t: OPEN only for status 200 with exactly "Microsoft Connect
+ * Test" as the body, PORTAL for any other answer (redirect, other status,
+ * other body), UNKNOWN for no answer. The server's Date header (parsed with
+ * netkind_http_date) and the system clock when it came, if there was one.
+ * Returns 0 or PROBE_CANCELLED. */
+typedef struct {
+    int verdict;                 /* nk_captive_t */
+    int status;                  /* HTTP status, 0 = no answer */
+    int has_date;
+    long long server_unix, local_unix;
+} probe_captive_t;
+int  probe_captive(const wchar_t *host, unsigned short port, const wchar_t *path, DWORD timeout_ms,
+                   probe_captive_t *out);
+/* Tests only: where probe_collect_netkind's captive check goes (NULL / 0 =
+ * Microsoft's www.msftconnecttest.com:80/connecttest.txt). Not thread safe:
+ * call while no collection runs. */
+void probe_test_captive_target(const wchar_t *host, unsigned short port, const wchar_t *path);
 
 #endif

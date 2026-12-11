@@ -52,20 +52,22 @@ static const preset_t PRESETS[] = {
 };
 #define PRESET_COUNT ((int)(sizeof(PRESETS) / sizeof(PRESETS[0])))
 
-/* DNS resolvers on non-standard ports (Turkish ISPs hijack port 53). */
+/* DNS resolvers on non-standard ports (port 53 can be intercepted by the
+ * ISP; seen on Turk Telekom, other providers not verified). */
 typedef struct {
     const char *v4;
     const char *v6;
     unsigned short port;
+    const wchar_t *name;        /* the service's name, shown on the "Ayrıntılar" page */
 } dns_server_t;
 
 static const dns_server_t DNS_SERVERS[] = {
-    { "77.88.8.8",      "2a02:6b8::feed:0ff",        1253 },  /* Yandex */
-    { "77.88.8.1",      "2a02:6b8:0:1::feed:0ff",    1253 },  /* Yandex secondary */
-    { "94.140.14.140",  "2a10:50c0::1:ff",           5353 },  /* AdGuard unfiltered */
-    { "94.140.14.141",  "2a10:50c0::2:ff",           5353 },  /* AdGuard unfiltered secondary */
-    { "208.67.222.222", "2620:119:35::35",           5353 },  /* OpenDNS */
-    { "208.67.220.220", "2620:119:53::53",           443  },  /* OpenDNS on 443 */
+    { "77.88.8.8",      "2a02:6b8::feed:0ff",        1253, L"Yandex" },  /* Yandex */
+    { "77.88.8.1",      "2a02:6b8:0:1::feed:0ff",    1253, L"Yandex" },  /* Yandex secondary */
+    { "94.140.14.140",  "2a10:50c0::1:ff",           5353, L"AdGuard" },  /* AdGuard unfiltered */
+    { "94.140.14.141",  "2a10:50c0::2:ff",           5353, L"AdGuard" },  /* AdGuard unfiltered secondary */
+    { "208.67.222.222", "2620:119:35::35",           5353, L"OpenDNS" },  /* OpenDNS */
+    { "208.67.220.220", "2620:119:53::53",           443, L"OpenDNS" },  /* OpenDNS on 443 */
 };
 #define DNS_SERVER_COUNT ((int)(sizeof(DNS_SERVERS) / sizeof(DNS_SERVERS[0])))
 

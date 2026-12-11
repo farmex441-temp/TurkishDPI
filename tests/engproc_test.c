@@ -1,4 +1,4 @@
-/* MSVC: /Isrc/app /Isrc/engine tests/engproc_test.c advapi32.lib */
+/* MSVC: /Isrc/app /Isrc/engine tests/engproc_test.c src/app/statsline.c advapi32.lib */
 /*
  * TurkishDPI: the engine process control of src/app/engine_proc.c (start,
  * stop, job object, handle list, image check, cancel, graceful stop) against
@@ -117,8 +117,21 @@ wchar_t g_dir[MAX_PATH], g_exe[MAX_PATH];
 HANDLE g_self_exe = INVALID_HANDLE_VALUE;
 HANDLE g_job;
 volatile LONG g_quitting;
-int g_running_preset = -1, g_dns_hybrid = 1, g_n_block_ips = 1, g_payment_protect = 1;
-char g_block_ips[8][16] = { "195.175.254.2" };
+int g_running_preset = -1, g_dns_hybrid = 1, g_payment_protect = 1;
+/* app.c's accessor: this network's learned block pages. t_blk_known 1: the
+ * list t_blk (in ini order) is known; 0: nothing is known for this network
+ * (count 0, as app.c returns it then). Default: one known address. */
+static int t_blk_known = 1, t_blk_n = 1;
+static const char *t_blk[8] = { "195.175.254.2" };
+int block_ips_get(char out[8][16], int *known) {
+    int n = t_blk_known ? t_blk_n : 0;
+    if (known) *known = t_blk_known;
+    if (out) {
+        memset(out, 0, 8 * 16);
+        for (int i = 0; i < n; i++) strcpy(out[i], t_blk[i]);
+    }
+    return n;
+}
 CRITICAL_SECTION g_lock;
 ui_state_t g_ui;
 
@@ -126,7 +139,26 @@ static CRITICAL_SECTION log_cs;
 static char logbuf[1 << 20];
 static size_t loglen;
 
+/* t_hold_activation: the reader logs every engine line before it acts on it,
+ * so holding it here on "Filter activated" until the engine process has ended
+ * makes engine_start's wait see the exit before the activation (the kernel
+ * fixes a wait's result when the object is signalled, and the reader is still
+ * held then). t_held: the hold happened and the process had ended. */
+static volatile LONG t_hold_activation, t_held;
+static void hold_activation(void) {
+    HANDLE h = NULL;
+    EnterCriticalSection(&g_lock);
+    if (g_engine.hProcess)
+        DuplicateHandle(GetCurrentProcess(), g_engine.hProcess, GetCurrentProcess(), &h, SYNCHRONIZE, FALSE, 0);
+    LeaveCriticalSection(&g_lock);
+    if (h) {
+        if (WaitForSingleObject(h, 5000) == WAIT_OBJECT_0) InterlockedExchange(&t_held, 1);
+        CloseHandle(h);
+    }
+}
+
 void log_write(const char *data, DWORD len) {
+    if (t_hold_activation && len >= 16 && !memcmp(data, "Filter activated", 16)) hold_activation();
     EnterCriticalSection(&log_cs);
     if (loglen + len < sizeof(logbuf) - 1) {
         memcpy(logbuf + loglen, data, len);
@@ -312,6 +344,34 @@ static void case_basic(HANDLE probe) {
     CHECK(WaitForSingleObject(probe, 0) == WAIT_TIMEOUT, "probe event untouched");
     CHECK(pid_gone_within(pid, 0), "engine process gone");
     CHECK(g_running_preset == -1 && !engine_alive(), "state cleared");
+}
+
+/* The --dns-block-ip arguments: this network's learned addresses in ini
+ * order with hybrid DNS on and a known list; none when nothing is known for
+ * this network; none with hybrid DNS off (even with a known list). */
+static void case_block_ips(void) {
+    log_clear();
+    set_mode("ok");
+    t_blk_known = 1; t_blk_n = 3;
+    t_blk[0] = "195.175.254.2"; t_blk[1] = "10.0.0.7"; t_blk[2] = "81.212.3.4";
+    g_dns_hybrid = 1;
+    CHECK(engine_start(0, 0) == ENGINE_START_OK, "start (hybrid, known list)");
+    CHECK(strstr(g_running_args, " --dns-hybrid --dns-block-ip 195.175.254.2 --dns-block-ip 10.0.0.7"
+                                 " --dns-block-ip 81.212.3.4") != NULL, "known list: every address, ini order");
+    engine_stop();
+    t_blk_known = 0;
+    CHECK(engine_start(0, 0) == ENGINE_START_OK, "start (hybrid, nothing known)");
+    CHECK(strstr(g_running_args, "--dns-hybrid") && !strstr(g_running_args, "--dns-block-ip"),
+          "nothing known: no --dns-block-ip");
+    engine_stop();
+    t_blk_known = 1;
+    g_dns_hybrid = 0;
+    CHECK(engine_start(0, 0) == ENGINE_START_OK, "start (hybrid off)");
+    CHECK(!strstr(g_running_args, "--dns-hybrid") && !strstr(g_running_args, "--dns-block-ip"),
+          "hybrid off: no --dns-block-ip");
+    engine_stop();
+    g_dns_hybrid = 1;
+    t_blk_n = 1; t_blk[0] = "195.175.254.2";
 }
 
 /* Windows 10 and later (GetSystemCpuSetInformation is new there) know
@@ -568,11 +628,24 @@ static void case_engine_error(void) {
     CHECK(g_engine_err == 2, "the engine's error code is read before the pipe closes");
 }
 
-static void case_crash(void) {
+/* "Filter activated", then a crash: started (confirmed is confirmed), and the
+ * death is seen by the normal exit path. hold 1: the engine has ended before
+ * the reader acts on the line, the order a busy machine can produce (it made
+ * a CI run fail once); the outcome must not depend on it. */
+static void crash_check(int hold) {
     HANDLE h;
+    int r;
     log_clear();
     set_mode("crash");
-    if (engine_start(0, 0) == ENGINE_START_OK) {
+    InterlockedExchange(&t_held, 0);
+    InterlockedExchange(&t_hold_activation, hold);
+    r = engine_start(0, 0);
+    InterlockedExchange(&t_hold_activation, 0);
+    if (hold) {
+        CHECK(t_held, "held: the engine had ended before its activation line was acted on");
+        CHECK(log_has("engine: filter activated, then exited at once"), "held: the late activation is logged");
+    }
+    if (r == ENGINE_START_OK) {
         h = engine_wait_handle();
         CHECK(h != NULL, "wait handle");
         if (h) { CHECK(WaitForSingleObject(h, 2000) == WAIT_OBJECT_0, "the crash is seen"); CloseHandle(h); }
@@ -580,8 +653,14 @@ static void case_crash(void) {
         engine_stop();
         CHECK(log_has("engine had ended: exit code 0xC0000005 (crashed)"), "crash logged in hex");
     } else {
-        CHECK(0, "start");
+        CHECK(0, hold ? "start (held)" : "start");
+        engine_stop();
     }
+}
+
+static void case_crash(void) {
+    crash_check(0);
+    crash_check(1);
 }
 
 static void case_noeof(void) {
@@ -760,6 +839,7 @@ int main(int argc, char **argv) {
 
     case_basic(probe);
     case_born_in_job();
+    case_block_ips();
     case_legacy();
     case_assign_fails();
     case_win7();

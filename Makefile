@@ -112,6 +112,11 @@ endif
 ENGINE_SRC := $(wildcard src/engine/*.c src/engine/core/*.c)
 APP_SRC    := $(wildcard src/app/*.c)
 OBJS := $(patsubst src/%.c,$(OUT)/obj/%.o,$(ENGINE_SRC) $(APP_SRC)) $(OUT)/obj/res.o
+# The window code (painting, layout, page views, motion) is not a hot path:
+# optimised for size. Engine, controller, probes and updater stay at -O2.
+UI_SRC  := ui uihome uisite uisettings uidetails motion
+UI_OBJS := $(patsubst %,$(OUT)/obj/app/%.o,$(UI_SRC))
+$(UI_OBJS): CFLAGS += -Os
 
 .PHONY: all clean
 all: $(OUT)/TurkishDPI.exe
@@ -144,8 +149,26 @@ $(OUT)/obj/res.o: src/app/TurkishDPI.rc src/app/TurkishDPI.exe.manifest $(wildca
 	@mkdir -p $(dir $@)
 	$(WINDRES) $(VER_DEFS) -Isrc/app src/app/TurkishDPI.rc -O coff -o $@
 
+# Symbol table trim: -ffunction-sections gives every function its own input
+# sections (.text$f, .xdata$f, .pdata$f) and GNU ld keeps one COFF section
+# symbol per input section in the exe - three records per function that say
+# nothing (about 180 KB on x64). objcopy removes exactly those after the link;
+# every function and variable name stays (never -s: see CLAUDE.md). lld writes
+# no such symbols, so with llvm-mingw this changes nothing.
+# tools/symtrim_check.py fails the build unless the result differs from the
+# linked exe only in those symbols (all headers but NumberOfSymbols/CheckSum
+# and every section byte identical, every other symbol and function name kept).
+OBJCOPY := $(CPREFIX)objcopy
+PYTHON  ?= $(shell python3 -c "" >/dev/null 2>&1 && echo python3 || echo python)
+LINKED  := $(OUT)/obj/TurkishDPI-linked.exe
+
 $(OUT)/TurkishDPI.exe: $(OBJS)
-	$(CC) $(OBJS) $(LDFLAGS) $(LIBS) -o $@
+	$(CC) $(OBJS) $(LDFLAGS) $(LIBS) -o $(LINKED)
+	rm -f $@ $@.tmp
+	$(OBJCOPY) --wildcard --strip-symbol='.text$$*' --strip-symbol='.xdata$$*' \
+	  --strip-symbol='.pdata$$*' $(LINKED) $@.tmp
+	$(PYTHON) -I tools/symtrim_check.py $(LINKED) $@.tmp
+	mv -f $@.tmp $@
 
 clean:
 	rm -rf build

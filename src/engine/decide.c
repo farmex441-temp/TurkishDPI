@@ -147,6 +147,7 @@ void decide_reset(decide_ctx *d) {
     tcpdpi_xlate_reset();
     rawscope_touch_reset();
     rawscope_nodecoy_reset();
+    d->rst_notes = d->rst_last_blocker = d->rst_last_server = 0;
 }
 
 /* ---------- UDP ---------- */
@@ -179,6 +180,49 @@ static void udp_decoys4(decide_ctx *d, desync_out *out, const pkt_view *v, uint3
 static int decide_udp(decide_ctx *d, desync_out *out, const pkt_view *v, uint32_t tick, uint64_t now,
                       decide_result *r) {
     const uint8_t *up = v->pkt + v->poff;
+    if (v->frag) {
+        /* An IPv4 fragment (2.2.0): never the DNS path - dns.c would judge
+         * (and rewrite) part of a message, so a large answer's first
+         * fragment was dropped as malformed or broke its reassembly - nor
+         * voice decoys (sized for a datagram, not a piece of one). A later
+         * fragment carries no UDP header at all: what parses as ports is
+         * payload; it passes (without its first fragment it never
+         * reassembles). Dropped are only first fragments:
+         *  - of a QUIC Initial, as before: without it the Initial never
+         *    reassembles, which is what the drop is for;
+         *  - inbound DNS answers while the hybrid race is on: a fragmented
+         *    answer cannot be judged, and passing it would let a forged one
+         *    (an ISP's block page sent as a fragment) reach the program
+         *    unchecked. What the program gets is the other resolver's
+         *    answer of the race, as it is: for a name only the asked
+         *    resolver knows (split DNS: a VPN or LAN name) that is the
+         *    clean resolver's NXDOMAIN (no TC bit, so no retry over TCP).
+         *    If dns.c held it (hold_reserve), it goes out when the hold
+         *    runs out and counts a miss against the asked resolver, whose
+         *    answer it never saw; after DNS_HOLD_SILENT misses that
+         *    resolver is silent: NXDOMAINs for it are delivered at once
+         *    until DNS_HOLD_SILENT_MS after the last miss, then the next
+         *    one is held again as a probe. When nothing is held (the
+         *    resolver is silent, or no hold slot is free) the NXDOMAIN is
+         *    delivered at once and no miss is counted. Rare:
+         *    it needs a UDP answer over ~1472 bytes. If both answers are
+         *    fragmented nothing arrives and the program retries. The
+         *    clean resolver's port counts too (the same test as for whole
+         *    answers below; the filter diverts that port only from the
+         *    clean resolver's address): its answer cannot be rewritten
+         *    piecewise, so passed it would only reach the program from an
+         *    address it did not ask - one rule for every DNS answer of the
+         *    race. Without the race (redirection only, or payment
+         *    learning) answers are not judged, so nothing is dropped. */
+        int first = (rd16(v->pkt + 6) & 0x1fff) == 0;
+        if (!first) return DECIDE_PASS;
+        if (v->outbound && d->cfg.quic_block && v->dport == 443 && v->plen > 0 &&
+            quic_is_initial(up, v->plen) && !is_local(v, v->dst))
+            return DECIDE_DROP;
+        if (!v->outbound && d->dns_hybrid && (v->sport == 53 || (d->dns4 && v->sport == d->dns4_port)))
+            return DECIDE_DROP;
+        return DECIDE_PASS;
+    }
     if (v->outbound && v->dport == 53) { r->l4 = v->l3; return DECIDE_DNS_OUT; }
     if (!v->outbound && (v->sport == 53 ||
                          (v->v6 ? d->dns6 && v->sport == d->dns6_port : d->dns4 && v->sport == d->dns4_port))) {
@@ -304,10 +348,33 @@ static int injected_rst(const pkt_view *v) {
     return v->v6 ? tcpdpi_is_injected_rst6(v->pkt, v->len) : tcpdpi_is_injected_rst4(v->pkt, v->len);
 }
 
-static int decide_tcp_in(decide_ctx *d, pkt_view *v, uint64_t now) {
+int decide_hops_guess(int ttl) {
+    if (ttl <= 0 || ttl > 255) return -1;
+    return ttl <= 64 ? 64 - ttl : ttl <= 128 ? 128 - ttl : 255 - ttl;
+}
+
+/* A forged reset is dropped: how far away its sender is (the blocker: an
+ * injector on the path) and, if known, how far the server is - a note for
+ * the log when that pair is new, a few times per run. Only distances. */
+static void rst_note(decide_ctx *d, const pkt_view *v, uint64_t now, decide_result *r) {
+    int b = decide_hops_guess(v->ttl), s = tcpdpi_hops_get(hop_key(v->src, v->v6), now);
+    if (s <= 0) s = -1;
+    if (d->rst_notes >= DECIDE_RST_NOTES || (d->rst_notes > 0 && b == d->rst_last_blocker && s == d->rst_last_server))
+        return;
+    d->rst_notes++;
+    d->rst_last_blocker = b;
+    d->rst_last_server = s;
+    r->rst_note = 1;
+    r->rst_blocker_hops = b;
+    r->rst_server_hops = s;
+}
+
+static int decide_tcp_in(decide_ctx *d, pkt_view *v, uint64_t now, decide_result *r) {
     const uint8_t *pay = v->pkt + v->poff;
-    if (d->cfg.drop_rst && (v->flags & F_RST) && injected_rst(v) && rawscope_touched(v->src, v->alen, now))
+    if (d->cfg.drop_rst && (v->flags & F_RST) && injected_rst(v) && rawscope_touched(v->src, v->alen, now)) {
+        rst_note(d, v, now, r);
         return DECIDE_DROP;                             /* forged reset */
+    }
     if (d->cfg.autottl && (v->flags & F_SYN) && (v->flags & F_ACK)) {   /* SYN-ACK: hop distance */
         int hops = tcpdpi_hops_from_ttl(v->ttl);
         if (hops > 0) tcpdpi_hops_put(hop_key(v->src, v->v6), hops, now);
@@ -359,6 +426,13 @@ static int grow4(void *p) {
 static int decide_tcp_out(decide_ctx *d, desync_out *out, pkt_view *v, uint64_t now, decide_result *r) {
     const uint8_t *pay = v->pkt + v->poff;
     proto_info pi;
+    /* the decoy-hurt watch sees the client's own segment as the client sent
+     * it (its numbering: the decoy flow's next_seq is in it), before the
+     * TLS record split's translation - which returns early for every later
+     * segment of a split connection, so before 2.2.0 the watch never ran
+     * with tlsrec (presets 4 and 9) */
+    if (v->plen > 0 && !TCP_CTL(v->flags) && v->dport == 443)
+        rawscope_decoy_hurt_out(v->dst, v->alen, v->dport, v->sport, v->seq, pay, v->plen, now);
     if (!v->v6 && d->cfg.tlsrec) {
         uint32_t sa = rd32(v->src), da = rd32(v->dst);
         tcpdpi_xlate_split s;
@@ -378,7 +452,6 @@ static int decide_tcp_out(decide_ctx *d, desync_out *out, pkt_view *v, uint64_t 
         }
     }
     if (v->plen <= 0 || TCP_CTL(v->flags)) return DECIDE_PASS;
-    if (v->dport == 443) rawscope_decoy_hurt_out(v->dst, v->alen, v->dport, v->sport, v->seq, pay, v->plen, now);
     proto_inspect(pay, (size_t)v->plen, &pi);
     if (pi.kind == PROTO_TLS) r->tls_plen = v->plen;
     if (pi.kind == PROTO_UNKNOWN || is_local(v, v->dst)) return DECIDE_PASS;
@@ -467,6 +540,6 @@ int decide_packet_ck(decide_ctx *d, desync_out *out, uint8_t *pkt, int len, int 
         return r->verdict = verdict;
     }
     if (v.badlen) return r->verdict = decide_tcp_badlen(d, &v, now_ms);
-    if (!v.outbound) return r->verdict = decide_tcp_in(d, &v, now_ms);
+    if (!v.outbound) return r->verdict = decide_tcp_in(d, &v, now_ms, r);
     return r->verdict = decide_tcp_out(d, out, &v, now_ms, r);
 }

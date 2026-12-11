@@ -15,6 +15,7 @@
 #include <wchar.h>
 #include "app_int.h"
 #include "presets.h"
+#include "statsline.h"
 
 /* Attribute numbers newer than the Windows 7 SDK target, defined by value
  * (ProcThreadAttributeValue(n, FALSE, TRUE, FALSE)). JOB_LIST exists from
@@ -53,14 +54,16 @@ static void build_args(int preset, int dns, char *out, size_t cap) {
     const char *tag = strstr(src, "{DNS}");
     char dnsargs[512];
     const dns_server_t *d = &DNS_SERVERS[dns];
+    char blk[8][16];
+    int nblk = g_dns_hybrid ? block_ips_get(blk, NULL) : 0;   /* this network's only */
     size_t n;
 
     snprintf(dnsargs, sizeof(dnsargs),
-             "--dns-addr %s --dns-port %u --dnsv6-addr %s --dnsv6-port %u%s",
+             "--resolver %s --resolver-port %u --resolver6 %s --resolver6-port %u%s",
              d->v4, d->port, d->v6, d->port, g_dns_hybrid ? " --dns-hybrid" : "");
-    for (int i = 0; g_dns_hybrid && i < g_n_block_ips; i++) {
+    for (int i = 0; i < nblk; i++) {
         size_t l = strlen(dnsargs);
-        snprintf(dnsargs + l, sizeof(dnsargs) - l, " --dns-block-ip %s", g_block_ips[i]);
+        snprintf(dnsargs + l, sizeof(dnsargs) - l, " --dns-block-ip %s", blk[i]);
     }
     if (tag)
         snprintf(out, cap, "%.*s%s%s", (int)(tag - src), src, dnsargs, tag + 5);
@@ -80,6 +83,29 @@ static volatile LONG g_engine_gen;
  * stdin watch active", printed before "Filter activated"). */
 static volatile LONG g_watch_confirmed;
 static int g_engine_outside;          /* the running engine is not in g_job (controller thread) */
+
+/* The running engine's last "Reset distance" note, value + 1 (0 = none seen
+ * or not a number); reset at each engine start. */
+static volatile LONG g_reset_blocker, g_reset_server;
+
+void engine_reset_distance(int *blocker_hops, int *server_hops) {
+    *blocker_hops = (int)g_reset_blocker - 1;
+    *server_hops = (int)g_reset_server - 1;
+}
+
+/* One hop count of a "Reset distance" line: 1..3 digits ending at a space or
+ * the line's end, 0..255 -> value + 1; anything else ("?", too long) -> 0
+ * (unknown). Hand-parsed: nothing can overflow. */
+static LONG hops_plus1(const char *s) {
+    int v = 0, n = 0;
+    while (s[n] >= '0' && s[n] <= '9') {
+        if (n == 3) return 0;
+        v = v * 10 + (s[n] - '0');
+        n++;
+    }
+    if (n == 0 || (s[n] && s[n] != ' ') || v > 255) return 0;
+    return v + 1;
+}
 
 typedef struct {
     HANDLE pipe;      /* read end of the engine's stdout (closed by the reader) */
@@ -113,14 +139,21 @@ static DWORD WINAPI engine_reader(LPVOID p) {
                 log_write(line, (DWORD)(ll + 2 <= sizeof(line) ? ll + 2 : ll + 1));
                 line[ll] = 0;
             } else {
-                unsigned long a = 0, b = 0, c = 0, d = 0, e = 0;
-                if (current && sscanf(line + 6, "packets=%lu https=%lu http=%lu excluded=%lu dns=%lu",
-                                      &a, &b, &c, &d, &e) == 5) {
+                unsigned long v[STATS_FIELDS];
+                if (current && stats_line_parse(line + 6, v)) {
+                    int wrote = 0;
                     EnterCriticalSection(&g_lock);
-                    g_ui.st_packets = a; g_ui.st_https = b; g_ui.st_http = c;
-                    g_ui.st_excluded = d; g_ui.st_dns = e;
+                    /* the generation again, under the lock engine_start zeroes
+                     * the counters under: an old engine's late line never
+                     * lands after the new engine's reset */
+                    if (ctx->gen == g_engine_gen) {
+                        g_ui.st_packets = v[0]; g_ui.st_https = v[1]; g_ui.st_http = v[2];
+                        g_ui.st_excluded = v[3]; g_ui.st_dns = v[4];
+                        g_ui.st_known = 1;
+                        wrote = 1;
+                    }
                     LeaveCriticalSection(&g_lock);
-                    ui_refresh();
+                    if (wrote) ui_refresh();
                 }
                 ll = 0;
                 continue;
@@ -131,6 +164,11 @@ static DWORD WINAPI engine_reader(LPVOID p) {
                 SetEvent(g_engine_active);
             } else if (current && !strncmp(line, "Error opening filter: ", 22)) {
                 InterlockedExchange(&g_engine_err, atol(line + 22));
+            } else if (current && strstr(line, "Reset distance: blocker_hops=")) {
+                /* the diagnostic report's two numbers (value + 1, 0 = unknown) */
+                const char *t = strstr(line, "server_hops=");
+                InterlockedExchange(&g_reset_blocker, hops_plus1(strstr(line, "blocker_hops=") + 13));
+                InterlockedExchange(&g_reset_server, t ? hops_plus1(t + 12) : 0);
             }
             ll = 0;
         }
@@ -519,6 +557,7 @@ int engine_start(int preset, int dns) {
 
     EnterCriticalSection(&g_lock);
     g_ui.driver_err = 0;   /* an old driver error must not label a new failure */
+    g_ui.app_err = 0;      /* nor an old start error of the app's own (JOB/IMAGE/SPAWN) */
     LeaveCriticalSection(&g_lock);
     /* nor make engine_fatal() stop on a failure before the engine ran */
     InterlockedExchange(&g_engine_err, 0);
@@ -564,9 +603,12 @@ int engine_start(int preset, int dns) {
 
     ResetEvent(g_engine_active);
     InterlockedExchange(&g_engine_err, 0);
+    InterlockedExchange(&g_reset_blocker, 0);   /* a new engine run: its own reset distance */
+    InterlockedExchange(&g_reset_server, 0);
     ctx_gen = ctx->gen = InterlockedIncrement(&g_engine_gen);   /* older readers stop acting from here */
     EnterCriticalSection(&g_lock);
     g_ui.st_packets = g_ui.st_https = g_ui.st_http = g_ui.st_excluded = g_ui.st_dns = 0;
+    g_ui.st_known = 0;
     LeaveCriticalSection(&g_lock);
     ZeroMemory(&pi, sizeof(pi));
     sp.in = in_rd;
@@ -646,6 +688,20 @@ int engine_start(int preset, int dns) {
     waits[1] = wproc;
     if (cancel) waits[nw++] = cancel;
     r = WaitForMultipleObjects(nw, waits, FALSE, ENGINE_START_WAIT_MS);
+    /* The engine exited: let the reader finish the pipe first - before
+     * g_engine_err is read (otherwise the reason is lost), and before the
+     * outcome is decided: an engine that printed "Filter activated" and died
+     * at once may exit before its reader has reached that line. Confirmed is
+     * confirmed: it counts as started, whichever the wait saw first, and its
+     * death is then seen by the normal exit path (the controller's wait on
+     * engine_wait_handle: "engine exited unexpectedly", the crash rule). */
+    if (r == WAIT_OBJECT_0 + 1) {
+        WaitForSingleObject(wreader, 2000);
+        if (WaitForSingleObject(g_engine_active, 0) == WAIT_OBJECT_0) {
+            log_line("engine: filter activated, then exited at once");
+            r = WAIT_OBJECT_0;
+        }
+    }
     /* "Engine: stdin watch active" comes before "Filter activated" on the
      * same pipe, read by one thread in order: decided here, at activation */
     if (r == WAIT_OBJECT_0 && g_watch_confirmed != ctx_gen) {
@@ -676,9 +732,6 @@ int engine_start(int preset, int dns) {
         engine_stop_ex(0, 2000);
         return ENGINE_START_CANCELLED;
     }
-    /* The engine printed its error and exited: let the reader finish the
-     * pipe before g_engine_err is read, otherwise the reason is lost. */
-    if (r == WAIT_OBJECT_0 + 1) WaitForSingleObject(wreader, 2000);
     CloseHandle(wproc); CloseHandle(wreader);
     log_line("engine did not start (wait=%lu, err=%ld)", r, g_engine_err);
     /* one bounded reader wait in total: already done above when it exited */
@@ -728,7 +781,7 @@ const wchar_t *windivert_error_text(long e) {
                       L"x64 veya x86 işlemcili bir bilgisayar gerekir.";
     case ENGINE_ERR_JOB:
         return L"Motor güvenli biçimde başlatılamadı: Windows iş nesnesi (job) kurulamadı. "
-               L"Bilgisayarı yeniden başlatıp tekrar deneyin; sürerse günlük dosyasına bakın.";
+               L"Bilgisayarı yeniden başlatıp tekrar deneyin; sürerse TurkishDPI'ı kaldırıp yeniden indirin.";
     case ENGINE_ERR_IMAGE:
         return L"Motor başlatılmadı: başlatılan dosya çalışan TurkishDPI.exe değildi (güvenlik "
                L"denetimi). TurkishDPI'ı kapatıp yeniden açın.";

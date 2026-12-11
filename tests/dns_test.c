@@ -814,6 +814,78 @@ static void test_block_list(void) {
     }
 }
 
+/* ================= one question, one table entry ================= */
+/* dns.c's slot hash (FNV-1a over address, port, transaction id; 2048 slots),
+ * so a test can make two questions share a home slot. */
+static unsigned test_slot(const uint32_t ip[4], uint16_t port, uint16_t txid, int v6) {
+    uint32_t h = 2166136261u;
+    const unsigned char *p = (const unsigned char *)ip;
+    for (int i = 0; i < (v6 ? 16 : 4); i++) h = (h ^ p[i]) * 16777619u;
+    h = (h ^ port) * 16777619u;
+    h = (h ^ txid) * 16777619u;
+    return h & 2047u;
+}
+
+/* A retransmitted question must find its own live entry even when an
+ * expired entry sits before it in the probe run. Before 2.2.0 the
+ * retransmission took the expired slot: a second entry for the same
+ * question, the real answer matched the new one, and the clean NXDOMAIN held
+ * for the old one was still delivered after it - and the resolver was
+ * charged a miss it did not cause. */
+static void test_retx_slot(void) {
+    hq a, b;
+    uint64_t t;
+    unsigned s;
+    int found = 0;
+    dns_reset_for_test();
+    dns_set_hold(1);
+    T += 100000;
+    t = T;
+    hq_init(&a, "10.0.0.5", "203.0.113.53", 50000, 0x1234);
+    hq_init(&b, "10.0.0.5", "203.0.113.53", 0, 0);
+    s = test_slot(a.local, a.lport, a.id, 0);
+    /* another socket of this machine whose question has the same home slot */
+    for (uint32_t p = 1; p < 65536 && !found; p++)
+        for (uint32_t id = 0; id < 65536; id += 97)
+            if ((uint16_t)p != a.lport && test_slot(b.local, (uint16_t)p, (uint16_t)id, 0) == s) {
+                b.lport = (uint16_t)p;
+                b.id = (unsigned short)id;
+                found = 1;
+                break;
+            }
+    EXPECT(found, "retx: a colliding question exists");
+    EXPECT(hq_ask(&b, t), "retx: b takes the home slot");
+    EXPECT(hq_ask(&a, t + 5500), "retx: a goes to the next slot");
+    EXPECT(hq_clean(&a, 3, NULL, t + 5600) == DNS_IN_HOLD, "retx: the clean NXDOMAIN is held for a");
+    /* b has expired; a's retransmission must stay with its live entry */
+    EXPECT(hq_ask(&a, t + 6050), "retx: a asked again");
+    EXPECT(hq_sys(&a, 0, "203.0.113.10", t + 6080) == DNS_IN_PASS, "retx: the asked resolver's real answer wins");
+    EXPECT(drain() == 0, "retx: the held NXDOMAIN is never delivered after the real answer");
+    EXPECT(hq_clean(&a, 3, NULL, t + 6090) == DNS_IN_DROP, "retx: a late clean answer is a duplicate");
+    /* the retransmission still ends nothing else: a later new question on
+     * the same socket with another id is tracked as usual */
+    {
+        hq c = a;
+        c.id = 0x4321;
+        EXPECT(hq_ask(&c, t + 6100), "retx: another question of the socket is tracked");
+        EXPECT(hq_sys(&c, 0, "203.0.113.11", t + 6120) == DNS_IN_PASS, "retx: and answered");
+    }
+    /* a live entry that is a different question (other resolver) is replaced
+     * in place, never duplicated */
+    {
+        hq d = a;
+        d.id = 0x5555;
+        d.lport = htons(50001);
+        EXPECT(hq_ask(&d, t + 7000), "retx: d asked");
+        EXPECT(hq_clean(&d, 3, NULL, t + 7010) == DNS_IN_HOLD, "retx: d's clean NXDOMAIN held");
+        inet_pton(AF_INET, "198.51.100.53", d.res);
+        EXPECT(hq_ask(&d, t + 7020), "retx: d asked again, of another resolver");
+        EXPECT(take(t + 7020, NULL), "retx: the replaced question's held answer is due at once");
+        EXPECT(drain() == 0, "retx: exactly once");
+    }
+    dns_set_hold(0);
+}
+
 int main(void) {
     unsigned char m[512];
     unsigned char blk[4] = { 195, 175, 254, 2 }, real[4] = { 162, 159, 137, 232 }, lo[4] = { 127, 0, 0, 1 };
@@ -1150,6 +1222,7 @@ int main(void) {
     test_hold();
     test_hold_rules();
     test_block_list();
+    test_retx_slot();
     printf(fails ? "%d failures\n" : "all passed\n", fails);
     return fails != 0;
 }

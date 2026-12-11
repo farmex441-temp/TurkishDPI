@@ -73,8 +73,8 @@ static int n_block_v4, n_block_v6, builtins_added;
 void dns_set_hybrid(int on) {
     hybrid = on ? 1 : 0;
     if (on && !builtins_added) {
-        /* the BTK block page all Turkish ISPs answer with, whatever the order
-         * of the command-line options */
+        /* the block page seen on Turk Telekom (2026); other providers not
+         * verified. Added whatever the order of the command-line options */
         builtins_added = 1;
         dns_add_block_ip("195.175.254.2");
         dns_add_block_ip("2a01:358:4014:a00::3");
@@ -255,14 +255,28 @@ static dns_entry *find(const uint32_t ip[4], uint16_t port, uint16_t txid, int v
     return NULL;
 }
 
+/* The entry for this question: its own live one wherever it sits in the
+ * probe run (the same question again - a retransmission or a new question
+ * reusing the id), else the first free or expired slot, else the oldest.
+ * The live match is searched first over the whole run: an entry before it
+ * may have expired since it was placed, and taking that one would give the
+ * question a second entry (before 2.2.0: its held answer was then delivered
+ * after the real one, which matched the new entry). find() looks at the
+ * same run and stops at a free slot; entries are never freed (only reused),
+ * so a live match is never behind a free slot. */
 static dns_entry *insert(const uint32_t ip[4], uint16_t port, uint16_t txid, int v6, uint64_t now) {
     unsigned s = slot_of(ip, port, txid, v6);
     dns_entry *victim = NULL;
     for (int i = 0; i < DNS_PROBES; i++) {
         dns_entry *e = &table[(s + i) & (DNS_SLOTS - 1)];
-        if (!e->used || now - e->at > DNS_TTL_MS ||
-            (e->is_ipv6 == v6 && e->txid == txid && e->local_port == port && addr_eq(e->local_ip, ip, v6)))
-            return e;                                  /* free, expired, or the same question again */
+        if (!e->used) break;
+        if (now - e->at <= DNS_TTL_MS && e->is_ipv6 == v6 && e->txid == txid && e->local_port == port &&
+            addr_eq(e->local_ip, ip, v6))
+            return e;                                  /* the same question again */
+    }
+    for (int i = 0; i < DNS_PROBES; i++) {
+        dns_entry *e = &table[(s + i) & (DNS_SLOTS - 1)];
+        if (!e->used || now - e->at > DNS_TTL_MS) return e;   /* free or expired */
         if (!victim || e->at < victim->at) victim = e;
     }
     return victim;                                     /* full run: replace the oldest */

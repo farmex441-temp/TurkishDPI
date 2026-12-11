@@ -34,7 +34,8 @@ typedef struct {
 
 /*
  * Starts exe with: "<exe>"[ args] --updated-from <from> --ready-event 0x<H>.
- * args: extra arguments ("--tray", "--start-paused"), or NULL. mutex: the
+ * args: extra arguments ("--tray", "--start-paused", "--start-paused-for N"),
+ * or NULL. mutex: the
  * single-instance mutex, inherited too ("--instance-mutex 0x<H>"; NULL:
  * none): the name never disappears during the hand-over - the old process
  * keeps its own handle until it exits, the new one adopts the copy instead
@@ -62,8 +63,21 @@ typedef struct {
     unsigned long long ready;   /* its value                                */
     int has_mutex;          /* --instance-mutex given                       */
     unsigned long long mutex;   /* its value                                */
+    /* appended (3.0.0): */
+    int start_paused_for;   /* --start-paused-for N: a timed pause with N
+                             * minutes left (1..HANDOVER_PAUSE_MAX_MIN), 0
+                             * none; any --start-paused-for also sets
+                             * start_paused, so a malformed N is a plain pause */
 } handover_args_t;
+/* The longest timed pause (ctlrules.h CTL_PAUSE_MAX_MINUTES; app.c checks
+ * they are equal). */
+#define HANDOVER_PAUSE_MAX_MIN 1440
+/* N of --start-paused-for: 1..HANDOVER_PAUSE_MAX_MIN written as 1-4 plain
+ * decimal digits, else 0 (malformed / out of range). Pure. */
+int  handover_parse_minutes(const char *s);
 /* Reads the app's own arguments (argv[1..]): --tray, --start-paused,
+ * --start-paused-for N (3.0.0; the old process passes it together with
+ * --start-paused, during a timed pause),
  * --updated-from X.Y.Z (digits and dots, up to 15 characters),
  * --ready-event 0x<hex> and --instance-mutex 0x<hex> (non-zero, a multiple of
  * 4, below 2^32). Unknown or

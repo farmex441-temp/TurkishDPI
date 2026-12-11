@@ -15,12 +15,21 @@
 #include <ws2ipdef.h>
 #include <windows.h>
 #include <winhttp.h>
+#include <wincrypt.h>
 #include <iphlpapi.h>
 #include <netioapi.h>
 
 /* Restricts the process DLL search path to System32, then loads the libraries.
  * Returns 1 when every function was found. Safe to call more than once. */
 int sysdll_init(void);
+/*
+ * crypt32.dll (not a KnownDLL, never linked): the certificate functions the
+ * network-kind probe uses to classify a chain's root. Loaded on first use,
+ * from System32 only, separately from sysdll_init (nothing else needs it, and
+ * a failure must not stop the app). Returns 1 when every sd_Cert* pointer
+ * below is set; until then they are NULL. Call sysdll_init first.
+ */
+int sysdll_crypt32(void);
 /* Windows 7/8.0: WinHTTP offers only TLS 1.0 by default, which today's sites
  * refuse; turn on TLS 1.2 for this session. No-op on Windows 8.1 and later. */
 void sysdll_winhttp_tls(void *session);
@@ -46,6 +55,17 @@ typedef DWORD (WINAPI *sd_GetBestRoute2_t)(NET_LUID *, NET_IFINDEX, const SOCKAD
                                            SOCKADDR_INET *);
 typedef DWORD (WINAPI *sd_ResolveIpNetEntry2_t)(PMIB_IPNET_ROW2, const SOCKADDR_INET *);
 typedef DWORD (WINAPI *sd_GetIfEntry2_t)(PMIB_IF_ROW2);
+/* optional (NULL if missing; not part of sysdll_init's result) */
+typedef BOOL (WINAPI *sd_WinHttpGetIEProxyConfigForCurrentUser_t)(WINHTTP_CURRENT_USER_IE_PROXY_CONFIG *);
+/* crypt32, see sysdll_crypt32 */
+typedef BOOL (WINAPI *sd_CertGetCertificateChain_t)(HCERTCHAINENGINE, PCCERT_CONTEXT, LPFILETIME, HCERTSTORE,
+                                                    PCERT_CHAIN_PARA, DWORD, LPVOID, PCCERT_CHAIN_CONTEXT *);
+typedef VOID (WINAPI *sd_CertFreeCertificateChain_t)(PCCERT_CHAIN_CONTEXT);
+typedef BOOL (WINAPI *sd_CertFreeCertificateContext_t)(PCCERT_CONTEXT);
+typedef DWORD (WINAPI *sd_CertGetNameStringW_t)(PCCERT_CONTEXT, DWORD, DWORD, void *, LPWSTR, DWORD);
+typedef PCCTL_CONTEXT (WINAPI *sd_CertCreateCTLContext_t)(DWORD, const BYTE *, DWORD);
+typedef BOOL (WINAPI *sd_CertFreeCTLContext_t)(PCCTL_CONTEXT);
+typedef PCTL_ENTRY (WINAPI *sd_CertFindSubjectInCTL_t)(DWORD, DWORD, void *, PCCTL_CONTEXT, DWORD);
 
 extern sd_WinHttpOpen_t              sd_WinHttpOpen;
 extern sd_WinHttpCloseHandle_t       sd_WinHttpCloseHandle;
@@ -64,6 +84,14 @@ extern sd_NotifyAddrChange_t         sd_NotifyAddrChange;
 extern sd_GetBestRoute2_t            sd_GetBestRoute2;
 extern sd_ResolveIpNetEntry2_t       sd_ResolveIpNetEntry2;
 extern sd_GetIfEntry2_t              sd_GetIfEntry2;
+extern sd_WinHttpGetIEProxyConfigForCurrentUser_t sd_WinHttpGetIEProxyConfigForCurrentUser;
+extern sd_CertGetCertificateChain_t  sd_CertGetCertificateChain;
+extern sd_CertFreeCertificateChain_t sd_CertFreeCertificateChain;
+extern sd_CertFreeCertificateContext_t sd_CertFreeCertificateContext;
+extern sd_CertGetNameStringW_t       sd_CertGetNameStringW;
+extern sd_CertCreateCTLContext_t     sd_CertCreateCTLContext;
+extern sd_CertFreeCTLContext_t       sd_CertFreeCTLContext;
+extern sd_CertFindSubjectInCTL_t     sd_CertFindSubjectInCTL;
 
 #ifndef SYSDLL_NO_REDIRECT
 #define WinHttpOpen              sd_WinHttpOpen
@@ -83,6 +111,8 @@ extern sd_GetIfEntry2_t              sd_GetIfEntry2;
 #define GetBestRoute2            sd_GetBestRoute2
 #define ResolveIpNetEntry2       sd_ResolveIpNetEntry2
 #define GetIfEntry2              sd_GetIfEntry2
+/* The optional and crypt32 pointers are not redirected: callers use the sd_
+ * names and check them for NULL. */
 #endif
 
 #endif

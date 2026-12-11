@@ -5,7 +5,12 @@
  * every windres/rc preprocessor). The two string macros are made from the token
  * here, so the exe's file version follows. Without VERSION the values below
  * apply. CI's tag guard reads the column-0 #define lines below, so keep them
- * one per line; the indented definitions in this block are not seen by it. */
+ * one per line; the indented definitions in this block are not seen by it.
+ *
+ * The 3.0.0 pre-releases (tags v2.99.0-rcN) carried 2.99.0: a pre-release
+ * must carry a number BELOW the final version, otherwise a copy of it would
+ * never see the final release as newer (version_newer compares the three
+ * numbers) and sys_install_copy would not replace it either. */
 #ifdef TURKISHDPI_VERSION_TOKEN
 # define TURKISHDPI_STR2(x) #x
 # define TURKISHDPI_STR(x) TURKISHDPI_STR2(x)
@@ -16,19 +21,19 @@
 # define TURKISHDPI_VERSION_W TURKISHDPI_WSTR(TURKISHDPI_VERSION_TOKEN)
 #endif
 #ifndef TURKISHDPI_VER_MAJOR
-#define TURKISHDPI_VER_MAJOR 2
+#define TURKISHDPI_VER_MAJOR 3
 #endif
 #ifndef TURKISHDPI_VER_MINOR
-#define TURKISHDPI_VER_MINOR 1
+#define TURKISHDPI_VER_MINOR 0
 #endif
 #ifndef TURKISHDPI_VER_PATCH
 #define TURKISHDPI_VER_PATCH 0
 #endif
 #ifndef TURKISHDPI_VERSION_A
-#define TURKISHDPI_VERSION_A "2.1.0"
+#define TURKISHDPI_VERSION_A "3.0.0"
 #endif
 #ifndef TURKISHDPI_VERSION_W
-#define TURKISHDPI_VERSION_W L"2.1.0"
+#define TURKISHDPI_VERSION_W L"3.0.0"
 #endif
 #define TURKISHDPI_URL L"https://github.com/farmex441-temp/TurkishDPI"
 #define TURKISHDPI_RELEASES_URL L"https://github.com/farmex441-temp/TurkishDPI/releases/latest"

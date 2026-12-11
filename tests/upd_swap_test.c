@@ -30,6 +30,7 @@
  * current directory and removes it; it never touches an installed copy.
  */
 #include "system.c"   /* the code under test, with UPD_TEST hooks */
+#include "testroot.h"
 
 /* ---------- stand-ins for what system.c links against ---------- */
 int probe_tcp_connect_ms(unsigned long ip, unsigned short port, DWORD timeout_ms) {
@@ -455,15 +456,11 @@ int main(void) {
     upd_txn_t *txn;
     const char *why;
     int rc, match, dirs, busy;
-    DWORD n = GetCurrentDirectoryW(MAX_PATH, g_root);
-    if (!n || n >= MAX_PATH - 40) return 2;
     if (needed_driver_index() != UPDPLAN_IDX_SYS64) {
         printf("this test needs 64-bit Windows (WinDivert64.sys)\n");
         return 2;
     }
-    wcscat(g_root, L"\\upd_swap_test");
-    rm_tree(g_root);
-    CreateDirectoryW(g_root, NULL);
+    if (!test_root_make(g_root, L"upd_swap_work", rm_tree)) { printf("cannot create the test folder\n"); return 2; }
 
     /* ---- pure helpers ---- */
     {
@@ -875,6 +872,7 @@ int main(void) {
     }
 
     rm_tree(g_root);
+    test_root_free(rm_tree);
     g_case = "";
     printf(fails ? "%d failures\n" : "all passed\n", fails);
     return fails != 0;

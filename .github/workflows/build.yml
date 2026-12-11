@@ -24,6 +24,9 @@ env:
   WINDIVERT_URL: https://github.com/basil00/WinDivert/releases/download/v2.2.2/WinDivert-2.2.2-A.zip
   WINDIVERT_SHA256: 63cb41763bb4b20f600b6de04e991a9c2be73279e317d4d82f237b150c5f3f15
   WINDIVERT_DIR: WinDivert-2.2.2-A
+  # tools/symtrim_check.py (run by the exe's Makefile after the link) must find
+  # per-function section symbols to remove: CI links with GNU ld, which writes them.
+  SYMTRIM_REQUIRE: 1
   # One warning policy for every gcc line below and for build-tests.sh (same
   # as the exe's Makefile).
   WARN_FLAGS: -Wall -Wextra -Werror -Wno-unused-parameter -Wno-sign-compare -Wno-missing-field-initializers
@@ -152,12 +155,16 @@ jobs:
           persist-credentials: false
       - name: Compiler versions
         run: gcc --version | sed -n 1p
+      - name: Design tokens (rules, contrast, generated header in sync)
+        run: |
+          python3 -I tools/tokens_check.py
+          python3 -I tools/gen_ui_tokens.py --check
       - name: Unit tests (ASan/UBSan)
         run: |
           # Only the tests that do not include Windows headers (dns and
           # exclude run under MSVC ASan in test-asan-windows). Same table and
           # warning policy as the other jobs: .github/scripts/build-tests.sh
-          export TEST_ONLY="diag_test updpkg_test test_proto test_tcpdpi test_udpdpi test_rawscope xlate_test pieces_test policy_test desync_test startplan_test dnswire_test learn_test decide_test presets_test tray_test updplan_test uictl_test"
+          export TEST_ONLY="diag_test updpkg_test test_proto test_tcpdpi test_udpdpi test_rawscope xlate_test pieces_test policy_test desync_test startplan_test dnswire_test learn_test decide_test presets_test tray_test updplan_test uictl_test ctlrules_test netkind_test report_test netgate_test evline_test motion_test uihome_test uidetails_test uisettings_test uisite_test reach_test statsline_test"
           export TEST_LIBS="" TEST_EXT=""
           bash .github/scripts/build-tests.sh gcc build/san -g -O1 -fsanitize=address,undefined -fno-sanitize-recover=all
           while read -r n; do

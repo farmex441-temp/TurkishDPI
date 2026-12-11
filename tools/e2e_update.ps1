@@ -337,7 +337,7 @@ try {
         Invoke-Step 'prepare' {
             $before.Touched = $true
             Chk (Stop-AllApp) 'the installed app and its engine are stopped'
-            Save-Ini $before
+            [void](Save-Ini $before 'afterstop')
             Chk ($before.Errors.Count -eq 0) 'ini copied again after the app stopped'
             Chk (Save-Manifest $before) 'manifest written in the protected run folder'
         } $Only $Skip $false $true

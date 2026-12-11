@@ -1,10 +1,10 @@
 /*
  * TurkishDPI - DNS redirection with the hybrid race.
  *
- * Turkish ISPs block names by answering their own resolver's questions with a
- * block page (or NXDOMAIN), and many intercept port 53 to any server. The
- * engine therefore sends the system's questions to a clean resolver on a
- * non-standard port as well. In hybrid mode each question goes to both, and
+ * An ISP can block names by answering its own resolver's questions with a
+ * block page (or NXDOMAIN) and intercept port 53 to any server (both seen on
+ * Turk Telekom; other providers not verified). The engine therefore sends
+ * the system's questions to a clean resolver on a non-standard port as well. In hybrid mode each question goes to both, and
  * the first trustworthy answer wins: the network's own fast, CDN-local answer
  * for ordinary names, the clean one where the network forged its answer.
  *
