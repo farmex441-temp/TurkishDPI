@@ -5698,7 +5698,11 @@ static DWORD WINAPI controller(LPVOID unused) {
                  * (ctl_wd_link, as prelude_link; 3.1.0) */
                 wl = ctl_wd_link(c, g_running_preset >= 0, -1);
                 if (wl == CTL_WDL_CHECK_OFF) {
-                    int off;
+                    int off, was = g_running_preset;
+                    /* no engine state without that preset's engine: every
+                     * exit below sets its own state (the rescan's scanning
+                     * text, offline, or the due start after a command) */
+                    if (was >= 0 && was < PRESET_COUNT) show_restarting(was);
                     engine_stop();
                     off = control_check(1);   /* a new probe: the engine is gone */
                     if (off == CANCELLED) {
