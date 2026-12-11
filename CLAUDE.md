@@ -2554,6 +2554,22 @@ likewise first ran in CI only.
   files. Earlier attempts the same day failed on kit faults only
   (`FindWindowW(class, $null)` passes "" in PowerShell 5.1; a minimized
   window has no banner button).
+  Released 2026-12-11 (published 16:03 UTC): main received dev/v30's tree as
+  one squashed commit (13e0128, parent the v2.1.0-era main), tag `v3.0.0`;
+  the tag run built, tested, drafted, verified and published it (Latest).
+  Published files checked the same evening on the developer's machine, not
+  elevated: both zips match SHA256SUMS.txt (x64 580,275 bytes, x86 651,135);
+  exes x64 1,280,347 bytes (SHA-256 31bb9d29...a42cd6) and x86 1,363,269
+  (29c5e0ec...23d86e); every WinDivert file byte-identical to rc2's; PE file
+  version 3.0.0 on both (`updpkg_test --pe-version`); `--ui-preview active
+  --shot` of both exes exit 0; local Defender scan (signatures 2026-12-10,
+  real-time protection on): no threats. NOT done: `--selftest` or any
+  elevated run of the published 3.0.0 files (the rc2 files with the same code
+  were run, see above), VirusTotal, and the self-update of the installed
+  2.1.0 to 3.0.0 had not happened yet when this was written (copy still
+  2.1.0 about an hour after the release; its next check was due about 6 h after
+  its last start). PRs 7 and 8 were closed without a merge; merged remote
+  branches were deleted; dev/v30 keeps the commit history.
   Uninstall through the new confirmation page has not been run on a real
   system (only the way back from the page was tried) and was not before the
   release. Unit tests at the release: 38 (x64 and x86); the bump itself was
@@ -2576,6 +2592,14 @@ likewise first ran in CI only.
   3.1.1. (A copy installed by hand from rc1 already calls itself 3.1.0 and
   will not be moved to the final 3.1.0 by the updater; with identical code
   that is harmless.)
+  rc1 as published (2026-12-11): tag `v3.1.0-rc1` on the squashed commit
+  10f030b (dev/v31's tree, parent 13e0128; not on main - the final release
+  fast-forwards main to it or to a successor). Zips match SHA256SUMS.txt
+  (x64 591,320 bytes, x86 663,741); exes x64 1,300,707 bytes (SHA-256
+  1e156a91...98ea18), x86 1,388,775 (0d8924ef...3b15c9); WinDivert files
+  byte-identical to 3.0.0's; PE file version 3.1.0; `--ui-preview active`
+  exit 0 for both; local Defender scan: no threats; `releases/latest` still
+  answers v3.0.0.
   Release notes: docs/RELEASE-NOTES-3.1.0.md (also the GitHub release body).
   Contents: M1, the encrypted-DNS measurement (D1 section 0; dohm.c, dohreq.c,
   m1.c; key `DohMeasure`, `[net_]` du/dd/dm/dt, report fields `udp_clean_ok` /
