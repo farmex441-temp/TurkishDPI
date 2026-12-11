@@ -1783,7 +1783,13 @@ on a problem the app is NOT started, the run folder is kept and the exact
 `-RestoreFrom` command is printed. uia_probe `--allow-uninstall <pid>` allows
 invoke-id 412 only for a copy inside an e2e run folder. The update rehearsal
 (`tools/e2e_updtest.ps1`, docs/E2E-UPDTEST.md) runs against the test
-repository farmex441-temp/TurkishDPI-updtest.
+repository farmex441-temp/TurkishDPI-updtest. `tools/e2e_updtest_all.ps1`
+runs its seven scenario runs from one elevated console: it changes nothing on
+GitHub, polls the test repository's `releases/latest` every 60 s (unauthenticated,
+a reserve of 15 of the 60 requests per hour is left for the test app's own
+checks; a 304 answer still counts against the limit) and waits until the lead
+has flipped `latest` for the next phase (status file says `flip=YES` / `flip=NO`);
+it stops at the first scenario that is not exit 0 with a PASS restore step.
 
 ## Releasing
 

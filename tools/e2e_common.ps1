@@ -56,6 +56,13 @@ $script:ExpectPid = 0
 $script:ProbeExe = $null   # NOT named like the -Probe parameter of the scripts (dot-sourcing would overwrite it)
 $script:OldConsoleEnc = $null
 $script:Abort    = $false
+# The calling script sets this to its own $PSCommandPath: the recovery lines below then print a command that can
+# be pasted as it stands (quoted, so a path with spaces or non-ASCII letters works); '' = a placeholder is printed
+$script:KitScript = ''
+function Get-RestoreCmd([string]$RunDir) {
+    if ($script:KitScript) { return ('powershell -NoProfile -ExecutionPolicy Bypass -File "' + $script:KitScript + '" -RestoreFrom "' + $RunDir + '"') }
+    return ('<script> -RestoreFrom "' + $RunDir + '"')
+}
 
 if (-not ('E2E.U' -as [type])) {
     Add-Type -Namespace E2E -Name U -MemberDefinition @'
@@ -919,7 +926,7 @@ function Restore-State($s) {
     # optional hook of the caller: compare the restored state BEFORE the installed app starts and writes again
     if ($s.ContainsKey('PreRestart') -and $s.PreRestart) { try { & $s.PreRestart } catch { $problems += "pre-restart check threw: $($_.Exception.Message)" } }
     if ($gate.Count -gt 0) {
-        $problems += ('THE INSTALLED APP WAS NOT STARTED: ' + ($gate -join '; ') + '. Do NOT start TurkishDPI. In an elevated console run <script> -RestoreFrom "' + $s.RunDir + '" again; if that keeps failing, empty ' + $script:StageDir + ' by hand and see docs\E2E-UPDTEST.md "If the run dies".')
+        $problems += ('THE INSTALLED APP WAS NOT STARTED: ' + ($gate -join '; ') + '. Do NOT start TurkishDPI. In an elevated console run ' + (Get-RestoreCmd $s.RunDir) + ' again; if that keeps failing, empty ' + $script:StageDir + ' by hand and see docs\E2E-UPDTEST.md "If the run dies".')
         Out-Line '   !!! the installed app is NOT started: the stage folder / data folder could not be verified (see PROBLEM lines) !!!'
         return $problems
     }
@@ -1214,7 +1221,7 @@ function Complete-Run($before, [string]$Title, [string]$JsonFile, [string]$Work,
     $steps = @($script:Results | Where-Object { $_.Name -ne 'restore' -and -not $_.Always }).Count
     if ($problems.Count -gt 0 -or $KeepWork) {
         Out-Line "the run folder was KEPT (admin-only, holds the backups): $($before.RunDir)"
-        if ($problems.Count -gt 0) { Out-Line "to finish the restore later: <this script> -RestoreFrom `"$($before.RunDir)`"" }
+        if ($problems.Count -gt 0) { Out-Line "to finish the restore later: $(Get-RestoreCmd $before.RunDir)" }
     } else { Remove-RunFolder $before.RunDir $Work }
     Restore-Console
     if ($steps -eq 0) { Out-Line 'no step was executed'; return 2 }
