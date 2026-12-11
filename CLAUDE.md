@@ -10,7 +10,7 @@ removed entirely (trust), so no GoodbyeDPI code or GoodbyeDPI-style command
 line remains - do not reintroduce it.
 
 - Repo: https://github.com/farmex441-temp/TurkishDPI (public, account `farmex441-temp`)
-- Releases: 3.0.0 ([[DATE]]) is the current release (built on `dev/v30`: the
+- Releases: 3.0.0 (2026-12-11) is the current release (built on `dev/v30`: the
   code of pre-release `v2.99.0-rc2` plus the version bump; pre-releases
   `v2.99.0-rc1` 2026-12-07 and `v2.99.0-rc2` 2026-12-08); v2.1.0 (2026-12-03)
   was the release before it. There is no 2.2.0
@@ -2354,7 +2354,7 @@ likewise first ran in CI only.
   docs/RELEASE-NOTES-3.0.0.md); see the v3.0.0 entry below. For 3.1.0: M1 and A4 (on dev/v31, not run on
   the real line), C1. H2 (scan timeouts) waits for data: H0 is read
   (docs/GELISTIRME-PLANI-V3.md section 10) but there are only 8 EV lines.
-- v3.0.0 ([[DATE]]). The release is the code of the second pre-release
+- v3.0.0 (2026-12-11). The release is the code of the second pre-release
   `v2.99.0-rc2` (published 2026-12-08; CI-built exes x64 1,280,859 and x86
   1,364,293 bytes, zips 579,834 and 650,480 bytes) plus the version bump
   (`version.h` 3.0.0, string and numeric macros); after rc2 only test tools
@@ -2382,7 +2382,28 @@ likewise first ran in CI only.
   unchanged after every run. Not tested in these runs: a site check that
   needs a method search (the site opened with the running method), network
   change, uninstall.
-  [[VERIFY-UPDATE: result of the update rehearsal]]
+  Update rehearsal (2026-12-11, elevated, same machine; `tools/e2e_updtest_all.ps1`
+  against the test repository `TurkishDPI-updtest`: the published 2.1.0 exe
+  as the starting copy, test releases v2.98.x built from the 3.0 code): S1
+  PASS (one click 2.1.0 -> 2.98.0: banner pressed, downloaded, verified,
+  staged, installed, both sides confirmed, new exe byte-identical to the
+  release exe, protection active again); S2 PASS (automatic path: staged
+  without a click, not installed while the user may be at the screen,
+  installed at the next start before the engine, silent `--tray`,
+  byte-identical, protection active); S3 (rollback by the 2.1.0 code from
+  the broken v2.98.1): every check passed - never confirmed, ended after
+  90 s, rolled back, strike 1 keeps the package, strike 2 blocks the tag,
+  restarts install nothing, final exe is 2.1.0 - except the exe-hash check
+  right after the rollback, which the kit could not read (the old process
+  holds the exe with DELETE access and FILE_SHARE_READ only, so
+  `Get-FileHash` got a sharing violation; the kit now reads with
+  ReadWrite+Delete sharing, `Get-FileShaEx`, not re-run). NOT run: S4
+  (rollback by the 3.0 code), S5 (update during a timed pause), S6/S6b
+  (recovery after a blocked tag) - i.e. every path where the 3.0 code is
+  the side that receives an update - and the update to the real 3.0.0
+  files. Earlier attempts the same day failed on kit faults only
+  (`FindWindowW(class, $null)` passes "" in PowerShell 5.1; a minimized
+  window has no banner button).
   Uninstall through the new confirmation page has not been run on a real
   system (only the way back from the page was tried) and was not before the
   release. Unit tests at the release: 38 (x64 and x86); the bump itself was

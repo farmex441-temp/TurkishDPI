@@ -52,16 +52,25 @@ KULLANIM
    basarak geçer. Dosyalar kod imzalı değildir: zincir bozuk ya da
    değiştirilmiş indirmeyi yakalar, indirme kaynağı hesabının ele
    geçirilmesine karşı koruma sağlamaz; otomatik güncelleme açıkken öyle bir
-   sürüm onay istemeden kurulurdu. Otomatik (tıklamasız) kurulum gerçek bir
-   sistemde henüz denenmedi; "Güncelle" düğmesiyle 2.0.2'den 2.1.0'a geçiş
-   denendi. 2.1.0'dan 3.0.0'a geçiş kod okuması ve birim testleriyle
-   uyumlu görünüyor.
-   [[VERIFY-UPDATE: result of the update rehearsal]]
+   sürüm onay istemeden kurulurdu. "Güncelle" düğmesiyle 2.0.2'den 2.1.0'a
+   geçiş yayımlanan dosyalarla denendi. 11 Aralık 2026'da güncelleme bir
+   deneme deposunda prova edildi (yayımlanmış 2.1.0 exe'si; karşısında 3.0
+   kodundan derlenmiş, 2.98.x etiketli deneme sürümleri): 2.1.0 tek tıkla
+   güncellendi; otomatik (tıklamasız) yol da geçti (sürüm tıklama olmadan
+   indirildi, kullanıcı ekrandayken kurulmadı, bir sonraki açılışta motor
+   başlamadan kuruldu). Bilerek bozuk bir deneme sürümünde 2.1.0 90 saniye
+   sonra eski sürüme döndü ve ikinci başarısız denemeden sonra o sürümü
+   bir daha kurmadı (dönüşten hemen sonraki dosya özeti denetimi test
+   betiğinin okuma hatası yüzünden yapılamadı; sondaki denetim geçti).
+   Prova edilmeyenler: 3.0 kodunun güncellemeyi aldığı yollar (sonraki
+   sürüme geçiş, 3.0 koduyla geri dönüş, süreli duraklatma sırasında
+   güncelleme, engellenen sürümden sonra toparlanma) ve gerçek 3.0.0
+   dosyalarına geçişin kendisi.
 7) TurkishDPI zaten çalışırken TurkishDPI.exe'yi yeniden başlatırsanız
    çalışan pencere öne gelir.
 
 3.0.0'DA NE YENİ
-  3.0.0, [[DATE]] tarihinde yayımlandı. Ondan önce iki ön sürüm çıktı
+  3.0.0, 11 Aralık 2026 tarihinde yayımlandı. Ondan önce iki ön sürüm çıktı
   (GitHub'da "Pre-release"): v2.99.0-rc1 (7 Aralık 2026) ve v2.99.0-rc2
   (8 Aralık 2026). Ön sürümlerin numarası 3.0.0'dan küçüktür ki asıl
   3.0.0 onlardan yeni sayılsın; kurulu 2.1.0 kopyaları onlara kendiliğinden
@@ -74,7 +83,8 @@ KULLANIM
   deneme yapıldı; ikincisinde 14 adımın 14'ü geçti (kendi kendine test,
   sessiz açılış, pencere, site kontrolü, Sitelerim, tepsi menüsü, duraklat /
   devam et, anahtarlar, tanı raporu, çıkış). Denenmeyenler: ağ değişimi,
-  2.1.0'dan güncelleme, kaldırma, ekran okuyucu, IPv6, başka sağlayıcılar,
+  2.1.0'dan gerçek 3.0.0 dosyalarına güncelleme (yalnızca deneme deposunda
+  prova edildi, madde 6), kaldırma, ekran okuyucu, IPv6, başka sağlayıcılar,
   Windows 7/8.1. Ayrıntı: README.md.
   11 Aralık 2026'da yayımlanmış dosyalarla (ikinci ön sürümün zip'leri;
   3.0.0'ın kodu onunla aynıdır) yönetici izniyle yeniden denendi: 18 adımın

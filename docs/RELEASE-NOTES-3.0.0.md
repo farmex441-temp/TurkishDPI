@@ -1,6 +1,6 @@
 ## TurkishDPI 3.0.0
 
-Yayım tarihi: [[DATE]]. Bu sürümün kodu, 8 Aralık 2026'da yayımlanan ikinci ön sürümle (v2.99.0-rc2) aynıdır; ondan sonra yalnızca sürüm numarası, test araçları ve belgeler değişti. Ondan önce iki ön sürüm çıktı: v2.99.0-rc1 (7 Aralık 2026) ve v2.99.0-rc2 (8 Aralık 2026).
+Yayım tarihi: 11 Aralık 2026. Bu sürümün kodu, 8 Aralık 2026'da yayımlanan ikinci ön sürümle (v2.99.0-rc2) aynıdır; ondan sonra yalnızca sürüm numarası, test araçları ve belgeler değişti. Ondan önce iki ön sürüm çıktı: v2.99.0-rc1 (7 Aralık 2026) ve v2.99.0-rc2 (8 Aralık 2026).
 
 Bu sürüm yeni bir pencere ve daha temkinli bir denetleyici getirir: tek bakışta durum gösteren ana ekran, ayrı Site kontrolü ve Sitelerim sayfaları, süreli duraklatma, okul ve iş yeri ağlarını tanıyıp orada durma, kimliksiz bir tanı raporu ve öğrenmede bir dizi düzeltme. Yeni bir engel aşma tekniği içermez.
 
@@ -8,9 +8,9 @@ Ayrı bir 2.2.0 sürümü çıkmadı: 2.2.0 için yazılan değişiklikler (okul
 
 **İndirme:** aşağıdaki `TurkishDPI-v3.0.0-x64.zip` (64 bit Windows, önerilen) ya da `TurkishDPI-v3.0.0-x86.zip` (32 bit). Zip'in tamamını bir klasöre çıkarın ve `TurkishDPI.exe`'yi çalıştırın. Dosyalar kod imzalı değildir; Windows SmartScreen uyarı gösterebilir. İndirmenizi `SHA256SUMS.txt` ile doğrulayabilirsiniz (`certutil -hashfile <zip> SHA256`). Dosya boyutları: ikinci ön sürümün CI derlemesinde x64 exe 1.280.859 bayt, x86 exe 1.364.293 bayt, x64 zip 579.834 bayt, x86 zip 650.480 bayt idi; 3.0.0'ın dosyaları birkaç bayt farklı olabilir (kesin değerler sürüm sayfasında). Karşılaştırma için: 2.1.0'ın x64 exe'si 1.158.531 bayttı.
 
-**2.1.0 kullanıyorsanız:** otomatik güncelleme açıksa (varsayılan) 2.1.0 yeni sürümü kendisi indirir ve uygun bir anda kurar; kapalıysa pencerede **Güncelle →** düğmesine basın. Ayarlarınız ve öğrenilen bilgiler korunur; 2.1.0'ın site kontrolüyle eklediği siteler "Sitelerim"e geçer. 2.1.0'dan 3.0.0'a geçiş kod okuması ve birim testleriyle uyumlu görünüyor.
+**2.1.0 kullanıyorsanız:** otomatik güncelleme açıksa (varsayılan) 2.1.0 yeni sürümü kendisi indirir ve uygun bir anda kurar; kapalıysa pencerede **Güncelle →** düğmesine basın. Ayarlarınız ve öğrenilen bilgiler korunur; 2.1.0'ın site kontrolüyle eklediği siteler "Sitelerim"e geçer.
 
-[[VERIFY-UPDATE: result of the update rehearsal]]
+**Güncellemenin provası:** 11 Aralık 2026'da güncelleme bir deneme deposunda prova edildi (yayımlanmış 2.1.0 exe'si; karşısında 3.0 kodundan derlenmiş, 2.98.x etiketli deneme sürümleri): 2.1.0 **Güncelle** düğmesiyle tek tıkla güncellendi; otomatik (tıklamasız) yol da geçti: sürüm tıklama olmadan indirildi ve doğrulandı, kullanıcı ekrandayken kurulmadı, bir sonraki açılışta motor başlamadan kuruldu. İki yolda da yeni exe sürüm dosyasıyla bayt bayt aynıydı ve koruma yeniden etkin oldu. Kendini doğrulamayan (bilerek bozuk) bir deneme sürümünde 2.1.0 90 saniye sonra eski sürüme döndü ve ikinci başarısız denemeden sonra o sürümü bir daha kurmadı; bu senaryoda dönüşten hemen sonraki exe özeti denetimi test betiğinin okuma hatası yüzünden yapılamadı (senaryonun sonundaki denetim exe'nin 2.1.0 olduğunu gösterdi; betik düzeltildi, senaryo yeniden koşmadı). Prova edilmeyenler: 3.0 kodunun güncellemeyi alan taraf olduğu yollar (3.0'dan sonraki sürüme geçiş, 3.0 koduyla geri dönüş, süreli duraklatma sırasında güncelleme, engellenen sürümden sonra toparlanma) ve gerçek 3.0.0 dosyalarına geçişin kendisi.
 
 **Ön sürüm (v2.99.0-rc1 ya da v2.99.0-rc2) kullanıyorsanız:** ön sürüm 3.0.0'ı daha yeni sayar ve ona güncellenir (numarası bu yüzden 2.99.0'dır); bu geçiş denenmedi.
 
@@ -80,7 +80,7 @@ Ayrı bir 2.2.0 sürümü çıkmadı: 2.2.0 için yazılan değişiklikler (okul
 **Yukarıdaki koşularda ve ön sürüm dosyalarında denenmeyenler:**
 - Ağ değişimi (Wi-Fi değiştirme, uykudan dönüş), gerçek bir okul, iş yeri ya da otel ağı, HTTPS taraması yapan antivirüsler.
 - Yöntem araması gerektiren site kontrolü (deneme sitesi çalışan yöntemle zaten açıldı), ekran ölçeği değişimi, fare tekerleği ve canlı tema değişimi.
-- 2.1.0'dan 3.0.0'a ve ön sürümden 3.0.0'a güncelleme; otomatik (tıklamasız) kurulum yolu; kaldırma (yalnızca onay sayfasından geri dönüş denendi).
+- 2.1.0'dan ve ön sürümden gerçek 3.0.0 dosyalarına güncelleme (güncelleme yalnızca deneme deposunda prova edildi, yukarıdaki *Güncellemenin provası*); 3.0 kodunun güncellemeyi aldığı yollar (sonraki sürüme geçiş, geri dönüş, duraklatma sırasında güncelleme, toparlanma); kaldırma (yalnızca onay sayfasından geri dönüş denendi).
 - IPv6 hattı, Türk Telekom dışındaki sağlayıcılar, Windows 7/8.1, ekran okuyucu (Ekran Okuyucusu/NVDA).
 
 ### Bilinen sınırlamalar
