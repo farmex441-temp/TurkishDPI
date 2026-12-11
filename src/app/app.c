@@ -879,8 +879,8 @@ static int targets_score_x(int *avg_ms, int whole_cache) {
     if (whole_cache) {
         probe_flush_dns_cache();
     } else {
-        probe_flush_dns_names(hosts, n);
-        probe_flush_dns_names(g_control, g_ncontrol);
+        /* a fallback to the whole cache covers the control names too */
+        if (!probe_flush_dns_names(hosts, n)) probe_flush_dns_names(g_control, g_ncontrol);
     }
     if (probe_https_many(hosts, n, 5000, ok, ms) == CANCELLED) {
         reach_stamp(g_ntargets);

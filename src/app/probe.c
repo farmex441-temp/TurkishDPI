@@ -1062,21 +1062,27 @@ void probe_flush_dns_cache(void) {
     }
 }
 
-void probe_flush_dns_names(const wchar_t *const *names, int n) {
+int probe_flush_dns_names(const wchar_t *const *names, int n) {
     /* DnsFlushResolverCacheEntry_W: exported by dnsapi.dll since Windows XP
      * (like DnsFlushResolverCache, not in the SDK headers); removes one
-     * name's entry from the DNS client's cache */
+     * name's entry from the DNS client's cache. TRUE is success, also for a
+     * name that is not cached; a FALSE (a Windows build on which the call
+     * fails) must not leave the probes measuring the cache: the whole cache
+     * then, once */
     typedef BOOL (WINAPI *flush1_fn)(PCWSTR);
     HMODULE h = load_system_dll(L"dnsapi.dll");
     flush1_fn f = h ? (flush1_fn)(void *)GetProcAddress(h, "DnsFlushResolverCacheEntry_W") : NULL;
+    int failed = 0;
     if (!f) {
         if (h) FreeLibrary(h);
         probe_flush_dns_cache();         /* never measure an old answer: the whole cache then */
-        return;
+        return 1;
     }
     for (int i = 0; i < n; i++)
-        if (names[i] && names[i][0] && wcslen(names[i]) < 256) f(names[i]);
+        if (names[i] && names[i][0] && wcslen(names[i]) < 256 && !f(names[i])) failed = 1;
     FreeLibrary(h);
+    if (failed) probe_flush_dns_cache();
+    return failed;
 }
 
 /* ---------- typed site names ---------- */

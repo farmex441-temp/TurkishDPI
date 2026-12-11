@@ -102,8 +102,10 @@ void probe_flush_dns_cache(void);
 /* Drops the cached answers of these names only (3.1.0): the watchdog's
  * probes then resolve them afresh through the running engine, the rest of the
  * user's cache stays. Falls back to probe_flush_dns_cache when dnsapi.dll
- * lacks the per-name export. Names longer than 255 characters are skipped. */
-void probe_flush_dns_names(const wchar_t *const *names, int n);
+ * lacks the per-name export or when any per-name call returns FALSE. Names
+ * longer than 255 characters are skipped. Returns 1 when the whole cache was
+ * flushed (then a following call for more names is not needed), else 0. */
+int probe_flush_dns_names(const wchar_t *const *names, int n);
 /* What the user typed in the site box -> a host name that DNS and WinHTTP
  * accept: trimmed, scheme/user@/port/path/query stripped, lower case, non-ASCII
  * letters (Turkish c-cedilla, g-breve, dotless i, o/u-umlaut, s-cedilla, ...)
