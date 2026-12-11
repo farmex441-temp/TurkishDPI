@@ -673,11 +673,24 @@ time-outs in a row 0/1; see M1 below).
   engine stays on during the measurements and `engine_start` keeps it when the
   arguments are identical, so a re-check that ends on the same preset drops no
   connection. Watchdog every `WatchdogMinutes` (1-240) with a second strike: a
-  failed check is repeated after 20 s, only a repeated failure rescans. Every
-  probe round through `targets_score` (watchdog, `health_ok`, scans) first
-  flushes the WHOLE Windows DNS cache (`probe_flush_dns_cache`): at the default
-  10 minutes about 144 flushes a day - current behaviour, to change in 3.1.0
-  (ask for the test names with a cache-bypassing query instead). Network
+  failed check is repeated after 20 s, only a repeated failure rescans. A scan's
+  or start's probe round (`targets_score`) first flushes the WHOLE Windows DNS
+  cache (`probe_flush_dns_cache`). Since 3.1.0 the watchdog and `health_ok`
+  (`targets_score_watch`) drop only the probed names and the control names
+  (`probe_flush_dns_names`: dnsapi's undocumented `DnsFlushResolverCacheEntry_W`,
+  resolved at run time through `load_system_dll`; the whole cache once for the
+  round when the export is missing or any per-name call returns FALSE); in 3.0.0
+  they flushed the whole cache every round (about 144 times a day at the default
+  10 minutes). When the watchdog's check fails and the control sites are down
+  too while an engine runs, the link is not blamed for what the engine may have
+  broken (3.1.0, `ctl_wd_link`): the window shows "restarting", the engine is
+  stopped and the control sites are probed again without it; if they open, a
+  rescan follows (`g_scan_hint` hands the stopped preset to it as the previous
+  preset through `ctl_scan_prev`, so the "provider changed its method" note and
+  `smart_reduce` still work), otherwise the state is offline. The watchdog
+  records nothing on this path; the rescan's own trial does. A command that
+  arrives during the re-check leaves `g_start_due` set, so the loop starts
+  again afterwards (shown reason: self check). Network
   changes are debounced (4 s quiet, 20 s max). Partial mode: see its own
   bullet. Only every 6th successful check counts in the learning
   stats (`health_record`; one counter shared by the watchdog and the
@@ -1317,9 +1330,11 @@ time-outs in a row 0/1; see M1 below).
   most 5 connections under one 5 s deadline: a plain HTTP GET of
   `www.msftconnecttest.com/connecttest.txt` (captive portal + the server's Date
   for the clock) and one HTTPS HEAD per control site, plus one DNS query per
-  control site to the network's resolver (TCP first, then UDP), one after
-  another and NOT bounded by the 5 s deadline (a silent resolver can add tens of
-  seconds; a command cancels it; to be bounded in 3.1.0), and local reads
+  control site to the network's resolver (TCP first, then UDP) - in 3.0.0 one
+  after another and NOT bounded by the 5 s deadline (a silent resolver can add
+  tens of seconds; a command cancels it); since 3.1.0 in parallel on their own
+  threads and ended with the run's deadline (a query still running then is
+  abandoned and frees its own copy; `test_netkind_dns_deadline`) -, and local reads
   (the user's proxy settings, Microsoft's root list in HKLM, the adapters' DNS
   servers). Control sites: exactly `www.google.com`, `www.microsoft.com`,
   `www.apple.com` (`NETKIND_CTL` in app.c; never the user's sites, never the
