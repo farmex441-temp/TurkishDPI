@@ -10,8 +10,14 @@ removed entirely (trust), so no GoodbyeDPI code or GoodbyeDPI-style command
 line remains - do not reintroduce it.
 
 - Repo: https://github.com/farmex441-temp/TurkishDPI (public, account `farmex441-temp`)
-- Releases (2026-12-07): v2.1.0 is `releases/latest`; 3.0.0 is next (code on
-  `dev/v30`; pre-release `v2.99.0-rc1` published 2026-12-07). There is no 2.2.0
+- Releases: 3.1.0 ([[DATE-310]]) is the current release (built on `dev/v31` +
+  `dev/v30`: M1, A4 and the small watchdog package on top of 3.0.0; see the
+  v3.1.0 Status entry). The next bullet was written for 3.0.0 and is kept as
+  history: 3.0.0 was the current release until 3.1.0.
+- Releases: 3.0.0 ([[DATE]]) is the current release (built on `dev/v30`: the
+  code of pre-release `v2.99.0-rc2` plus the version bump; pre-releases
+  `v2.99.0-rc1` 2026-12-07 and `v2.99.0-rc2` 2026-12-08); v2.1.0 (2026-12-03)
+  was the release before it. There is no 2.2.0
   release: what this guide labels "2.2.0" was built on `dev/v3` and ships inside
   3.0.0 (owner decision 2026-12-07).
 - User-facing docs are Turkish (`README.md`, `docs/BENIOKU.txt`, UI strings).
@@ -30,8 +36,8 @@ line remains - do not reintroduce it.
    (`--stop-on-stdin-eof`) and kills it via a job object if the app dies.
 
 The command line is decided by `startplan_args` (startplan.c; the valid forms
-and their callers are listed there and in tests/startplan_test.c; 3.0.0 work in
-progress, H5). Words (arguments that do not start with `-` or `/`) are ignored,
+and their callers are listed there and in tests/startplan_test.c; 3.0.0,
+H5). Words (arguments that do not start with `-` or `/`) are ignored,
 as always: the logon task's `<Command>` is an unquoted path, and a split one or
 a file dropped on the exe still starts the app. `--engine` and `--ui-preview`
 count only as argv[1]; `--help`/`-h`/`/?` and `--selftest` only as the first
@@ -63,8 +69,7 @@ gated in `do_click`/`command`; own window class so the real app never finds it;
 runs without admin via `__COMPAT_LAYER=RunAsInvoker`; scenarios in
 `preview_fill` - 2.2.0 added `managed`, `captive`, `clock`; `--report` opens the
 "Tanı raporu" window with a sample `report_build` text, with `--shot` only that
-window is captured; 3.0.0 work in progress (branch `wp/u3a-ui-infra`, not
-released) added `--theme dark|light|system` (default dark), `--reduced-motion`,
+window is captured; 3.0.0 (branch `wp/u3a-ui-infra`) added `--theme dark|light|system` (default dark), `--reduced-motion`,
 `--full-motion`, `--no-cache` (paint without the static layer; a shot must be
 byte-identical either way), `--from S[,PAGE[,THEME[,SCALE]]]` and `--race S2`
 (stale-layer checks with `--shot`), `--layout-report` (clipped texts and
@@ -546,7 +551,7 @@ src/engine/         the packet engine
   syslib.h          load_system_dll / load_dll_path: System32-only loading
                     that also works on Windows 7 without KB2533623
 tests/              unit tests (no admin), listed in .github/scripts/build-tests.sh
-                    (40; statsline_test, m1_test and dohreq_test are the newest): core/test_{proto,tcpdpi,udpdpi,rawscope}.c (Shroudly's,
+                    (40; m1_test and dohreq_test are the newest): core/test_{proto,tcpdpi,udpdpi,rawscope}.c (Shroudly's,
                     strategy parts removed), exclude, dns, dnswire, diag, learn,
                     startplan, ctlrules (named controller scenarios), netkind
                     (verdict tables, parsers), netgate (gate state machine),
@@ -567,6 +572,7 @@ tests/              unit tests (no admin), listed in .github/scripts/build-tests
                     uisite (one case per SR_* code, the field check),
                     uisettings (Ayarlar rows and version states, Sitelerim,
                     uninstall page; 8 rows fit without scrolling), reach,
+                    statsline (the engine's STATS line parser),
                     m1 (dohm.c: codes, 24 h rule, gate, outcome sequences,
                     error map, response, the certificate name check against
                     the 11 OpenSSL-made certificates of dohcert_vectors.h and
@@ -603,7 +609,7 @@ tools/              see tools/README.md (written for the elevated scripts'
                     (src/app/res/*.ico + assets/logo.png, Pillow: flat shield,
                     tray shields coloured by state, uncompressed BMP frames)
 docs/design/        UI audit, design system, screens, preview plan; V3-SPEC.md
-                    (the v3.0.0 UI spec: built on `dev/v30`, not released;
+                    (the v3.0.0 UI spec: built on `dev/v30`;
                     2.2.0 on `dev/v3` keeps the 2.x window; section 16 holds
                     the decisions taken while building) + tokens.json
                     (checked by tools/tokens_check.py); D1-SIFRELI-DNS.md
@@ -968,7 +974,7 @@ time-outs in a row 0/1; see M1 below).
   `self_check` (a start that `g_start_due` asked for). User-visible strings say
   "yöntem", never "profil" (2.2.0), and no text tells the user to read the log.
   3.0.0: `pause_timeout` (a timed pause ran out).
-- **Timed pause** (3.0.0 on dev/v30, not released; the UI's only way in is
+- **Timed pause** (3.0.0 on dev/v30; the UI's only way in is
   the tray item "1 saat duraklat" = `CMD_PAUSE_FOR` 60, home's footer pauses
   untimed; `CMD_PAUSE_FOR`, arg minutes 1..1440, else refused; rules `ctl_pause_*` in
   ctlrules.c, glue `pause_command` / `pause_timer_check` in app.c): the normal
@@ -992,7 +998,7 @@ time-outs in a row 0/1; see M1 below).
   `--tray` (not paused, as before). An automatic install still waits while a
   timed pause runs (`app_controller_idle`/`app_update_blocked`).
   `EV type=pause act=start|timeout`.
-- **Ayrıntılar page** (3.0.0 U3c, branch `wp/u3c-details`, not released;
+- **Ayrıntılar page** (3.0.0 U3c, branch `wp/u3c-details`;
   V3-SPEC section 3, decision 16.23): one scrolling page (see ui.c above). Ağ is
   `g_ui.network` (Windows' interface alias, e.g. "Wi-Fi"; "—" for "" and smart.c's
   placeholder "Ağ"; no new state field), Yöntem wraps to two lines beside the
@@ -1048,7 +1054,7 @@ time-outs in a row 0/1; see M1 below).
   writes `AutostartOffered=1`; an ini without the key counts as offered when it
   has any `[net_*]` section (an existing installation), and `config_save`
   writes the computed value the first time (SAVE_KEYS).
-- **Removing a user site** (3.0.0 on dev/v30, not released; Sitelerim's trash
+- **Removing a user site** (3.0.0 on dev/v30; Sitelerim's trash
   buttons; `post_site_remove(host)` -> `CMD_SITE_REMOVE` (the name goes in one
   of `CMD_QUEUE` slots `g_rm_req`, the command carries the slot; no free slot =
   dropped and logged), `targets_remove` in config.c,
@@ -1078,7 +1084,7 @@ time-outs in a row 0/1; see M1 below).
   stamped the same way (a second Enter / Space removes nothing). The focus
   follows its site. A refused / failed removal leaves the row as it was (the
   log says why: `site remove: …`).
-- **Ayarlar and the uninstall page** (3.0.0 U3d on dev/v30, not released;
+- **Ayarlar and the uninstall page** (3.0.0 U3d on dev/v30;
   V3-SPEC 4 / 4.2, decision 16.24): rows top to bottom Sitelerim ("{n}
   site"), "Banka sitelerine dokunma", "Windows açılışında başlat", "Otomatik
   güncelle" (switches with a caption; autostart not known yet = "checking",
@@ -1102,7 +1108,7 @@ time-outs in a row 0/1; see M1 below).
   page is left). So the double click that opened "Kaldır…" or an Enter meant
   for Ayarlar cannot confirm.
 - **Unreachable built-in targets, method change, the unverified state** (3.0.0
-  L2 on dev/v30, not released; rules in reach.c and ctlrules.c, glue in app.c,
+  L2 on dev/v30; rules in reach.c and ctlrules.c, glue in app.c,
   nothing of it run on a real line):
   - *Method change:* after a failed trial in a scan that was started because
     the running method broke, a diagnosis (`method_diag`, 4.5 s in total,
@@ -1131,8 +1137,7 @@ time-outs in a row 0/1; see M1 below).
     announced again, and the first-run autostart offer waits for a check
     that verified something (`uh_firstrun_offer`). The control check still
     catches a dead line. Preview scenario `active-unverified`.
-- **Controller rules from the whole-branch bug hunt** (3.0.0 K4 on dev/v30, not
-  released; pure rules in ctlrules.c / startplan.c / netgate.c / learn.c with
+- **Controller rules from the whole-branch bug hunt** (3.0.0 K4 on dev/v30; pure rules in ctlrules.c / startplan.c / netgate.c / learn.c with
   scenario tests, glue in app.c and smart.c; none of it run on a real line):
   - *Network change during a start:* a yield point peeks at the id the network
     would get now (`smart_network_peek`: the identify look-up, nothing stored)
@@ -1207,8 +1212,8 @@ time-outs in a row 0/1; see M1 below).
     waits out the remaining time (`ctl_wait_left`) without watching the net
     event, so a later change to another network in that window is noticed up
     to 20 s late (it is re-peeked before anything is recorded).
-  - *Attention check and standby interval* (3.1.0 A4 on dev/v31, not
-    released; not run on a real line): showing the window (`ui_show_as` ->
+  - *Attention check and standby interval* (3.1.0 A4; not run on a
+    real line): showing the window (`ui_show_as` ->
     `app_attention`: stamps `g_attn_show` and sets the auto-reset
     `g_attn_event`; no lock, no command; nothing in `--ui-preview`; the tray's
     "Bir siteyi kontrol et…" passes `say` 2 and does not signal, its site test
@@ -1252,7 +1257,7 @@ time-outs in a row 0/1; see M1 below).
     good round), and every arm consumes the pulled round's start time
     (`ctl_wd_arm_step`), so a stale round length is never added later. Known
     limit: restoring from minimized or Alt-Tab does not signal.
-- **Site kontrolü** (3.0.0 U3e on dev/v30, not released; V3-SPEC 5, decision
+- **Site kontrolü** (3.0.0 U3e on dev/v30; V3-SPEC 5, decision
   16.25): a pushed page (home's action slot / Ayrıntılar' "Site kontrolü" row,
   Sitelerim's "Site ekle…", Ctrl+K, tray "Bir siteyi kontrol et…"). The field
   is checked before anything is posted (`us_check_input`, then the
@@ -1277,7 +1282,7 @@ time-outs in a row 0/1; see M1 below).
   nothing is learned or recorded. After a "blocked" or certificate card the
   field gets the focus with its text selected (once per result, only while
   the window is in the foreground and the text was not edited since).
-- **Tray menu and tooltip** (3.0.0 U3e on dev/v30, not released; V3-SPEC 10,
+- **Tray menu and tooltip** (3.0.0 U3e on dev/v30; V3-SPEC 10,
   decision 16.25): items from `tray_menu_items` (traypolicy.h, tray_test):
   "Aç" (default, bold); in a timed pause a grayed "Saat ss:dd olunca devam
   eder"; "Duraklat" + "1 saat duraklat" or "Devam et" exactly when home's
@@ -1406,7 +1411,7 @@ time-outs in a row 0/1; see M1 below).
   per network and remembered (`mo=1`; memory-only for a shared id); a dead IPv6
   path eats the probe round (WinHTTP's connect timeout is per address, no IPv6
   fast fallback set), so such a line reads offline as in 2.1.0, and "Bu ağda
-  kapalı" if a remote proxy/PAC is also set (fix planned for 3.1.0). None of
+  kapalı" if a remote proxy/PAC is also set (not fixed in 3.1.0). None of
   this was run on a real managed, captive or proxy network.
 - **EV log lines** (2.2.0; format block in app.h, formatter evline.c): one
   structured `EV type=<trial|fast|watch|site|netkind> key=value …` line per scan
@@ -1418,7 +1423,7 @@ time-outs in a row 0/1; see M1 below).
   by index in order, never a user site's name, a host name, an address, a
   network id, certificate or proxy data. Extending a type: append keys, update
   the app.h block.
-- **Encrypted-DNS measurement M1** (3.1.0, merged on dev/v31, not released;
+- **Encrypted-DNS measurement M1** (3.1.0, released;
   docs/design/D1-SIFRELI-DNS.md 4, revised after review 2026-12-07; dohm.c
   pure, dohreq.c requests, m1.c glue): records for the report only
   `udp_clean_ok` (a clean UDP resolver answered pick_dns truthfully) and
@@ -1488,7 +1493,7 @@ time-outs in a row 0/1; see M1 below).
   the provider and latency lines were removed (only the self-test measures
   latency); a forged reset from 0 hops prints "yakin" (`reset_known` flag).
   `udp_clean_ok`, `doh_ok`: M1 (3.1.0, see above).
-  3.0.0 (dev/v30, not released): a "Sayaçlar" section with paket / https /
+  3.0.0 (dev/v30): a "Sayaçlar" section with paket / https /
   http / dns as `traffic_bucket` buckets (no payment counter). They are
   "bilinmiyor" until the running engine's first STATS line arrived
   (`counters_known = alive && ui.st_known`; `st_known` is set in
@@ -1656,7 +1661,7 @@ time-outs in a row 0/1; see M1 below).
   and no item is preselected, a window shown by the tray/second start focuses a
   tab button, never the control that had focus (`traypolicy.h` has the threat
   model: a forged `WM_TRAY` can show the window or menu, never act).
-  3.0.0 (dev/v30, not released) changes the window side: there are no tabs
+  3.0.0 (dev/v30) changes the window side: there are no tabs
   (so no radio buttons and no arrow keys between them); pages are pushed and
   popped (`nav_push` / `nav_back`); Esc goes back on a pushed page (on Site
   kontrolü it first cancels a running test) and does nothing on home (the
@@ -1693,8 +1698,8 @@ follow; releases never use it, and the CI tag guard reads the unchanged
 `-fdata-sections` (GNU ld then stored ~0.9 MB of zeros in `.data`).
 
 Unit tests: the one list of tests lives in `.github/scripts/build-tests.sh`
-(38 on dev/v30: the 31 of the 2.2.0 work plus motion, uihome, uidetails, uisite,
-uisettings, reach and statsline; 40 on dev/v31 with 3.1.0's m1_test and dohreq_test;
+(40 since 3.1.0: the 38 of 3.0.0 - the 31 of the 2.2.0 work plus motion, uihome,
+uidetails, uisite, uisettings, reach and statsline - and 3.1.0's m1_test and dohreq_test;
 `<exe>|<sources>|<flags>|<libs>` per line, `-Wall -Wextra
 -Werror`, the same script for the native, cross (-static, x64/x86) and
 sanitizer builds; the Linux sanitizer job's `TEST_ONLY` in build.yml lists the
@@ -2327,8 +2332,8 @@ likewise first ran in CI only.
   reproducible) except CodeQL, which flagged two "offset used before range
   check" loops in `ev_str`; the bound is tested first since then. A local
   `tools/msvc_check.ps1` run (every source, all 31 tests under ASan) was clean.
-- v3.0.0 (on `dev/v30`, draft PR 8, NOT released; `version.h` says 2.99.0
-  since b98ba10, the number of the pre-releases). The new window of docs/design/V3-SPEC.md
+- v3.0.0 (built on `dev/v30`, draft PR 8; `version.h` said 2.99.0 from b98ba10
+  until the release bump to 3.0.0, 2.99.0 being the number of the pre-releases). The new window of docs/design/V3-SPEC.md
   in work packages, each written by one agent, reviewed by another and fixed
   in review rounds before merging: U3a (design tokens, motion_test), A3
   (controller hooks: timed pause `CMD_PAUSE_FOR`, user-site removal
@@ -2470,7 +2475,8 @@ likewise first ran in CI only.
   cross-version run of real binaries exists yet (a rehearsal against a
   separate test repository is being prepared). The final tag needs version.h
   3.0.0.
-  Deferred to 3.1.0 (minor, or behaviour changes that need their own review): an engine that dies right
+  Deferred to 3.1.0 (3.1.0 took the DNS flush, the network-kind DNS bound and
+  the offline re-check; the rest stayed open, see the v3.1.0 entry): an engine that dies right
   after activation should feed the crash rule instead of recording failures
   (with C1); no system-wide DNS flush on the watchdog path; bound the
   network-kind DNS look-ups; IPv6 fast fallback / shorter per-address connect
@@ -2492,31 +2498,69 @@ likewise first ran in CI only.
   the test repository farmex441-temp/TurkishDPI-updtest holds test releases
   v2.1.0 and v2.98.0-v2.98.2 built from history-free commits (never real
   releases). Not run elevated yet.
-  Open for 3.0.0: rc2, runs of the published files, VirusTotal, the update
-  rehearsal, version.h 3.0.0 and the release notes (draft:
-  docs/RELEASE-NOTES-3.0.0.md). For 3.1.0: M1 and A4 (on dev/v31, not run on
-  the real line), C1. H2 (scan timeouts) waits for data: H0 is read
+  Open for 3.0.0 at that time: rc2, runs of the published files, VirusTotal,
+  the update rehearsal, version.h 3.0.0 and the release notes (draft:
+  docs/RELEASE-NOTES-3.0.0.md); see the v3.0.0 entry below. For 3.1.0: M1 and A4 (built later on dev/v31 and shipped in 3.1.0; C1 was
+  not built). H2 (scan timeouts) waits for data: H0 is read
   (docs/GELISTIRME-PLANI-V3.md section 10) but there are only 8 EV lines.
-- 3.1.0 (branch `dev/v31` = dev/v30 + M1 + A4; not released, version.h still
-  2.99.0 from dev/v30): M1, the encrypted-DNS measurement (D1 section 0; dohm.c,
-  dohreq.c, m1.c; key `DohMeasure`, `[net_]` du/dd/dm/dt, report fields
-  `udp_clean_ok` / `doh_ok`, `EV type=dohm`; see Key behaviours) and A4, the
-  attention check and standby interval (D3 section 0; ctl_attention,
-  ctl_watch_interval_ms, ctl_standby_backoff). Each package was reviewed
-  independently before merging; A4's review nits merged as wp/a4-nits. dev/v30
-  merged in several times, last on 2026-12-08 (dev/v30 8a73f6e: window fixes
-  B1-B5, report without provider/latency lines and with "IPv6 yolu", docs truth
-  pass), with G4a on top: a pulled watchdog round's length ends at the loop top,
-  before the deferred work and M1's DoH contact (`g_wd_ran_end`, ctlrules_test).
-  Verification: 39 unit tests x64/x86 (-static), both exes 0 warnings, token
-  checks, the dev/v30 preview smoke lines (uninstall focus, triple click,
-  payment gate, held report) by hand; M1 also against the real endpoints with
-  `tests/doh_probe.c` (not elevated). NOT verified: no elevated run of a
-  dev/v31 build was ever made (both 3.0.0 kit runs used dev/v30 builds), so
-  neither the app's DoH contact on a real line nor A4's pull-forward / standby
-  timing has run for real; M1's exe-growth target (<= 20 KB x64) and A4's "is
-  it worth it" count are not measured; Windows 7/8.1 not tried. C1 is not
-  started.
+- v3.0.0 ([[DATE]]). The release is the code of the second pre-release
+  `v2.99.0-rc2` (published 2026-12-08; CI-built exes x64 1,280,859 and x86
+  1,364,293 bytes, zips 579,834 and 650,480 bytes) plus the version bump
+  (`version.h` 3.0.0, string and numeric macros); after rc2 only test tools
+  and documents changed. The 3.0.0 exe differs from the rc2 exe by a few
+  bytes at most (file version, embedded strings); a document that states the
+  size of 3.0.0 must say "rc2 figure" or take the number from the release.
+  Release notes: docs/RELEASE-NOTES-3.0.0.md (also the GitHub release body).
+  Verified on a real system: exactly what the 2026-12-07 entries above say
+  (two elevated runs with local builds). Everything below is NOT recorded
+  here until someone writes the result in:
+  [[VERIFY-RC2: result of the published-file run]]
+  [[VERIFY-UPDATE: result of the update rehearsal]]
+  Uninstall through the new confirmation page has not been run on a real
+  system (only the way back from the page was tried) and was not before the
+  release. Unit tests at the release: 38 (x64 and x86); the bump itself was
+  checked by building both exes with llvm-mingw, running all unit tests,
+  `tokens_check.py`, `gen_ui_tokens.py --check` and the PE file version
+  (`updpkg_test --pe-version <exe> 3.0.0`).
+- v3.1.0 ([[DATE-310]]). Built on `dev/v31` (dev/v30 merged in several times)
+  and released from `wp/rel-310`: `version.h` 3.1.0 (string and numeric
+  macros) plus the docs; no product logic changed in the release branch.
+  Release notes: docs/RELEASE-NOTES-3.1.0.md (also the GitHub release body).
+  Contents: M1, the encrypted-DNS measurement (D1 section 0; dohm.c, dohreq.c,
+  m1.c; key `DohMeasure`, `[net_]` du/dd/dm/dt, report fields `udp_clean_ok` /
+  `doh_ok`, `EV type=dohm`; see Key behaviours); A4, the attention check and
+  standby interval (D3 section 0; ctl_attention, ctl_watch_interval_ms,
+  ctl_standby_backoff; G4a: a pulled watchdog round's length ends at the loop
+  top, `g_wd_ran_end`); and the "small package" of the 3.0.0 bug hunt's
+  deferrals: the watchdog drops only the probed names from the DNS cache
+  (`probe_flush_dns_names`), probes the control sites again without the engine
+  before it says offline and shows "restarting" (`ctl_wd_link`, `g_scan_hint`),
+  and the network-kind DNS queries run in parallel under the run's deadline.
+  Each package was reviewed independently before merging.
+  Known limits; the decisions were taken by the lead agent during unattended
+  work and were not confirmed by the owner: (a) the crash rule (more than 3
+  engine exits within 10 minutes lead to a scan or give-up) does not cover an
+  engine that dies right after activation - the deferred 3.0.0 hunt item
+  "such an engine feeds the crash rule", planned with C1, was NOT built; (b) C1 (`ctl.c` move + random-event invariant tests) was
+  dropped from 3.1.0 and the pure rules stay in `ctlrules.c`; (c) the DoH leg
+  (using encrypted DNS for real resolution; D1 packages L1-L4) was dropped:
+  only the measurement M1 shipped. Also still open from the 3.0.0 deferrals:
+  IPv6 fast fallback, the "Bu seçim bu ağ için hatırlanır" sentence for a
+  shared network id, per-root override memory, the update-journal deletion
+  case; H2 (scan timeouts) waits for data.
+  Verification before the release preparation (on dev/v31): unit tests x64/x86
+  (-static), both exes without warnings, token checks, the dev/v30 preview
+  smoke lines by hand; M1 against the real endpoints with `tests/doh_probe.c`
+  (not elevated); CI. The small package's watchdog changes were reviewed by a
+  second reviewer. The unit-test list holds 40 tests at the release (3.0.0: 38).
+  NOT run on a real system when this entry was written: no elevated run of a
+  3.1.0 build, so neither the app's DoH contact on a real line, nor A4's
+  pull-forward / standby timing, nor the watchdog's "restarting" re-check
+  path has run for real; M1's exe-growth target (<= 20 KB x64) and A4's "is it
+  worth it" count are not measured; Windows 7/8.1 not tried. What was run is
+  recorded here by whoever ran it:
+  [[VERIFY-310: result of the elevated run of the 3.1.0 build]]
+  [[VERIFY-UPDATE-310: result of the real update from 3.0.0]]
 - Size and memory of the released v2.0.1 (measured 2026-11-14, idle): exe
   2.16 MB, x64 zip about 0.57 MB; app process 16 MB working set / 7 MB private,
   engine process 3 MB / 2 MB (README quotes these; do not quote older figures).

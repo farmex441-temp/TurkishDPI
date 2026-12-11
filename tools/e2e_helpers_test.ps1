@@ -507,6 +507,18 @@ if (Test-Path -LiteralPath $lib) {
     Is ((Format-TempPath 'C:\ProgramData\TurkishDPI-e2e\out' 'C:\Users\x\AppData\Local\Temp') -eq 'C:\ProgramData\TurkishDPI-e2e\out' -and (Format-TempPath 'C:\Users\x\AppData\Local\Temp2\a' 'C:\Users\x\AppData\Local\Temp') -eq 'C:\Users\x\AppData\Local\Temp2\a') 'temp path: other paths (and a look-alike prefix) unchanged'
 } else { 'note: e2e_updtest_lib.ps1 not present (not the updtest branch)' }
 
+# --- window lookup: a titled window must be found by class alone (PowerShell turns $null into "" for a
+# string P/Invoke parameter, which only matches EMPTY titles - the S1 failure); needs a desktop
+$savedClass = $script:WinClass
+$script:WinClass = 'Progman'   # title "Program Manager"
+if ([E2E.U]::FindWindowW('Progman', 'Program Manager') -ne [IntPtr]::Zero) {
+    Is ((Find-MainWindow) -ne [IntPtr]::Zero) 'window lookup by class finds a window that has a title'
+    Is ([E2E.U]::FindWindowW('Progman', $null) -eq [IntPtr]::Zero) 'documented trap: a plain $null title finds nothing'
+} else { 'note: no desktop window here, window lookup test skipped' }
+$script:WinClass = $savedClass
+$diagOut = @(Write-WindowDiag $PID 'self test' 6>&1 | ForEach-Object { "$_" })
+Is (($diagOut -join "`n") -match 'window diagnostics \(self test\): pid \d+ alive=True') 'window diagnostics run and name the process'
+
 (Get-Item $t).Attributes = 'Directory'
 cmd /c "rmdir `"$j`"" | Out-Null
 Remove-Item $t -Recurse -Force
