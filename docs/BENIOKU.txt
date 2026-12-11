@@ -69,6 +69,50 @@ KULLANIM
 7) TurkishDPI zaten çalışırken TurkishDPI.exe'yi yeniden başlatırsanız
    çalışan pencere öne gelir.
 
+3.1.0'DA NE YENİ
+  3.1.0'ın ön sürümü v3.1.0-rc1, 11 Aralık 2026'da yayımlandı; güncel
+  sürüm hâlâ 3.0.0'dır. Ön sürüm hiçbir gerçek sistemde çalıştırılmadı
+  (yalnızca birim testleri, CI ve bağımsız incelemeler); otomatik
+  güncelleme ön sürümleri önermez, denemek isteyen zip'i elle indirir.
+  Ayrıntı: docs/RELEASE-NOTES-3.1.0.md. Yeni bir engel aşma tekniği yoktur.
+- Şifreli DNS ölçümü: bir ağda tarama bitip koruma çalışır durumdayken
+  TurkishDPI, Cloudflare (1.1.1.1) ve Google'ın (8.8.8.8) şifreli DNS
+  (DoH) hizmetine birer sorgu gönderir: ağ başına günde bir kez; zaman
+  aşımında ya da yarıda kesilirse bir saat sonra yeniden denenir. Sorulan
+  ad her zaman discord.com'dur; ziyaret ettiğiniz sitelerle ilgili hiçbir
+  bilgi gönderilmez. Bu iki şirket bilgisayarınızın genel IP adresini, bu
+  sabit adı ve bağlantının olağan teknik ayrıntılarını (zaman, TLS
+  bilgileri) görür; internet sağlayıcınız 1.1.1.1 ve 8.8.8.8'e iki şifreli
+  bağlantı kurulduğunu görür. Sonuç ("şifreli DNS bu ağda çalışıyor mu")
+  yalnızca bilgisayarınızda, tanı raporunda durur; siz kopyalayıp
+  göndermedikçe hiçbir yere gitmez. TurkishDPI'ın kapandığı, ağ türünü
+  henüz denetlediği ya da sizin "Yine de çalıştır" dediğiniz ağlarda,
+  giriş sayfası ya da saat uyarısı varken, Qustodio, Net Nanny ya da
+  AdGuard görüldüğünde (bunlar yalnızca bu oturumda ağ türü denetimi
+  yapıldıysa tanınır), duraklatılmışken ya da koruma çalışmıyorken, ağ
+  kimliği bilinmiyorsa, internet yolu yoksa ve "--selftest" sırasında
+  yapılmaz. Kapatmak için TurkishDPI.ini dosyasına DohMeasure=0
+  yazın. Yalnızca ölçülür: DNS çözümlemeniz değişmez. Geliştiriciye hiçbir
+  şey gönderilmez; telemetri yoktur. (Gerçek bir hatta, uygulamanın
+  içinden henüz denenmedi.)
+- Pencereyi açınca denetim: pencereyi gösterdiğinizde (tepsi simgesinden ya da
+  menüsünden, ikinci başlatmayla) sıradaki bekçi denetimi öne çekilir; bu
+  ek bir denetim değil, zamanlanmış denetimin kendisidir. Duraklatılmışken,
+  bir başlatma ya da ağ değişimi beklerken, başka bir programla çakışma
+  sorusu açıkken, "Bu ağda kapalı" durumundayken, durum "çalışıyor",
+  "kısmen" ya da "beklemede" değilken, son denetim 2 dakikadan yeniyse,
+  zamanlanmış denetime 30 saniyeden az kalmışsa ya da en son öne çekilen
+  denetimden beri bir denetim aralığı geçmediyse çekilmez; görev
+  çubuğundan ya da Alt-Tab ile öne getirmek tetiklemez. "Beklemede" iken denetim en çok 3
+  dakikada bir yapılır. (Gerçek bir hatta henüz denenmedi.)
+- Bekçide düzeltmeler: her denetimde Windows'un bütün DNS önbelleği
+  değil, yalnızca denetlenen adlar boşaltılır. Denetim art arda iki kez
+  başarısız olur ve kontrol siteleri de açılmazsa program hemen "İnternet yok" demez:
+  pencere "Yeniden başlatılıyor…" der, motoru durdurur, kontrol sitelerini
+  onsuz bir kez daha dener; açılıyorlarsa yeniden tarar, açılmıyorlarsa
+  "İnternet yok" der. Ağ türü tanısındaki DNS soruları 5 saniyelik süre
+  sınırının içindedir. (Gerçek bir hatta henüz denenmedi.)
+
 3.0.0'DA NE YENİ
   3.0.0, 11 Aralık 2026 tarihinde yayımlandı. Ondan önce iki ön sürüm çıktı
   (GitHub'da "Pre-release"): v2.99.0-rc1 (7 Aralık 2026) ve v2.99.0-rc2
@@ -327,7 +371,8 @@ AYARLAR DOSYASI
   Auto (1 otomatik, 0 elle seçilen yöntem), Preset (0-9), Dns (0-5),
   PaymentProtection (1/0), DnsHybrid (1/0), WatchdogMinutes (1-240),
   CheckUpdates (1/0), AutoUpdate (1/0), AutostartOffered (3.0.0; program
-  yazar), Targets (yerleşik test siteleri;
+  yazar), DohMeasure (3.1.0; 1 şifreli DNS ölçümü, 0 hiç yapılmaz),
+  Targets (yerleşik test siteleri;
   başka adlar sizin siteniz sayılır), Sites (sizin siteleriniz), Control
   (virgülle ayrılmış site adları; Targets ile Sites birlikte en çok 8;
   yorumu satır sonuna değil ayrı satıra, ; ile yazın). Bir siteyi
@@ -336,7 +381,8 @@ AYARLAR DOSYASI
   düğmesi de kaldırır.
   [net_...] bölümleri programın öğrendikleridir; elle düzenlemeyin
   (mo=1: bu ağda "Yine de çalıştır" seçildi; ur=: 3.0.0'da bu ağda
-  ulaşılamayan yerleşik test siteleri).
+  ulaşılamayan yerleşik test siteleri; du=, dd=, dm=, dt=: 3.1.0'da
+  şifreli DNS ölçümünün sonuçları ve zamanı).
   Ayrıntı: README.md.
 
 SINIRLAR
@@ -349,9 +395,10 @@ SINIRLAR
   HTTPS filtreleme ya da ebeveyn denetimi programı, bir bağlantı
   kesintisinden sonra "Bu ağda kapalı" kararına yol açabilir; "Yine de
   çalıştır" bu ağ için bir kez sorulur ve hatırlanır.
-- Bekçi her denetimden önce Windows'un bütün DNS önbelleğini boşaltır
-  (varsayılan 10 dakikada bir, günde yaklaşık 144 kez); bunun 3.1.0'da
-  değişmesi planlanıyor.
+- Çalışırken beklenmedik biçimde kapanan motor için bir çökme kuralı
+  vardır; ama etkinleştirilir etkinleştirilmez ölen bir motor bu kurala
+  girmez (bu iş 3.1.0'a alınmadı). Şifreli DNS yalnızca ölçülür: gerçek DNS
+  çözümlemesinde DoH kullanımı 3.1.0'dan çıkarıldı.
 - Bozuk bir IPv6 yolu olan hatta, tarayıcılar çalışsa bile TurkishDPI'ın
   bağlantı denetimleri zaman aşımına uğrayıp "İnternet yok" diyebilir
   (2.1.0'da da böyleydi).

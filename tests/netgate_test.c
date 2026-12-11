@@ -319,7 +319,77 @@ static void issuer_groups(void) {
     }
 }
 
+/* M1 (dohm.h): the DoH contacts only in the plain state - every phase x note x
+ * override combination, then the states a real sequence produces. */
+static void m1_gate(void) {
+    static const int phases[] = { NG_IDLE, NG_PENDING, NG_MANAGED };
+    static const int notes_[] = { NET_UNKNOWN, NET_CAPTIVE, NET_CLOCK, NET_OPEN, NET_MANAGED_PROXY };
+    netgate_t g;
+    CHECK(!m1_allowed(NULL), "m1: NULL");
+    for (int p = 0; p < 3; p++)
+        for (int n = 0; n < 5; n++)
+            for (int o = 0; o < 2; o++) {
+                netgate_reset(&g);
+                g.phase = phases[p];
+                g.note = notes_[n];
+                g.override_on = o;
+                CHECK(m1_allowed(&g) == (p == 0 && n == 0 && o == 0), "m1 phase %d note %d override %d", p, n, o);
+            }
+    g = fresh(L"aabbccddeeff");
+    CHECK(m1_allowed(&g), "m1: fresh network");
+    netgate_result(&g, NET_MANAGED_INTERCEPT, 0, 0);
+    CHECK(!m1_allowed(&g), "m1: pending");
+    netgate_result(&g, NET_MANAGED_INTERCEPT, 0, 1);
+    CHECK(!m1_allowed(&g), "m1: managed");
+    netgate_override(&g);
+    CHECK(!m1_allowed(&g) && netgate_allowed(&g) == NK_ALLOW_ALL, "m1: overridden (netgate_allowed would say all)");
+    g = fresh(L"aabbccddeeff");
+    netgate_result(&g, NET_CAPTIVE, 0, 0);
+    CHECK(!m1_allowed(&g), "m1: captive note");
+    netgate_link_ok(&g);
+    CHECK(m1_allowed(&g), "m1: note cleared");
+    netgate_result(&g, NET_CLOCK, 0, 0);
+    CHECK(!m1_allowed(&g), "m1: clock note");
+    netgate_net(&g, L"112233445566", 0);
+    CHECK(m1_allowed(&g), "m1: another network starts plain");
+}
+
+static void m1_parental_vendor(void) {
+    netkind_facts_t f;
+    int nvendors = netkind_av_count(), seen = 0;
+    memset(&f, 0, sizeof(f));
+    f.nctl = 2;
+    f.ctl[0].av = f.ctl[1].av = -1;
+    CHECK(!m1_parental(0, NET_INTERCEPT_LOCAL_AV, &f), "parental: no kept verdict");
+    CHECK(!m1_parental(1, NET_INTERCEPT_LOCAL_AV, NULL), "parental: no facts");
+    CHECK(!m1_parental(1, NET_INTERCEPT_LOCAL_AV, &f), "parental: no vendor");
+    for (int v = 0; v < nvendors; v++) {
+        const char *name = netkind_av_name(v);
+        int want = !strcmp(name, "qustodio") || !strcmp(name, "netnanny") || !strcmp(name, "adguard");
+        seen += want;
+        f.ctl[1].av = v;
+        CHECK(m1_parental(1, NET_INTERCEPT_LOCAL_AV, &f) == want, "parental: vendor %s", name);
+        CHECK(!m1_parental(1, NET_OPEN, &f), "parental: only with LOCAL_AV (%s)", name);
+        CHECK(!m1_parental(1, NET_MANAGED_INTERCEPT, &f), "parental: not for managed (%s)", name);
+        CHECK(!m1_parental(0, NET_INTERCEPT_LOCAL_AV, &f), "parental: not without a verdict (%s)", name);
+    }
+    CHECK(seen == 3, "parental: the three vendors exist in netkind's table (%d)", seen);
+    f.ctl[1].av = 999;
+    CHECK(!m1_parental(1, NET_INTERCEPT_LOCAL_AV, &f), "parental: index out of range");
+    f.ctl[0].av = 0;
+    for (int v = 0; v < nvendors; v++)
+        if (!strcmp(netkind_av_name(v), "adguard")) f.ctl[3].av = v;
+    f.nctl = 3;                                  /* the fourth site is not counted */
+    CHECK(!m1_parental(1, NET_INTERCEPT_LOCAL_AV, &f), "parental: only nctl sites");
+    f.nctl = 99;                                 /* clamped to NETKIND_MAX_CTL */
+    CHECK(m1_parental(1, NET_INTERCEPT_LOCAL_AV, &f), "parental: nctl clamped");
+    f.nctl = -1;
+    CHECK(!m1_parental(1, NET_INTERCEPT_LOCAL_AV, &f), "parental: negative nctl");
+}
+
 int main(void) {
+    m1_gate();
+    m1_parental_vendor();
     issuer_groups();
     school_intercept();
     home_odd_once();

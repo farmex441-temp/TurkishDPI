@@ -10,9 +10,14 @@ removed entirely (trust), so no GoodbyeDPI code or GoodbyeDPI-style command
 line remains - do not reintroduce it.
 
 - Repo: https://github.com/farmex441-temp/TurkishDPI (public, account `farmex441-temp`)
-- Releases: 3.0.0 (2026-12-11) is the current release (built on `dev/v30`: the
+- Releases: 3.0.0 (2026-12-11) is the current release ("Latest"; the updater
+  only offers normal releases). 3.1.0 exists as pre-release `v3.1.0-rc1`
+  (2026-12-11), built on `dev/v31` + `dev/v30` (M1, A4 and the small watchdog
+  package on top of 3.0.0; see the v3.1.0 Status entry). This status was set by
+  the lead agent and is not confirmed by the owner.
+- 3.0.0 was built on `dev/v30`: the
   code of pre-release `v2.99.0-rc2` plus the version bump; pre-releases
-  `v2.99.0-rc1` 2026-12-07 and `v2.99.0-rc2` 2026-12-08); v2.1.0 (2026-12-03)
+  `v2.99.0-rc1` 2026-12-07 and `v2.99.0-rc2` 2026-12-08; v2.1.0 (2026-12-03)
   was the release before it. There is no 2.2.0
   release: what this guide labels "2.2.0" was built on `dev/v3` and ships inside
   3.0.0 (owner decision 2026-12-07).
@@ -448,6 +453,26 @@ src/app/            the app (controller, UI, probes, learning)
                     `reach_score`, ini `ur=` in `[net_<id>]` (7 numbers,
                     built-in names only: `reach_format_list`/`parse_list`);
                     reach_test
+  dohm.c/.h         pure (3.1.0 M1, docs/design/D1-SIFRELI-DNS.md 4): the
+                    encrypted-DNS measurement's decisions - why codes
+                    (`dohm_why_code`, incl. `local`), the 24 h rule
+                    (`dohm_due`), the contact gate (`dohm_should_contact`),
+                    `dohm_outcome` (what one contact stores: time-out retry
+                    after 1 h, NO only on the 2nd time-out in a row), WinHTTP
+                    error mapping, response check (status, 4096-byte cap,
+                    `dnsw_check_answer`), Content-Type, and the certificate
+                    NAME check (`dohm_cert_name_ok`: own DER reader, SAN
+                    dNSName, CN only without SAN); m1_test
+  dohreq.c/.h       M1's two DoH POSTs over WinHTTP (sysdll, async, req_run's
+                    flags, IP-literal hosts 1.1.1.1 / 8.8.8.8, only
+                    IGNORE_CERT_CN_INVALID): the name is checked in
+                    SENDING_REQUEST and the request handle closed there
+                    before the query leaves; one deadline (3 s) for both,
+                    probe cancel signal; dohreq_test (loopback server)
+  m1.c/.h           M1's glue: `m1_note_udp` after every pick_dns round,
+                    `m1_doh_contact` (gates at contact time, network id fixed
+                    at the start, ini `du/dd/dm/dt`, EV type=dohm),
+                    `m1_report` for report_fill
   uisite.c/.h       pure (3.0.0 U3e, V3-SPEC 5, decision 16.25): the
                     controller's site-test outcome codes `SR_*` (app.h
                     includes uisite.h; appended only), `usite_map` (code +
@@ -527,7 +552,7 @@ src/engine/         the packet engine
   syslib.h          load_system_dll / load_dll_path: System32-only loading
                     that also works on Windows 7 without KB2533623
 tests/              unit tests (no admin), listed in .github/scripts/build-tests.sh
-                    (38, statsline_test is the newest): core/test_{proto,tcpdpi,udpdpi,rawscope}.c (Shroudly's,
+                    (40; m1_test and dohreq_test are the newest): core/test_{proto,tcpdpi,udpdpi,rawscope}.c (Shroudly's,
                     strategy parts removed), exclude, dns, dnswire, diag, learn,
                     startplan, ctlrules (named controller scenarios), netkind
                     (verdict tables, parsers), netgate (gate state machine),
@@ -547,15 +572,25 @@ tests/              unit tests (no admin), listed in .github/scripts/build-tests
                     (Ayrıntılar layout, scroll arithmetic, row texts, fitting),
                     uisite (one case per SR_* code, the field check),
                     uisettings (Ayarlar rows and version states, Sitelerim,
-                    uninstall page; 8 rows fit without scrolling)
+                    uninstall page; 8 rows fit without scrolling), reach,
+                    statsline (the engine's STATS line parser),
+                    m1 (dohm.c: codes, 24 h rule, gate, outcome sequences,
+                    error map, response, the certificate name check against
+                    the 11 OpenSSL-made certificates of dohcert_vectors.h and
+                    hostile DER), dohreq (loopback HTTP server: request shape,
+                    responses, cap, deadline, cancel, the abort in
+                    SENDING_REQUEST with 0 bytes sent, early-failure handle
+                    and context release)
                     _test.c. Not in the list: windivert_hash_test.c (DLL +
                     driver pinning, stand-in DLL, never the driver; run by its own
                     CI step); manual tools: probe_test.c (network/latency/
                     diagnosis; network kind of the three control sites and of
                     badssl.com hosts with broken TLS), hosts_test.c (DNS answer + TCP+TLS per host, e.g.
                     Discord endpoints), uia_probe.c (native UI Automation
-                    dump/invoke/tray rect - what a screen reader sees)
-tests/fuzz/         libFuzzer harnesses for the byte parsers (10 targets, list
+                    dump/invoke/tray rect - what a screen reader sees),
+                    doh_probe.c (M1's two real DoH requests, not elevated;
+                    `--fake` loopback, `--wrong` name)
+tests/fuzz/         libFuzzer harnesses for the byte parsers (11 targets, list
                     in targets.txt, README there), corpus generator, runners
 third_party/WinDivert/include/windivert.h   header only; DLL/SYS are not in git
 tools/              see tools/README.md (written for the elevated scripts'
@@ -606,11 +641,14 @@ Runtime data: `%ProgramData%\TurkishDPI\` (admin-owned, protected DACL):
 `TurkishDPI.ini` (settings + learned data), `TurkishDPI.log` (rotated at 1 MB).
 `[TurkishDPI]` keys read by the app: `Auto`, `Preset`, `Dns`, `PaymentProtection`,
 `DnsHybrid`, `WatchdogMinutes`, `CheckUpdates`, `AutoUpdate`, `Targets`, `Sites`
-(2.2.0), `Control`, `AutostartOffered` (3.0.0, see Home codes);
+(2.2.0), `Control`, `AutostartOffered` (3.0.0, see Home codes), `DohMeasure`
+(3.1.0, M1: 0 = no DoH contact; default 1);
 written by the updater: `UpdateLastCheck`, `UpdateFailedTag`, `UpdateFailedCount`, `UpdateFailedKind`.
 `[net_<id>]`: `e<N>` records, `Dns`, `Name`, `u`, `w`, `bt`, `b0..b7`, `mo` (2.2.0,
 app.c: 1 = the user chose "Yine de çalıştır" on this network), `ur` (3.0.0,
-unreachable built-in targets, reach.c).
+unreachable built-in targets, reach.c), `du`, `dd`, `dm`, `dt` (3.1.0, M1: clean
+UDP DNS and DoH tri-states 0/1/2, last DoH measurement in seconds since 1601,
+time-outs in a row 0/1; see M1 below).
 
 ## Key behaviours (what was built and why)
 
@@ -642,11 +680,24 @@ unreachable built-in targets, reach.c).
   engine stays on during the measurements and `engine_start` keeps it when the
   arguments are identical, so a re-check that ends on the same preset drops no
   connection. Watchdog every `WatchdogMinutes` (1-240) with a second strike: a
-  failed check is repeated after 20 s, only a repeated failure rescans. Every
-  probe round through `targets_score` (watchdog, `health_ok`, scans) first
-  flushes the WHOLE Windows DNS cache (`probe_flush_dns_cache`): at the default
-  10 minutes about 144 flushes a day - current behaviour, to change in 3.1.0
-  (ask for the test names with a cache-bypassing query instead). Network
+  failed check is repeated after 20 s, only a repeated failure rescans. A scan's
+  or start's probe round (`targets_score`) first flushes the WHOLE Windows DNS
+  cache (`probe_flush_dns_cache`). Since 3.1.0 the watchdog and `health_ok`
+  (`targets_score_watch`) drop only the probed names and the control names
+  (`probe_flush_dns_names`: dnsapi's undocumented `DnsFlushResolverCacheEntry_W`,
+  resolved at run time through `load_system_dll`; the whole cache once for the
+  round when the export is missing or any per-name call returns FALSE); in 3.0.0
+  they flushed the whole cache every round (about 144 times a day at the default
+  10 minutes). When the watchdog's check fails and the control sites are down
+  too while an engine runs, the link is not blamed for what the engine may have
+  broken (3.1.0, `ctl_wd_link`): the window shows "restarting", the engine is
+  stopped and the control sites are probed again without it; if they open, a
+  rescan follows (`g_scan_hint` hands the stopped preset to it as the previous
+  preset through `ctl_scan_prev`, so the "provider changed its method" note and
+  `smart_reduce` still work), otherwise the state is offline. The watchdog
+  records nothing on this path; the rescan's own trial does. A command that
+  arrives during the re-check leaves `g_start_due` set, so the loop starts
+  again afterwards (shown reason: self check). Network
   changes are debounced (4 s quiet, 20 s max). Partial mode: see its own
   bullet. Only every 6th successful check counts in the learning
   stats (`health_record`; one counter shared by the watchdog and the
@@ -1154,14 +1205,59 @@ unreachable built-in targets, reach.c).
     `ctl_wd_left`), so events arriving more often than the interval cannot
     starve it and a same-id network event does not move it. Every announced
     decision (`announce`) and every command restarts it; a watchdog run
-    restarts it or keeps it in phase through `g_wd_next` / `ctl_wd_next` (the
-    seam for 3.1.0's attention check; no caller yet); it is dropped while
+    restarts it or keeps it in phase through `g_wd_next` / `ctl_wd_next` (used
+    by 3.1.0's attention check, below); it is dropped while
     paused, in the conflict wait, offline or in the managed state. A watchdog
     round, its confirmed-fail record and its 20 s re-check are thrown away
     only for a change to another network; after a same-id wake the re-check
     waits out the remaining time (`ctl_wait_left`) without watching the net
     event, so a later change to another network in that window is noticed up
     to 20 s late (it is re-peeked before anything is recorded).
+  - *Attention check and standby interval* (3.1.0 A4; not run on a
+    real line): showing the window (`ui_show_as` ->
+    `app_attention`: stamps `g_attn_show` and sets the auto-reset
+    `g_attn_event`; no lock, no command; nothing in `--ui-preview`; the tray's
+    "Bir siteyi kontrol et…" passes `say` 2 and does not signal, its site test
+    would cancel the round) may pull the NEXT scheduled watchdog round
+    forward. The event is in the loop's wait list only while the loop waits
+    for the watchdog's absolute deadline, last (commands, network, resume and
+    the engine win): the offline poll and the managed re-check are relative
+    timeouts a wake would push back. `attention_take` gathers the inputs
+    (`g_ui.kind` copied under `g_lock`) and pure `ctl_attention` refuses, in
+    this order: paused (timed too), conflict wait, network change pending, a
+    start due, an interrupted start waiting, managed state, a state other
+    than active/partial/standby, nothing to verify (`reach_required() == 0`),
+    no deadline armed, a show not after the last probe round (STALE: an event
+    left set while the loop did not watch it; `g_round_tick` is stamped in
+    `round_keep`), a round younger than 120 s, less than one interval since
+    the END of the last pulled round (`g_attn_last`), or the scheduled round
+    due in under 30 s. A refusal changes nothing and logs nothing. Acceptance
+    runs the existing watchdog section as at the deadline (same
+    `watchdog_check`, second strike, `EV type=watch`, no new line) with
+    `g_wd_next` = the old due, so the next due is old due + interval
+    (`ctl_wd_next`), moved by the pulled round's own length at the first wait
+    after it (`g_wd_ran_at`, `ctl_wd_kept_shift`; a scheduled round's next due
+    also counts from its end). The pulled round ends at the loop top
+    (`g_wd_ran_end`, stamped with `g_attn_last`), before the deferred work and
+    M1's DoH contact, so neither lengthens it (G4a). It replaces the scheduled round: rounds per
+    day, the every-6th `health_record` and partial mode's thresholds see the
+    same count (simulated with 20-90 s rounds; a pulled round that announces
+    restarts the deadline like any decision). `ctl_wd_arm` clamps a deadline
+    to one interval; only a due marked kept by `wd_ran` (`g_wd_kept` + its
+    interval, `ctl_wd_is_kept`; cleared by `wd_restart`/`wd_drop`) may lie up
+    to two intervals away. Standby: the interval is min(WatchdogMinutes, 3)
+    min (`ctl_watch_interval_ms`, used by every interval computation), and
+    entering ST_STANDBY (`set_state` -> `wd_standby_entered`, the one way in)
+    restarts the deadline. Back-off (`ctl_standby_backoff`, flag
+    `g_sb_backoff`): a watchdog rescan begun in standby that ends in standby
+    again uses the full WatchdogMinutes for the next rounds; a command, an
+    announce, or a watchdog round or post-network-change health check that
+    succeeds brings the 3 minutes back. A network event by itself does not
+    touch the back-off (the start that follows clears it through `wd_restart`
+    or `wd_standby_entered`; a passed check in `network_change` counts as a
+    good round), and every arm consumes the pulled round's start time
+    (`ctl_wd_arm_step`), so a stale round length is never added later. Known
+    limit: restoring from minimized or Alt-Tab does not signal.
 - **Site kontrolü** (3.0.0 U3e on dev/v30; V3-SPEC 5, decision
   16.25): a pushed page (home's action slot / Ayrıntılar' "Site kontrolü" row,
   Sitelerim's "Site ekle…", Ctrl+K, tray "Bir siteyi kontrol et…"). The field
@@ -1240,9 +1336,11 @@ unreachable built-in targets, reach.c).
   most 5 connections under one 5 s deadline: a plain HTTP GET of
   `www.msftconnecttest.com/connecttest.txt` (captive portal + the server's Date
   for the clock) and one HTTPS HEAD per control site, plus one DNS query per
-  control site to the network's resolver (TCP first, then UDP), one after
-  another and NOT bounded by the 5 s deadline (a silent resolver can add tens of
-  seconds; a command cancels it; to be bounded in 3.1.0), and local reads
+  control site to the network's resolver (TCP first, then UDP) - in 3.0.0 one
+  after another and NOT bounded by the 5 s deadline (a silent resolver can add
+  tens of seconds; a command cancels it); since 3.1.0 in parallel on their own
+  threads and ended with the run's deadline (a query still running then is
+  abandoned and frees its own copy; `test_netkind_dns_deadline`) -, and local reads
   (the user's proxy settings, Microsoft's root list in HKLM, the adapters' DNS
   servers). Control sites: exactly `www.google.com`, `www.microsoft.com`,
   `www.apple.com` (`NETKIND_CTL` in app.c; never the user's sites, never the
@@ -1314,7 +1412,7 @@ unreachable built-in targets, reach.c).
   per network and remembered (`mo=1`; memory-only for a shared id); a dead IPv6
   path eats the probe round (WinHTTP's connect timeout is per address, no IPv6
   fast fallback set), so such a line reads offline as in 2.1.0, and "Bu ağda
-  kapalı" if a remote proxy/PAC is also set (fix planned for 3.1.0). None of
+  kapalı" if a remote proxy/PAC is also set (not fixed in 3.1.0). None of
   this was run on a real managed, captive or proxy network.
 - **EV log lines** (2.2.0; format block in app.h, formatter evline.c): one
   structured `EV type=<trial|fast|watch|site|netkind> key=value …` line per scan
@@ -1326,6 +1424,53 @@ unreachable built-in targets, reach.c).
   by index in order, never a user site's name, a host name, an address, a
   network id, certificate or proxy data. Extending a type: append keys, update
   the app.h block.
+- **Encrypted-DNS measurement M1** (3.1.0, released;
+  docs/design/D1-SIFRELI-DNS.md 4, revised after review 2026-12-07; dohm.c
+  pure, dohreq.c requests, m1.c glue): records for the report only
+  `udp_clean_ok` (a clean UDP resolver answered pick_dns truthfully) and
+  `doh_ok` (one DoH POST for the fixed name discord.com to Cloudflare
+  https://1.1.1.1/dns-query, name cloudflare-dns.com, or Google
+  https://8.8.8.8/dns-query, name dns.google, returned a valid answer);
+  `dns_forged` comes from block pages learned on the current network.
+  - *When:* pick_dns only records udp_clean_ok (`m1_note`) and marks the DoH
+    contact pending for that network id. The controller loop makes it
+    (`dohm_deferred`) after the scan, after other deferred work, with no
+    command / network change queued, only while the chosen preset's engine
+    runs (not paused, `engine_alive`) - never inside a scan, so it cannot
+    delay the first preset trial; it goes through the running engine (EV
+    `eng=1`). No engine (standby, driver error, paused): stays pending; a
+    pending contact for another network id is dropped without traffic. Gates
+    at contact time: `DohMeasure` != 0, `m1_allowed` (gate NG_IDLE, no
+    override, no captive/clock note), no parental-control AV verdict
+    (`m1_parental`), known network id, `route_up`, `dohm_due` (24 h, a clock
+    set back makes it due), NK_ALLOW_LEARN. The id is fixed at the start; a
+    different id, a pending change to another network (`ctl_may_record` with
+    `net_class`; a change that peeks as the same id does not count) or a
+    bounded walk at the end discards the result (log line only); the contact
+    never touches the watchdog's deadline (`g_wd_due`). `--selftest`: no contact, nothing M1-related in the ini.
+    It does not start while `g_start_due` or a network change is pending.
+  - *Outcome* (`dohm_outcome`): either OK -> yes; either `local`
+    (winhttp/crypt32 not loadable, out of memory, no readable certificate in
+    SENDING_REQUEST - Windows 7/8.1) with none OK -> unknown, `dm` stamped (a
+    day); a time-out with none OK -> first time unknown with `dm` an hour from
+    due (`now - 23 h`, the `bt=` pattern), the second in a row no; both
+    failed definitely -> no at once; cancel or discard (once the requests
+    started) -> no result (`dd`/`dt` untouched) but `dm = now - 23 h`
+    (`dohm_retry_stamp`): not again within the hour, not re-armed (the next
+    scan marks it). Any failure before WinHttpSendRequest is `local`.
+  - *Ini* `[net_<id>]` (only with NK_ALLOW_LEARN, never in the self-test):
+    `du=` / `dd=` tri-states 0/1/2, `dm=` seconds since 1601, `dt=` time-outs
+    in a row (0/1). EV `type=dohm udp eng cf gg doh cfms ggms cfwhy ggwhy`.
+  - *Certificate:* WinHTTP checks chain and dates (never relaxed); only
+    IGNORE_CERT_CN_INVALID (IP-literal host); the NAME is ours in
+    SENDING_REQUEST, failure closes the request before a byte of the query is
+    sent (dohreq_test: 0 bytes). Request handle in `ctx->req` right after
+    WinHttpOpenRequest; whoever exchanges it out closes it. The test hook
+    `dohreq_test_fail_secflags` exists only with `-DDOHREQ_TEST_HOOKS`
+    (dohreq_test's flags in build-tests.sh), never in the app.
+  - Verified: unit tests, ASan/UBSan, the real endpoints with
+    `tests/doh_probe.c` (not elevated). NOT verified: the app making the
+    contact on a real line (needs the elevated app), Windows 7/8.1.
 - **Diagnostic report** (2.2.0; report.h is the contract, report_fill in app.c
   the one mapping): Ayarlar -> "Tanı raporu" -> "Göster" posts CMD_REPORT; the
   controller fills `report_in_t` (snapshot under `g_lock`, `report_build`
@@ -1348,6 +1493,7 @@ unreachable built-in targets, reach.c).
   `dns_forged` = YES only when this network has learned block pages, never NO;
   the provider and latency lines were removed (only the self-test measures
   latency); a forged reset from 0 hops prints "yakin" (`reset_known` flag).
+  `udp_clean_ok`, `doh_ok`: M1 (3.1.0, see above).
   3.0.0 (dev/v30): a "Sayaçlar" section with paket / https /
   http / dns as `traffic_bucket` buckets (no payment counter). They are
   "bilinmiyor" until the running engine's first STATS line arrived
@@ -1553,8 +1699,9 @@ follow; releases never use it, and the CI tag guard reads the unchanged
 `-fdata-sections` (GNU ld then stored ~0.9 MB of zeros in `.data`).
 
 Unit tests: the one list of tests lives in `.github/scripts/build-tests.sh`
-(38 on dev/v30: the 31 of the 2.2.0 work plus motion, uihome, uidetails, uisite,
-uisettings, reach and statsline; `<exe>|<sources>|<flags>|<libs>` per line, `-Wall -Wextra
+(40 since 3.1.0: the 38 of 3.0.0 - the 31 of the 2.2.0 work plus motion, uihome,
+uidetails, uisite, uisettings, reach and statsline - and 3.1.0's m1_test and dohreq_test;
+`<exe>|<sources>|<flags>|<libs>` per line, `-Wall -Wextra
 -Werror`, the same script for the native, cross (-static, x64/x86) and
 sanitizer builds; the Linux sanitizer job's `TEST_ONLY` in build.yml lists the
 tests without Windows headers - add a new pure test there too):
@@ -1589,8 +1736,10 @@ is parsed by the pure `src/app/statsline.c` (stricter than the old `sscanf`:
 signs, extra spaces and values over 32 bits are rejected), `--workarea WxH` by
 `parse_wxh` in ui.c.
 
-Fuzzing (`tests/fuzz/README.md`): 10 libFuzzer targets over the byte parsers;
-Linux/clang runs 7 of them, MSVC the 3 that include Windows headers (dns,
+Fuzzing (`tests/fuzz/README.md`): 11 libFuzzer targets over the byte parsers
+(fuzz_dnswire, 3.1.0: DNS answer check, name reader, M1's certificate name
+check and SAN name match; seeds include dohcert_vectors.h's certificates);
+Linux/clang runs 8 of them, MSVC the 3 that include Windows headers (dns,
 exclude, exclude list); `bash tests/fuzz/run-replay.sh` replays the seed corpus
 with gcc + ASan/UBSan and needs no libFuzzer. CI: fuzz.yml (60 s per target).
 
@@ -2327,7 +2476,8 @@ likewise first ran in CI only.
   cross-version run of real binaries exists yet (a rehearsal against a
   separate test repository is being prepared). The final tag needs version.h
   3.0.0.
-  Deferred to 3.1.0 (minor, or behaviour changes that need their own review): an engine that dies right
+  Deferred to 3.1.0 (3.1.0 took the DNS flush, the network-kind DNS bound and
+  the offline re-check; the rest stayed open, see the v3.1.0 entry): an engine that dies right
   after activation should feed the crash rule instead of recording failures
   (with C1); no system-wide DNS flush on the watchdog path; bound the
   network-kind DNS look-ups; IPv6 fast fallback / shorter per-address connect
@@ -2351,8 +2501,8 @@ likewise first ran in CI only.
   releases). Not run elevated yet.
   Open for 3.0.0 at that time: rc2, runs of the published files, VirusTotal,
   the update rehearsal, version.h 3.0.0 and the release notes (draft:
-  docs/RELEASE-NOTES-3.0.0.md); see the v3.0.0 entry below. For 3.1.0: M1 and A4 (on dev/v31, not run on
-  the real line), C1. H2 (scan timeouts) waits for data: H0 is read
+  docs/RELEASE-NOTES-3.0.0.md); see the v3.0.0 entry below. For 3.1.0: M1 and A4 (built later on dev/v31 and shipped in 3.1.0; C1 was
+  not built). H2 (scan timeouts) waits for data: H0 is read
   (docs/GELISTIRME-PLANI-V3.md section 10) but there are only 8 EV lines.
 - v3.0.0 (2026-12-11). The release is the code of the second pre-release
   `v2.99.0-rc2` (published 2026-12-08; CI-built exes x64 1,280,859 and x86
@@ -2404,12 +2554,99 @@ likewise first ran in CI only.
   files. Earlier attempts the same day failed on kit faults only
   (`FindWindowW(class, $null)` passes "" in PowerShell 5.1; a minimized
   window has no banner button).
+  Released 2026-12-11 (published 16:03 UTC): main received dev/v30's tree as
+  one squashed commit (13e0128, parent the v2.1.0-era main), tag `v3.0.0`;
+  the tag run built, tested, drafted, verified and published it (Latest).
+  Published files checked the same evening on the developer's machine, not
+  elevated: both zips match SHA256SUMS.txt (x64 580,275 bytes, x86 651,135);
+  exes x64 1,280,347 bytes (SHA-256 31bb9d29...a42cd6) and x86 1,363,269
+  (29c5e0ec...23d86e); every WinDivert file byte-identical to rc2's; PE file
+  version 3.0.0 on both (`updpkg_test --pe-version`); `--ui-preview active
+  --shot` of both exes exit 0; local Defender scan (signatures 2026-12-10,
+  real-time protection on): no threats. NOT done: `--selftest` or any
+  elevated run of the published 3.0.0 files (the rc2 files with the same code
+  were run, see above), VirusTotal, and the self-update of the installed
+  2.1.0 to 3.0.0 had not happened yet when this was written (copy still
+  2.1.0 twenty minutes after the release; its next check was due about 6 h after
+  its last start). Observed later: at 2026-12-12 01:10 local time the
+  installed copy (Program Files, started by the logon task) replaced itself
+  with 3.0.0 - the exe is byte-identical to the release exe (same SHA-256),
+  BENIOKU.txt replaced, WinDivert files untouched, app and engine processes
+  running again from 01:10/01:11, logon task present, and discord.com,
+  www.roblox.com and www.wattpad.com answered HTTP 200 right after (curl,
+  TLS set-up 0.18-0.26 s). Seen from outside only (file version, hash,
+  processes): the admin-only log was not read, so whether it was the
+  automatic path or a click is not proven (nobody was known to be at the
+  machine). PRs 7 and 8 were closed without a merge; merged remote
+  branches were deleted; dev/v30 keeps the commit history.
   Uninstall through the new confirmation page has not been run on a real
   system (only the way back from the page was tried) and was not before the
   release. Unit tests at the release: 38 (x64 and x86); the bump itself was
   checked by building both exes with llvm-mingw, running all unit tests,
   `tokens_check.py`, `gen_ui_tokens.py --check` and the PE file version
   (`updpkg_test --pe-version <exe> 3.0.0`).
+- v3.1.0, published as PRE-RELEASE `v3.1.0-rc1` on 2026-12-11 (not a normal
+  release; the status was decided by the lead agent and is not confirmed by the
+  owner). Built on `dev/v31` (dev/v30 merged in several times) and prepared on
+  `wp/rel-310`: `version.h` stays 3.1.0 (string and numeric macros), so the rc1
+  exes call themselves 3.1.0; no product logic changed in the release branch.
+  Why a pre-release: no 3.1.0 build has ever run on a real system (not
+  elevated, not on a real line); it is covered by unit tests (40, and 11 fuzz
+  targets), CI (incl. the smoke job running the built exes in preview
+  scenarios) and independent reviews only. 3.0.0 stays the current release
+  ("Latest"); the updater looks only at the latest normal release, so
+  installed copies are NOT offered the pre-release (download the zip by
+  hand). The final v3.1.0 is to be tagged from the same code after one
+  elevated run on a real system passes; a defect found by that run ships as
+  3.1.1. (A copy installed by hand from rc1 already calls itself 3.1.0 and
+  will not be moved to the final 3.1.0 by the updater; with identical code
+  that is harmless.)
+  rc1 as published (2026-12-11): tag `v3.1.0-rc1` on the squashed commit
+  10f030b (dev/v31's tree, parent 13e0128; not on main - the final release
+  fast-forwards main to it or to a successor). Zips match SHA256SUMS.txt
+  (x64 591,320 bytes, x86 663,741); exes x64 1,300,707 bytes (SHA-256
+  1e156a91...98ea18), x86 1,388,775 (0d8924ef...3b15c9); WinDivert files
+  byte-identical to 3.0.0's; PE file version 3.1.0; `--ui-preview active`
+  exit 0 for both; local Defender scan: no threats; `releases/latest` still
+  answers v3.0.0.
+  Release notes: docs/RELEASE-NOTES-3.1.0.md (also the GitHub release body).
+  Contents: M1, the encrypted-DNS measurement (D1 section 0; dohm.c, dohreq.c,
+  m1.c; key `DohMeasure`, `[net_]` du/dd/dm/dt, report fields `udp_clean_ok` /
+  `doh_ok`, `EV type=dohm`; see Key behaviours); A4, the attention check and
+  standby interval (D3 section 0; ctl_attention, ctl_watch_interval_ms,
+  ctl_standby_backoff; G4a: a pulled watchdog round's length ends at the loop
+  top, `g_wd_ran_end`); and the "small package" of the 3.0.0 bug hunt's
+  deferrals: the watchdog drops only the probed names from the DNS cache
+  (`probe_flush_dns_names`), probes the control sites again without the engine
+  before it says offline and shows "restarting" (`ctl_wd_link`, `g_scan_hint`),
+  and the network-kind DNS queries run in parallel under the run's deadline.
+  Each package was reviewed independently before merging.
+  Known limits; the decisions were taken by the lead agent during unattended
+  work and were not confirmed by the owner: (a) the crash rule (more than 3
+  engine exits within 10 minutes lead to a scan or give-up) does not cover an
+  engine that dies right after activation - the deferred 3.0.0 hunt item
+  "such an engine feeds the crash rule", planned with C1, was NOT built; (b) C1 (`ctl.c` move + random-event invariant tests) was
+  dropped from 3.1.0 and the pure rules stay in `ctlrules.c`; (c) the DoH leg
+  (using encrypted DNS for real resolution; D1 packages L1-L4) was dropped:
+  only the measurement M1 shipped. Also still open from the 3.0.0 deferrals:
+  IPv6 fast fallback, the "Bu seçim bu ağ için hatırlanır" sentence for a
+  shared network id, per-root override memory, the update-journal deletion
+  case; H2 (scan timeouts) waits for data.
+  Verification before the release preparation (on dev/v31): unit tests x64/x86
+  (-static), both exes without warnings, token checks, the dev/v30 preview
+  smoke lines by hand; M1 against the real endpoints with `tests/doh_probe.c`
+  (not elevated); CI. The small package's watchdog changes were reviewed by a
+  second reviewer. The unit-test list holds 40 tests at the release (3.0.0: 38).
+  NOT run on a real system when this entry was written: no elevated run of a
+  3.1.0 build, so neither the app's DoH contact on a real line, nor A4's
+  pull-forward / standby timing, nor the watchdog's "restarting" re-check
+  path has run for real; M1's exe-growth target (<= 20 KB x64) and A4's "is it
+  worth it" count are not measured; Windows 7/8.1 not tried. What was run is
+  recorded here by whoever ran it:
+  No 3.1.0 build has run on a real system (see the reason above). The only
+  piece that touched a real line: the DoH request code (`tests/doh_probe.c`, same functions as M1) ran once on the developer's line (Türk Telekom) in a stand-alone test tool, without the app and not elevated: Cloudflare ok (TLS set-up 183 ms, HTTP 200, 252 ms), Google ok (178 ms, HTTP 200, 237 ms), both in parallel doh_ok=2 in 219 ms; certificate chain and DoH name accepted for both; the loopback fake confirmed the name check closes the request before anything is sent.
+  The update from 3.0.0 to 3.1.0 has not been tried: pre-releases are not
+  offered by the updater, so there is nothing to try yet.
 - Size and memory of the released v2.0.1 (measured 2026-11-14, idle): exe
   2.16 MB, x64 zip about 0.57 MB; app process 16 MB working set / 7 MB private,
   engine process 3 MB / 2 MB (README quotes these; do not quote older figures).
