@@ -2568,7 +2568,16 @@ likewise first ran in CI only.
   were run, see above), VirusTotal, and the self-update of the installed
   2.1.0 to 3.0.0 had not happened yet when this was written (copy still
   2.1.0 twenty minutes after the release; its next check was due about 6 h after
-  its last start). PRs 7 and 8 were closed without a merge; merged remote
+  its last start). Observed later: at 2026-12-12 01:10 local time the
+  installed copy (Program Files, started by the logon task) replaced itself
+  with 3.0.0 - the exe is byte-identical to the release exe (same SHA-256),
+  BENIOKU.txt replaced, WinDivert files untouched, app and engine processes
+  running again from 01:10/01:11, logon task present, and discord.com,
+  www.roblox.com and www.wattpad.com answered HTTP 200 right after (curl,
+  TLS set-up 0.18-0.26 s). Seen from outside only (file version, hash,
+  processes): the admin-only log was not read, so whether it was the
+  automatic path or a click is not proven (nobody was known to be at the
+  machine). PRs 7 and 8 were closed without a merge; merged remote
   branches were deleted; dev/v30 keeps the commit history.
   Uninstall through the new confirmation page has not been run on a real
   system (only the way back from the page was tried) and was not before the
