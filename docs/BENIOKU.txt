@@ -60,7 +60,9 @@ KULLANIM
 7) TurkishDPI zaten çalışırken TurkishDPI.exe'yi yeniden başlatırsanız
    çalışan pencere öne gelir.
 
-3.1.0'DA NE YENİ (henüz yayımlanmadı)
+3.1.0'DA NE YENİ
+  3.1.0, [[DATE-310]] tarihinde yayımlandı; güncel sürümdür. Ayrıntı:
+  docs/RELEASE-NOTES-3.1.0.md. Yeni bir engel aşma tekniği yoktur.
 - Şifreli DNS ölçümü: bir ağda tarama bitip koruma çalışır durumdayken
   TurkishDPI, Cloudflare (1.1.1.1) ve Google'ın (8.8.8.8) şifreli DNS
   (DoH) hizmetine birer sorgu gönderir: ağ başına günde bir kez; zaman
@@ -76,7 +78,23 @@ KULLANIM
   varken, Qustodio, Net Nanny ya da AdGuard görüldüğünde (bunlar yalnızca
   bu oturumda ağ türü denetimi yapıldıysa tanınır) ve "--selftest"
   sırasında yapılmaz. Kapatmak için TurkishDPI.ini dosyasına DohMeasure=0
-  yazın. (Gerçek bir hatta, uygulamanın içinden henüz denenmedi.)
+  yazın. Yalnızca ölçülür: DNS çözümlemeniz değişmez. Geliştiriciye hiçbir
+  şey gönderilmez; telemetri yoktur. (Gerçek bir hatta, uygulamanın
+  içinden henüz denenmedi.)
+- Pencereyi açınca denetim: pencereyi gösterdiğinizde (tepsiden, ikinci
+  başlatmayla, bildirimden) sıradaki bekçi denetimi öne çekilir; bu ek bir
+  denetim değil, zamanlanmış denetimin kendisidir. Duraklatılmışken, bir
+  başlatma ya da ağ değişimi beklerken, son denetim 2 dakikadan yeniyse ya
+  da zamanlanmış denetime 30 saniyeden az kalmışsa çekilmez; simge
+  durumundan geri getirmek tetiklemez. "Beklemede" iken denetim en çok 3
+  dakikada bir yapılır. (Gerçek bir hatta henüz denenmedi.)
+- Bekçide düzeltmeler: her denetimde Windows'un bütün DNS önbelleği
+  değil, yalnızca denetlenen adlar boşaltılır. Denetim başarısız olur ve
+  kontrol siteleri de açılmazsa program hemen "İnternet yok" demez:
+  pencere "Yeniden başlatılıyor…" der, motoru durdurur, kontrol sitelerini
+  onsuz bir kez daha dener; açılıyorlarsa yeniden tarar, açılmıyorlarsa
+  "İnternet yok" der. Ağ türü tanısındaki DNS soruları 5 saniyelik süre
+  sınırının içindedir. (Gerçek bir hatta henüz denenmedi.)
 
 3.0.0'DA NE YENİ
   3.0.0, [[DATE]] tarihinde yayımlandı. Ondan önce iki ön sürüm çıktı
@@ -352,9 +370,9 @@ SINIRLAR
   HTTPS filtreleme ya da ebeveyn denetimi programı, bir bağlantı
   kesintisinden sonra "Bu ağda kapalı" kararına yol açabilir; "Yine de
   çalıştır" bu ağ için bir kez sorulur ve hatırlanır.
-- Bekçi her denetimden önce Windows'un bütün DNS önbelleğini boşaltır
-  (varsayılan 10 dakikada bir, günde yaklaşık 144 kez); bunun 3.1.0'da
-  değişmesi planlanıyor.
+- Etkinleşir etkinleşmez ölen bir motoru "çökme" sayan bir sayaç yoktur;
+  bu iş 3.1.0'a alınmadı. Şifreli DNS yalnızca ölçülür: gerçek DNS
+  çözümlemesinde DoH kullanımı 3.1.0'dan çıkarıldı.
 - Bozuk bir IPv6 yolu olan hatta, tarayıcılar çalışsa bile TurkishDPI'ın
   bağlantı denetimleri zaman aşımına uğrayıp "İnternet yok" diyebilir
   (2.1.0'da da böyleydi).

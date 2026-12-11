@@ -10,6 +10,10 @@ removed entirely (trust), so no GoodbyeDPI code or GoodbyeDPI-style command
 line remains - do not reintroduce it.
 
 - Repo: https://github.com/farmex441-temp/TurkishDPI (public, account `farmex441-temp`)
+- Releases: 3.1.0 ([[DATE-310]]) is the current release (built on `dev/v31` +
+  `dev/v30`: M1, A4 and the small watchdog package on top of 3.0.0; see the
+  v3.1.0 Status entry). The next bullet was written for 3.0.0 and is kept as
+  history: 3.0.0 was the current release until 3.1.0.
 - Releases: 3.0.0 ([[DATE]]) is the current release (built on `dev/v30`: the
   code of pre-release `v2.99.0-rc2` plus the version bump; pre-releases
   `v2.99.0-rc1` 2026-12-07 and `v2.99.0-rc2` 2026-12-08); v2.1.0 (2026-12-03)
@@ -547,7 +551,7 @@ src/engine/         the packet engine
   syslib.h          load_system_dll / load_dll_path: System32-only loading
                     that also works on Windows 7 without KB2533623
 tests/              unit tests (no admin), listed in .github/scripts/build-tests.sh
-                    (40; statsline_test, m1_test and dohreq_test are the newest): core/test_{proto,tcpdpi,udpdpi,rawscope}.c (Shroudly's,
+                    (40; m1_test and dohreq_test are the newest): core/test_{proto,tcpdpi,udpdpi,rawscope}.c (Shroudly's,
                     strategy parts removed), exclude, dns, dnswire, diag, learn,
                     startplan, ctlrules (named controller scenarios), netkind
                     (verdict tables, parsers), netgate (gate state machine),
@@ -568,6 +572,7 @@ tests/              unit tests (no admin), listed in .github/scripts/build-tests
                     uisite (one case per SR_* code, the field check),
                     uisettings (Ayarlar rows and version states, Sitelerim,
                     uninstall page; 8 rows fit without scrolling), reach,
+                    statsline (the engine's STATS line parser),
                     m1 (dohm.c: codes, 24 h rule, gate, outcome sequences,
                     error map, response, the certificate name check against
                     the 11 OpenSSL-made certificates of dohcert_vectors.h and
@@ -1207,8 +1212,8 @@ time-outs in a row 0/1; see M1 below).
     waits out the remaining time (`ctl_wait_left`) without watching the net
     event, so a later change to another network in that window is noticed up
     to 20 s late (it is re-peeked before anything is recorded).
-  - *Attention check and standby interval* (3.1.0 A4 on dev/v31, not
-    released; not run on a real line): showing the window (`ui_show_as` ->
+  - *Attention check and standby interval* (3.1.0 A4; not run on a
+    real line): showing the window (`ui_show_as` ->
     `app_attention`: stamps `g_attn_show` and sets the auto-reset
     `g_attn_event`; no lock, no command; nothing in `--ui-preview`; the tray's
     "Bir siteyi kontrol et…" passes `say` 2 and does not signal, its site test
@@ -1406,7 +1411,7 @@ time-outs in a row 0/1; see M1 below).
   per network and remembered (`mo=1`; memory-only for a shared id); a dead IPv6
   path eats the probe round (WinHTTP's connect timeout is per address, no IPv6
   fast fallback set), so such a line reads offline as in 2.1.0, and "Bu ağda
-  kapalı" if a remote proxy/PAC is also set (fix planned for 3.1.0). None of
+  kapalı" if a remote proxy/PAC is also set (not fixed in 3.1.0). None of
   this was run on a real managed, captive or proxy network.
 - **EV log lines** (2.2.0; format block in app.h, formatter evline.c): one
   structured `EV type=<trial|fast|watch|site|netkind> key=value …` line per scan
@@ -1418,7 +1423,7 @@ time-outs in a row 0/1; see M1 below).
   by index in order, never a user site's name, a host name, an address, a
   network id, certificate or proxy data. Extending a type: append keys, update
   the app.h block.
-- **Encrypted-DNS measurement M1** (3.1.0, merged on dev/v31, not released;
+- **Encrypted-DNS measurement M1** (3.1.0, released;
   docs/design/D1-SIFRELI-DNS.md 4, revised after review 2026-12-07; dohm.c
   pure, dohreq.c requests, m1.c glue): records for the report only
   `udp_clean_ok` (a clean UDP resolver answered pick_dns truthfully) and
@@ -1693,8 +1698,8 @@ follow; releases never use it, and the CI tag guard reads the unchanged
 `-fdata-sections` (GNU ld then stored ~0.9 MB of zeros in `.data`).
 
 Unit tests: the one list of tests lives in `.github/scripts/build-tests.sh`
-(38 on dev/v30: the 31 of the 2.2.0 work plus motion, uihome, uidetails, uisite,
-uisettings, reach and statsline; 40 on dev/v31 with 3.1.0's m1_test and dohreq_test;
+(40 since 3.1.0: the 38 of 3.0.0 - the 31 of the 2.2.0 work plus motion, uihome,
+uidetails, uisite, uisettings, reach and statsline - and 3.1.0's m1_test and dohreq_test;
 `<exe>|<sources>|<flags>|<libs>` per line, `-Wall -Wextra
 -Werror`, the same script for the native, cross (-static, x64/x86) and
 sanitizer builds; the Linux sanitizer job's `TEST_ONLY` in build.yml lists the
@@ -2470,7 +2475,8 @@ likewise first ran in CI only.
   cross-version run of real binaries exists yet (a rehearsal against a
   separate test repository is being prepared). The final tag needs version.h
   3.0.0.
-  Deferred to 3.1.0 (minor, or behaviour changes that need their own review): an engine that dies right
+  Deferred to 3.1.0 (3.1.0 took the DNS flush, the network-kind DNS bound and
+  the offline re-check; the rest stayed open, see the v3.1.0 entry): an engine that dies right
   after activation should feed the crash rule instead of recording failures
   (with C1); no system-wide DNS flush on the watchdog path; bound the
   network-kind DNS look-ups; IPv6 fast fallback / shorter per-address connect
@@ -2494,8 +2500,8 @@ likewise first ran in CI only.
   releases). Not run elevated yet.
   Open for 3.0.0 at that time: rc2, runs of the published files, VirusTotal,
   the update rehearsal, version.h 3.0.0 and the release notes (draft:
-  docs/RELEASE-NOTES-3.0.0.md); see the v3.0.0 entry below. For 3.1.0: M1 and A4 (on dev/v31, not run on
-  the real line), C1. H2 (scan timeouts) waits for data: H0 is read
+  docs/RELEASE-NOTES-3.0.0.md); see the v3.0.0 entry below. For 3.1.0: M1 and A4 (built later on dev/v31 and shipped in 3.1.0; C1 was
+  not built). H2 (scan timeouts) waits for data: H0 is read
   (docs/GELISTIRME-PLANI-V3.md section 10) but there are only 8 EV lines.
 - v3.0.0 ([[DATE]]). The release is the code of the second pre-release
   `v2.99.0-rc2` (published 2026-12-08; CI-built exes x64 1,280,859 and x86
@@ -2516,26 +2522,44 @@ likewise first ran in CI only.
   checked by building both exes with llvm-mingw, running all unit tests,
   `tokens_check.py`, `gen_ui_tokens.py --check` and the PE file version
   (`updpkg_test --pe-version <exe> 3.0.0`).
-- 3.1.0 (branch `dev/v31` = dev/v30 + M1 + A4; not released, version.h still
-  2.99.0 from dev/v30): M1, the encrypted-DNS measurement (D1 section 0; dohm.c,
-  dohreq.c, m1.c; key `DohMeasure`, `[net_]` du/dd/dm/dt, report fields
-  `udp_clean_ok` / `doh_ok`, `EV type=dohm`; see Key behaviours) and A4, the
-  attention check and standby interval (D3 section 0; ctl_attention,
-  ctl_watch_interval_ms, ctl_standby_backoff). Each package was reviewed
-  independently before merging; A4's review nits merged as wp/a4-nits. dev/v30
-  merged in several times, last on 2026-12-08 (dev/v30 8a73f6e: window fixes
-  B1-B5, report without provider/latency lines and with "IPv6 yolu", docs truth
-  pass), with G4a on top: a pulled watchdog round's length ends at the loop top,
-  before the deferred work and M1's DoH contact (`g_wd_ran_end`, ctlrules_test).
-  Verification: 39 unit tests x64/x86 (-static), both exes 0 warnings, token
-  checks, the dev/v30 preview smoke lines (uninstall focus, triple click,
-  payment gate, held report) by hand; M1 also against the real endpoints with
-  `tests/doh_probe.c` (not elevated). NOT verified: no elevated run of a
-  dev/v31 build was ever made (both 3.0.0 kit runs used dev/v30 builds), so
-  neither the app's DoH contact on a real line nor A4's pull-forward / standby
-  timing has run for real; M1's exe-growth target (<= 20 KB x64) and A4's "is
-  it worth it" count are not measured; Windows 7/8.1 not tried. C1 is not
-  started.
+- v3.1.0 ([[DATE-310]]). Built on `dev/v31` (dev/v30 merged in several times)
+  and released from `wp/rel-310`: `version.h` 3.1.0 (string and numeric
+  macros) plus the docs; no product logic changed in the release branch.
+  Release notes: docs/RELEASE-NOTES-3.1.0.md (also the GitHub release body).
+  Contents: M1, the encrypted-DNS measurement (D1 section 0; dohm.c, dohreq.c,
+  m1.c; key `DohMeasure`, `[net_]` du/dd/dm/dt, report fields `udp_clean_ok` /
+  `doh_ok`, `EV type=dohm`; see Key behaviours); A4, the attention check and
+  standby interval (D3 section 0; ctl_attention, ctl_watch_interval_ms,
+  ctl_standby_backoff; G4a: a pulled watchdog round's length ends at the loop
+  top, `g_wd_ran_end`); and the "small package" of the 3.0.0 bug hunt's
+  deferrals: the watchdog drops only the probed names from the DNS cache
+  (`probe_flush_dns_names`), probes the control sites again without the engine
+  before it says offline and shows "restarting" (`ctl_wd_link`, `g_scan_hint`),
+  and the network-kind DNS queries run in parallel under the run's deadline.
+  Each package was reviewed independently before merging.
+  Known limits, decided by the owner for this release: (a) BACKLOG item 1, a
+  crash counter for an engine that dies repeatedly right after activation (it
+  should feed the crash rule instead of recording failures; planned with C1),
+  was NOT built; (b) C1 (`ctl.c` move + random-event invariant tests) was
+  dropped from 3.1.0 and the pure rules stay in `ctlrules.c`; (c) the DoH leg
+  (using encrypted DNS for real resolution; D1 packages L1-L4) was dropped:
+  only the measurement M1 shipped. Also still open from the 3.0.0 deferrals:
+  IPv6 fast fallback, the "Bu seçim bu ağ için hatırlanır" sentence for a
+  shared network id, per-root override memory, the update-journal deletion
+  case; H2 (scan timeouts) waits for data.
+  Verification before the release preparation (on dev/v31): unit tests x64/x86
+  (-static), both exes without warnings, token checks, the dev/v30 preview
+  smoke lines by hand; M1 against the real endpoints with `tests/doh_probe.c`
+  (not elevated); CI. The small package's watchdog changes were reviewed by a
+  second reviewer. The unit-test list holds 40 tests at the release (3.0.0: 38).
+  NOT run on a real system when this entry was written: no elevated run of a
+  3.1.0 build, so neither the app's DoH contact on a real line, nor A4's
+  pull-forward / standby timing, nor the watchdog's "restarting" re-check
+  path has run for real; M1's exe-growth target (<= 20 KB x64) and A4's "is it
+  worth it" count are not measured; Windows 7/8.1 not tried. What was run is
+  recorded here by whoever ran it:
+  [[VERIFY-310: result of the elevated run of the 3.1.0 build]]
+  [[VERIFY-UPDATE-310: result of the real update from 3.0.0]]
 - Size and memory of the released v2.0.1 (measured 2026-11-14, idle): exe
   2.16 MB, x64 zip about 0.57 MB; app process 16 MB working set / 7 MB private,
   engine process 3 MB / 2 MB (README quotes these; do not quote older figures).
