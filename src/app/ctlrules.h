@@ -390,6 +390,11 @@ int ctl_scan_stop_known(int known_before, int learned_before, int extra, long sc
  *   1 when nothing is learned on this network (learned == 0).
  */
 int ctl_new_method(int from_scan, int broke, int prev, int p, int same_net);
+/* ctl_scan_prev - the preset a new scan sequence counts as "ran before"
+ *   (g_scan_prev): the running engine's (alive), else hint (the preset the
+ *   watchdog stopped for its re-check without the engine, -1 none), else -1.
+ *   Only ctl_new_method and the method check read it. */
+int ctl_scan_prev(int alive, int running, int hint);
 int ctl_first_run(int latched, int same_net, int learned);
 
 /* ---------- "the provider changed its method" (3.0.0, plan 2.5 item 4) ---------- */

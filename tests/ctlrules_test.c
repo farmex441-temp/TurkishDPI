@@ -1305,6 +1305,13 @@ static void test_home_codes(void) {
     CHECK(ctl_new_method(1, 1, -1, 3, 1) == 0, "nothing ran before");
     CHECK(ctl_new_method(0, 1, 0, 3, 1) == 0, "not the sequence's own decision");
     CHECK(ctl_new_method(1, 1, 0, -1, 1) == 0, "no preset");
+    CHECK(ctl_scan_prev(1, 4, -1) == 4, "scan prev: the running engine");
+    CHECK(ctl_scan_prev(1, 4, 2) == 4, "scan prev: a running engine beats the hint");
+    CHECK(ctl_scan_prev(0, 4, 2) == 2, "scan prev: stopped by the watchdog: the hint");
+    CHECK(ctl_scan_prev(0, -1, 2) == 2, "scan prev: no engine, hint");
+    CHECK(ctl_scan_prev(0, -1, -1) == -1, "scan prev: nothing ran");
+    CHECK(ctl_scan_prev(1, -1, 2) == -1, "scan prev: alive without a preset");
+    CHECK(ctl_new_method(1, 1, ctl_scan_prev(0, -1, 0), 3, 1) == 1, "hint: the watchdog rescan raises the note");
     /* first run: once per sequence */
     CHECK(ctl_first_run(-1, 1, 0) == 1, "undecided, nothing learned");
     CHECK(ctl_first_run(-1, 1, 2) == 0, "undecided, learned");

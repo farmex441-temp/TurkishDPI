@@ -248,6 +248,11 @@ int ctl_new_method(int from_scan, int broke, int prev, int p, int same_net) {
     return from_scan && broke && prev >= 0 && p >= 0 && p != prev && same_net;
 }
 
+int ctl_scan_prev(int alive, int running, int hint) {
+    if (alive) return running >= 0 ? running : -1;     /* the engine that runs now */
+    return hint >= 0 ? hint : -1;                      /* the watchdog stopped it for its re-check */
+}
+
 int ctl_first_run(int latched, int same_net, int learned) {
     if (latched >= 0 && same_net) return latched != 0;
     return learned == 0;

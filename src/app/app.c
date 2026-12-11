@@ -1320,6 +1320,11 @@ static int g_announce_refused;   /* refusals in a row (a loop guard) */
  * own announce (scan_walk, or restart_redo of its winner) sets
  * g_scan_announce just before announcing. g_in_scan: a scan of a sequence
  * runs now (auto_scan, fast_start's scan), so an interruption belongs to it. */
+/* g_scan_hint: one-shot "previous preset" for the scan the watchdog starts
+ * after stopping the engine for its re-check without it (the engine is gone
+ * when scan_begin looks). Set right before that auto_scan, consumed by
+ * scan_begin (ctl_scan_prev), cleared again when auto_scan returns. */
+static int g_scan_hint = -1;
 static int g_scan_prev = -1, g_scan_announce, g_scan_broke, g_scan_fr = -1, g_scan_cont, g_in_scan, g_abort_seq;
 static wchar_t g_scan_prev_net[64], g_scan_fr_net[64];
 
@@ -2721,12 +2726,13 @@ static void scan_begin(void) {
     InterlockedExchange(&g_scan_aborted, 0);
     watch_reset();                   /* the scan's decision starts its own */
     if (!g_scan_cont) {              /* a new sequence (home: "new method", first run) */
-        g_scan_prev = engine_alive() ? g_running_preset : -1;
+        g_scan_prev = ctl_scan_prev(engine_alive(), g_running_preset, g_scan_hint);
         wcsncpy(g_scan_prev_net, smart_network_id(), 63);
         g_scan_prev_net[63] = 0;
         g_scan_broke = why_broke(g_reason_why);
         g_scan_fr = -1;
     }
+    g_scan_hint = -1;                /* one-shot: consumed whether or not a new sequence began */
     g_scan_cont = 0;
     g_scan_announce = 0;
     g_in_scan = 1;                   /* until auto_scan / fast_start returns */
@@ -5674,6 +5680,7 @@ static DWORD WINAPI controller(LPVOID unused) {
         {
             int h, c;
             ctl_wdl_t wl;
+            int was;                  /* the preset the watchdog stopped for its re-check, or -1 */
             set_activity("watchdog");
             g_wd_failed = -1;
             h = watchdog_check();
@@ -5696,9 +5703,11 @@ static DWORD WINAPI controller(LPVOID unused) {
                 /* control sites down with the engine running: never blame the
                  * link for what the engine broke - stopped, probed again
                  * (ctl_wd_link, as prelude_link; 3.1.0) */
+                was = -1;
                 wl = ctl_wd_link(c, g_running_preset >= 0, -1);
                 if (wl == CTL_WDL_CHECK_OFF) {
-                    int off, was = g_running_preset;
+                    int off;
+                    was = g_running_preset;
                     /* no engine state without that preset's engine: every
                      * exit below sets its own state (the rescan's scanning
                      * text, offline, or the due start after a command) */
@@ -5723,7 +5732,13 @@ static DWORD WINAPI controller(LPVOID unused) {
                      * failure is not counted again by the trial (trial_record) */
                     g_partial_rescan_pending = h == WATCHDOG_STALE;
                     g_sb_rescan = g_ui.kind == ST_STANDBY;   /* standby again: back off (3.1.0 A4) */
-                    if (g_auto) auto_scan(); else manual_start(g_preset);
+                    if (g_auto) {
+                        g_scan_hint = was;   /* the stopped engine's preset: the scan's "previous" */
+                        auto_scan();
+                        g_scan_hint = -1;
+                    } else {
+                        manual_start(g_preset);
+                    }
                     g_partial_rescan_pending = 0;
                     g_sb_rescan = 0;
                 } else {
