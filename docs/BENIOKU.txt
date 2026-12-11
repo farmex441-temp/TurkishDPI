@@ -70,8 +70,11 @@ KULLANIM
    çalışan pencere öne gelir.
 
 3.1.0'DA NE YENİ
-  3.1.0, [[DATE-310]] tarihinde yayımlandı; güncel sürümdür. Ayrıntı:
-  docs/RELEASE-NOTES-3.1.0.md. Yeni bir engel aşma tekniği yoktur.
+  3.1.0'ın ön sürümü v3.1.0-rc1, 11 Aralık 2026'da yayımlandı; güncel
+  sürüm hâlâ 3.0.0'dır. Ön sürüm hiçbir gerçek sistemde çalıştırılmadı
+  (yalnızca birim testleri, CI ve bağımsız incelemeler); otomatik
+  güncelleme ön sürümleri önermez, denemek isteyen zip'i elle indirir.
+  Ayrıntı: docs/RELEASE-NOTES-3.1.0.md. Yeni bir engel aşma tekniği yoktur.
 - Şifreli DNS ölçümü: bir ağda tarama bitip koruma çalışır durumdayken
   TurkishDPI, Cloudflare (1.1.1.1) ve Google'ın (8.8.8.8) şifreli DNS
   (DoH) hizmetine birer sorgu gönderir: ağ başına günde bir kez; zaman

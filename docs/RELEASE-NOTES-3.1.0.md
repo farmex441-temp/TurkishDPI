@@ -1,12 +1,12 @@
-## TurkishDPI 3.1.0
+## TurkishDPI 3.1.0 (ön sürüm v3.1.0-rc1)
 
-Yayım tarihi: [[DATE-310]]. Bu sürüm 3.0.0'ın üstüne küçük bir ekleme ve birkaç düzeltme getirir; yeni bir engel aşma tekniği ya da yeni bir pencere içermez.
+**Bu bir ön sürümdür (GitHub'da "Pre-release"), normal bir sürüm değildir.** 11 Aralık 2026'da yayımlandı. Güncel sürüm hâlâ **3.0.0**'dır. Bu ön sürüm yalnızca denemek isteyenler içindir; diğer herkes 3.0.0'da kalmalıdır. Nedeni: hiçbir 3.1.0 yapısı henüz gerçek bir sistemde (yönetici izniyle, gerçek bir hatta) çalıştırılmadı; yalnızca birim testleri, CI ve bağımsız incelemelerle denetlendi. Exe'ler kendilerini "3.1.0" olarak tanıtır. Yönetici izniyle gerçek bir sistemde çalıştırma geçerse aynı kod v3.1.0 olarak yayımlanacak; çalıştırma bir hata bulursa düzeltme 3.1.1 ile gelecek.
 
-**İndirme:** aşağıdaki `TurkishDPI-v3.1.0-x64.zip` (64 bit Windows, önerilen) ya da `TurkishDPI-v3.1.0-x86.zip` (32 bit). Zip'in tamamını bir klasöre çıkarın ve `TurkishDPI.exe`'yi çalıştırın. Dosyalar kod imzalı değildir; Windows SmartScreen uyarı gösterebilir. İndirmenizi `SHA256SUMS.txt` ile doğrulayabilirsiniz (`certutil -hashfile <zip> SHA256`).
+Bu sürüm 3.0.0'ın üstüne küçük bir ekleme ve birkaç düzeltme getirir; yeni bir engel aşma tekniği ya da yeni bir pencere içermez.
 
-**3.0.0 kullanıyorsanız:** otomatik güncelleme açıksa (varsayılan) 3.0.0 yeni sürümü kendisi indirir ve uygun bir anda kurar; kapalıysa pencerede **Güncelle →** düğmesine basın. Ayarlarınız ve öğrenilen bilgiler korunur.
+**İndirme:** aşağıdaki `TurkishDPI-v3.1.0-rc1-x64.zip` (64 bit Windows, önerilen) ya da `TurkishDPI-v3.1.0-rc1-x86.zip` (32 bit). Zip'in tamamını bir klasöre çıkarın ve `TurkishDPI.exe`'yi çalıştırın. Dosyalar kod imzalı değildir; Windows SmartScreen uyarı gösterebilir. İndirmenizi `SHA256SUMS.txt` ile doğrulayabilirsiniz (`certutil -hashfile <zip> SHA256`).
 
-[[VERIFY-UPDATE-310: result of the real update from 3.0.0]]
+**3.0.0 kullanıyorsanız:** otomatik güncelleme ön sürümleri önermez (yalnızca en son normal sürümü görür), bu yüzden 3.0.0 bu sürüme kendiliğinden geçmez; denemek istiyorsanız zip'i elle indirin. 3.0.0'dan 3.1.0'a güncelleme denenmedi (ön sürümler önerilmediği için denenecek bir yol henüz yok). rc1'i elle kuran bir kopya kendini 3.1.0 olarak tanıtır; son 3.1.0 yayımlandığında güncelleme onu ayrıca önermez (kod aynı olduğu sürece sakıncası yoktur).
 
 ### Kullanıcıya görünen değişiklikler
 
@@ -52,11 +52,12 @@ Pencere, motor ve profiller, ödeme koruması, güncelleme ve kaldırma yolu, ö
 - 3.1.0'daki değişiklikler birim testleriyle ve CI ile denetlendi: saf kurallar (`ctlrules_test`, `probe_loop_test`, `m1_test`, `dohreq_test` ve diğerleri; 40 test, x64 ve x86), her paket birleşmeden önce ikinci bir mühendisçe bağımsız incelendi. Şifreli DNS ölçümünün iki isteği ayrıca gerçek uç noktalara karşı, yönetici izni olmadan, ayrı bir deneme aracıyla (`tests/doh_probe.c`) denendi.
 - Bekçide yapılan değişiklikler (DNS önbelleği, motorsuz kontrol, "Yeniden başlatılıyor…") ikinci bir inceleyiciden geçti, ancak bu metin yazılırken gerçek bir hatta çalıştırılmamıştı.
 
-[[VERIFY-310: result of the elevated run of the 3.1.0 build]]
+Gerçek sistemde çalıştırma: hiçbir 3.1.0 yapısı gerçek bir sistemde çalıştırılmadı (yönetici izniyle de, gerçek bir hatta da). Şifreli DNS ölçümünün istek kodu (`tests/doh_probe.c`, uygulamadaki işlevlerin aynısı) geliştiricinin hattında (Türk Telekom) bir kez, uygulama olmadan, ayrı bir deneme aracında ve yönetici izni olmadan çalıştırıldı: Cloudflare başarılı (TLS kurulumu 183 ms, HTTP 200, 252 ms), Google başarılı (178 ms, HTTP 200, 237 ms), ikisi birlikte doh_ok=2, 219 ms; iki uç noktada sertifika zinciri ve DoH adı kabul edildi; yerel sahte sunucu denemesi, ad denetiminin isteği hiçbir şey gönderilmeden kapattığını gösterdi. Bu, uygulamanın çalıştırılması değildir.
 
-**Denenmeyenler (bu sürüm için hiç denenmedi, yukarıdaki satır doldurulana kadar):**
+**Denenmeyenler (bu ön sürüm için hiç denenmedi):**
 - Uygulamanın içinden şifreli DNS ölçümünün gerçek bir hatta yapılması; pencereyi açınca öne çekilen denetimin ve bekleme aralığının gerçek zamanlaması; bekçinin motorsuz kontrol yolu.
 - Windows 7/8.1 (şifreli DNS ölçümünün sertifika yolu orada denenmedi; o durumda sonuç "bilinmiyor" kalır), IPv6, Türk Telekom dışındaki sağlayıcılar, gerçek bir okul, iş yeri ya da otel ağı.
+- 3.0.0'dan 3.1.0'a güncelleme (ön sürümler önerilmez).
 - 3.0.0'ın denenmeyenleri de geçerlidir (bkz. `docs/RELEASE-NOTES-3.0.0.md`).
 
 ### Bilinen sınırlamalar

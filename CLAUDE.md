@@ -2560,9 +2560,22 @@ likewise first ran in CI only.
   checked by building both exes with llvm-mingw, running all unit tests,
   `tokens_check.py`, `gen_ui_tokens.py --check` and the PE file version
   (`updpkg_test --pe-version <exe> 3.0.0`).
-- v3.1.0 ([[DATE-310]]). Built on `dev/v31` (dev/v30 merged in several times)
-  and released from `wp/rel-310`: `version.h` 3.1.0 (string and numeric
-  macros) plus the docs; no product logic changed in the release branch.
+- v3.1.0, published as PRE-RELEASE `v3.1.0-rc1` on 2026-12-11 (not a normal
+  release; the status was decided by the lead agent and is not confirmed by the
+  owner). Built on `dev/v31` (dev/v30 merged in several times) and prepared on
+  `wp/rel-310`: `version.h` stays 3.1.0 (string and numeric macros), so the rc1
+  exes call themselves 3.1.0; no product logic changed in the release branch.
+  Why a pre-release: no 3.1.0 build has ever run on a real system (not
+  elevated, not on a real line); it is covered by unit tests (40, and 11 fuzz
+  targets), CI (incl. the smoke job running the built exes in preview
+  scenarios) and independent reviews only. 3.0.0 stays the current release
+  ("Latest"); the updater looks only at the latest normal release, so
+  installed copies are NOT offered the pre-release (download the zip by
+  hand). The final v3.1.0 is to be tagged from the same code after one
+  elevated run on a real system passes; a defect found by that run ships as
+  3.1.1. (A copy installed by hand from rc1 already calls itself 3.1.0 and
+  will not be moved to the final 3.1.0 by the updater; with identical code
+  that is harmless.)
   Release notes: docs/RELEASE-NOTES-3.1.0.md (also the GitHub release body).
   Contents: M1, the encrypted-DNS measurement (D1 section 0; dohm.c, dohreq.c,
   m1.c; key `DohMeasure`, `[net_]` du/dd/dm/dt, report fields `udp_clean_ok` /
@@ -2597,8 +2610,10 @@ likewise first ran in CI only.
   path has run for real; M1's exe-growth target (<= 20 KB x64) and A4's "is it
   worth it" count are not measured; Windows 7/8.1 not tried. What was run is
   recorded here by whoever ran it:
-  [[VERIFY-310: result of the elevated run of the 3.1.0 build]]
-  [[VERIFY-UPDATE-310: result of the real update from 3.0.0]]
+  No 3.1.0 build has run on a real system (see the reason above). The only
+  piece that touched a real line: the DoH request code (`tests/doh_probe.c`, same functions as M1) ran once on the developer's line (Türk Telekom) in a stand-alone test tool, without the app and not elevated: Cloudflare ok (TLS set-up 183 ms, HTTP 200, 252 ms), Google ok (178 ms, HTTP 200, 237 ms), both in parallel doh_ok=2 in 219 ms; certificate chain and DoH name accepted for both; the loopback fake confirmed the name check closes the request before anything is sent.
+  The update from 3.0.0 to 3.1.0 has not been tried: pre-releases are not
+  offered by the updater, so there is nothing to try yet.
 - Size and memory of the released v2.0.1 (measured 2026-11-14, idle): exe
   2.16 MB, x64 zip about 0.57 MB; app process 16 MB working set / 7 MB private,
   engine process 3 MB / 2 MB (README quotes these; do not quote older figures).
