@@ -69,11 +69,17 @@ Ayrı bir 2.2.0 sürümü çıkmadı: 2.2.0 için yazılan değişiklikler (okul
 
 **Kod üzerinde** (7 Aralık 2026 gecesi): 2.1.0'dan beri değişen her şey için dört bağımsız hata avı (denetleyici; pencere; güncelleme/sistem; motor/DNS/ağ türü), her bulgu ikinci bir mühendisçe denetlendi. Güncelleme avı 2.1.0 → 3.0.0 devrinde bir uyumsuzluk bulmadı (devrin çekirdeği 2.1.0 ile aynı; yeni seçenek denetimi 2.1.0'ın yazdığı her komut satırını kabul ediyor).
 
-[[VERIFY-RC2: result of the published-file run]]
+**Yayımlanmış dosyalarla** (11 Aralık 2026; ikinci ön sürüm v2.99.0-rc2'nin GitHub'daki zip'leri, 3.0.0'ın kodu onunla aynıdır; aynı bilgisayar, yönetici izniyle, gerçek uygulama olarak):
+- Tam koşuda 18 adımın 16'sı geçti (428 denetim). Düşen iki adım test betiğinin hatasıydı: betik eski sürümün kart yazılarını bekliyordu ve bir düğmeye, önde başka bir program varken basmıştı. Betik düzeltildikten sonra aynı gün aynı dosyalarla geçtiler (site kontrolü 3 koşunun 3'ünde).
+- `--selftest` x64: geçti, engelli hedefler 3/3, ortalama 164 ms, ödeme siteleri dokunulmadan (excluded=3), motor açıkken 81 ms / kapalıyken 91 ms. x86: geçti, 3/3, 111 ms, 63 / 67 ms.
+- Sessiz açılış, pencere gezintisi, duraklat / devam et, ayarlar, tanı raporu, çıkış, 32 bit pencere. 1 dakikalık süreli duraklatma kendiliğinden bitti ve motor geri geldi.
+- Site kontrolü: olmayan bir adres için "Adres bulunamadı", sunucusuna ulaşılamayan bir adres için "Bu engel aşılamıyor" kartı çıktı (ikisinde de yöntem araması yapılmadı, olması gerektiği gibi); Sitelerim'den silme çalıştı.
+- Bellek (x64, pencere kapalı, 60 saniye boşta): uygulama 8,55 MB özel / 5 MB çalışma kümesi; motor 2,77 MB özel / 9,63 MB çalışma kümesi.
+- Her koşudan sonra kurulu 2.1.0 değişmeden geri kondu.
 
 **Yukarıdaki koşularda ve ön sürüm dosyalarında denenmeyenler:**
 - Ağ değişimi (Wi-Fi değiştirme, uykudan dönüş), gerçek bir okul, iş yeri ya da otel ağı, HTTPS taraması yapan antivirüsler.
-- Süreli duraklatmanın kendiliğinden bitmesi, yöntem araması gerektiren site kontrolü, ekran ölçeği değişimi, fare tekerleği ve canlı tema değişimi.
+- Yöntem araması gerektiren site kontrolü (deneme sitesi çalışan yöntemle zaten açıldı), ekran ölçeği değişimi, fare tekerleği ve canlı tema değişimi.
 - 2.1.0'dan 3.0.0'a ve ön sürümden 3.0.0'a güncelleme; otomatik (tıklamasız) kurulum yolu; kaldırma (yalnızca onay sayfasından geri dönüş denendi).
 - IPv6 hattı, Türk Telekom dışındaki sağlayıcılar, Windows 7/8.1, ekran okuyucu (Ekran Okuyucusu/NVDA).
 

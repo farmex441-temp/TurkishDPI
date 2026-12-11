@@ -76,7 +76,14 @@ KULLANIM
   devam et, anahtarlar, tanı raporu, çıkış). Denenmeyenler: ağ değişimi,
   2.1.0'dan güncelleme, kaldırma, ekran okuyucu, IPv6, başka sağlayıcılar,
   Windows 7/8.1. Ayrıntı: README.md.
-  [[VERIFY-RC2: result of the published-file run]]
+  11 Aralık 2026'da yayımlanmış dosyalarla (ikinci ön sürümün zip'leri;
+  3.0.0'ın kodu onunla aynıdır) yönetici izniyle yeniden denendi: 18 adımın
+  16'sı geçti; düşen iki adım test betiğinin hatasıydı ve betik
+  düzeltildikten sonra aynı gün geçti. Kendi kendine test x64 ve x86'da
+  geçti (3/3); 1 dakikalık süreli duraklatma kendiliğinden bitti; olmayan
+  bir adres için "Adres bulunamadı", ulaşılamayan bir sunucu için "Bu engel
+  aşılamıyor" kartı çıktı. Bu koşularda denenmeyenler: yöntem araması
+  gerektiren site kontrolü, ağ değişimi, kaldırma.
 - Yeni pencere: sekme yoktur. Ana ekranda durum, o anda yapılabilecek bir
   ya da iki düğme, varsa bir bildirim; altta "Duraklat"/"Devam et" ve
   "Ayrıntılar", sağ üstte "Ayarlar". Diğer sayfalar üstüne açılır, "Geri"

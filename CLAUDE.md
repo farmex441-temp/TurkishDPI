@@ -2365,7 +2365,23 @@ likewise first ran in CI only.
   Verified on a real system: exactly what the 2026-12-07 entries above say
   (two elevated runs with local builds). Everything below is NOT recorded
   here until someone writes the result in:
-  [[VERIFY-RC2: result of the published-file run]]
+  Published-file run (2026-12-11, elevated, developer's machine: Windows 11,
+  Türk Telekom, Ethernet; `tools/e2e_v30.ps1 -Published` with the rc2 release
+  files, their SHA-256 checked by the kit): the full run passed 16 of 18
+  steps (428 checks). The two failed steps were kit faults - card texts of
+  2.x expected, and a press sent while another program had the foreground -
+  and passed with the fixed kit the same day on the same files (site-check
+  3 runs of 3, site-cases 1 of 1). `--selftest` x64 PASS (3/3, 164 ms,
+  excluded=3, 81 ms with the engine against 91 ms without), x86 PASS (3/3,
+  111 ms, excluded=3, 63 against 67 ms); quiet start, window walk, pause and
+  resume, a 1-minute timed pause running out by itself (resumed, engine
+  running), settings, report, exit, the x86 window; site checks ending in
+  "Adres bulunamadı" (no_dns) and "Bu engel aşılamıyor" (ip_block) without a
+  search. Memory, x64, hidden and idle for 60 s: app 8.55 MB private / 5 MB
+  working set, engine 2.77 / 9.63 MB. The installed 2.1.0 was restored
+  unchanged after every run. Not tested in these runs: a site check that
+  needs a method search (the site opened with the running method), network
+  change, uninstall.
   [[VERIFY-UPDATE: result of the update rehearsal]]
   Uninstall through the new confirmation page has not been run on a real
   system (only the way back from the page was tried) and was not before the
