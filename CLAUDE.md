@@ -2537,10 +2537,11 @@ likewise first ran in CI only.
   before it says offline and shows "restarting" (`ctl_wd_link`, `g_scan_hint`),
   and the network-kind DNS queries run in parallel under the run's deadline.
   Each package was reviewed independently before merging.
-  Known limits, decided by the owner for this release: (a) BACKLOG item 1, a
-  crash counter for an engine that dies repeatedly right after activation (it
-  should feed the crash rule instead of recording failures; planned with C1),
-  was NOT built; (b) C1 (`ctl.c` move + random-event invariant tests) was
+  Known limits; the decisions were taken by the lead agent during unattended
+  work and were not confirmed by the owner: (a) the crash rule (more than 3
+  engine exits within 10 minutes lead to a scan or give-up) does not cover an
+  engine that dies right after activation - the deferred 3.0.0 hunt item
+  "such an engine feeds the crash rule", planned with C1, was NOT built; (b) C1 (`ctl.c` move + random-event invariant tests) was
   dropped from 3.1.0 and the pure rules stay in `ctlrules.c`; (c) the DoH leg
   (using encrypted DNS for real resolution; D1 packages L1-L4) was dropped:
   only the measurement M1 shipped. Also still open from the 3.0.0 deferrals:
