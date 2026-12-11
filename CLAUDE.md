@@ -2567,7 +2567,7 @@ likewise first ran in CI only.
   elevated run of the published 3.0.0 files (the rc2 files with the same code
   were run, see above), VirusTotal, and the self-update of the installed
   2.1.0 to 3.0.0 had not happened yet when this was written (copy still
-  2.1.0 about an hour after the release; its next check was due about 6 h after
+  2.1.0 twenty minutes after the release; its next check was due about 6 h after
   its last start). PRs 7 and 8 were closed without a merge; merged remote
   branches were deleted; dev/v30 keeps the commit history.
   Uninstall through the new confirmation page has not been run on a real
