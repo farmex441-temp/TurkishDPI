@@ -27,7 +27,7 @@ jobs:
     # Pure code (proto, udpdpi, desync/tcpdpi, rawscope, updpkg, diag, the
     # tlsrec header translation) with clang libFuzzer + AddressSanitizer +
     # UndefinedBehaviorSanitizer.
-    # 7 targets x at most 60 s (tests/fuzz/targets.txt scales each one).
+    # 8 targets x at most 60 s (tests/fuzz/targets.txt scales each one).
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:

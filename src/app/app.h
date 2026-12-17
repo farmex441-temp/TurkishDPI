@@ -67,6 +67,18 @@ enum { NOTE_NONE = 0, NOTE_CAPTIVE = 1, NOTE_CLOCK = 2 };
  * type=pause    a timed pause (3.0.0): act=start min=<minutes> (set, or set
  *               again while paused), or act=timeout late=<s after the
  *               deadline> held=<1 the conflict question still holds the start>
+ * type=dohm     M1's encrypted-DNS measurement (m1.h; at most once a day per
+ *               network, after a scan, only when its DoH contacts were made
+ *               and their result stored):
+ *               udp=<0|1|2 a clean UDP resolver answered truthfully>
+ *               eng=<0|1 the engine ran during the contact>
+ *               cf=<0|1|2> gg=<0|1|2> (Cloudflare / Google: 2 a valid
+ *               answer, 0 could not be measured locally)
+ *               doh=<0|1|2 what was stored as doh_ok (dohm_outcome)>
+ *               cfms=<n> ggms=<n> (ms each request took, success or not)
+ *               cfwhy= ggwhy=<ok|connect|timeout|trust|name|date|http|size|
+ *               malformed|forged|cancel|local> (dohm_why_code). No address,
+ *               no name.
  * type=reach    (3.0.0, reach.h) a built-in target's reachability changed:
  *               act=<pending|out|recheck|back|cleared|clock> t=<target index>
  *               v=<ip|name|open|none: the verdict, or "none" when a probe
@@ -278,6 +290,7 @@ void autostart_set(int on);
 void app_exit(void);
 void set_payment_protect(int on);        /* UI thread: shows it, posts CMD_PAYMENT */
 void app_network_event(void);
+void app_attention(void);                 /* UI thread: the window was shown (3.1.0 A4) */
 void app_open_url(const wchar_t *url);   /* in the user's (non-elevated) shell */
 void app_open_file(const wchar_t *path); /* Notepad from System32 */
 void app_repair_proxy(void);

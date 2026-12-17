@@ -41,8 +41,11 @@ Contents:
 - **The exact evidence that un-defers it.** Diagnostic reports from real networks with
   `udp_clean_ok=no` **and** `doh_ok=yes`. That combination says the UDP clean leg fails there
   while DoH works, so the leg would change what the user sees. I propose a threshold of at least
-  3 such reports from at least 2 different providers (report `provider` label), or 1 report from
-  a network type the owner wants to support (e.g. KYK) (Q1). Reports with `udp_clean_ok=yes`
+  3 such reports from at least 2 different providers, or 1 report from
+  a network type the owner wants to support (e.g. KYK) (Q1). (Note 2026-12-08: the report's
+  `provider` label planned here was never filled and was removed from the report on dev/v30
+  on 2026-12-07; the report does not name the provider, so "different providers" has to come
+  from what the sender says, not from the report text.) Reports with `udp_clean_ok=yes`
   are evidence *against* building it.
 - **Why.** The gain is unmeasured. On the one measured line (Türk Telekom) it is zero: the UDP
   clean leg works there (self-test PASS 3/3, CLAUDE.md Status v2.0.2), and in hybrid mode the
@@ -187,6 +190,34 @@ All of the following must hold:
 - The ini values `dm`, `du`, `dd` (last tri-states) are written only when `NK_ALLOW_LEARN`
   is set, like `bt` today (`app.c:1799`).
 
+**Revised after review (2026-12-07).** The DoH contact no longer runs right after `pick_dns`:
+- `pick_dns` (in a scan or in the deferred re-measure) only records `udp_clean_ok` and marks the
+  DoH contact as *pending* for the current network id (`m1_note` in `app.c`).
+- The contact itself (`dohm_deferred` -> `m1_doh_contact`) runs from the controller loop once the
+  scan has ended - after the other deferred work, with no command and no network change
+  queued - and only while the chosen preset's engine runs (not paused, `engine_alive`). Without an
+  engine (standby, a driver error, paused) it stays pending and is not made; a pending contact
+  for a network id that is no longer the current one is dropped without traffic. Every gate above
+  is evaluated at contact time, not at scan time.
+- Why: inside the scan the two requests (up to 3 s) delayed the first preset trial, i.e. the
+  moment protection starts; and they went out before the engine ran, so on a line that blocks
+  DoH by SNI they measured the bare line, not what the user gets. After the scan they go
+  through the running engine (its first-request desync applies to their TLS handshakes like to
+  any other connection; they need no DNS, the hosts are IP literals), which is the path the user's own traffic takes. The EV line says so
+  (`eng=1`).
+- The network id is fixed when the contact starts. If it is different when the requests end, or
+  a network change is pending, the result is discarded: no ini write, no EV line, one log line.
+- `--selftest` makes no DoH contact and writes nothing M1-related to the ini (no `du`, `dd`,
+  `dm`, `dt`); `udp_clean_ok` is kept in memory only.
+- Re-check (2026-12-07): once the requests have started, `dm` is always written - a cancelled
+  contact (a command came) or a discarded one (network changed) stores no result (`dd`/`dt`
+  untouched) but `dm = now - 23 h` (`dohm_retry_stamp`), so it is not repeated within the hour:
+  a cancel after the TLS handshake may already have sent the query. The pending flag is not
+  re-armed; the next scan marks it again. A contact does not start while a start (`g_start_due`)
+  or a network change is pending. Every failure before `WinHttpSendRequest` (WinHttpOpen,
+  Connect, OpenRequest, an option) is `local`. Wording for users: "ağ başına günde bir kez;
+  zaman aşımında ya da yarıda kesilirse bir saat sonra yeniden denenir".
+
 ### 4.3 What is sent, exactly
 
 Two HTTPS requests, in parallel, under one total deadline of **3000 ms**:
@@ -253,6 +284,24 @@ The release notes carry the same paragraph.
 
 - `EV type=dohm udp=<0|1|2> cf=<0|1|2> gg=<0|1|2> cfms=<n> ggms=<n> cfwhy=<code> ggwhy=<code>`.
   Codes: `ok connect timeout trust name date http size malformed forged cancel`.
+
+**Revised after review (2026-12-07).**
+- Final line: `EV type=dohm udp=<0|1|2> eng=<0|1> cf=<0|1|2> gg=<0|1|2> doh=<0|1|2> cfms=<n>
+  ggms=<n> cfwhy=<code> ggwhy=<code>`; `eng` = the engine ran during the contact (always 1 with
+  the deferred contact of 4.2), `doh` = what was stored as `doh_ok`. Written only when the result
+  was stored (not when cancelled or discarded).
+- New code `local`: the measurement could not be made on this computer - `winhttp.dll` or
+  `crypt32.dll` not loadable, out of memory, or the server certificate could not be read in
+  `SENDING_REQUEST` (the Windows 7/8.1 case of 5.4). It says nothing about the network: per
+  operator `cf`/`gg` = 0, and with neither request OK the stored `doh_ok` is 0 (unknown); `dm` is
+  still stamped, so it is tried again a day later.
+- Time-outs (`dohm_outcome`, pure): with neither request OK and at least one timed out, the first
+  such contact stores `doh_ok` 0 and stamps `dm` an hour from due (`now - 23 h`, the `bt=`
+  pattern); only the second such contact in a row stores 1 (no). Both requests failing
+  definitely (`connect trust name date http size malformed forged`) store 1 at once. The count
+  is `[net_<id>] dt=` (0/1, written with the other M1 keys, same permission); an OK or a
+  definite failure resets it, a local failure leaves it.
+
 - Append the type to the format block (`app.h:41-65`) and to `evline.c`.
 - No address, no name. The operators are identified only by the keys `cf`/`gg`.
 
@@ -667,7 +716,19 @@ and Google works, for the diagnostic report only. No behaviour changes; no DoH l
 10. Docs: README / BENIOKU paragraph 4.5, release notes, CLAUDE.md (keys `DohMeasure`, `du`,
    `dd`, `dm`; EV type; report fields).
 
-**Files.**
+**As built (note 2026-12-08, dev/v31).** The brief below was not followed file for file:
+- the certificate name check is `dohm_cert_name_ok` in the pure `src/app/dohm.c/.h` (no
+  `dohcert.c/.h`); its tests are in `tests/m1_test.c` against the 11 OpenSSL-made
+  certificates embedded in `tests/dohcert_vectors.h` (no `tests/dohcert_test.c`, no `.der`
+  files under `tests/data/`);
+- the WinHTTP transport is `src/app/dohreq.c/.h` (`dohreq_post`, `dohreq_measure`), tested by
+  `tests/dohreq_test.c` against a loopback HTTP server; the glue to the app (gates, ini,
+  report, EV line) is `src/app/m1.c/.h`;
+- crypt32 is loaded through `sysdll_crypt32()` (`sysdll.c/.h`); `tests/doh_probe.c` and
+  `tests/fuzz/fuzz_dnswire.c` (with `src/app/dnswire.c`) exist as planned.
+The unit-test list therefore gained `m1_test` and `dohreq_test` (39 tests on dev/v31).
+
+**Files** (as planned).
 - New: `src/app/dohm.c/.h`, `src/app/dohcert.c/.h`, `tests/m1_test.c`, `tests/dohcert_test.c`
   (+ fixed `.der` blobs under `tests/data/`), `tests/doh_probe.c`, `tests/fuzz/fuzz_dnswire.c`.
 - Changed: `src/app/app.c` (two call sites, report_fill), `config.c`, `netgate.c/.h`

@@ -4,7 +4,8 @@
  * what the engine changes, e.g. for Discord's web, gateway, CDN, updater and
  * voice hosts. No admin needed.
  *
- * Build: x86_64-w64-mingw32-gcc -O1 -Isrc/app -Isrc/engine tests/hosts_test.c src/app/probe.c
+ * Build: x86_64-w64-mingw32-gcc -O1 -municode -Isrc/app -Isrc/engine tests/hosts_test.c
+ *        src/app/probe.c src/app/dnswire.c src/app/diag.c src/app/netkind.c
  *        src/app/sysdll.c -lws2_32 -o build/hosts_test.exe
  */
 #include <winsock2.h>

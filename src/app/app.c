@@ -41,6 +41,7 @@
 #include "netgate.h"
 #include "evline.h"
 #include "report.h"
+#include "m1.h"
 #include "reach.h"
 
 /* network ids (learn.h) are copied into these without being cut */
@@ -74,6 +75,13 @@ wchar_t g_dir[MAX_PATH], g_exe[MAX_PATH];
 HANDLE g_self_exe = INVALID_HANDLE_VALUE;
 HANDLE g_mutex;                /* single-instance mutex (owned by the UI thread) */
 HANDLE g_job, g_cmd_event, g_net_event, g_resume_event, g_quit_event;
+/* 3.1.0 A4: set by app_attention (the window was shown; auto-reset), last in
+ * the controller loop's wait list; never closed (lives as long as the app) */
+static HANDLE g_attn_event;
+/* when it was last set (GetTickCount64; written by the UI thread, read by
+ * the controller, both atomic): a show older than the last probe round is
+ * a leftover (ctl_attention STALE) */
+static volatile LONGLONG g_attn_show;
 /* Small command queue: clicks are never lost or merged (UI -> controller),
  * except back-to-back rescans. Each entry carries the ticket post_cmd
  * returned for it (see app.h, cmd_done), when it was posted and what the
@@ -173,6 +181,12 @@ static int g_offline_note = NOTE_NONE;
  * defaults: a busy state is a check (PH_CHECK), an error is retried. */
 enum { SF_NO_METHOD = 1, SF_CONFLICT = 2, SF_NO_RETRY = 4 };
 static int g_next_phase, g_next_flags;
+/* 3.1.0 A4, the standby back-off (ctl_standby_backoff; controller thread):
+ * g_sb_backoff - the next standby rounds use the full WatchdogMinutes;
+ * g_sb_rescan  - the scan running now is the watchdog's rescan of a standby
+ *                state (set around that auto_scan) */
+static int g_sb_backoff, g_sb_rescan;
+static void wd_standby_entered(void);
 
 void set_state(state_kind_t k, const wchar_t *status, const wchar_t *detail) {
     int busy = k == ST_SCANNING || k == ST_STARTING, phase = g_next_phase ? g_next_phase : PH_CHECK;
@@ -181,6 +195,7 @@ void set_state(state_kind_t k, const wchar_t *status, const wchar_t *detail) {
     if (k == ST_STANDBY || k == ST_ERROR || k == ST_OFFLINE || k == ST_PAUSED || k == ST_STARTING ||
         k == ST_MANAGED)
         watch_reset();
+    if (k == ST_STANDBY) wd_standby_entered();   /* a decision: the deadline restarts (3.1.0 A4) */
     EnterCriticalSection(&g_lock);
     g_ui.kind = k;
     g_ui.net_note = k == ST_OFFLINE ? g_offline_note : NOTE_NONE;
@@ -480,8 +495,12 @@ static int control_check(int fresh) {
 
 /* The last probe round's results for the built-in targets (EV lines). */
 static int g_rnd_ok[PROBE_MAX_HOSTS], g_rnd_ms[PROBE_MAX_HOSTS], g_rnd_n;
+/* when that round ended (GetTickCount64, 0 none yet): the attention check's
+ * "last probe round" (3.1.0 A4); controller thread only */
+static ULONGLONG g_round_tick;
 
 static void round_keep(const int *ok, const int *ms, int n) {
+    g_round_tick = GetTickCount64();
     g_rnd_n = n < 0 ? 0 : n > PROBE_MAX_HOSTS ? PROBE_MAX_HOSTS : n;
     for (int i = 0; i < g_rnd_n; i++) {
         g_rnd_ok[i] = ok[i] != 0;
@@ -843,11 +862,26 @@ static int reach_apply(const reach_plan_t *p, const char *src) {
  * sites never count: a dead one cannot make a preset fail. 3.0.0: an
  * unreachable built-in target (reach.h) that did not open is neutral
  * (reach_round_score); g_ntargets when none counts ("nothing to verify"). */
-int targets_score(int *avg_ms) {
+/* The DNS cache before a round: every start, scan, restart and site check
+ * (targets_score) empties the WHOLE cache - the engine was just (re)started
+ * or changed, and answers cached while no engine (or another one) ran, e.g.
+ * the ISP's forged ones, must not survive into the measurement nor into the
+ * user's browser. The watchdog's rounds and the network-change check
+ * (targets_score_watch, 3.1.0) run with the engine of the last start, whose
+ * flush already happened: only the names this round resolves are dropped
+ * (the built-in targets, the user's sites, the control sites), so each is
+ * still looked up afresh through the running engine, and the rest of the
+ * user's cache stays (before 3.1.0: ~144 whole-cache flushes a day). */
+static int targets_score_x(int *avg_ms, int whole_cache) {
     const wchar_t *hosts[PROBE_MAX_HOSTS];
     int ok[PROBE_MAX_HOSTS], ms[PROBE_MAX_HOSTS], opened[PROBE_MAX_HOSTS], sum = 0, cnt = 0, n = watch_list(hosts);
     if (avg_ms) *avg_ms = -1;
-    probe_flush_dns_cache();
+    if (whole_cache) {
+        probe_flush_dns_cache();
+    } else {
+        /* a fallback to the whole cache covers the control names too */
+        if (!probe_flush_dns_names(hosts, n)) probe_flush_dns_names(g_control, g_ncontrol);
+    }
     if (probe_https_many(hosts, n, 5000, ok, ms) == CANCELLED) {
         reach_stamp(g_ntargets);
         return CANCELLED;
@@ -868,6 +902,16 @@ int targets_score(int *avg_ms) {
         return c ? g_ntargets : 0;
     }
     return reach_round_score(opened, g_ntargets);
+}
+
+int targets_score(int *avg_ms) {
+    return targets_score_x(avg_ms, 1);
+}
+
+/* The watchdog's round and the network-change check: the engine of the last
+ * start runs unchanged, only the probed names leave the DNS cache. */
+static int targets_score_watch(void) {
+    return targets_score_x(NULL, 0);
 }
 
 /* The last probe round of the built-in targets as measured (never adjusted):
@@ -906,6 +950,7 @@ static DWORD WINAPI dns_job(LPVOID p) {
  * answers truthfully. The one used before stays unless another is clearly
  * (>20%) faster, so the choice does not flap between near-equal servers.
  * Returns 0, or CANCELLED (nothing changed, nothing stored). */
+static void m1_note(int best);
 static int pick_dns(void) {
     dns_job_t jobs[DNS_SERVER_COUNT];
     HANDLE th[DNS_SERVER_COUNT];
@@ -936,6 +981,7 @@ static int pick_dns(void) {
 
     if (best < 0) {
         log_line("no clean DNS answered, keeping %s", DNS_SERVERS[g_dns].v4);
+        m1_note(best);
         return 0;
     }
     if (saved >= 0 && saved < DNS_SERVER_COUNT && jobs[saved].ms >= 0 &&
@@ -948,7 +994,24 @@ static int pick_dns(void) {
     EnterCriticalSection(&g_lock);
     g_ui.dns_ms = jobs[best].ms;
     LeaveCriticalSection(&g_lock);
+    m1_note(best);
     return 0;
+}
+
+/* M1 (m1.h): after every completed pick_dns round, udp_clean_ok only (no
+ * traffic of its own); the DoH contact is left pending for this network and
+ * made by dohm_deferred once the scan has ended. The self-test does neither
+ * the contact nor any M1 write to the ini. */
+static int g_dohm_due;                 /* controller thread: a DoH contact is pending */
+static wchar_t g_dohm_net[64];         /* ... for this network                        */
+
+static void m1_note(int best) {
+    int learn = ((unsigned)g_gate_allowed & NK_ALLOW_LEARN) != 0;
+    m1_note_udp(smart_network_id(), best, learn && !g_selftest);
+    if (g_selftest) return;
+    wcsncpy(g_dohm_net, smart_network_id(), 63);
+    g_dohm_net[63] = 0;
+    g_dohm_due = 1;
 }
 
 /* Learns which addresses this network's resolver answers blocked names with
@@ -1257,6 +1320,11 @@ static int g_announce_refused;   /* refusals in a row (a loop guard) */
  * own announce (scan_walk, or restart_redo of its winner) sets
  * g_scan_announce just before announcing. g_in_scan: a scan of a sequence
  * runs now (auto_scan, fast_start's scan), so an interruption belongs to it. */
+/* g_scan_hint: one-shot "previous preset" for the scan the watchdog starts
+ * after stopping the engine for its re-check without it (the engine is gone
+ * when scan_begin looks). Set right before that auto_scan, consumed by
+ * scan_begin (ctl_scan_prev), cleared again when auto_scan returns. */
+static int g_scan_hint = -1;
 static int g_scan_prev = -1, g_scan_announce, g_scan_broke, g_scan_fr = -1, g_scan_cont, g_in_scan, g_abort_seq;
 static wchar_t g_scan_prev_net[64], g_scan_fr_net[64];
 
@@ -2658,12 +2726,13 @@ static void scan_begin(void) {
     InterlockedExchange(&g_scan_aborted, 0);
     watch_reset();                   /* the scan's decision starts its own */
     if (!g_scan_cont) {              /* a new sequence (home: "new method", first run) */
-        g_scan_prev = engine_alive() ? g_running_preset : -1;
+        g_scan_prev = ctl_scan_prev(engine_alive(), g_running_preset, g_scan_hint);
         wcsncpy(g_scan_prev_net, smart_network_id(), 63);
         g_scan_prev_net[63] = 0;
         g_scan_broke = why_broke(g_reason_why);
         g_scan_fr = -1;
     }
+    g_scan_hint = -1;                /* one-shot: consumed whether or not a new sequence began */
     g_scan_cont = 0;
     g_scan_announce = 0;
     g_in_scan = 1;                   /* until auto_scan / fast_start returns */
@@ -2976,7 +3045,7 @@ static int health_ok(int record) {
     int score, st, s;
     ctl_health_t h;
     if (g_running_preset >= 0 && !engine_alive()) return 0;
-    score = targets_score(NULL);
+    score = targets_score_watch();
     if (score == CANCELLED) return CANCELLED;
     h = ctl_health(g_ui.kind == ST_PARTIAL && g_last_score >= 0, g_last_score, score, g_ntargets, g_watch.streak,
                    g_watch.rescans, partial_age_s(), &st);
@@ -3037,7 +3106,7 @@ static void partial_again_quietly(const ctl_watch_t *w, int score) {
  * mode decided there is not judged here: WD_NEWNET. */
 static int watch_round(int phase, ctl_watch_t *w, int *score) {
     int same;
-    *score = targets_score(NULL);
+    *score = targets_score_watch();
     if (*score == CANCELLED) return CANCELLED;
     *w = g_watch;
     same = ctl_watch_net(w, smart_network_id());
@@ -3123,33 +3192,66 @@ static int watchdog_act(int act, const ctl_watch_t *w, int score, int phase) {
  * interval kept the watchdog from ever running); restarted, or kept in
  * phase, when the watchdog runs (wd_ran); dropped while paused, offline or
  * in the managed state. A network event (same id or not) does not move it.
- * g_wd_next: the seam for a round run outside the schedule (3.1.0 A4, no
- * caller yet): set to the due whose phase the next round keeps; wd_ran then
- * makes the next due ctl_wd_next(g_wd_next, now, interval) instead of now +
- * interval. Cleared after use, by a restart and by wd_drop. */
-static ULONGLONG g_wd_due, g_wd_next;
+ * g_wd_next: the seam for a round run outside the schedule (3.1.0 A4, the
+ * attention check): set to the due whose phase the next round keeps; wd_ran
+ * then makes the next due ctl_wd_next(g_wd_next, now, interval) instead of
+ * now + interval, and marks that due kept (g_wd_kept + the interval it was
+ * set with, g_wd_kept_iv): only a kept due may lie more than one interval
+ * away (ctl_wd_arm); the first wait after that round moves it by the
+ * round's length (g_wd_ran_at, ctl_wd_kept_shift), as a scheduled round's
+ * next due counts from its end. Cleared after use, by a restart and by
+ * wd_drop. */
+static ULONGLONG g_wd_due, g_wd_next, g_wd_kept;
+static unsigned long g_wd_kept_iv;
+/* when the pulled-forward round began (wd_ran with g_wd_next) and ended
+ * (the loop top after it, before the deferred work and M1's DoH contact:
+ * neither is part of the round, 3.1.0 G4a); consumed by the first wait
+ * after it, which moves the kept due by the round's length only if the due
+ * is still kept (ctl_wd_arm_step); 0 none */
+static ULONGLONG g_wd_ran_at, g_wd_ran_end;
 
+/* WatchdogMinutes; in standby at most 3 min (ctl_watch_interval_ms). The
+ * controller thread's own state (it is the only writer of g_ui.kind). */
 static unsigned long wd_interval(void) {
-    return (unsigned long)g_watchdog_min * 60000ul;
+    return ctl_watch_interval_ms(g_ui.kind == ST_STANDBY, g_sb_backoff, g_watchdog_min);
 }
 
 /* The loop's wait while a decision is watched: ms until the deadline. */
 static DWORD wd_arm(void) {
     ULONGLONG now = GetTickCount64();
-    g_wd_due = ctl_wd_arm(g_wd_due, now, wd_interval());
-    return (DWORD)ctl_wd_left(g_wd_due, now);
+    unsigned long iv = wd_interval();
+    /* shift a kept due by the pulled round's length, arm, consume g_wd_ran_at / g_wd_ran_end */
+    return (DWORD)ctl_wd_arm_step(&g_wd_due, &g_wd_kept, g_wd_kept_iv, &g_wd_ran_at, &g_wd_ran_end, now, iv);
 }
 
 /* a decision was announced / a command came: the next run one interval later */
 static void wd_restart(void) {
     g_wd_due = 0;
     g_wd_next = 0;
+    g_wd_kept = 0;
+    g_wd_ran_at = g_wd_ran_end = 0;
+    g_sb_backoff = ctl_standby_backoff(g_sb_backoff, CTL_SB_RESTART, 0);   /* the short standby interval again */
+}
+
+/* set_state's entry into ST_STANDBY (the one way in: the scan's "targets
+ * open without the engine", and ui_snap_put after a command): the decision
+ * restarts the deadline like an announce, and the back-off flag is set when
+ * the scan was the watchdog's rescan of a standby state (g_sb_rescan) */
+static void wd_standby_entered(void) {
+    wd_restart();
+    g_sb_backoff = ctl_standby_backoff(g_sb_backoff, CTL_SB_STANDBY, g_sb_rescan);
 }
 
 /* the watchdog runs now: the next run one interval later, or in the phase
- * g_wd_next asks for */
+ * g_wd_next asks for (that due is marked kept) */
 static void wd_ran(void) {
-    g_wd_due = g_wd_next ? ctl_wd_next(g_wd_next, GetTickCount64(), wd_interval()) : 0;
+    unsigned long iv = wd_interval();
+    ULONGLONG now = GetTickCount64();
+    g_wd_due = g_wd_next ? ctl_wd_next(g_wd_next, now, iv) : 0;
+    g_wd_ran_at = g_wd_next ? now : 0;
+    g_wd_ran_end = 0;                  /* stamped at the loop top after the round */
+    g_wd_kept = g_wd_due;
+    g_wd_kept_iv = iv;
     g_wd_next = 0;
 }
 
@@ -3157,6 +3259,8 @@ static void wd_ran(void) {
 static void wd_drop(void) {
     g_wd_due = 0;
     g_wd_next = 0;
+    g_wd_kept = 0;
+    g_wd_ran_at = g_wd_ran_end = 0;
 }
 
 static int watchdog_check(void) {
@@ -4286,6 +4390,49 @@ static int network_change_pending(void) {
     return 0;
 }
 
+/* M1's DoH contact (m1_doh_contact), pending since a pick_dns round. Runs
+ * from the controller loop only: never inside a scan, so it cannot delay the
+ * first preset trial, and only while the chosen preset's engine runs (the
+ * requests go out the way the user's own traffic does). Without an engine
+ * (standby, error, paused) it stays pending; a later scan on another network
+ * replaces it. It never touches the watchdog's deadline (g_wd_due): the loop
+ * re-arms its wait from the absolute deadline afterwards (wd_arm).
+ *
+ * Its result may be stored when the identified id is still the contact's and
+ * ctl_may_record allows it: no change to another network pending (a pending
+ * change that peeks as the same id does not discard it) and the walk not
+ * bounded. */
+static int dohm_same_net(const wchar_t *net) {
+    return wcscmp(smart_network_id(), net) == 0 && ctl_may_record(1, 1, net_class(), g_walk_norec);
+}
+
+static void dohm_deferred(void) {
+    m1_in_t m;
+    if (!g_dohm_due) return;
+    if (wcscmp(smart_network_id(), g_dohm_net) != 0) {
+        g_dohm_due = 0;
+        log_line("dohm: not measured (network changed since the scan)");
+        return;
+    }
+    if (g_paused || g_running_preset < 0 || !engine_alive()) return;   /* stays pending */
+    /* a start or a network change waits and comes first: it is handled in
+     * this wake-up, the contact runs on the next pass (no wake-up of its own
+     * is needed: both keep the loop's wait at 0) */
+    if (g_start_due || network_change_pending()) return;               /* stays pending */
+    g_dohm_due = 0;
+    memset(&m, 0, sizeof(m));
+    m.net = g_dohm_net;
+    m.gate_ok = m1_allowed(&g_gate);
+    m.parental = m1_parental(g_nk_last.valid, g_nk_last.kind, &g_nk_last.f);
+    m.route = route_up();
+    m.learn = ((unsigned)g_gate_allowed & NK_ALLOW_LEARN) != 0;
+    m.engine = 1;
+    m.same_net = dohm_same_net;
+    /* cancelled or discarded: not re-armed - dm= says "an hour from now", the
+     * next scan on this network marks it pending again */
+    (void)m1_doh_contact(&m);
+}
+
 static void deferred_run(void) {
     if (g_deferred & DEF_AUTOSTART) {
         /* sys_install_copy + schtasks can take seconds: never started once
@@ -4782,6 +4929,10 @@ static int network_change(OVERLAPPED *ov, HANDLE *notify_h) {
     }
     if (h == CANCELLED) { log_line("network change: check interrupted by a command, still pending"); return 1; }
     net_handled();
+    /* 3.1.0 A4: a standby that stays standby after the check (another
+     * network included) is the one exit without a decision: its success
+     * brings the short standby interval back, as a good watchdog round does */
+    if (h) g_sb_backoff = ctl_standby_backoff(g_sb_backoff, CTL_SB_ROUND_OK, 0);
     if (!h) { if (g_auto) auto_start(wake ? WHY_WAKE : WHY_NETWORK); else manual_start(g_preset); }
     return 1;
 }
@@ -4805,7 +4956,8 @@ static int report_tri(int known, int yes) {
  * only ever YES (learned block pages), never NO. ipv6 is a local route
  * look-up (ipv6_route_tri: nothing sent). The provider and the latency with
  * / without the engine are not in the report: only the self-test measures
- * the latency, and nothing names the provider.
+ * the latency, and nothing names the provider. udp_clean_ok / doh_ok: M1
+ * (3.1.0), this network's last DoH measurement.
  */
 static void report_fill(report_in_t *in) {
     ui_state_t ui;
@@ -4889,10 +5041,14 @@ static void report_fill(report_in_t *in) {
 
     in->dns_hybrid = g_dns_hybrid != 0;
     in->dns_resolver = g_dns >= 0 && g_dns < DNS_SERVER_COUNT ? g_dns + 1 : 0;
-    in->dns_block_count = block_ips_get(NULL, NULL);   /* this network's; 0 when none known */
-    /* the system resolver's forgery is known from learned block pages; no
-     * block page learned does not prove the opposite */
+    /* this network's block pages (block_ips_get reloads them after a
+     * network change; 0 while that network's learning has not run). The
+     * system resolver's forgery is known from them (M1: discord.com, M1's
+     * name, is one of the learning's canaries); no block page learned does
+     * not prove the opposite */
+    in->dns_block_count = block_ips_get(NULL, NULL);
     if (in->dns_block_count > 0) in->dns_forged = REPORT_TRI_YES;
+    m1_report(smart_network_id(), &in->udp_clean_ok, &in->doh_ok);
 
     {
         int alive = g_running_preset >= 0 && engine_alive();
@@ -5004,6 +5160,47 @@ static void report_make(void) {
     if (h) PostMessageW(h, WM_REPORT, 0, 0);
 }
 
+/* ---------- the attention check (3.1.0 A4) ----------
+ * The loop woke for g_attn_event (the window was shown). Gathers
+ * ctl_attention's inputs; on acceptance the round the deadline would run
+ * runs now: g_wd_next = the old due, so wd_ran makes the next one old due +
+ * interval (ctl_wd_next, marked kept) - the same rounds per hour. Returns 1
+ * when the caller goes on into the watchdog as at the deadline, 0 refused
+ * (nothing changed, nothing logged). Controller thread only. */
+static ULONGLONG g_attn_last;   /* the end of the last pulled-forward round, 0 never */
+static int g_attn_pulled;       /* that round is running: g_attn_last is stamped at the loop top */
+
+static int attention_take(void) {
+    ctl_attn_t in;
+    int kind;
+    memset(&in, 0, sizeof(in));
+    EnterCriticalSection(&g_lock);   /* a copy only: nothing waits under it */
+    kind = (int)g_ui.kind;
+    LeaveCriticalSection(&g_lock);
+    in.now = GetTickCount64();
+    in.wd_due = g_wd_due;
+    in.interval_ms = wd_interval();
+    in.round_tick = g_round_tick;
+    in.attn_last = g_attn_last;
+    in.show_tick = (unsigned long long)InterlockedCompareExchange64(&g_attn_show, 0, 0);   /* atomic read */
+    in.decided = kind == ST_ACTIVE || kind == ST_PARTIAL || kind == ST_STANDBY;
+    in.paused = g_paused != 0;
+    in.conflict = g_conflict_wait != 0;
+    in.net_pending = network_change_pending();
+    in.start_due = g_start_due != NULL;
+    in.aborted = g_scan_aborted != 0;
+    in.managed = netgate_managed(&g_gate) != 0;
+    /* reach_required reads the ini on a network switch: only when the
+     * cheaper gates passed (it never changes a decision taken above) */
+    in.required = in.decided && !in.paused && !in.conflict && !in.net_pending && !in.start_due && !in.aborted &&
+                  !in.managed ? reach_required() : 0;
+    if (ctl_attention(&in) != CTL_ATTN_ACCEPT) return 0;
+    g_attn_last = in.now;   /* moved to the round's end at the loop top (g_attn_pulled) */
+    g_attn_pulled = 1;
+    g_wd_next = g_wd_due;   /* the round of this due runs now; the next keeps its phase */
+    return 1;
+}
+
 static DWORD WINAPI controller(LPVOID unused) {
     OVERLAPPED ov;
     HANDLE notify_h = NULL;
@@ -5061,12 +5258,21 @@ static DWORD WINAPI controller(LPVOID unused) {
     if (g_selftest) selftest_finish();
 
     for (;;) {
-        HANDLE w[4], eng;
-        DWORD nw = 0, r, timeout, pause_wait;
+        HANDLE w[5], eng;
+        DWORD nw = 0, r, timeout, pause_wait, attn_i = MAXDWORD;
         LONG cmd, arg = 0;
         int have_eng;
 
         if (g_quitting) return 0;
+        /* 3.1.0 A4: "one per interval" counts from the END of the pulled
+         * round, as a scheduled round's next due does (ctl_attention). The
+         * same tick ends the round for the kept due's shift (wd_arm): taken
+         * here, before the deferred work and M1's DoH contact below (G4a) */
+        if (g_attn_pulled) {
+            g_attn_pulled = 0;
+            g_attn_last = GetTickCount64();
+            if (g_wd_ran_at) g_wd_ran_end = g_attn_last;
+        }
         /* no start was interrupted: the start sequence is over - its network
          * yields and the bound's mark start from nothing (ctl_net_bounded) */
         if (ctl_net_yields_reset(g_scan_aborted != 0)) g_net_yields = g_walk_norec = g_yield_net = 0;
@@ -5077,6 +5283,22 @@ static DWORD WINAPI controller(LPVOID unused) {
             set_activity("deferred work");
             deferred_run();
             if (g_quitting) return 0;
+        }
+        /* M1's DoH contact: after the other deferred work, on the same terms
+         * (no command, no network change of any class, no start due), once:
+         * dohm_deferred clears g_dohm_due before the requests. It waits for
+         * nothing of its own - whatever blocks it wakes the loop (a command,
+         * a change, a start due keep the wait at 0; an engine start comes
+         * through one of them) - so the watchdog's wd_arm() alone sets the
+         * wait below, untouched by the up to 3 s spent here. */
+        if (g_dohm_due && !g_deferred && !g_conflict_wait && !g_start_due && !cmd_pending() &&
+            !network_change_pending() && !g_paused && g_running_preset >= 0 && engine_alive()) {
+            cancel_reset_if_idle();
+            set_activity("dns check");
+            dohm_deferred();
+            if (g_quitting) return 0;
+        } else if (g_dohm_due && wcscmp(smart_network_id(), g_dohm_net) != 0) {
+            dohm_deferred();                   /* drops it: no traffic */
         }
         set_activity(NULL);
         /* The invariant: "Bu ağda kapalı" is shown only while the gate holds
@@ -5128,6 +5350,12 @@ static DWORD WINAPI controller(LPVOID unused) {
             wd_drop();
         } else {
             timeout = wd_arm();                              /* the watchdog's absolute deadline */
+            /* 3.1.0 A4: the window was shown - last, commands, network,
+             * resume and the engine win. Only here: the timeouts above are
+             * relative (the offline poll, the managed re-check), so a wake
+             * there would push them back; a show meanwhile stays set and is
+             * judged (STALE once a round ran since) when this branch waits */
+            if (g_attn_event) { attn_i = nw; w[nw++] = g_attn_event; }
         }
         if (!g_paused && !g_conflict_wait && g_net_pending) timeout = 0;   /* a change is still due */
         if (!g_paused && !g_conflict_wait && g_start_due) timeout = 0;     /* a start is due */
@@ -5346,6 +5574,9 @@ static DWORD WINAPI controller(LPVOID unused) {
         if (g_net_pending) {
             cancel_reset_if_idle();
             set_activity("network check");
+            /* the standby back-off is not touched here: what network_change
+             * ends in clears it (a start's announce / standby decision, a
+             * successful health check; see ctl_standby_backoff) */
             if (!network_change(&ov, &notify_h)) return 0;
             continue;
         }
@@ -5398,6 +5629,11 @@ static DWORD WINAPI controller(LPVOID unused) {
             }
             continue;
         }
+        /* the window was shown (3.1.0 A4): the next scheduled watchdog round
+         * may run now instead (ctl_attention). A refusal changes nothing;
+         * on acceptance the loop goes on into the watchdog below exactly
+         * as at the deadline, and wd_ran keeps the old phase (g_wd_next). */
+        if (attn_i != MAXDWORD && r == WAIT_OBJECT_0 + attn_i && !attention_take()) continue;
         /* the managed state: no watchdog, no rescan - only its re-check
          * (every NETGATE_RECHECK_*_MS, netgate.h) */
         if (netgate_managed(&g_gate)) {
@@ -5443,10 +5679,13 @@ static DWORD WINAPI controller(LPVOID unused) {
         }
         {
             int h, c;
+            ctl_wdl_t wl;
+            int was;                  /* the preset the watchdog stopped for its re-check, or -1 */
             set_activity("watchdog");
             g_wd_failed = -1;
             h = watchdog_check();
             if (h < 0) continue;              /* a command, exit or network change came first */
+            if (h == 1) g_sb_backoff = ctl_standby_backoff(g_sb_backoff, CTL_SB_ROUND_OK, 0);
             if (h == WATCHDOG_NEWNET) {       /* partial mode of another network: start here */
                 set_reason(WHY_NETWORK);
                 if (g_auto) auto_start(WHY_NETWORK); else manual_start(g_preset);
@@ -5461,13 +5700,47 @@ static DWORD WINAPI controller(LPVOID unused) {
                 set_reason(h == WATCHDOG_STALE ? WHY_PARTIAL_STALE : WHY_WATCHDOG);
                 c = control_ok();             /* the watchdog's own result, if fresh */
                 if (c == CANCELLED) { g_wd_failed = -1; continue; }
-                if (c) {
+                /* control sites down with the engine running: never blame the
+                 * link for what the engine broke - stopped, probed again
+                 * (ctl_wd_link, as prelude_link; 3.1.0) */
+                was = -1;
+                wl = ctl_wd_link(c, g_running_preset >= 0, -1);
+                if (wl == CTL_WDL_CHECK_OFF) {
+                    int off;
+                    was = g_running_preset;
+                    /* no engine state without that preset's engine: every
+                     * exit below sets its own state (the rescan's scanning
+                     * text, offline, or the due start after a command) */
+                    if (was >= 0 && was < PRESET_COUNT) show_restarting(was);
+                    engine_stop();
+                    off = control_check(1);   /* a new probe: the engine is gone */
+                    if (off == CANCELLED) {
+                        /* the command runs first; the stopped engine is
+                         * started again by the loop unless it starts one */
+                        g_start_due = "watchdog_check_interrupted";
+                        g_wd_failed = -1;
+                        continue;
+                    }
+                    wl = ctl_wd_link(c, 1, off);
+                    if (wl == CTL_WDL_RESCAN)
+                        log_line("watchdog: control sites open without the engine: the engine broke the link, "
+                                 "rescanning");
+                }
+                if (wl == CTL_WDL_RESCAN) {
                     /* a stale partial state's rescan counts for its backoff
                      * (announce / partial_entered); the watchdog's recorded
                      * failure is not counted again by the trial (trial_record) */
                     g_partial_rescan_pending = h == WATCHDOG_STALE;
-                    if (g_auto) auto_scan(); else manual_start(g_preset);
+                    g_sb_rescan = g_ui.kind == ST_STANDBY;   /* standby again: back off (3.1.0 A4) */
+                    if (g_auto) {
+                        g_scan_hint = was;   /* the stopped engine's preset: the scan's "previous" */
+                        auto_scan();
+                        g_scan_hint = -1;
+                    } else {
+                        manual_start(g_preset);
+                    }
                     g_partial_rescan_pending = 0;
+                    g_sb_rescan = 0;
                 } else {
                     /* offline, then the network-kind diagnosis, as on the
                      * prelude, trial and network-change paths: a network
@@ -5986,6 +6259,7 @@ static int app_main(int quiet) {
     g_cmd_event = CreateEventW(NULL, FALSE, FALSE, NULL);
     g_net_event = CreateEventW(NULL, TRUE, FALSE, NULL);
     g_resume_event = CreateEventW(NULL, FALSE, FALSE, NULL);
+    g_attn_event = CreateEventW(NULL, FALSE, FALSE, NULL);   /* 3.1.0 A4: the window was shown */
     g_quit_event = CreateEventW(NULL, TRUE, FALSE, NULL);
     g_engine_active = CreateEventW(NULL, TRUE, FALSE, NULL);
     /* every engine start gives way to a command or exit like every probe
@@ -6076,6 +6350,17 @@ void app_open_file(const wchar_t *path) {
 void app_network_event(void) {
     /* separate event: never touch the pending NotifyAddrChange request */
     SetEvent(g_resume_event);
+}
+
+/* UI thread (ui_show_as): the window was shown. Only the event - no lock,
+ * no wait, no command (a command would restart the watchdog's deadline);
+ * the controller decides (attention_take, ctl_attention). Nothing in
+ * --ui-preview (no controller, the event does not exist). */
+void app_attention(void) {
+    HANDLE e = g_attn_event;
+    if (g_ui_preview || !e) return;
+    InterlockedExchange64(&g_attn_show, (LONGLONG)GetTickCount64());   /* before the event */
+    SetEvent(e);
 }
 
 /* ---------- entry ---------- */

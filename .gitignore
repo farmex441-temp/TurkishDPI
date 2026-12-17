@@ -17,3 +17,8 @@ third_party/WinDivert/x86/
 # themselves; left behind only when a run is interrupted or fails)
 /engproc_test.dir/
 /upd_swap_test/
+# graphify knowledge graph (local, rebuilt by /graphify and the git hooks)
+graphify-out/
+# Claude Code hook settings written by "graphify claude install": they hold a
+# machine-specific path, so every machine creates its own
+.claude/settings.json

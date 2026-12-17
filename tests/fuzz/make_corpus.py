@@ -16,6 +16,7 @@ import sys
 import zipfile
 import zlib
 import io
+import re
 
 
 def u16(v): return struct.pack(">H", v & 0xFFFF)
@@ -138,6 +139,20 @@ def write(outdir, target, seeds):
     for i, s in enumerate(seeds):
         with open(os.path.join(d, "seed-%03d.bin" % i), "wb") as f:
             f.write(s)
+
+
+def dohcert_vectors():
+    """The CERT_* arrays of tests/dohcert_vectors.h, as bytes, in file order."""
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "dohcert_vectors.h")
+    with open(path, encoding="ascii") as f:
+        text = f.read()
+    out = []
+    for m in re.finditer(r"static const unsigned char CERT_\w+\[(\d+)\] = \{([^}]*)\};", text):
+        b = bytes(int(x, 16) for x in re.findall(r"0x([0-9a-fA-F]{2})", m.group(2)))
+        if len(b) != int(m.group(1)):
+            raise ValueError("dohcert_vectors.h: length mismatch")
+        out.append(b)
+    return out
 
 
 def main():
@@ -301,6 +316,42 @@ def main():
           bytes([5]) + u32(-1) + bytes([2]) + th(0x5000, b"\x05\x09" + bytes(10)),
           bytes([5]) + u32(5) + bytes([0]) + th(0x5000, b"\x00" * 4)]
     write(out, "fuzz_xlate", xl)
+
+    # fuzz_dnswire: [mode] bytes (0 answer check, 1 name read, 2 certificate, 3 one SAN name)
+    def der(tag, body):
+        n = len(body)
+        if n < 0x80:
+            ln = bytes([n])
+        elif n < 0x100:
+            ln = bytes([0x81, n])
+        else:
+            ln = bytes([0x82, n >> 8, n & 0xff])
+        return bytes([tag]) + ln + body
+    def rdn_cn(cn):
+        return der(0x30, der(0x31, der(0x30, der(0x06, b"\x55\x04\x03") + der(0x0c, cn))))
+    def cert(cn, sans):
+        ext = b""
+        if sans is not None:
+            gn = b"".join(der(0x82, x) for x in sans)
+            ext = der(0xa3, der(0x30, der(0x30, der(0x06, b"\x55\x1d\x11") + der(0x04, der(0x30, gn)))))
+        alg = der(0x30, der(0x06, b"\x2a\x86\x48\xce\x3d\x04\x03\x02"))
+        tbs = der(0x30, der(0xa0, der(0x02, b"\x02")) + der(0x02, b"\x01") + alg + rdn_cn(b"ca") +
+                  der(0x30, der(0x17, b"250101000000Z") + der(0x17, b"350101000000Z")) + rdn_cn(cn) +
+                  der(0x30, alg + der(0x03, b"\x00\x04" + bytes(64))) + ext)
+        return der(0x30, tbs + alg + der(0x03, b"\x00" + bytes(70)))
+    dw = [bytes([0]) + dns_answer(txid=0), bytes([4]) + dns_answer(),
+          bytes([0]) + dns_answer(txid=0, ips=((195, 175, 254, 2),)), bytes([0]) + dns_answer(txid=0, rcode=3, ips=()),
+          bytes([1]) + dns_answer(), bytes([1]) + dns_question("a." * 60 + "com"),
+          bytes([2]) + cert(b"dns.google", [b"dns.google", b"*.dns.google.com"]),
+          bytes([2]) + cert(b"cloudflare-dns.com", None), bytes([2]) + cert(b"x", [b"dns.google\x00x"]),
+          bytes([3]) + b"dns.google", bytes([3]) + b"*.dns.google", bytes([3]) + b"DNS.Google"]
+    # the eleven real certificates of tests/dohcert_vectors.h (OpenSSL-made), mode 2
+    certs = dohcert_vectors()
+    if len(certs) != 11:
+        print("expected 11 certificates in dohcert_vectors.h, found %d" % len(certs), file=sys.stderr)
+        return 1
+    dw += [bytes([2]) + c for c in certs]
+    write(out, "fuzz_dnswire", dw)
 
     total = sum(len(fs) for _, _, fs in os.walk(out))
     print("corpus written to", out, "(%d files)" % total)

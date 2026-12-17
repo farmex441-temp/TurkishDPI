@@ -321,6 +321,15 @@ static void test_records(void) {
     CHECK(ctl_zero_trial(0, 0) == CTL_TRIAL_LINK_DOWN, "link down: nothing recorded");
     CHECK(ctl_zero_trial(-1, -1) == CTL_TRIAL_CHECK_OFF, "unknown with engine: check without");
 
+    /* 3.1.0: the watchdog's failure with the control sites down: the engine
+     * is stopped and they are probed again before "offline" */
+    CHECK(ctl_wd_link(1, 1, -1) == CTL_WDL_RESCAN, "wd link: works with the engine: rescan");
+    CHECK(ctl_wd_link(1, 0, -1) == CTL_WDL_RESCAN, "wd link: works, no engine ran: rescan");
+    CHECK(ctl_wd_link(1, 1, 0) == CTL_WDL_RESCAN, "wd link: works with the engine (off ignored)");
+    CHECK(ctl_wd_link(0, 1, -1) == CTL_WDL_CHECK_OFF, "wd link: down with the engine: check without it");
+    CHECK(ctl_wd_link(0, 0, -1) == CTL_WDL_OFFLINE, "wd link: down, no engine ran: offline at once");
+    CHECK(ctl_wd_link(0, 1, 1) == CTL_WDL_RESCAN, "wd link: opens only without the engine: rescan, not offline");
+    CHECK(ctl_wd_link(0, 1, 0) == CTL_WDL_OFFLINE, "wd link: down without the engine too: offline");
     CHECK(ctl_record_confirmed_fail(1, 0) == 1, "confirmed failure recorded");
     CHECK(ctl_record_confirmed_fail(1, 1) == 0, "network change pending: not recorded");
     CHECK(ctl_record_confirmed_fail(0, 0) == 0, "link down: not recorded");
@@ -376,7 +385,7 @@ static int wd_runs(unsigned long interval, unsigned long event_every, unsigned l
     while (now < end) {
         unsigned long left;
         if (!absolute) due = 0;                     /* the old wait: the full interval every time */
-        due = ctl_wd_arm(due, now, interval);
+        due = ctl_wd_arm(due, 0, now, interval);
         left = ctl_wd_left(due, now);
         if (event_every && next_event < now + left) {   /* an event wakes the loop first */
             now = next_event;
@@ -408,30 +417,101 @@ static void test_wd_deadline(void) {
      * watchdog round follows the fresh announce at once; with it the next
      * round is one interval after the announce. */
     {
-        unsigned long long t = 1000000ull, due = ctl_wd_arm(0, t, I), announced;
+        unsigned long long t = 1000000ull, due = ctl_wd_arm(0, 0, t, I), announced;
         t = due - 120000ull;                        /* 2 min before the deadline */
-        CHECK(ctl_wd_arm(due, t, I) == due, "a pending change does not move it");
+        CHECK(ctl_wd_arm(due, 0, t, I) == due, "a pending change does not move it");
         announced = t + 30000ull + 90000ull + 5000ull;   /* settle + scan: past the deadline */
-        CHECK(ctl_wd_left(ctl_wd_arm(due, announced, I), announced) == 0, "without the restart: a round at once");
-        CHECK(ctl_wd_left(ctl_wd_arm(0, announced, I), announced) == I, "restarted at the announce: one interval");
+        CHECK(ctl_wd_left(ctl_wd_arm(due, 0, announced, I), announced) == 0, "without the restart: a round at once");
+        CHECK(ctl_wd_left(ctl_wd_arm(0, 0, announced, I), announced) == I, "restarted at the announce: one interval");
     }
     /* arithmetic */
-    CHECK(ctl_wd_arm(0, 5000, I) == 5000 + I, "unarmed: now + interval");
-    CHECK(ctl_wd_arm(9000, 5000, I) == 9000, "armed: kept");
-    CHECK(ctl_wd_arm(5000 + 2 * I + 1, 5000, I) == 5000 + I, "a shortened interval brings it forward");
-    CHECK(ctl_wd_arm(5000 + 2 * I, 5000, I) == 5000 + 2 * I, "up to two intervals kept (ctl_wd_next's phase)");
+    CHECK(ctl_wd_arm(0, 0, 5000, I) == 5000 + I && ctl_wd_arm(0, 1, 5000, I) == 5000 + I, "unarmed: now + interval");
+    CHECK(ctl_wd_arm(9000, 0, 5000, I) == 9000, "armed: kept");
+    CHECK(ctl_wd_arm(5000 + I, 0, 5000, I) == 5000 + I, "one interval away: as it is");
+    /* A4: one interval at most, unless marked kept (then two) */
+    CHECK(ctl_wd_arm(5000 + I + 1, 0, 5000, I) == 5000 + I, "not kept: a deadline past one interval comes forward");
+    CHECK(ctl_wd_arm(5000 + 2 * I, 0, 5000, I) == 5000 + I, "not kept: two intervals away comes forward");
+    CHECK(ctl_wd_arm(5000 + 2 * I, 1, 5000, I) == 5000 + 2 * I, "kept: up to two intervals (ctl_wd_next's phase)");
+    CHECK(ctl_wd_arm(5000 + 2 * I + 1, 1, 5000, I) == 5000 + I, "kept: more than two intervals comes forward");
     /* K4 round 4: the seam for a round run outside the schedule (A4) */
     {
         const unsigned long long now = 10000000ull;
         CHECK(ctl_wd_next(now + 4 * 60000ull, now, I) == now + 4 * 60000ull + I,
               "run early: the next due is old due + interval (the phase is kept)");
-        CHECK(ctl_wd_arm(ctl_wd_next(now + I, now, I), now, I) == now + 2 * I, "and the loop's wait keeps it");
+        CHECK(ctl_wd_arm(ctl_wd_next(now + I, now, I), 1, now, I) == now + 2 * I, "and the loop's wait keeps it (kept)");
+        CHECK(ctl_wd_arm(ctl_wd_next(now + I, now, I), 0, now, I) == now + I, "not marked kept: one interval");
         CHECK(ctl_wd_next(now - 3 * 60000ull, now, I) == now + 7 * 60000ull, "old due in the past: still in phase");
         CHECK(ctl_wd_next(now - I, now, I) == now + I && ctl_wd_next(now - 3 * I, now, I) == now + I,
               "old due an interval or more in the past: one interval from now");
         CHECK(ctl_wd_next(now + 200ull * 60000ull, now, I) == now + 2 * I,
               "interval shortened: the old due counts as one interval from now");
         CHECK(ctl_wd_next(0, now, I) == now + I, "no old due: one interval from now");
+        /* the pulled round's length moves the kept due (it replaces a round
+         * whose next due would count from its end) */
+        CHECK(ctl_wd_kept_shift(now + I, now - 60000ull, now, I) == now + I + 60000ull, "shift: +60 s round");
+        CHECK(ctl_wd_kept_shift(now + I, now, now, I) == now + I, "shift: zero length");
+        CHECK(ctl_wd_kept_shift(now + I, now + 5000ull, now, I) == now + I, "shift: began after now adds nothing");
+        CHECK(ctl_wd_kept_shift(now + I, now - 3ull * I, now, I) == now + 2 * I, "shift: at most one interval");
+        CHECK(ctl_wd_kept_shift(0, now - 60000ull, now, I) == 0, "shift: unarmed stays unarmed");
+        /* within ctl_wd_arm's kept limit: pulled 10 min early, 90 s round */
+        {
+            unsigned long long t = now, due = ctl_wd_next(t + I, t, I), e = t + 90000ull;
+            due = ctl_wd_kept_shift(due, t, e, I);
+            CHECK(ctl_wd_arm(due, 1, e, I) == due && due == t + 2 * I + 90000ull, "shifted kept due survives the wait");
+        }
+        /* A4 nit 1: ctl_wd_arm_step consumes ran_at on every arm */
+        {
+            const unsigned long S = 3ul * 60000ul;
+            unsigned long long t = now, due, kept, ran, rend = 0, e = t + 60000ull;
+            unsigned long left;
+            /* kept: shifted by the 60 s round, ran_at consumed */
+            due = kept = ctl_wd_next(t + 5ul * 60000ul, t, I);
+            ran = t;
+            left = ctl_wd_arm_step(&due, &kept, I, &ran, &rend, e, I);
+            CHECK(due == t + 15ul * 60000ul + 60000ull && kept == due && ran == 0 && left == due - e,
+                  "arm_step kept: shifted, still kept, ran_at consumed");
+            /* the interval changed before the first wait (standby): not kept,
+             * clamped to one new interval, and ran_at is dropped too */
+            due = kept = ctl_wd_next(t + 5ul * 60000ul, t, I);
+            ran = t;
+            ctl_wd_arm_step(&due, &kept, I, &ran, &rend, e, S);
+            CHECK(due == e + S && kept == 0, "arm_step, interval changed: one new interval, mark gone");
+            CHECK(ran == 0, "arm_step, interval changed: ran_at dropped (no stale length later)");
+            /* a later kept due (another pull) never gets the stale length */
+            {
+                unsigned long long e2 = e + 20ul * 60000ul, d2 = ctl_wd_next(e2 + 4ul * 60000ul, e2, I), k2 = d2;
+                ctl_wd_arm_step(&due, &kept, I, &ran, &rend, e2, I);   /* any arm in between */
+                due = d2;
+                kept = k2;
+                ctl_wd_arm_step(&due, &kept, I, &ran, &rend, e2, I);
+                CHECK(due == d2, "a later kept due: no stale round length (moved %lld ms)", (long long)(due - d2));
+            }
+            /* unarmed: now + interval, ran_at consumed */
+            due = 0; kept = 0; ran = t;
+            ctl_wd_arm_step(&due, &kept, I, &ran, &rend, e, I);
+            CHECK(due == e + I && ran == 0, "arm_step unarmed");
+            /* 3.1.0 G4a: the round ends at the loop top (rend); the deferred
+             * work and M1's DoH contact after it (up to the wait at e + 3 s)
+             * do not count as the round */
+            due = kept = ctl_wd_next(t + 5ul * 60000ul, t, I);
+            ran = t; rend = e;
+            ctl_wd_arm_step(&due, &kept, I, &ran, &rend, e + 3000ull, I);
+            CHECK(due == t + 15ul * 60000ul + 60000ull && kept == due && ran == 0 && rend == 0,
+                  "arm_step G4a: shifted by the round only, not the DoH contact after it; both consumed");
+            /* no end stamped, or one after now: the wait's own time */
+            due = kept = ctl_wd_next(t + 5ul * 60000ul, t, I);
+            ran = t; rend = 0;
+            ctl_wd_arm_step(&due, &kept, I, &ran, &rend, e, I);
+            CHECK(due == t + 15ul * 60000ul + 60000ull, "arm_step G4a: no end stamped counts to now");
+            due = kept = ctl_wd_next(t + 5ul * 60000ul, t, I);
+            ran = t; rend = e + 5000ull;
+            ctl_wd_arm_step(&due, &kept, I, &ran, &rend, e, I);
+            CHECK(due == t + 15ul * 60000ul + 60000ull && rend == 0, "arm_step G4a: an end after now counts as now");
+            /* not kept: the end is dropped as well */
+            due = 0; kept = 0; ran = t; rend = e;
+            ctl_wd_arm_step(&due, &kept, I, &ran, &rend, e + 3000ull, I);
+            CHECK(due == e + 3000ull + I && ran == 0 && rend == 0, "arm_step G4a unarmed: end consumed");
+        }
         CHECK(ctl_wd_next(now + 60000ull, now, 0) == 0, "zero interval: nothing kept");
     }
     CHECK(ctl_wd_left(9000, 5000) == 4000 && ctl_wd_left(9000, 9000) == 0 && ctl_wd_left(9000, 12000) == 0,
@@ -441,6 +521,462 @@ static void test_wd_deadline(void) {
     CHECK(ctl_wait_left(1000, 20000, 1000) == 20000 && ctl_wait_left(1000, 20000, 15000) == 6000 &&
           ctl_wait_left(1000, 20000, 21000) == 0 && ctl_wait_left(1000, 20000, 99999) == 0, "wait_left");
     CHECK(ctl_wait_left(1000, 20000, 500) == 20000, "clock behind: the whole wait, never more");
+}
+
+/* ---------- 3.1.0 A4: the attention check and the standby interval ---------- */
+static ctl_attn_t attn_base(void) {
+    ctl_attn_t a;
+    memset(&a, 0, sizeof(a));
+    a.now = 50000000ull;
+    a.interval_ms = 10ul * 60000ul;
+    a.wd_due = a.now + 5ul * 60000ul;          /* the scheduled round in 5 min */
+    a.round_tick = a.now - 5ul * 60000ul;      /* the last round 5 min ago */
+    a.attn_last = 0;
+    a.show_tick = a.now;                       /* shown just now */
+    a.decided = 1;
+    a.required = 3;
+    return a;
+}
+
+/* The loop in miniature with the window shown every show_every ms (0 =
+ * never): the scheduled round at the deadline, or a round pulled forward by
+ * an accepted attention (the next due then old due + interval, marked kept).
+ * Rounds take no time. Returns the rounds in span_ms; *pulled the accepted
+ * attentions; *min_gap the shortest time between two rounds. */
+static int attn_runs(unsigned long interval, unsigned long show_every, unsigned long long span_ms, int *pulled,
+                     unsigned long long *min_gap) {
+    unsigned long long now = 1000000ull, end = now + span_ms, due = 0, kept_due = 0, last_round = now;
+    unsigned long long next_show = show_every ? now + show_every : ~0ull;
+    unsigned long kept_iv = 0;
+    ctl_attn_t a;
+    int runs = 0;
+    *pulled = 0;
+    *min_gap = ~0ull;
+    memset(&a, 0, sizeof(a));
+    a.decided = 1;
+    a.required = 3;
+    a.round_tick = now;                         /* the decision's own round */
+    for (;;) {
+        due = ctl_wd_arm(due, ctl_wd_is_kept(due, kept_due, kept_iv, interval), now, interval);
+        if (due != kept_due) kept_due = 0;
+        if (next_show < due) {                  /* the window is shown before the deadline */
+            now = next_show;
+            next_show += show_every;
+            if (now > end) break;
+            a.now = now;
+            a.show_tick = now;
+            a.wd_due = due;
+            a.interval_ms = interval;
+            if (ctl_attention(&a) != CTL_ATTN_ACCEPT) continue;   /* nothing changes */
+            (*pulled)++;
+            a.attn_last = now;
+            due = ctl_wd_next(due, now, interval);   /* wd_ran with g_wd_next */
+            kept_due = due;
+            kept_iv = interval;
+        } else {
+            now = due;
+            if (now > end) break;
+            due = 0;                            /* wd_ran without g_wd_next */
+            kept_due = 0;
+        }
+        runs++;
+        if (now - last_round < *min_gap) *min_gap = now - last_round;
+        last_round = now;
+        a.round_tick = now;
+    }
+    return runs;
+}
+
+/* The loop closer to app.c (review item 5): rounds take dmin..dmax ms;
+ * after a round the loop top runs the deferred work and M1's DoH contact
+ * (0..gap_max ms, 3.1.0 G4a) before the next wait arms; a pulled round's
+ * length must not include that time: shift_err counts the arms whose kept
+ * due was not exactly the round's own due plus the round's length;
+ * wd_ran runs at the round's start (a scheduled round clears the due, the
+ * wait after the round arms end + interval; a pulled-forward one keeps old
+ * due + interval, moved by its length at the first wait,
+ * ctl_wd_kept_shift); a round announces a decision with announce_pct
+ * (wd_restart: the deadline restarts at its end); a show during a round
+ * leaves the auto-reset event set with its show time (judged at the next
+ * wait: STALE). */
+typedef struct {
+    unsigned long interval, show_every, dmin, dmax, gap_max;
+    unsigned long long span;
+    int announce_pct;
+    unsigned seed;
+} sim_in_t;
+typedef struct {
+    int runs, pulled, pulled_ann, stale, three_in_iv, shift_err, shift_seen;
+    unsigned long long min_gap;   /* between a round's end and the next start */
+} sim_out_t;
+
+static unsigned sim_rand(unsigned *s) {
+    *s = *s * 1103515245u + 12345u;
+    return (*s >> 8) & 0xFFFFFu;
+}
+
+static sim_out_t attn_sim(const sim_in_t *p) {
+    const unsigned long I = p->interval;
+    unsigned long long now = 1000000ull, end = now + p->span, due = 0, kept_due = 0, ran_at = 0, ran_end = 0;
+    unsigned long long next_show = p->show_every ? now + p->show_every : ~0ull, last_end = now, s1 = 0, s2 = 0;
+    unsigned long long want_due = 0;   /* a pulled round's due after its first arm (0: none to check) */
+    unsigned long kept_iv = 0;
+    unsigned seed = p->seed;
+    int ev = 0;
+    ctl_attn_t a;
+    sim_out_t o;
+    memset(&o, 0, sizeof(o));
+    o.min_gap = ~0ull;
+    memset(&a, 0, sizeof(a));
+    a.decided = 1;
+    a.required = 3;
+    a.round_tick = now;
+    for (;;) {
+        int pull = 0;
+        unsigned long d;
+        ctl_wd_arm_step(&due, &kept_due, kept_iv, &ran_at, &ran_end, now, I);   /* app.c wd_arm */
+        if (want_due) {                           /* G4a: moved by the round, not by the gap after it */
+            o.shift_seen++;
+            if (due != want_due) o.shift_err++;
+            want_due = 0;
+        }
+        if (ev || next_show < due) {
+            ctl_attn_r r;
+            if (!ev) {                            /* a show while the loop waits */
+                now = next_show;
+                next_show += p->show_every;
+                a.show_tick = now;
+            }
+            ev = 0;
+            if (now > end) break;
+            a.now = now;
+            a.wd_due = due;
+            a.interval_ms = I;
+            r = ctl_attention(&a);
+            if (r == CTL_ATTN_STALE) o.stale++;
+            if (r != CTL_ATTN_ACCEPT) continue;
+            pull = 1;
+            o.pulled++;
+        } else {
+            now = due;
+            if (now > end) break;
+        }
+        /* wd_ran */
+        due = pull ? ctl_wd_next(due, now, I) : 0;
+        ran_at = pull ? now : 0;
+        ran_end = 0;
+        kept_due = due;
+        kept_iv = I;
+        o.runs++;
+        if (now - last_end < o.min_gap) o.min_gap = now - last_end;
+        if (s2 && now - s2 < I) o.three_in_iv++;
+        s2 = s1;
+        s1 = now;
+        /* the round */
+        d = p->dmin + (p->dmax > p->dmin ? sim_rand(&seed) % (p->dmax - p->dmin + 1) : 0);
+        while (next_show <= now + d) {            /* shown meanwhile: the event stays set */
+            a.show_tick = next_show;
+            ev = 1;
+            next_show += p->show_every;
+        }
+        now += d;
+        last_end = now;
+        a.round_tick = now;
+        if (pull) {                               /* stamped when the pulled round is over (app.c) */
+            a.attn_last = now;
+            if (ran_at) ran_end = now;            /* the round's end (G4a) */
+            /* the kept due, moved by the round's own length (independent of ctl_wd_kept_shift) */
+            want_due = due + (d < I ? d : I);
+        }
+        if ((int)(sim_rand(&seed) % 100) < p->announce_pct) {   /* announce -> wd_restart */
+            due = kept_due = ran_at = ran_end = 0;
+            want_due = 0;
+            if (pull) o.pulled_ann++;
+        }
+        if (p->gap_max) {                         /* the deferred work and the DoH contact */
+            unsigned long g = sim_rand(&seed) % (p->gap_max + 1);
+            while (next_show <= now + g) {        /* shown meanwhile: the event stays set */
+                a.show_tick = next_show;
+                ev = 1;
+                next_show += p->show_every;
+            }
+            now += g;
+        }
+    }
+    return o;
+}
+
+/* A flaky line in standby (review item 3): every round fails, the second
+ * strike 20 s later fails too, the rescan (60 s) ends in standby again.
+ * Returns the rescans in span_ms, with or without the back-off. */
+static int sb_rescans(int backoff_on, unsigned long long span_ms) {
+    unsigned long long now = 1000000ull, end = now + span_ms, due = 0;
+    int flag = 0, rescans = 0;
+    for (;;) {
+        unsigned long I = ctl_watch_interval_ms(1, backoff_on ? flag : 0, 10);
+        due = ctl_wd_arm(due, 0, now, I);
+        now = due;
+        if (now > end) break;
+        due = 0;                                  /* wd_ran */
+        now += 10000ull + 20000ull + 10000ull;    /* round, the re-check's wait, the re-check */
+        now += 60000ull;                          /* the rescan */
+        rescans++;
+        due = 0;                                  /* set_state(ST_STANDBY): wd_restart */
+        flag = ctl_standby_backoff(0, CTL_SB_RESTART, 0);
+        flag = ctl_standby_backoff(flag, CTL_SB_STANDBY, 1);   /* begun in standby */
+    }
+    return rescans;
+}
+
+static void test_attention(void) {
+    const unsigned long I = 10ul * 60000ul;
+    ctl_attn_t a = attn_base();
+    CHECK(ctl_attention(&a) == CTL_ATTN_ACCEPT, "base: accepted");
+    /* every refusal on its own */
+    a = attn_base(); a.paused = 1;      CHECK(ctl_attention(&a) == CTL_ATTN_PAUSED, "paused (timed too)");
+    a = attn_base(); a.conflict = 1;    CHECK(ctl_attention(&a) == CTL_ATTN_CONFLICT, "conflict question");
+    a = attn_base(); a.net_pending = 1; CHECK(ctl_attention(&a) == CTL_ATTN_NET, "network change pending");
+    a = attn_base(); a.start_due = 1;   CHECK(ctl_attention(&a) == CTL_ATTN_START, "a start is due");
+    a = attn_base(); a.aborted = 1;     CHECK(ctl_attention(&a) == CTL_ATTN_BUSY, "an interrupted start waits");
+    a = attn_base(); a.managed = 1;     CHECK(ctl_attention(&a) == CTL_ATTN_MANAGED, "managed state");
+    a = attn_base(); a.decided = 0;     CHECK(ctl_attention(&a) == CTL_ATTN_STATE, "no decision (starting, offline)");
+    a = attn_base(); a.required = 0;    CHECK(ctl_attention(&a) == CTL_ATTN_NOTHING, "Doğrulanamıyor");
+    a = attn_base(); a.wd_due = 0;      CHECK(ctl_attention(&a) == CTL_ATTN_UNARMED, "no deadline armed");
+    a = attn_base(); a.interval_ms = 0; CHECK(ctl_attention(&a) == CTL_ATTN_UNARMED, "no interval");
+    a = attn_base(); a.round_tick = a.now - 60000ull; CHECK(ctl_attention(&a) == CTL_ATTN_FRESH, "round 60 s old");
+    a = attn_base(); a.attn_last = a.now - 60000ull;  CHECK(ctl_attention(&a) == CTL_ATTN_RECENT, "attention 60 s ago");
+    a = attn_base(); a.wd_due = a.now + 10000ull;     CHECK(ctl_attention(&a) == CTL_ATTN_SOON, "due in 10 s");
+    a = attn_base(); a.wd_due = a.now;                CHECK(ctl_attention(&a) == CTL_ATTN_SOON, "due now");
+    a = attn_base(); a.wd_due = a.now - 5000ull;      CHECK(ctl_attention(&a) == CTL_ATTN_SOON, "due passed");
+    /* a leftover show (review item 1): the event was set while the loop did
+     * not watch it (offline, managed, paused, a scan); a round ran since */
+    a = attn_base(); a.show_tick = 0;                  CHECK(ctl_attention(&a) == CTL_ATTN_STALE, "never stamped");
+    a = attn_base(); a.show_tick = a.round_tick - 1;   CHECK(ctl_attention(&a) == CTL_ATTN_STALE, "shown before the round");
+    a = attn_base(); a.show_tick = a.round_tick;       CHECK(ctl_attention(&a) == CTL_ATTN_STALE, "shown as it ended");
+    a = attn_base(); a.show_tick = a.round_tick + 1;   CHECK(ctl_attention(&a) == CTL_ATTN_ACCEPT, "shown after the round");
+    a = attn_base(); a.round_tick = 0; a.show_tick = 5; CHECK(ctl_attention(&a) == CTL_ATTN_ACCEPT, "no round yet, shown");
+    a = attn_base(); a.show_tick = a.now + 1000ull;    CHECK(ctl_attention(&a) == CTL_ATTN_ACCEPT, "show after now: a show");
+    /* a show long ago while offline, a start since then (its rounds): when
+     * the deadline branch waits again the leftover event is refused */
+    a = attn_base(); a.show_tick = a.now - 3600000ull; a.round_tick = a.now - 300000ull;
+    CHECK(ctl_attention(&a) == CTL_ATTN_STALE, "offline show, rounds since: stale");
+    /* the order: a pause wins over everything */
+    a = attn_base(); a.paused = a.net_pending = a.managed = 1; a.decided = 0;
+    CHECK(ctl_attention(&a) == CTL_ATTN_PAUSED, "paused first");
+    /* boundaries */
+    a = attn_base(); a.round_tick = a.now - 119000ull; CHECK(ctl_attention(&a) == CTL_ATTN_FRESH, "round 119 s: fresh");
+    a = attn_base(); a.round_tick = a.now - 120000ull; CHECK(ctl_attention(&a) == CTL_ATTN_ACCEPT, "round 120 s: old");
+    a = attn_base(); a.round_tick = 0;                 CHECK(ctl_attention(&a) == CTL_ATTN_ACCEPT, "no round yet: old");
+    a = attn_base(); a.wd_due = a.now + 29999ull;      CHECK(ctl_attention(&a) == CTL_ATTN_SOON, "due in 29.999 s");
+    a = attn_base(); a.wd_due = a.now + 29000ull;      CHECK(ctl_attention(&a) == CTL_ATTN_SOON, "due in 29 s");
+    a = attn_base(); a.wd_due = a.now + 30000ull;      CHECK(ctl_attention(&a) == CTL_ATTN_ACCEPT, "due in 30 s");
+    a = attn_base(); a.attn_last = a.now - I;          CHECK(ctl_attention(&a) == CTL_ATTN_ACCEPT, "exactly one interval");
+    a = attn_base(); a.attn_last = a.now - I + 1;      CHECK(ctl_attention(&a) == CTL_ATTN_RECENT, "one ms short");
+    /* the standby interval decides "one per interval" there */
+    a = attn_base(); a.interval_ms = 3ul * 60000ul; a.attn_last = a.now - 3ul * 60000ull; a.wd_due = a.now + 60000ull;
+    CHECK(ctl_attention(&a) == CTL_ATTN_ACCEPT, "standby: 3 min since the last one");
+    /* a clock that seems to go back: stamps after now refuse (no traffic) */
+    a = attn_base(); a.round_tick = a.now + 1000ull; a.show_tick = a.now + 2000ull; CHECK(ctl_attention(&a) == CTL_ATTN_FRESH, "round after now");
+    a = attn_base(); a.attn_last = a.now + 1000ull;    CHECK(ctl_attention(&a) == CTL_ATTN_RECENT, "attention after now");
+    /* large ticks (49.7 days and far beyond: GetTickCount64 never wraps here) */
+    a = attn_base(); a.now = 0x100000000ull * 1000ull; a.wd_due = a.now + 5ul * 60000ul;
+    a.round_tick = a.now - 0x100000000ull;  a.attn_last = a.now - 0x100000000ull;  a.show_tick = a.now;
+    CHECK(ctl_attention(&a) == CTL_ATTN_ACCEPT, "large ticks");
+
+    /* scenario: the window shown every 10 s - at most one pull-forward per
+     * interval, and the rounds per hour stay what they were (within one) */
+    {
+        int p0, p1, r0, r1, r24, r24n, pp;
+        unsigned long long g0, g1, g24;
+        r0 = attn_runs(I, 0, 3600000ull, &p0, &g0);
+        r1 = attn_runs(I, 10000, 3600000ull, &p1, &g1);
+        CHECK(r0 == 6 && p0 == 0, "no attention: 6 rounds an hour (%d)", r0);
+        CHECK(r1 >= r0 - 1 && r1 <= r0 + 1, "shown every 10 s: %d rounds an hour vs %d", r1, r0);
+        CHECK(p1 >= 1 && p1 <= 6, "shown every 10 s: %d pulled forward in an hour (at most one per interval)", p1);
+        CHECK(g1 >= CTL_ATTN_ROUND_AGE_MS, "never two rounds closer than the fresh-round limit (%llu ms)", g1);
+        r24 = attn_runs(I, 10000, 24ull * 3600000ull, &pp, &g24);
+        r24n = attn_runs(I, 0, 24ull * 3600000ull, &p0, &g0);
+        CHECK(r24 >= r24n - 1 && r24 <= r24n + 1, "24 h: %d rounds vs %d (no drift)", r24, r24n);
+        CHECK(pp <= 24 * 6, "24 h: %d pulled forward", pp);
+        /* shown every 7 min (not in step with the interval) */
+        r1 = attn_runs(I, 7ul * 60000ul, 24ull * 3600000ull, &p1, &g1);
+        CHECK(r1 >= r24n - 1 && r1 <= r24n + 1 && p1 > 0, "shown every 7 min: %d rounds vs %d (%d pulled)", r1, r24n, p1);
+        /* standby (3 min): 20 an hour either way */
+        r0 = attn_runs(3ul * 60000ul, 0, 3600000ull, &p0, &g0);
+        r1 = attn_runs(3ul * 60000ul, 10000, 3600000ull, &p1, &g1);
+        CHECK(r0 == 20 && r1 >= 19 && r1 <= 21, "standby: %d / %d rounds an hour", r0, r1);
+        /* WatchdogMinutes 1: a round is never 120 s old before the next is due */
+        r0 = attn_runs(60000ul, 0, 3600000ull, &p0, &g0);
+        r1 = attn_runs(60000ul, 10000, 3600000ull, &p1, &g1);
+        CHECK(r0 == 60 && r1 == 60 && p1 == 0, "1-min interval: nothing pulled (%d, %d, %d)", r0, r1, p1);
+    }
+
+    /* review item 5: rounds that take time and rounds that announce */
+    {
+        const unsigned long long DAY = 24ull * 3600000ull;
+        sim_in_t in;
+        sim_out_t base, att;
+        memset(&in, 0, sizeof(in));
+        in.interval = I;
+        in.span = DAY;
+        in.seed = 7;
+        /* a fixed 60 s round, no announces: replaces exactly */
+        in.dmin = in.dmax = 60000ul;
+        base = attn_sim(&in);
+        in.show_every = 10000ul;
+        att = attn_sim(&in);
+        CHECK(base.runs >= 130 && base.runs <= 132, "60 s rounds: %d a day without attention (one per 11 min)",
+              base.runs);
+        CHECK(att.runs >= base.runs - 1 && att.runs <= base.runs + 1, "60 s rounds, shown every 10 s: %d vs %d a day",
+              att.runs, base.runs);
+        CHECK(att.pulled > 100, "60 s rounds: %d pulled forward", att.pulled);
+        CHECK(att.stale > 0, "shows during a round are refused as leftovers (%d)", att.stale);
+        CHECK(att.min_gap >= CTL_ATTN_ROUND_AGE_MS && !att.three_in_iv, "gap %llu ms, %d windows with 3 rounds",
+              att.min_gap, att.three_in_iv);
+        /* 20..90 s rounds, no announces */
+        in.dmin = 20000ul; in.dmax = 90000ul;
+        for (unsigned sd = 1; sd <= 20; sd++) {
+            in.seed = sd;
+            in.show_every = 0;
+            base = attn_sim(&in);
+            in.show_every = 10000ul;
+            att = attn_sim(&in);
+            CHECK(att.runs >= base.runs - 2 && att.runs <= base.runs + 2, "seed %u: %d vs %d a day", sd, att.runs,
+                  base.runs);
+            CHECK(att.min_gap >= CTL_ATTN_ROUND_AGE_MS && !att.three_in_iv, "seed %u: gap %llu, %d", sd, att.min_gap,
+                  att.three_in_iv);
+            in.show_every = 7ul * 60000ul;       /* shown now and then */
+            att = attn_sim(&in);
+            CHECK(att.runs >= base.runs - 2 && att.runs <= base.runs + 2, "seed %u, every 7 min: %d vs %d", sd,
+                  att.runs, base.runs);
+        }
+        /* rounds that announce (20 %): a decision restarts the deadline - an
+         * announcing pulled round may bring the schedule forward by at most
+         * one round; never more, never three rounds in one interval */
+        in.announce_pct = 20;
+        for (unsigned sd = 1; sd <= 20; sd++) {
+            in.seed = sd;
+            in.show_every = 0;
+            base = attn_sim(&in);
+            in.show_every = 10000ul;
+            att = attn_sim(&in);
+            CHECK(att.runs <= base.runs + att.pulled_ann + 2, "announce, seed %u: %d vs %d (+%d announcing pulls)", sd,
+                  att.runs, base.runs, att.pulled_ann);
+            CHECK(att.runs >= base.runs - 2, "announce, seed %u: %d vs %d", sd, att.runs, base.runs);
+            CHECK(att.min_gap >= CTL_ATTN_ROUND_AGE_MS && !att.three_in_iv, "announce, seed %u: gap %llu, %d", sd,
+                  att.min_gap, att.three_in_iv);
+        }
+        /* standby: 3-min interval, 20..90 s rounds */
+        in.interval = 3ul * 60000ul;
+        in.announce_pct = 0;
+        in.seed = 3;
+        in.show_every = 0;
+        base = attn_sim(&in);
+        in.show_every = 10000ul;
+        att = attn_sim(&in);
+        CHECK(att.runs >= base.runs - 2 && att.runs <= base.runs + 2 && !att.three_in_iv, "standby: %d vs %d a day",
+              att.runs, base.runs);
+        CHECK(att.shift_seen > 0 && att.shift_err == 0, "standby: %d of %d kept dues moved by more than the round",
+              att.shift_err, att.shift_seen);
+        /* 3.1.0 G4a (review of wp/v31-merge): 0..3 s at the loop top after
+         * each round (the deferred work, M1's DoH contact) before the wait
+         * arms. A pulled round's kept due moves by the round alone, never by
+         * that time; the schedule keeps its properties */
+        in.gap_max = 3000ul;
+        for (unsigned iv = 0; iv < 2; iv++) {
+            in.interval = iv ? 3ul * 60000ul : I;
+            for (unsigned sd = 1; sd <= 10; sd++) {
+                in.seed = sd;
+                in.dmin = 20000ul; in.dmax = 90000ul;
+                in.announce_pct = sd % 2 ? 0 : 20;
+                in.show_every = 0;
+                base = attn_sim(&in);
+                in.show_every = 10000ul;
+                att = attn_sim(&in);
+                CHECK(att.pulled > 0 && att.shift_seen > 0 && att.shift_err == 0,
+                      "gap, interval %lu, seed %u: %d of %d kept dues moved by the gap too (%d pulled)", in.interval,
+                      sd, att.shift_err, att.shift_seen, att.pulled);
+                CHECK(att.min_gap >= CTL_ATTN_ROUND_AGE_MS && !att.three_in_iv, "gap, seed %u: gap %llu, %d", sd,
+                      att.min_gap, att.three_in_iv);
+                /* a scheduled round's next due counts the gap (armed after
+                 * it), a pulled round's does not: each pull may gain up to
+                 * gap_max on the schedule, never more */
+                CHECK(att.runs <= base.runs + att.pulled_ann + 2 +
+                                  (int)((unsigned long long)att.pulled * in.gap_max / in.interval) &&
+                      att.runs >= base.runs - 2,
+                      "gap, interval %lu, seed %u: %d vs %d a day (%d pulled)", in.interval, sd, att.runs, base.runs,
+                      att.pulled);
+            }
+        }
+    }
+}
+
+static void test_watch_interval(void) {
+    for (int m = 1; m <= 240; m++) {
+        CHECK(ctl_watch_interval_ms(0, 0, m) == (unsigned long)m * 60000ul, "interval %d min", m);
+        CHECK(ctl_watch_interval_ms(1, 0, m) == (unsigned long)(m < 3 ? m : 3) * 60000ul, "standby %d min", m);
+    }
+    CHECK(ctl_watch_interval_ms(0, 0, 1) == 60000ul && ctl_watch_interval_ms(1, 0, 1) == 60000ul, "1");
+    CHECK(ctl_watch_interval_ms(0, 0, 2) == 120000ul && ctl_watch_interval_ms(1, 0, 2) == 120000ul, "2");
+    CHECK(ctl_watch_interval_ms(0, 0, 3) == 180000ul && ctl_watch_interval_ms(1, 0, 3) == 180000ul, "3");
+    CHECK(ctl_watch_interval_ms(0, 0, 240) == 240ul * 60000ul && ctl_watch_interval_ms(1, 0, 240) == 180000ul, "240");
+    CHECK(ctl_watch_interval_ms(0, 0, 0) == 60000ul && ctl_watch_interval_ms(0, 0, -5) == 60000ul, "below 1: 1");
+    CHECK(ctl_watch_interval_ms(0, 0, 241) == 240ul * 60000ul && ctl_watch_interval_ms(1, 0, 100000) == 180000ul,
+          "above 240: 240");
+
+    /* the standby back-off (review item 3) */
+    for (int m = 1; m <= 240; m++)
+        CHECK(ctl_watch_interval_ms(1, 1, m) == (unsigned long)m * 60000ul &&
+              ctl_watch_interval_ms(0, 1, m) == (unsigned long)m * 60000ul, "back-off: full interval %d", m);
+    CHECK(ctl_standby_backoff(0, CTL_SB_STANDBY, 1) == 1, "standby again after its own rescan: back off");
+    CHECK(ctl_standby_backoff(1, CTL_SB_STANDBY, 0) == 0, "standby from another scan: short again");
+    CHECK(ctl_standby_backoff(0, CTL_SB_STANDBY, 0) == 0, "first standby (from active): short");
+    CHECK(ctl_standby_backoff(1, CTL_SB_ROUND_OK, 0) == 0, "a round that succeeded: short again");
+    CHECK(ctl_standby_backoff(1, CTL_SB_RESTART, 0) == 0, "a command / network change: short again");
+    CHECK(ctl_standby_backoff(1, 99, 0) == 1 && ctl_standby_backoff(0, 99, 1) == 0, "unknown event: unchanged");
+    {
+        int on = sb_rescans(1, 3600000ull), off = sb_rescans(0, 3600000ull);
+        CHECK(on <= 6, "flaky standby with the back-off: %d full rescans an hour", on);
+        CHECK(off >= 12, "without it: %d an hour (the reason for the back-off)", off);
+        /* the flag set, then a round succeeds: the next interval is short */
+        {
+            int f = ctl_standby_backoff(0, CTL_SB_STANDBY, 1);
+            CHECK(ctl_watch_interval_ms(1, f, 10) == 600000ul, "backed off: 10 min");
+            f = ctl_standby_backoff(f, CTL_SB_ROUND_OK, 0);
+            CHECK(ctl_watch_interval_ms(1, f, 10) == 180000ul, "after a good round: 3 min");
+        }
+    }
+
+    /* the kept mark and the standby transition */
+    {
+        const unsigned long A = 10ul * 60000ul, S = ctl_watch_interval_ms(1, 0, 10);
+        const unsigned long long now = 70000000ull;
+        unsigned long long due, kept_due;
+        unsigned long kept_iv;
+        /* a round pulled forward 5 min early: the next due 15 min away, kept */
+        due = kept_due = ctl_wd_next(now + 5ul * 60000ul, now, A);
+        kept_iv = A;
+        CHECK(due == now + 15ul * 60000ul, "kept due: old due + interval");
+        CHECK(ctl_wd_is_kept(due, kept_due, kept_iv, A), "marked kept with this interval");
+        CHECK(ctl_wd_arm(due, ctl_wd_is_kept(due, kept_due, kept_iv, A), now, A) == due, "the wait keeps it");
+        /* the state becomes standby: the interval shrinks to 3 min, the mark no
+         * longer holds (another interval), the deadline comes to one new interval */
+        CHECK(!ctl_wd_is_kept(due, kept_due, kept_iv, S), "standby: not kept with another interval");
+        CHECK(ctl_wd_arm(due, ctl_wd_is_kept(due, kept_due, kept_iv, S), now, S) == now + S,
+              "standby: the deadline comes forward to 3 min");
+        /* even a kept flag (mistaken caller) cannot hold it past two new intervals */
+        CHECK(ctl_wd_arm(due, 1, now, S) == now + S, "standby: kept flag, still at most two new intervals");
+        /* a plain 10-min deadline 8 min away becomes 3 min in standby */
+        CHECK(ctl_wd_arm(now + 8ul * 60000ul, 0, now, S) == now + S, "standby: a plain deadline comes forward");
+        /* back to active: a 3-min deadline stays (sooner is fine) */
+        CHECK(ctl_wd_arm(now + 2ul * 60000ul, 0, now, A) == now + 2ul * 60000ul, "active again: the sooner due stays");
+        /* the mark is for that due only */
+        CHECK(!ctl_wd_is_kept(due + 1, kept_due, kept_iv, A), "another due: not kept");
+        CHECK(!ctl_wd_is_kept(0, 0, A, A), "unarmed: not kept");
+        CHECK(!ctl_wd_is_kept(due, 0, 0, A), "no mark (restart / drop): not kept");
+        CHECK(ctl_wd_arm(due, ctl_wd_is_kept(due, 0, 0, A), now, A) == now + A,
+              "a restart/drop cleared the mark: one interval at most");
+    }
 }
 
 /* the yield counter's reset rule (K4 round 3) */
@@ -769,6 +1305,13 @@ static void test_home_codes(void) {
     CHECK(ctl_new_method(1, 1, -1, 3, 1) == 0, "nothing ran before");
     CHECK(ctl_new_method(0, 1, 0, 3, 1) == 0, "not the sequence's own decision");
     CHECK(ctl_new_method(1, 1, 0, -1, 1) == 0, "no preset");
+    CHECK(ctl_scan_prev(1, 4, -1) == 4, "scan prev: the running engine");
+    CHECK(ctl_scan_prev(1, 4, 2) == 4, "scan prev: a running engine beats the hint");
+    CHECK(ctl_scan_prev(0, 4, 2) == 2, "scan prev: stopped by the watchdog: the hint");
+    CHECK(ctl_scan_prev(0, -1, 2) == 2, "scan prev: no engine, hint");
+    CHECK(ctl_scan_prev(0, -1, -1) == -1, "scan prev: nothing ran");
+    CHECK(ctl_scan_prev(1, -1, 2) == -1, "scan prev: alive without a preset");
+    CHECK(ctl_new_method(1, 1, ctl_scan_prev(0, -1, 0), 3, 1) == 1, "hint: the watchdog rescan raises the note");
     /* first run: once per sequence */
     CHECK(ctl_first_run(-1, 1, 0) == 1, "undecided, nothing learned");
     CHECK(ctl_first_run(-1, 1, 2) == 0, "undecided, learned");
@@ -1224,6 +1767,8 @@ int main(void) {
     test_netchange_during_start();
     test_net_yield();
     test_wd_deadline();
+    test_attention();
+    test_watch_interval();
     test_yield_reset();
     test_idle_check();
     test_managed_mismatch();

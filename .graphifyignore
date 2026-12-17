@@ -1,0 +1,14 @@
+# graphify: what the knowledge graph leaves out
+build/
+third_party/
+graphify-out/
+.claude/
+.worktrees/
+upd_stage_test/
+# pictures: every image would cost one model call; the texts describe them
+*.png
+*.bmp
+*.ico
+*.jpg
+# per-file pages: found by path (docs/kod/<file>.md), not through the graph
+docs/kod/
