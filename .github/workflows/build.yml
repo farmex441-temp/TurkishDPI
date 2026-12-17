@@ -159,6 +159,8 @@ jobs:
         run: |
           python3 -I tools/tokens_check.py
           python3 -I tools/gen_ui_tokens.py --check
+      - name: Every file has its page under docs/kod (AGENTS.md)
+        run: python3 -I tools/docs_map_check.py
       - name: Unit tests (ASan/UBSan)
         run: |
           # Only the tests that do not include Windows headers (dns and

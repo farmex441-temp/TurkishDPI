@@ -1,0 +1,133 @@
+# Ajan günlüğü
+
+Bu dosya, projede çalışan yapay zekâ ajanlarının (Claude Code, Antigravity ve
+başkaları) **ortak defteridir**. Her ajan oturuma başlarken buradaki *Durum*
+bölümünü ve son kayıtları okur; oturumu bitirirken en üste bir kayıt ekler.
+Kurallar: [AGENTS.md](../AGENTS.md).
+
+Yazım kuralı: Türkçe, kısa, yalnızca gerçekleşen şeyler. Denenmeyen şey
+"denenmedi" diye yazılır. Kullanıcı adı, e-posta ve bilgisayardaki tam klasör
+yolu yazılmaz.
+
+## Durum
+
+*Bu bölüm bir özet değil, **şu anki gerçek durumdur**: durumu değiştiren ajan
+burayı da düzeltir (eskisinin üzerine yazar).*
+
+- **Son güncelleme:** 17 Aralık 2026, Claude Code (Fable 5.2)
+- **Çalışma dalı:** `dev/v31` (3.1.0 hattı). Yeni işler bu dala yapılır.
+  Bu dala `git push` olağandır.
+- **`main` dalı:** yayımlanmış 3.0.0'ın kodudur (tek commit, `v3.0.0`
+  etiketi). 3.1.0 hattı henüz `main`'e alınmadı: bu, sahibin onayını bekliyor
+  (aşağıda *Sahipten beklenenler*). O onaya kadar `main`'e dokunulmaz.
+- **Deponun ana klasörü:** hâlâ çok eski bir `main` kopyasında (2.0.2 dönemi)
+  duruyor; güncel kod `dev/v31` çalışma kopyasındadır
+  (`.claude/worktrees/integration-v31`). Sahip onay verince ana klasör güncel
+  koda alınacak ve tek çalışma yeri o olacak.
+- **Yayımlar:** güncel sürüm **3.0.0** (11 Aralık 2026). 3.1.0 yalnızca ön
+  sürüm olarak yayında: **v3.1.0-rc1** (11 Aralık 2026). `version.h` 3.1.0'dır.
+- **Geliştiricinin bilgisayarındaki kurulu kopya:** 3.0.0 (12 Aralık 2026'da
+  2.1.0'dan kendini güncelledi).
+- **Eski dallar:** `dev/v30` ve `dev/v31`'in eski commit'leri geçmiş olarak
+  duruyor; `dev/v30`'a yeni iş yapılmaz. 9 numaralı çekme isteği açık.
+
+### Açık işler
+
+1. **3.1.0'ın gerçek sistemde bir kez çalıştırılması** (yönetici izni ister;
+   UAC'yi sahip onaylar). Geçerse aynı koddan `v3.1.0` etiketi atılır; hata
+   çıkarsa düzeltme 3.1.1 olur. Ayrıntı: CLAUDE.md, "Status" bölümünün v3.1.0
+   maddesi.
+2. **Güncelleme provasının koşmayan senaryoları** (3.0 kodunun güncelleme
+   aldığı yollar: geri dönüş, süreli duraklatma sırasında güncelleme,
+   engellenen sürümden sonra toparlanma). Ayrıntı: `docs/E2E-UPDTEST.md`.
+3. **VirusTotal** 3.0.0 ve rc1 için bakılmadı.
+4. Yayımlanmış 3.0.0 sürüm notları "2.1.0'dan gerçek 3.0.0'a geçiş denenmedi"
+   diyor; geçiş 12 Aralık'ta gerçekleşti (CLAUDE.md'de yazılı), notlar
+   güncellenmedi.
+
+### Sahipten beklenenler
+
+- `main`'in 3.1.0 hattına taşınması ve ana klasörün güncellenmesi için onay.
+- Yukarıdaki 1. ve 2. iş için bilgisayar başında bir UAC onayı.
+
+## Kayıt şablonu
+
+Yeni kayıt *Kayıtlar* başlığının hemen altına, en üste eklenir:
+
+```markdown
+### 2026-12-31 — <ajan ve model> — dal `<dal>`
+
+- **Ne yapıldı:** bir iki cümle; neden yapıldığı da.
+- **Dokunulan yerler:** dosyalar ya da klasörler.
+- **Doğrulama:** çalıştırılan komut ve sonucu; çalıştırılmayanlar.
+- **Açık kalan / sıradaki:** yarım kalan, bilinen sorun, öneri.
+- **Commit'ler:** `abc1234..def5678` (ya da "commit edilmedi: neden").
+```
+
+## Kayıtlar
+
+### 2026-12-17 — Claude Code (Fable 5.2; sayfaları Sonnet 5.5 ajanları yazdı) — dal `dev/v31`
+
+- **Ne yapıldı:** Ajanlar arası ortak çalışma düzeni kuruldu: `AGENTS.md`
+  (ortak kurallar), bu günlük, her kaynak dosyası için `docs/kod/` sayfası,
+  kaynak olmayan dosyalar için `docs/kod/BELGELER.md`, kuralı denetleyen
+  `tools/docs_map_check.py`, graphify bilgi grafiği (`graphify-out/`, git'e
+  girmez) ve dışarıda bırakılanlar için `.graphifyignore`.
+- **Dokunulan yerler:** `AGENTS.md`, `CLAUDE.md` (yönlendirme ve yerleşim),
+  `docs/AJAN-GUNLUGU.md`, `docs/kod/`, `tools/docs_map_check.py`,
+  `.gitignore`, `.graphifyignore`. Ürün kodu (`src/`) değişmedi.
+- **Doğrulama:** `python tools/docs_map_check.py` -> `OK (194 source files,
+  184 other files)`; CI'ye aynı denetim eklendi. Grafik: 4.079 düğüm, 13.409
+  bağlantı, 166 küme (184 kod dosyası yapısal olarak, 34 belge anlam
+  çıkarımıyla; belgelerin hepsi son satırına kadar okundu). Grafik sağlık
+  denetimi uyarı verdi: 437 ucu boşta bağlantı, 6 kendine dönen bağlantı.
+  **Doğrulanmayanlar:** sayfaların içeriği ikinci bir gözle denetlenmedi;
+  büyük dosyaların bir kısmı tamamı okunmadan yazıldı (o sayfaların *Dikkat*
+  bölümü hangi kısımların okunmadığını söyler). Hiçbir derleme ya da test
+  çalıştırılmadı (ürün kodu değişmedi).
+- **Kurulamayanlar:** graphify'ın commit sonrası grafiği yenileyen git
+  kancaları (`graphify hook install`) kurulmadı; grafik elle yenilenir
+  (`graphify update .`). `graphify claude install`in yazdığı
+  `.claude/settings.json` (her araç çağrısında çalışan kancalar) yalnızca bu
+  çalışma kopyasında duruyor ve git'e girmiyor (makineye özgü yol içerir).
+- **Sayfaları yazan ajanların kodda gördükleri (hiçbiri doğrulanmadı, hata
+  olduğu kanıtlı değil; bakılacaklar listesi):**
+  - `tests/hosts_test.c`: başlıktaki derleme komutu `dnswire.c`, `diag.c`,
+    `netkind.c` olmadan yazılmış; bugünkü `probe.c` ile bağlanmayabilir.
+  - `src/app/app.h`: `CMD_PAUSE_FOR` ve `reach[]` için "henüz arayüze bağlı
+    değil" diyen yorum eski görünüyor.
+  - `src/app/app.c`: `scan_walk` içinde `best_ms` hesaplanıp kullanılmıyor;
+    `report_fill` içindeki `elevated` alanı `shell_user_same()` sonucundan
+    doluyor, adı bunu anlatmıyor.
+  - `src/app/startplan.c`: `--start-paused-for /x` süre sanılıp reddediliyor
+    (güvenli yönde).
+  - `src/app/updpkg.c`: `upd_crc32` tablosu ilk çağrıda kilitsiz kuruluyor.
+  - `src/app/system.c`: `sys_update_recover` `package_ok` çağırmıyor;
+    `sys_update_commit` metin dosyalarını değiştirme hatalarını yok sayıyor.
+  - `src/app/m1.c`: hiçbir birim testi bu dosyayı derlemiyor (`m1_test`
+    `dohm.c` ve `dnswire.c`'yi dener).
+  - `src/engine/core/`: `rawscope_count`, `rawscope_stats_*`,
+    `proto_decoy_fill` yalnızca testlerden çağrılıyor; `raw_desync.h`'deki
+    `dns_gate` ve `keep_driver` alanları kullanılmıyor.
+  - `tools/README.md`: `e2e_updtest*.ps1` ve `gen_ui_tokens.py` listede yok.
+  - `.github/workflows/build.yml`: sanitizer işindeki `TEST_ONLY` listesi elle
+    yazılı; yeni saf test oraya da eklenmeli. `tools/msvc_check.ps1`
+    `build-tests.sh`'yi düz metin olarak ayrıştırıyor.
+  - Deponun ana klasöründeki eski `CLAUDE.md` (2.0.2 dönemi) ajanlara
+    kendiliğinden yükleniyor ve yanıltıyor ("13 test", eski güncelleme
+    anlatımı). Ana klasör güncellenince bu sorun kalkar.
+- **Açık kalan / sıradaki:** *Durum* bölümündeki açık işler ve sahipten
+  beklenenler.
+- **Commit'ler:** bu kayıtla aynı commit dizisi.
+
+### 2026-12-11/12 — Claude Code (Fable 5.2) — dal `dev/v30`, `dev/v31`
+
+- **Ne yapıldı:** 3.0.0 yayımlandı (`main`'de tek commit, etiket `v3.0.0`);
+  3.1.0 ön sürüm olarak yayımlandı (`v3.1.0-rc1`). Yayımlanan dosyalar
+  doğrulandı (özetler, WinDivert dosyaları, sürüm numarası, önizleme, yerel
+  Defender). Kurulu 2.1.0 kopyası 12 Aralık'ta kendini 3.0.0'a güncelledi.
+  Birleşmiş eski dallar ve çalışma klasörleri silindi, 7 ve 8 numaralı çekme
+  istekleri kapatıldı.
+- **Doğrulama:** ayrıntılar CLAUDE.md "Status" bölümünün v3.0.0 ve v3.1.0
+  maddelerinde. 3.1.0 gerçek sistemde çalıştırılmadı.
+- **Commit'ler:** `main` `13e0128`; `v3.1.0-rc1` `10f030b`; `dev/v31` `6adb5df`.

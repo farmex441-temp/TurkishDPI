@@ -24,6 +24,31 @@ line remains - do not reintroduce it.
 - User-facing docs are Turkish (`README.md`, `docs/BENIOKU.txt`, UI strings).
   Code, comments and commit messages are English.
 
+## Working with other agents (read first)
+
+More than one AI agent works on this repository (Claude Code, Google
+Antigravity), one after the other, without each other's conversation. The
+shared rules are in `AGENTS.md` (Antigravity loads it by itself; Claude Code
+must read it at the start of a session - it is short). In short:
+
+- start: `git status`, `git log --oneline -15`, then the **Durum** block and
+  the newest entries of `docs/AJAN-GUNLUGU.md` (the shared journal, Turkish):
+  it names the working branch, the released versions and the open work;
+- every source file has a page under `docs/kod/` (`src/app/smart.c` ->
+  `docs/kod/src/app/smart.c.md`, list in `docs/kod/INDEX.md`, non-source files
+  in `docs/kod/BELGELER.md`); a file that is added, removed or changed in
+  behaviour gets its page added, removed or updated in the same commit, then
+  `python tools/docs_map_check.py --write-index` (CI runs the check);
+- end: commit, add an entry at the top of the journal's log, correct its
+  Durum block, say what was verified and what was not;
+- a knowledge graph of the code and documents may exist in `graphify-out/`
+  (local, not in git; `.graphifyignore` lists what it leaves out):
+  `graphify query`, `graphify callers NAME`, `graphify outline FILE`.
+
+This guide stays the place for architecture, conventions and history; the
+journal is the place for "who did what last". When they disagree, the code
+and `git log` decide and the document is fixed.
+
 ## How it works (one exe, two roles)
 
 `TurkishDPI.exe` (requires admin, `requireAdministrator` manifest):
@@ -620,6 +645,13 @@ docs/IYILESTIRME-PLANI.md   the improvement plan (phases 1-3) with a status tabl
 docs/GELISTIRME-PLANI-V3.md the plan for 2.2.0 / 3.0.0 / 3.1.0 (Turkish), its
                     research in docs/arastirma/
 docs/RELEASE-NOTES-*.md     release notes (Turkish), one per release
+AGENTS.md           shared rules for every AI agent (Claude Code, Antigravity)
+docs/AJAN-GUNLUGU.md  the agents' shared journal (Turkish): current state,
+                    open work, one entry per session
+docs/kod/           one page per source file (Turkish; README.md = rules and
+                    page format, INDEX.md = generated list, BELGELER.md =
+                    every non-source file); checked by
+                    tools/docs_map_check.py (`--write-index`, `--missing`)
 .github/workflows/  build.yml (below), fuzz.yml (Linux clang libFuzzer + MSVC
                     libFuzzer), codeql.yml (MSVC build, security-extended),
                     static-analysis.yml (cppcheck, errors fail)
@@ -2683,3 +2715,14 @@ likewise first ran in CI only.
   (Elastic ML only; Microsoft clean), local Defender clean. Remaining options are code signing and false-positive
   reports to the vendors (both need the owner); do not try to dodge ML
   detectors with packing/obfuscation.
+
+## graphify
+
+This project has a knowledge graph at graphify-out/ with god nodes, community structure, and cross-file relationships.
+
+Rules:
+- When graphify-out/graph.json exists, use the graph before your first grep, search or source-file read for a codebase question, and put this rule in every subagent prompt that explores code. For a precise structural lookup, run a terse `file:line` command — `graphify def NAME`, `graphify callers NAME` / `graphify callees NAME` (add `--depth 3` for callers of callers), `graphify chain FROM TO`, `graphify importers FILE`, `graphify tests NAME`, or `graphify outline FILE`; `callers` already cross-checks with rg, so do not grep again to confirm. Use `graphify query "<question>"` for a broad question about how a feature spans files. Read raw files only for the lines these commands point to. Use `graphify path "<A>" "<B>"` for relationships and `graphify explain "<concept>"` for focused concepts. When the answer is under a Markdown heading, `graphify section "<heading>"` prints that section's text, so the .md need not be opened. These return a scoped subgraph, usually much smaller than GRAPH_REPORT.md or raw grep output.
+- If graphify-out/wiki/index.md exists, use it for broad navigation instead of raw source browsing.
+- Read graphify-out/GRAPH_REPORT.md only for broad architecture review or when query/path/explain do not surface enough context.
+- After modifying code, run `graphify update .` to keep the graph current (AST-only, no API cost).
+- A committed graphify-out/graph.json is rewritten whole on every build, so a large diff to it in a pull request is expected. Do not flag it as churn or suggest skipping the graph rebuild or its hooks.
