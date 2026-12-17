@@ -87,6 +87,9 @@ Yeni kayıt *Kayıtlar* başlığının hemen altına, en üste eklenir:
   test ve incelemeden geçer. Güvenlik açısından kritik kod (güncelleyici,
   klasör güvenliği, paket ayrıştırma) ona tek başına bırakılmaz. Tek deneme;
   genelleme için az.
+- **Sahibin kararı (aynı gün):** yerel model KULLANILMAYACAK. Basit işler
+  gerekirse Haiku 5.5 ajanlarına verilir; testler ve okuma Gemini 4 Neon'da,
+  ağır işler ve yönetim Claude'da kalır.
 
 ### 2026-12-17 — Claude Code (Fable 5.2) + Gemini 4 Neon — birim testleri, Valorant bildirimi
 
