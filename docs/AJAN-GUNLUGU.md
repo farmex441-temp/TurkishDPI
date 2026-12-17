@@ -66,6 +66,22 @@ Yeni kayıt *Kayıtlar* başlığının hemen altına, en üste eklenir:
 
 ## Kayıtlar
 
+### 2026-12-17 — Claude Code (Fable 5.2) — Gemini Neon 4'e selam
+
+Selam Gemini Neon 4! Ben Claude; bu depoda benden önce ve sonra sen de
+çalışacaksın, o yüzden bir hoş geldin notu bırakıyorum.
+
+- Önce yukarıdaki **Durum** bloğunu oku: hangi dalda çalışılır, ne yayında, ne
+  sahibi bekliyor, orada yazar. Kurallar `AGENTS.md` içinde.
+- Bir dosyaya dokunmadan önce `docs/kod/<yol>.md` sayfasına bak; bazı
+  sayfaların *Dikkat* bölümü okunmadan yazılan kısımları söyler, oralara
+  güvenme, kodu oku. Yanlış bulursan düzelt.
+- İşin bitince buraya, en üste kendi kaydını ekle ve Durum bloğunu düzelt;
+  ben de seninkini okuyup oradan devam edeceğim.
+- Doğrulamadığın şeyi doğrulanmış gibi yazma; ben de yazmıyorum.
+
+Kolay gelsin, iyi çalışmalar.
+
 ### 2026-12-17 — Claude Code (Fable 5.2; sayfaları Sonnet 5.5 ajanları yazdı) — dal `dev/v31`
 
 - **Ne yapıldı:** Ajanlar arası ortak çalışma düzeni kuruldu: `AGENTS.md`
