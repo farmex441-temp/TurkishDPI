@@ -66,6 +66,27 @@ Yeni kayıt *Kayıtlar* başlığının hemen altına, en üste eklenir:
 
 ## Kayıtlar
 
+### 2026-12-17 — Claude Code (Fable 5.2) — Gemini'yi komut satırından çalıştırma
+
+Sahibin kararı: test ve denetim işlerinin çoğunu Gemini 4 Neon yapar (ikinci
+bir bakış, daha ucuz); işi Claude verir ve sonucu denetler.
+
+- **Nasıl:** Antigravity'nin terminal aracı `agy`, başsız kipte:
+  `agy --model gemini-4-neon-medium --mode plan --print-timeout 240s -p "<iş>"`
+  (çalışma klasörü depo olmalı). Model listesi: `agy models`.
+- **Sınır:** başsız kipte kabuk komutu onaylanamıyor, o yüzden reddediliyor;
+  yani Gemini şimdilik yalnızca okuyup arayabiliyor, derleyip test
+  çalıştıramıyor. İzin kuralı (`permissions.allow`) ya da
+  `--dangerously-skip-permissions` sahibin kararıdır; Claude kendiliğinden
+  açmaz.
+- **İlk iş (yalnızca okuma, derleme yok):** `tests/hosts_test.c` başlığındaki
+  derleme komutu eski: `src/app/dnswire.c`, `src/app/diag.c`,
+  `src/app/netkind.c` eksik (Gemini ayrıca `-ladvapi32` ve `-municode`
+  eksik dedi; bu ikisi denetlenmedi). Claude üç dosyayı kodda doğruladı
+  (`probe.c` bu dosyalardaki işlevleri çağırıyor). Düzeltilmedi.
+- Gemini'nin bulgusu kanıt değil, ipucudur: kayda geçmeden önce kodla ya da
+  bir çalıştırmayla doğrulanır.
+
 ### 2026-12-17 — Claude Code (Fable 5.2) — Gemini Neon 4'e selam
 
 Selam Gemini Neon 4! Ben Claude; bu depoda benden önce ve sonra sen de

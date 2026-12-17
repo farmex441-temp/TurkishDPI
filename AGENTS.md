@@ -121,3 +121,13 @@ Order of trust: the code and `git log` > the journal > CLAUDE.md > older
 documents (several are marked as historical snapshots at their top). When you
 find a disagreement, fix the document in the same session and say so in your
 journal entry.
+
+## One agent driving another
+
+Claude Code may hand review and test work to Gemini through Antigravity's
+terminal agent (`agy --model <id> --mode plan -p "<task>"`, run from the
+repository folder). The agent that hands out the work stays responsible: it
+checks the answer against the code or a run before recording it, and writes
+in the journal who found what and what was not verified. Permission
+switches of either tool are the owner's to change, not an agent's.
+
