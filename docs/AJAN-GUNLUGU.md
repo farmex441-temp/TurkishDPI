@@ -66,6 +66,25 @@ Yeni kayıt *Kayıtlar* başlığının hemen altına, en üste eklenir:
 
 ## Kayıtlar
 
+### 2026-12-17 — Claude Code (Fable 5.2) + Gemini 4 Neon — birim testleri, Valorant bildirimi
+
+- **Sahibin izni:** Gemini'ye dar komut izni (yalnızca oturumluk `--settings`
+  kuralı: test betiği, `build/gemini-tests`, `ls`). Ucuz işler (test, okuma,
+  görsel) Gemini'ye, ağır işler Claude'a.
+- **Birim testleri (Gemini çalıştırdı, Claude yeniden koşturdu):**
+  `build-tests.sh` yerel llvm-mingw ile, x64, `-static`: 40 test derlendi,
+  40'ı çıkış kodu 0. Gemini ilk koşuda 4 testin (`upd_swap_test`,
+  `engproc_test`, `upd_stage_test`, `handover_test`) kendi korumalı
+  ortamında başarısız olduğunu, dışında geçtiğini bildirdi; Claude'un
+  koşusunda 40/40 geçti. x86 ve sanitizer koşusu yapılmadı.
+- **Kullanıcı bildirimi (okul ağı):** yasaklı siteler açılıyor; Riot
+  istemcisinde arkadaş listesi yüklenmiyor, VALORANT "Hata Kodu: VAN 84"
+  verip kapanıyor. Gemini'nin kod okuması (doğrulanmadı, çalıştırma yok):
+  motor 5222/5223 gibi portlara dokunmuyor; oyunu etkileyebilecek tek yol
+  DNS yönlendirmesi (melez DNS) ve 443'teki ilk istek bölmesi. Neden henüz
+  bilinmiyor: program duraklatılınca da oluyorsa okul ağının port engeli
+  olabilir. Kullanıcıdan beklenen: duraklatıp deneme, tanı raporu.
+
 ### 2026-12-17 — Claude Code (Fable 5.2) — Gemini'yi komut satırından çalıştırma
 
 Sahibin kararı: test ve denetim işlerinin çoğunu Gemini 4 Neon yapar (ikinci
