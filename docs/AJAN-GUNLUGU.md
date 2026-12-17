@@ -66,6 +66,28 @@ Yeni kayıt *Kayıtlar* başlığının hemen altına, en üste eklenir:
 
 ## Kayıtlar
 
+### 2026-12-17 — Claude Code (Fable 5.2) + yerel Qwen — ilk deneme
+
+- **Sahibin yeni iş bölümü önerisi:** yerel model (Qwen4-35B-A3B, llama.cpp
+  `llama-server`, yalnızca bu makinede) amelelik ve taslak kod; Gemini 4 Neon
+  testler; Claude ağır işler ve yönetim.
+- **Yerel modelin sınırları:** araç kullanamaz, yalnızca gönderilen metni görür;
+  bağlam 32 bin token, aynı anda tek istek. Depoda ona bağlı hiçbir ayar yoktur.
+- **Deneme 1 (amelelik):** `tests/hosts_test.c` başlığındaki derleme satırı.
+  Qwen eksik üç kaynak dosyayı ekledi. Claude derleyince `-municode` de
+  gerektiği görüldü (bu, Qwen'e verilen tarifte yoktu); eklendi. Düzeltilmiş
+  satır yerel llvm-mingw ile bağlandı. Program çalıştırılmadı.
+- **Deneme 2 (kod):** `diag.c` için ek birim testleri dosyası. İlk çıktı
+  uzunluk sınırında yarıda kesildi ve derlenmedi (model düşünmeye çok yer
+  harcadı). Daha geniş sınırla ikinci çıktı `-Wall -Wextra -Werror` ile
+  uyarısız derlendi, 40 kadar denetimin hepsi geçti; Claude okudu, durumlar
+  var olan testte yok ve yorumlar doğru. Dosya depoya EKLENMEDİ (deneme).
+- **Süre:** ilk istek 276 sn (model ısınması), sonrakiler 110-156 sn.
+- **Sonuç:** dar, tam tarif edilmiş işlerde kullanılabilir. Her çıktı derleme,
+  test ve incelemeden geçer. Güvenlik açısından kritik kod (güncelleyici,
+  klasör güvenliği, paket ayrıştırma) ona tek başına bırakılmaz. Tek deneme;
+  genelleme için az.
+
 ### 2026-12-17 — Claude Code (Fable 5.2) + Gemini 4 Neon — birim testleri, Valorant bildirimi
 
 - **Sahibin izni:** Gemini'ye dar komut izni (yalnızca oturumluk `--settings`
